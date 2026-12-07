@@ -80,10 +80,13 @@ pub fn app_data_dir() -> PathBuf {
 
 /// Atomically write UTF-8 text via temp file + `sync_all` + rename, cleaning up on failure.
 pub fn atomic_write_bytes(destination: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match destination.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
     let stem = destination
         .file_stem()
         .and_then(|s| s.to_str())

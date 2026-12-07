@@ -781,9 +781,9 @@ struct ExportRecord {
     segments: Vec<(ExportRichText, ExportRichText)>,
 }
 
-fn csv_escape(field: &str) -> String {
+pub(crate) fn csv_escape(field: &str) -> String {
     let trimmed = field.trim_start();
-    let safe = if trimmed.starts_with(['=', '+', '-', '@']) {
+    let safe = if field.starts_with(['\t', '\r']) || trimmed.starts_with(['=', '+', '-', '@']) {
         format!("'{field}")
     } else {
         field.to_string()

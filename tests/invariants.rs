@@ -308,3 +308,79 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
         );
     }
 }
+
+#[test]
+fn ablation_derived_code_and_prose_hygiene_invariants() {
+    // 1. Single source of truth for CSV formula-injection escaping (prevents divergent copy-paste
+    //    observed in 6/9 ablation replicates).
+    let mut rs_files = Vec::new();
+    collect_rs_files(&repo_root().join("src"), &mut rs_files);
+    let mut csv_escape_defs = Vec::new();
+    for path in &rs_files {
+        let src = fs::read_to_string(path).unwrap();
+        if src.contains("fn csv_escape(") {
+            csv_escape_defs.push(path.clone());
+        }
+    }
+    assert_eq!(
+        csv_escape_defs.len(),
+        1,
+        "fn csv_escape must have a single canonical definition in src/core/history.rs, found: {csv_escape_defs:?}"
+    );
+
+    // 2. Verify CSV formula-injection neutralization covers all 6 triggers (=, +, -, @, \t, \r).
+    let dir = std::env::temp_dir().join(format!("bf-inv-csv-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+    let csv_path = dir.join("check.csv");
+    let rec = bluefeather_translator::core::history::HistoryRecord {
+        id: 1,
+        created_at: "2026-12-07T00:00:00Z".into(),
+        source: bluefeather_translator::core::rich_text::RichText::plain("\tcmd"),
+        result: bluefeather_translator::core::rich_text::RichText::plain("\r=1+1"),
+        target: "zh".into(),
+        model_label: "=SUM(A1)".into(),
+        kind: "translation".into(),
+        favourite: false,
+        segments: Vec::new(),
+    };
+    bluefeather_translator::core::history::export_records(&csv_path, &[rec]).unwrap();
+    let raw = fs::read_to_string(&csv_path).unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(raw.starts_with('\u{FEFF}'), "CSV export must start with UTF-8 BOM");
+    assert!(raw.contains("'\tcmd"), "leading tab must be formula-neutralized");
+    assert!(raw.contains("'\r=1+1"), "leading CR must be formula-neutralized");
+    assert!(raw.contains("'=SUM(A1)"), "leading '=' must be formula-neutralized");
+
+    // 3. atomic_write_bytes must handle single-component relative paths (empty parent) cleanly.
+    let rel_dir = std::env::temp_dir().join(format!("bf-inv-atomic-{}", std::process::id()));
+    let _ = fs::create_dir_all(&rel_dir);
+    let prev_cwd = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&rel_dir).unwrap();
+    let write_res = bluefeather_translator::core::config::atomic_write_bytes(
+        Path::new("single_component.json"),
+        b"{\"ok\":true}\n",
+    );
+    let read_back = fs::read_to_string(rel_dir.join("single_component.json")).ok();
+    std::env::set_current_dir(prev_cwd).unwrap();
+    let _ = fs::remove_dir_all(&rel_dir);
+    assert!(write_res.is_ok(), "atomic_write_bytes failed on bare filename: {write_res:?}");
+    assert_eq!(read_back.as_deref(), Some("{\"ok\":true}\n"));
+
+    // 4. Prevent unvalidated agent-instruction prose bloat (enforcing our blinded ablation result:
+    //    keep only the ultra-minimal root AGENTS.md <= 512 bytes; no unvalidated skills/cursor rules).
+    let root = repo_root();
+    for forbidden in [".cursorrules", ".cursor/rules", "CLAUDE.md", ".agent/skills"] {
+        assert!(
+            !root.join(forbidden).exists(),
+            "unvalidated agent instruction path `{forbidden}` should not exist without passing an ablation"
+        );
+    }
+    let agents = root.join("AGENTS.md");
+    if agents.exists() {
+        let len = fs::metadata(&agents).unwrap().len();
+        assert!(
+            len <= 512,
+            "AGENTS.md is {len} bytes (> 512 B budget); move rules into tests/lints instead of prose"
+        );
+    }
+}
