@@ -4,6 +4,83 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 当前版本 **2.0.0** · 作者 **石帅** · 联系邮箱 **shuaishek@gmail.com**
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/main-light.png">
+    <img alt="蓝羽翻译 v2.0 晴空流体主界面" src="docs/screenshots/main-light.png" width="880">
+  </picture>
+</p>
+
+## 界面效果展示
+
+全套界面基于 Direct2D + DirectWrite 双缓冲矢量渲染实现，自动跟随 Windows 10/11 浅色与深色主题实时切换。
+
+### 主窗口（浅色 / 深色自动同步）
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/main-light.png" alt="主窗口浅色模式" width="100%" /><br/>
+      <sub><b>浅色模式（晴空流体）</b> · 52px 顶栏 + 双悬浮译文卡片</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/main-dark.png" alt="主窗口深色模式" width="100%" /><br/>
+      <sub><b>深色模式</b> · 自动跟随系统主题，支持富文本保留与术语命中提示</sub>
+    </td>
+  </tr>
+</table>
+
+### 划词译文浮窗（自定义 Fluent 胶囊滚动条）
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/popup-dark.png" alt="划词浮窗深色模式" width="380" /><br/>
+      <sub><b>深色划词浮窗</b> · 长文平滑滚动 + 固定 / 原文 / 对照 / 收藏 / 朗读</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/popup-light.png" alt="划词浮窗浅色模式" width="380" /><br/>
+      <sub><b>浅色划词浮窗</b> · 实时流式上屏与耗时徽标</sub>
+    </td>
+  </tr>
+</table>
+
+### 设置中心
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings-model.png" alt="模型与提示词设置" width="100%" /><br/>
+      <sub><b>模型与提示词</b> · 多套翻译配置、本地 Vulkan GPU / CPU 与云端 API 一键切换</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings-display.png" alt="显示与排版设置" width="100%" /><br/>
+      <sub><b>显示与排版</b> · 字体、字号、行距实时预览与无框蓝羽浮标大小调节</sub>
+    </td>
+  </tr>
+</table>
+
+### 提示词模板、术语表与历史收藏
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/dialog-prompt.png" alt="翻译提示词模板" width="100%" /><br/>
+      <sub><b>翻译提示词模板</b> · 快捷插入 <code>{target_language}</code> / <code>{text}</code> 占位符</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/dialog-glossary.png" alt="术语表与代码保护" width="100%" /><br/>
+      <sub><b>术语表与代码保护</b> · 最多 300 条术语对齐 + 行内代码 / 命令 / 路径自动保护</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/dialog-history.png" alt="历史与收藏" width="760" /><br/>
+  <sub><b>历史与收藏</b> · SQLite 全文检索、生词卡筛选、双栏实时预览与 JSON / CSV 导出</sub>
+</p>
+
 ## 2.0.0 架构与界面全面重构
 
 - **原生 Rust + Win32 重写**：完全移除 Python / Tcl/Tk / PyInstaller 运行时，主程序精简为 **单一 ~1 MB 原生可执行文件**（`Bluefeather-Translator.exe`）。
