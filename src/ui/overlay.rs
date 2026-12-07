@@ -152,7 +152,7 @@ pub fn is_overlay_active() -> bool {
 }
 
 fn finish_overlay(result: OverlayResult) {
-    let sess = OVERLAY.with(|c| c.borrow_mut().take());
+    let sess = OVERLAY.with(|c| c.try_borrow_mut().ok().and_then(|mut b| b.take()));
     if let Some(s) = sess {
         unsafe {
             let _ = ReleaseCapture();
@@ -166,10 +166,12 @@ fn finish_overlay(result: OverlayResult) {
 
 fn repaint_all() {
     OVERLAY.with(|c| {
-        if let Some(ref s) = *c.borrow() {
-            for &(hwnd, _) in &s.windows {
-                unsafe {
-                    let _ = InvalidateRect(hwnd, None, false);
+        if let Ok(b) = c.try_borrow() {
+            if let Some(ref s) = *b {
+                for &(hwnd, _) in &s.windows {
+                    unsafe {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             }
         }
@@ -207,9 +209,11 @@ unsafe extern "system" fn overlay_wnd_proc(
             let _ = GetCursorPos(&mut pt);
             SetCapture(hwnd);
             OVERLAY.with(|c| {
-                if let Some(ref mut s) = *c.borrow_mut() {
-                    s.origin = Some(pt);
-                    s.current = Some(pt);
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(ref mut s) = *b {
+                        s.origin = Some(pt);
+                        s.current = Some(pt);
+                    }
                 }
             });
             repaint_all();
@@ -217,12 +221,14 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let dragging = OVERLAY.with(|c| {
-                if let Some(ref mut s) = *c.borrow_mut() {
-                    if s.origin.is_some() {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        s.current = Some(pt);
-                        return true;
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(ref mut s) = *b {
+                        if s.origin.is_some() {
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            s.current = Some(pt);
+                            return true;
+                        }
                     }
                 }
                 false
@@ -234,9 +240,9 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_LBUTTONUP => {
             let sel = OVERLAY.with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .and_then(|s| s.origin.map(|o| (o, s.current.unwrap_or(o))))
+                c.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().and_then(|s| s.origin.map(|o| (o, s.current.unwrap_or(o)))))
             });
             if let Some((orig, _)) = sel {
                 let mut cur = POINT::default();
@@ -262,7 +268,9 @@ unsafe extern "system" fn overlay_wnd_proc(
             let _ = DeleteObject(bg);
 
             OVERLAY.with(|c| {
-                let borrow = c.borrow();
+                let Ok(borrow) = c.try_borrow() else {
+                    return;
+                };
                 let Some(s) = borrow.as_ref() else {
                     return;
                 };

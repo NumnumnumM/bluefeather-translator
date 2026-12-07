@@ -49,6 +49,11 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[lints.rust]
+unused_imports = "deny"
+unreachable_code = "deny"
+unused_must_use = "deny"
+
 [profile.release]
 opt-level = "z"
 lto = true

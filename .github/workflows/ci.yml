@@ -1,0 +1,22 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run full test & invariant suite
+        run: cargo test --all-targets
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Verify release build
+        run: cargo build --release

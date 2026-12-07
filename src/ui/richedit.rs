@@ -116,7 +116,11 @@ unsafe extern "system" fn richedit_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let entry = RICH_SUBCLASSES.with(|m| m.borrow().get(&(hwnd.0 as isize)).copied());
+    let entry = RICH_SUBCLASSES.with(|m| {
+        m.try_borrow()
+            .ok()
+            .and_then(|b| b.get(&(hwnd.0 as isize)).copied())
+    });
     let Some(info) = entry else {
         return LRESULT(0);
     };
@@ -125,7 +129,9 @@ unsafe extern "system" fn richedit_subclass_proc(
     match msg {
         WM_NCDESTROY => {
             RICH_SUBCLASSES.with(|m| {
-                m.borrow_mut().remove(&(hwnd.0 as isize));
+                if let Ok(mut b) = m.try_borrow_mut() {
+                    b.remove(&(hwnd.0 as isize));
+                }
             });
             return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
         }
