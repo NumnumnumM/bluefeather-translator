@@ -1,0 +1,47 @@
+# Python and editors
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.vscode/
+.idea/
+
+# Generated build products and external components
+build/
+dist/
+outputs/
+runtime-assets/
+runtime/
+runtime-vulkan/
+model/
+ocr/
+installer/build-online/
+installer/app-dist/
+HyMT-Translate-version.txt
+*.exe
+*.dll
+*.pdb
+*.gguf
+*.traineddata
+*.zip
+*.7z
+
+# Local configuration, credentials, history and diagnostic files
+.env
+.env.*
+*-settings.json
+model-profiles.json
+preferences.json
+glossary.json
+*.sqlite*
+*.db
+*.log
+*.tmp
+*.pem
+*.key
+Thumbs.db
+Desktop.ini
+
+# Bundled third-party license texts are part of the repository.
+!licenses/
+!licenses/**
