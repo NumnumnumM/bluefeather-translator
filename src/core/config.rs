@@ -1,0 +1,1245 @@
+//! Unified atomic configuration persistence for
+//! `%LOCALAPPDATA%\Bluefeather-Translator` JSON files and DPAPI-protected API keys
+//! (with automatic legacy migration from `%LOCALAPPDATA%\HyMT-Translate`).
+
+use crate::core::crypto::{base64_decode, base64_encode};
+use crate::core::glossary::Glossary;
+use crate::core::prompt::validate_prompt_template;
+use crate::platform::credentials::{protect_dpapi, unprotect_dpapi};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Write;
+use std::net::IpAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+pub const MIN_FONT_SIZE: i32 = 6;
+pub const MAX_FONT_SIZE: i32 = 32;
+pub const MIN_SPACING: i32 = 0;
+pub const MAX_SPACING: i32 = 24;
+pub const DEFAULT_FONT_LABEL: &str = "默认（随应用）";
+pub const MAX_PROFILES: usize = 50;
+pub const MAX_PROFILE_NAME: usize = 40;
+const MAX_PROFILES_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PROTECTED_KEY: usize = 64 * 1024;
+const CHAT_PATH: &str = "/chat/completions";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static MIGRATED_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn base_local_app_data() -> Option<PathBuf> {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return Some(PathBuf::from(local));
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home).join("AppData").join("Local"));
+        }
+    }
+    None
+}
+
+fn migrate_legacy_data_dir(new_dir: &Path, legacy_dir: &Path) {
+    if new_dir.exists() || !legacy_dir.is_dir() {
+        return;
+    }
+    if fs::create_dir_all(new_dir).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(legacy_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let dest = new_dir.join(name);
+        if !dest.exists() {
+            let _ = fs::copy(&path, &dest);
+        }
+    }
+}
+
+pub fn app_data_dir() -> PathBuf {
+    if let Some(base) = base_local_app_data() {
+        let dir = base.join("Bluefeather-Translator");
+        let legacy = base.join("HyMT-Translate");
+        MIGRATED_ONCE.call_once(|| migrate_legacy_data_dir(&dir, &legacy));
+        return dir;
+    }
+    PathBuf::from("Bluefeather-Translator")
+}
+
+/// Atomically write UTF-8 text via temp file + `sync_all` + rename, cleaning up on failure.
+pub fn atomic_write_bytes(destination: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    let stem = destination
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = parent.join(format!(".{stem}-{pid}-{seq}.tmp"));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&temp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&temp, destination) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Preferences (`preferences.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preferences {
+    pub target: String,
+    pub popup_enabled: bool,
+    pub window_width: i32,
+    pub window_height: i32,
+    pub window_x: Option<i32>,
+    pub window_y: Option<i32>,
+    pub maximized: bool,
+    pub history_enabled: bool,
+    pub cache_enabled: bool,
+    pub idle_minutes: i32,
+    pub ocr_layout: String,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            target: "auto".into(),
+            popup_enabled: true,
+            window_width: 920,
+            window_height: 540,
+            window_x: None,
+            window_y: None,
+            maximized: false,
+            history_enabled: true,
+            cache_enabled: true,
+            idle_minutes: 10,
+            ocr_layout: "auto".into(),
+        }
+    }
+}
+
+pub fn load_preferences(path: Option<&Path>) -> Preferences {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_data_dir().join("preferences.json"));
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return Preferences::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Preferences::default();
+    };
+    let Some(obj) = val.as_object() else {
+        return Preferences::default();
+    };
+    let mut pref = Preferences::default();
+    if let Some(s) = obj.get("target").and_then(|v| v.as_str()) {
+        pref.target = s.to_string();
+    }
+    if let Some(b) = obj.get("popup_enabled").and_then(|v| v.as_bool()) {
+        pref.popup_enabled = b;
+    }
+    if let Some(b) = obj.get("maximized").and_then(|v| v.as_bool()) {
+        pref.maximized = b;
+    }
+    if let Some(b) = obj.get("history_enabled").and_then(|v| v.as_bool()) {
+        pref.history_enabled = b;
+    }
+    if let Some(b) = obj.get("cache_enabled").and_then(|v| v.as_bool()) {
+        pref.cache_enabled = b;
+    }
+    if let Some(n) = obj.get("window_width").and_then(|v| v.as_i64()) {
+        if (650..=10000).contains(&n) {
+            pref.window_width = n as i32;
+        }
+    }
+    if let Some(n) = obj.get("window_height").and_then(|v| v.as_i64()) {
+        if (360..=10000).contains(&n) {
+            pref.window_height = n as i32;
+        }
+    }
+    if let Some(n) = obj.get("window_x").and_then(|v| v.as_i64()) {
+        if (-100000..=100000).contains(&n) {
+            pref.window_x = Some(n as i32);
+        }
+    }
+    if let Some(n) = obj.get("window_y").and_then(|v| v.as_i64()) {
+        if (-100000..=100000).contains(&n) {
+            pref.window_y = Some(n as i32);
+        }
+    }
+    if let Some(n) = obj.get("idle_minutes").and_then(|v| v.as_i64()) {
+        if matches!(n, 0 | 5 | 10 | 15 | 30 | 60) {
+            pref.idle_minutes = n as i32;
+        }
+    }
+    if let Some(s) = obj.get("ocr_layout").and_then(|v| v.as_str()) {
+        if matches!(s, "auto" | "block" | "sparse") {
+            pref.ocr_layout = s.to_string();
+        }
+    }
+    pref
+}
+
+pub fn save_preferences(pref: &Preferences, path: Option<&Path>) -> std::io::Result<()> {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_data_dir().join("preferences.json"));
+    let mut json = serde_json::to_string_pretty(pref)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    json.push('\n');
+    atomic_write_bytes(&p, json.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// DisplaySettings (`display-settings.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplaySettings {
+    pub font_family: String,
+    pub font_size: i32,
+    pub button_size: String,
+    pub spacing: i32,
+}
+
+impl Default for DisplaySettings {
+    fn default() -> Self {
+        Self {
+            font_family: String::new(),
+            font_size: 12,
+            button_size: "medium".into(),
+            spacing: 6,
+        }
+    }
+}
+
+impl DisplaySettings {
+    pub fn button_px(&self) -> i32 {
+        match self.button_size.as_str() {
+            "small" => 28,
+            "large" => 44,
+            _ => 36,
+        }
+    }
+}
+
+pub fn load_display_settings(path: Option<&Path>) -> DisplaySettings {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_data_dir().join("display-settings.json"));
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return DisplaySettings::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return DisplaySettings::default();
+    };
+    let Some(obj) = val.as_object() else {
+        return DisplaySettings::default();
+    };
+    let mut d = DisplaySettings::default();
+    if let Some(fam) = obj.get("font_family").and_then(|v| v.as_str()) {
+        if !fam.contains('\0') {
+            d.font_family = fam.trim().to_string();
+        }
+    }
+    if let Some(sz) = obj.get("font_size").and_then(|v| v.as_i64()) {
+        let sz = sz as i32;
+        if (MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&sz) {
+            d.font_size = sz;
+        }
+    }
+    if let Some(bs) = obj.get("button_size").and_then(|v| v.as_str()) {
+        if matches!(bs, "small" | "medium" | "large") {
+            d.button_size = bs.to_string();
+        }
+    }
+    for key in ["spacing", "paragraph_gap", "line_spacing"] {
+        if let Some(sp) = obj.get(key).and_then(|v| v.as_i64()) {
+            let sp = sp as i32;
+            if (MIN_SPACING..=MAX_SPACING).contains(&sp) {
+                d.spacing = sp;
+                break;
+            }
+        }
+    }
+    d
+}
+
+pub fn save_display_settings(d: &DisplaySettings, path: Option<&Path>) -> std::io::Result<()> {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_data_dir().join("display-settings.json"));
+    let mut json = serde_json::to_string_pretty(d)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    json.push('\n');
+    atomic_write_bytes(&p, json.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Glossary (`glossary.json`)
+// ---------------------------------------------------------------------------
+
+pub fn load_glossary(path: Option<&Path>) -> Glossary {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_data_dir().join("glossary.json"));
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return Glossary::default();
+    };
+    serde_json::from_str::<Glossary>(&raw)
+        .map(Glossary::sanitize)
+        .unwrap_or_default()
+}
+
+pub fn save_glossary(glossary: &Glossary, path: Option<&Path>) -> std::io::Result<()> {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_data_dir().join("glossary.json"));
+    let mut json = serde_json::to_string_pretty(glossary)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    json.push('\n');
+    atomic_write_bytes(&p, json.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Hotkey & InteractionSettings (`interaction-settings.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hotkey {
+    pub modifiers: Vec<String>,
+    pub key: String,
+}
+
+impl Hotkey {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        let parts: Vec<String> = value
+            .split('+')
+            .map(|p| p.trim().to_ascii_lowercase())
+            .collect();
+        if parts.len() < 2 {
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
+        }
+        let key_upper = parts.last().unwrap().to_ascii_uppercase();
+        let key_ok = (key_upper.len() == 1
+            && (key_upper.as_bytes()[0].is_ascii_uppercase()
+                || key_upper.as_bytes()[0].is_ascii_digit()))
+            || (key_upper.starts_with('F')
+                && key_upper[1..]
+                    .parse::<u32>()
+                    .is_ok_and(|n| (1..=12).contains(&n)));
+        if !key_ok {
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
+        }
+
+        let mod_parts = &parts[..parts.len() - 1];
+        let mut seen = BTreeSet::new();
+        for m in mod_parts {
+            if !matches!(m.as_str(), "ctrl" | "alt" | "shift" | "win") || !seen.insert(m.as_str()) {
+                return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
+            }
+        }
+        if !seen.contains("ctrl") && !seen.contains("alt") && !seen.contains("win") {
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
+        }
+        let ordered = ["Ctrl", "Alt", "Shift", "Win"]
+            .iter()
+            .filter(|m| seen.contains(m.to_ascii_lowercase().as_str()))
+            .map(|m| (*m).to_string())
+            .collect();
+        Ok(Self {
+            modifiers: ordered,
+            key: key_upper,
+        })
+    }
+
+    pub fn label(&self) -> String {
+        let mut all = self.modifiers.clone();
+        all.push(self.key.clone());
+        all.join(" + ")
+    }
+
+    pub fn win32_modifiers(&self) -> u32 {
+        let mut flags = 0x4000u32; // MOD_NOREPEAT
+        for m in &self.modifiers {
+            flags |= match m.as_str() {
+                "Alt" => 1,
+                "Ctrl" => 2,
+                "Shift" => 4,
+                "Win" => 8,
+                _ => 0,
+            };
+        }
+        flags
+    }
+
+    pub fn vk(&self) -> u32 {
+        if self.key.len() == 1 {
+            self.key.as_bytes()[0] as u32
+        } else {
+            0x6F + self.key[1..].parse::<u32>().unwrap_or(1)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractionSettings {
+    pub selection: Hotkey,
+    pub screenshot: Hotkey,
+    pub shortcut_only: BTreeSet<String>,
+}
+
+impl Default for InteractionSettings {
+    fn default() -> Self {
+        Self {
+            selection: Hotkey {
+                modifiers: vec!["Ctrl".into(), "Alt".into()],
+                key: "T".into(),
+            },
+            screenshot: Hotkey {
+                modifiers: vec!["Ctrl".into(), "Alt".into()],
+                key: "O".into(),
+            },
+            shortcut_only: BTreeSet::new(),
+        }
+    }
+}
+
+pub fn is_valid_exe_name(s: &str) -> bool {
+    let t = s.trim();
+    t.len() > 4
+        && t.to_ascii_lowercase().ends_with(".exe")
+        && !t
+            .chars()
+            .any(|c| (c as u32) < 32 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+}
+
+pub fn load_interaction_settings(path: Option<&Path>) -> InteractionSettings {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_data_dir().join("interaction-settings.json"));
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return InteractionSettings::default();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return InteractionSettings::default();
+    };
+    let Some(obj) = val.as_object() else {
+        return InteractionSettings::default();
+    };
+    let Some(sel) = obj
+        .get("selection")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Hotkey::parse(s).ok())
+    else {
+        return InteractionSettings::default();
+    };
+    let Some(scr) = obj
+        .get("screenshot")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Hotkey::parse(s).ok())
+    else {
+        return InteractionSettings::default();
+    };
+    if sel == scr {
+        return InteractionSettings::default();
+    }
+    let mut names = BTreeSet::new();
+    if let Some(arr) = obj.get("shortcut_only").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                if is_valid_exe_name(s) {
+                    names.insert(s.trim().to_lowercase());
+                }
+            }
+        }
+    }
+    InteractionSettings {
+        selection: sel,
+        screenshot: scr,
+        shortcut_only: names,
+    }
+}
+
+pub fn save_interaction_settings(
+    settings: &InteractionSettings,
+    path: Option<&Path>,
+) -> std::io::Result<()> {
+    let p = path
+        .map(PathBuf::from)
+        .unwrap_or_else(|| app_data_dir().join("interaction-settings.json"));
+    let data = serde_json::json!({
+        "selection": settings.selection.label(),
+        "screenshot": settings.screenshot.label(),
+        "shortcut_only": settings.shortcut_only.iter().cloned().collect::<Vec<_>>(),
+    });
+    let json = serde_json::to_string_pretty(&data)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    atomic_write_bytes(&p, json.as_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// CloudSettings, ModelSettings & ModelProfilesStore (`model-profiles.json`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct CloudSettings {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: String,
+    pub credential_unavailable: bool,
+    pub protected_key: String,
+}
+
+impl PartialEq for CloudSettings {
+    fn eq(&self, other: &Self) -> bool {
+        self.base_url == other.base_url
+            && self.model == other.model
+            && self.api_key == other.api_key
+            && self.credential_unavailable == other.credential_unavailable
+    }
+}
+impl Eq for CloudSettings {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSettings {
+    pub model_path: Option<PathBuf>,
+    pub prompt_template: Option<String>,
+    pub backend: String, // "local" | "cloud"
+    pub cloud: CloudSettings,
+}
+
+impl Default for ModelSettings {
+    fn default() -> Self {
+        Self {
+            model_path: None,
+            prompt_template: None,
+            backend: "local".into(),
+            cloud: CloudSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelProfile {
+    pub name: String,
+    pub settings: ModelSettings,
+    pub inference_device: String, // "auto" | "cpu"
+}
+
+pub fn normalize_base_url(value: &str) -> Result<String, String> {
+    let invalid = "请输入有效的 API 地址，例如 https://example.com/v1。";
+    let value = value.trim_matches(' ');
+    if value.is_empty()
+        || value.len() > 2048
+        || value
+            .chars()
+            .any(|c| c.is_whitespace() || (c as u32) < 32 || (c as u32) == 127)
+        || value.contains(['?', '#', '\\'])
+    {
+        return Err(invalid.into());
+    }
+    let Some((scheme_raw, rest)) = value.split_once("://") else {
+        return Err(invalid.into());
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let (authority_raw, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority_raw.is_empty() || authority_raw.contains('@') {
+        return Err(invalid.into());
+    }
+
+    let (host_raw, port_opt): (&str, Option<u16>) = if authority_raw.starts_with('[') {
+        let close = authority_raw.find(']').ok_or_else(|| invalid.to_string())?;
+        let host = &authority_raw[1..close];
+        let after = &authority_raw[close + 1..];
+        if after.is_empty() {
+            (host, None)
+        } else if let Some(p) = after.strip_prefix(':') {
+            let port = p.parse::<u16>().map_err(|_| invalid.to_string())?;
+            (host, Some(port))
+        } else {
+            return Err(invalid.into());
+        }
+    } else if let Some((h, p)) = authority_raw.rsplit_once(':') {
+        if h.contains(':') || h.contains('[') || h.contains(']') {
+            return Err(invalid.into());
+        }
+        let port = p.parse::<u16>().map_err(|_| invalid.to_string())?;
+        (h, Some(port))
+    } else {
+        if authority_raw.contains(['[', ']']) {
+            return Err(invalid.into());
+        }
+        (authority_raw, None)
+    };
+
+    if host_raw.is_empty() || host_raw.contains('%') {
+        return Err(invalid.into());
+    }
+    if port_opt == Some(0) {
+        return Err(invalid.into());
+    }
+
+    let parsed_ip: Option<IpAddr> = host_raw.parse().ok();
+    let normalized_host = if let Some(ip) = parsed_ip {
+        match ip {
+            IpAddr::V6(v6) => format!("[{v6}]"),
+            IpAddr::V4(v4) => v4.to_string(),
+        }
+    } else {
+        if authority_raw.starts_with('[') {
+            return Err(invalid.into());
+        }
+        let lower = host_raw.to_ascii_lowercase();
+        if lower.len() > 254 || !lower.is_ascii() {
+            return Err(invalid.into());
+        }
+        let trimmed = lower.strip_suffix('.').unwrap_or(&lower);
+        let valid_dns = !trimmed.is_empty()
+            && trimmed.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            });
+        if !valid_dns {
+            return Err(invalid.into());
+        }
+        lower
+    };
+
+    let is_loopback_http = scheme == "http" && parsed_ip.is_some_and(|ip| ip.is_loopback());
+    if scheme != "https" && !is_loopback_http {
+        return Err("云端 API 地址必须使用 HTTPS。HTTP 仅允许本机回环 IP。".into());
+    }
+
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let mut authority = normalized_host;
+    if let Some(port) = port_opt {
+        if port != default_port {
+            authority.push(':');
+            authority.push_str(&port.to_string());
+        }
+    }
+
+    let trimmed_path = path_raw.trim_end_matches('/');
+    let path = if trimmed_path.is_empty() {
+        "/v1".to_string()
+    } else {
+        percent_encode_path(trimmed_path)
+    };
+    let url = format!("{scheme}://{authority}{path}");
+    if url.len() > 2048 {
+        return Err(invalid.into());
+    }
+    Ok(url)
+}
+
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &b in path.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'/' | b'%' | b':' | b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b'-' | b'.' | b'_' | b'~'
+            );
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn cloud_completion_url(base_url: &str) -> Result<String, String> {
+    let url = normalize_base_url(base_url)?;
+    if url.ends_with(CHAT_PATH) {
+        Ok(url)
+    } else {
+        Ok(format!("{url}{CHAT_PATH}"))
+    }
+}
+
+pub fn cloud_provider_origin(base_url: &str) -> Result<String, String> {
+    let url = normalize_base_url(base_url)?;
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let authority = rest.split('/').next().unwrap_or(rest);
+    Ok(format!("{scheme}://{authority}"))
+}
+
+fn validate_model_name(value: &str) -> Result<String, String> {
+    if value.chars().count() > 512
+        || value
+            .chars()
+            .any(|c| (c as u32) < 32 || (c as u32) == 127)
+    {
+        return Err("请输入有效的云端模型名称。".into());
+    }
+    Ok(value.trim().to_string())
+}
+
+fn validate_api_key(value: &str) -> Result<String, String> {
+    let trimmed = value.trim_matches(' ');
+    if trimmed.len() > 4096 || !trimmed.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err("API 密钥包含无效字符。请重新复制服务商提供的密钥。".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_cloud_settings(cloud: &CloudSettings) -> Result<CloudSettings, String> {
+    let base_url = normalize_base_url(&cloud.base_url)?;
+    let model = validate_model_name(&cloud.model)?;
+    if model.is_empty() {
+        return Err("请输入服务商提供的模型名称。".into());
+    }
+    if cloud.credential_unavailable {
+        return Err("无法读取已保存的 API 密钥，请重新填写。".into());
+    }
+    let api_key = validate_api_key(&cloud.api_key)?;
+    Ok(CloudSettings {
+        base_url,
+        model,
+        api_key,
+        credential_unavailable: false,
+        protected_key: String::new(),
+    })
+}
+
+fn credential_entropy(base_url: &str) -> Result<Vec<u8>, String> {
+    let origin = cloud_provider_origin(base_url)?;
+    Ok(format!("Bluefeather-Translator/ChatCompletions/{origin}").into_bytes())
+}
+
+fn legacy_credential_entropy(base_url: &str) -> Result<Vec<u8>, String> {
+    let origin = cloud_provider_origin(base_url)?;
+    Ok(format!("HyMT-Translate/ChatCompletions/{origin}").into_bytes())
+}
+
+fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return CloudSettings::default();
+    };
+    let base_url = obj
+        .get("base_url")
+        .and_then(|v| v.as_str())
+        .and_then(|s| normalize_base_url(s).ok())
+        .unwrap_or_default();
+    let model = obj
+        .get("model")
+        .and_then(|v| v.as_str())
+        .and_then(|s| validate_model_name(s).ok())
+        .unwrap_or_default();
+    let Some(enc_val) = obj.get("api_key_dpapi") else {
+        return CloudSettings {
+            base_url,
+            model,
+            ..Default::default()
+        };
+    };
+    if enc_val.is_null() {
+        return CloudSettings {
+            base_url,
+            model,
+            ..Default::default()
+        };
+    }
+    let Some(encrypted) = enc_val.as_str() else {
+        return CloudSettings {
+            base_url,
+            model,
+            credential_unavailable: true,
+            ..Default::default()
+        };
+    };
+    if encrypted.is_empty() {
+        return CloudSettings {
+            base_url,
+            model,
+            ..Default::default()
+        };
+    }
+    if encrypted.len() > MAX_PROTECTED_KEY || base_url.is_empty() {
+        return CloudSettings {
+            base_url,
+            model,
+            credential_unavailable: true,
+            protected_key: encrypted.to_string(),
+            ..Default::default()
+        };
+    }
+    let decoded = (|| -> Result<String, ()> {
+        let raw = base64_decode(encrypted)?;
+        let entropy = credential_entropy(&base_url).map_err(|_| ())?;
+        let plain = unprotect_dpapi(&raw, &entropy)
+            .or_else(|_| {
+                let legacy = legacy_credential_entropy(&base_url).map_err(|_| 0u32)?;
+                unprotect_dpapi(&raw, &legacy)
+            })
+            .map_err(|_| ())?;
+        let s = String::from_utf8(plain).map_err(|_| ())?;
+        let key = validate_api_key(&s).map_err(|_| ())?;
+        if key.is_empty() {
+            return Err(());
+        }
+        Ok(key)
+    })();
+    match decoded {
+        Ok(api_key) => CloudSettings {
+            base_url,
+            model,
+            api_key,
+            credential_unavailable: false,
+            protected_key: String::new(),
+        },
+        Err(()) => CloudSettings {
+            base_url,
+            model,
+            api_key: String::new(),
+            credential_unavailable: true,
+            protected_key: encrypted.to_string(),
+        },
+    }
+}
+
+fn serialize_cloud_json(cloud: &CloudSettings, active: bool) -> Result<serde_json::Value, String> {
+    let checked;
+    let c = if active {
+        checked = validate_cloud_settings(cloud)?;
+        &checked
+    } else {
+        cloud
+    };
+    let base_url = if c.base_url.is_empty() {
+        String::new()
+    } else {
+        normalize_base_url(&c.base_url)?
+    };
+    let model = validate_model_name(&c.model)?;
+    let api_key = validate_api_key(&c.api_key)?;
+    let mut map = serde_json::Map::new();
+    map.insert("base_url".into(), serde_json::Value::String(base_url.clone()));
+    map.insert("model".into(), serde_json::Value::String(model));
+    if !api_key.is_empty() {
+        if base_url.is_empty() {
+            return Err("请填写 API 地址后再保存密钥。".into());
+        }
+        let entropy = credential_entropy(&base_url)?;
+        let encrypted =
+            protect_dpapi(api_key.as_bytes(), &entropy).map_err(|_| "Windows 无法加密 API 密钥。")?;
+        map.insert(
+            "api_key_dpapi".into(),
+            serde_json::Value::String(base64_encode(&encrypted)),
+        );
+    } else if c.credential_unavailable && !c.protected_key.is_empty() {
+        map.insert(
+            "api_key_dpapi".into(),
+            serde_json::Value::String(c.protected_key.clone()),
+        );
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+fn read_model_path(val: Option<&serde_json::Value>, directory: Option<&Path>) -> Option<PathBuf> {
+    let s = val?.as_str()?;
+    if s.is_empty() || s.contains('\0') {
+        return None;
+    }
+    let p = PathBuf::from(s);
+    let ext = p.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("gguf") {
+        return None;
+    }
+    if p.is_absolute() {
+        return Some(p);
+    }
+    let dir = directory?;
+    if p.components()
+        .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir))
+    {
+        return None;
+    }
+    Some(dir.join(p))
+}
+
+pub fn load_legacy_model_settings(directory: Option<&Path>) -> (ModelSettings, String) {
+    let mut settings = ModelSettings::default();
+    let settings_path = app_data_dir().join("model-settings.json");
+    if let Ok(raw) = fs::read_to_string(&settings_path) {
+        if let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(&raw) {
+            settings.model_path = read_model_path(obj.get("model_path"), directory);
+            settings.prompt_template = obj
+                .get("prompt_template")
+                .and_then(|v| v.as_str())
+                .and_then(|s| validate_prompt_template(s).ok());
+            settings.backend = if obj.get("backend").and_then(|v| v.as_str()) == Some("cloud") {
+                "cloud".into()
+            } else {
+                "local".into()
+            };
+            settings.cloud = read_cloud_json(obj.get("cloud"));
+        }
+    }
+    let device_path = app_data_dir().join("inference-device.txt");
+    let device = fs::read_to_string(&device_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| matches!(s.as_str(), "auto" | "cpu"))
+        .unwrap_or_else(|| "auto".into());
+    (settings, device)
+}
+
+pub fn validate_profile_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_PROFILE_NAME
+        || trimmed
+            .chars()
+            .any(|c| (c as u32) < 32 || (c as u32) == 127)
+    {
+        return Err(format!("配置名称需为 1–{MAX_PROFILE_NAME} 个字符。"));
+    }
+    Ok(trimmed.to_string())
+}
+
+struct ProfilesInner {
+    profiles: Vec<ModelProfile>,
+    active_name: String,
+}
+
+pub struct ModelProfilesStore {
+    pub directory: Option<PathBuf>,
+    pub path: PathBuf,
+    inner: Mutex<ProfilesInner>,
+}
+
+impl ModelProfilesStore {
+    pub fn new(
+        initial_settings: ModelSettings,
+        initial_device: String,
+        directory: Option<PathBuf>,
+        path: Option<PathBuf>,
+    ) -> Self {
+        let path = path.unwrap_or_else(|| app_data_dir().join("model-profiles.json"));
+        let default_profile = ModelProfile {
+            name: "默认配置".into(),
+            settings: initial_settings,
+            inference_device: if initial_device == "cpu" {
+                "cpu".into()
+            } else {
+                "auto".into()
+            },
+        };
+        let store = Self {
+            directory,
+            path,
+            inner: Mutex::new(ProfilesInner {
+                profiles: vec![default_profile],
+                active_name: "默认配置".into(),
+            }),
+        };
+        store.load_from_disk();
+        store
+    }
+
+    fn load_from_disk(&self) {
+        let Ok(raw) = fs::read(&self.path) else {
+            return;
+        };
+        if raw.len() > MAX_PROFILES_BYTES {
+            return;
+        }
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_slice(&raw) else {
+            return;
+        };
+        let Some(arr) = obj.get("profiles").and_then(|v| v.as_array()) else {
+            return;
+        };
+        let mut profiles = Vec::new();
+        let mut seen = BTreeSet::new();
+        for item in arr.iter().take(MAX_PROFILES) {
+            let Some(pobj) = item.as_object() else {
+                continue;
+            };
+            let Some(name) = pobj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .and_then(|s| validate_profile_name(s).ok())
+            else {
+                continue;
+            };
+            let prompt_template = match pobj.get("prompt_template") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => match validate_prompt_template(s) {
+                    Ok(v) => Some(v),
+                    Err(_) => continue,
+                },
+                _ => continue,
+            };
+            let folded = name.to_lowercase();
+            if !seen.insert(folded) {
+                continue;
+            }
+            let backend = if pobj.get("backend").and_then(|v| v.as_str()) == Some("cloud") {
+                "cloud".into()
+            } else {
+                "local".into()
+            };
+            let device = match pobj.get("inference_device").and_then(|v| v.as_str()) {
+                Some("cpu") => "cpu".into(),
+                _ => "auto".into(),
+            };
+            let settings = ModelSettings {
+                model_path: read_model_path(pobj.get("model_path"), self.directory.as_deref()),
+                prompt_template,
+                backend,
+                cloud: read_cloud_json(pobj.get("cloud")),
+            };
+            profiles.push(ModelProfile {
+                name,
+                settings,
+                inference_device: device,
+            });
+        }
+        if !profiles.is_empty() {
+            let active_req = obj.get("active").and_then(|v| v.as_str());
+            let active_name = profiles
+                .iter()
+                .find(|p| Some(p.name.as_str()) == active_req)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| profiles[0].name.clone());
+            let mut guard = self.inner.lock().unwrap();
+            guard.profiles = profiles;
+            guard.active_name = active_name;
+        }
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        let g = self.inner.lock().unwrap();
+        g.profiles.iter().map(|p| p.name.clone()).collect()
+    }
+
+    pub fn active_name(&self) -> String {
+        self.inner.lock().unwrap().active_name.clone()
+    }
+
+    pub fn current(&self) -> ModelProfile {
+        let g = self.inner.lock().unwrap();
+        g.profiles
+            .iter()
+            .find(|p| p.name == g.active_name)
+            .cloned()
+            .unwrap_or_else(|| g.profiles[0].clone())
+    }
+
+    pub fn get(&self, name: &str) -> Result<ModelProfile, String> {
+        let g = self.inner.lock().unwrap();
+        g.profiles
+            .iter()
+            .find(|p| p.name == name)
+            .cloned()
+            .ok_or_else(|| "此配置已不存在，请重新选择。".into())
+    }
+
+    fn serialize_profile(&self, profile: &ModelProfile) -> Result<serde_json::Value, String> {
+        let s = &profile.settings;
+        if !matches!(s.backend.as_str(), "local" | "cloud") {
+            return Err("请选择有效的模型来源。".into());
+        }
+        if !matches!(profile.inference_device.as_str(), "auto" | "cpu") {
+            return Err("请选择有效的推理设备。".into());
+        }
+        let model_str: Option<String> = if let Some(ref mp) = s.model_path {
+            let mp_str = mp.to_string_lossy();
+            if !mp.is_absolute()
+                || !mp
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                || mp_str.contains('\0')
+            {
+                return Err("请选择本地 GGUF 模型文件。".into());
+            }
+            if let Some(ref dir) = self.directory {
+                if let Ok(rel) = mp.strip_prefix(dir) {
+                    if !rel.components().any(|c| matches!(c, Component::ParentDir)) {
+                        Some(rel.to_string_lossy().into_owned())
+                    } else {
+                        Some(mp_str.into_owned())
+                    }
+                } else {
+                    Some(mp_str.into_owned())
+                }
+            } else {
+                Some(mp_str.into_owned())
+            }
+        } else {
+            None
+        };
+        let prompt = match &s.prompt_template {
+            Some(p) => Some(validate_prompt_template(p)?),
+            None => None,
+        };
+        let name = validate_profile_name(&profile.name)?;
+        let cloud = serialize_cloud_json(&s.cloud, false)?;
+        Ok(serde_json::json!({
+            "name": name,
+            "inference_device": profile.inference_device,
+            "model_path": model_str,
+            "prompt_template": prompt,
+            "backend": s.backend,
+            "cloud": cloud,
+        }))
+    }
+
+    fn write_locked(
+        &self,
+        g: &mut ProfilesInner,
+        profiles: Vec<ModelProfile>,
+        active_name: String,
+    ) -> Result<(), String> {
+        let mut arr = Vec::with_capacity(profiles.len());
+        for p in &profiles {
+            arr.push(self.serialize_profile(p)?);
+        }
+        let doc = serde_json::json!({
+            "version": 1,
+            "active": active_name,
+            "profiles": arr,
+        });
+        let mut encoded = serde_json::to_string_pretty(&doc)
+            .map_err(|_| "无法序列化模型配置。".to_string())?;
+        encoded.push('\n');
+        if encoded.len() > MAX_PROFILES_BYTES {
+            return Err("保存的模型配置过大，请缩短提示词或减少配置。".into());
+        }
+        atomic_write_bytes(&self.path, encoded.as_bytes())
+            .map_err(|_| "无法保存模型配置，请检查应用数据目录。".to_string())?;
+        g.profiles = profiles;
+        g.active_name = active_name;
+        Ok(())
+    }
+
+    pub fn commit(
+        &self,
+        mut settings: ModelSettings,
+        inference_device: &str,
+        name: Option<&str>,
+    ) -> Result<ModelProfile, String> {
+        let mut g = self.inner.lock().unwrap();
+        let target_name = validate_profile_name(name.unwrap_or(&g.active_name))?;
+        if settings.backend == "cloud" && !settings.cloud.credential_unavailable {
+            settings.cloud = validate_cloud_settings(&settings.cloud)?;
+        }
+        if g.profiles
+            .iter()
+            .any(|p| p.name != target_name && p.name.to_lowercase() == target_name.to_lowercase())
+        {
+            return Err("已有同名配置，请使用其他名称。".into());
+        }
+        let profile = ModelProfile {
+            name: target_name.clone(),
+            settings,
+            inference_device: inference_device.to_string(),
+        };
+        let mut next: Vec<ModelProfile> = g
+            .profiles
+            .iter()
+            .map(|p| {
+                if p.name == target_name {
+                    profile.clone()
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        if !g.profiles.iter().any(|p| p.name == target_name) {
+            if next.len() >= MAX_PROFILES {
+                return Err(format!("最多保存 {MAX_PROFILES} 套模型配置。"));
+            }
+            next.push(profile.clone());
+        }
+        self.write_locked(&mut g, next, target_name)?;
+        Ok(profile)
+    }
+
+    pub fn rename(&self, new_name: &str) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let new_name = validate_profile_name(new_name)?;
+        if new_name == g.active_name {
+            return Ok(());
+        }
+        if g.profiles
+            .iter()
+            .any(|p| p.name.to_lowercase() == new_name.to_lowercase())
+        {
+            return Err("已有同名配置，请使用其他名称。".into());
+        }
+        let next = g
+            .profiles
+            .iter()
+            .map(|p| {
+                if p.name == g.active_name {
+                    let mut copy = p.clone();
+                    copy.name = new_name.clone();
+                    copy
+                } else {
+                    p.clone()
+                }
+            })
+            .collect();
+        self.write_locked(&mut g, next, new_name)
+    }
+
+    pub fn delete(&self, name: &str) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.profiles.iter().any(|p| p.name == name) {
+            return Err("此配置已不存在，请重新选择。".into());
+        }
+        if name == g.active_name {
+            return Err("请先切换到其他配置，再删除此配置。".into());
+        }
+        let next = g
+            .profiles
+            .iter()
+            .filter(|p| p.name != name)
+            .cloned()
+            .collect();
+        let active = g.active_name.clone();
+        self.write_locked(&mut g, next, active)
+    }
+}

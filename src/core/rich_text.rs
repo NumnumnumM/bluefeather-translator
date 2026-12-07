@@ -1,0 +1,317 @@
+//! Compact inline-formatted text using Unicode scalar (char) indices for
+//! 100% compatibility with existing SQLite history/cache spans and RichEdit.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct InlineStyle(pub u8);
+
+impl InlineStyle {
+    pub const NONE: Self = Self(0);
+    pub const BOLD: Self = Self(1);
+    pub const ITALIC: Self = Self(2);
+    pub const UNDERLINE: Self = Self(4);
+    pub const ALL: Self = Self(7);
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+    pub fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+    pub fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+    pub fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "bold" => Self::BOLD,
+            "italic" => Self::ITALIC,
+            "underline" => Self::UNDERLINE,
+            _ => Self::NONE,
+        }
+    }
+
+    pub fn to_names(self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(3);
+        if self.contains(Self::BOLD) {
+            out.push("bold");
+        }
+        if self.contains(Self::ITALIC) {
+            out.push("italic");
+        }
+        if self.contains(Self::UNDERLINE) {
+            out.push("underline");
+        }
+        out
+    }
+
+    pub fn from_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut s = Self::NONE;
+        for name in names {
+            s = s.union(Self::from_name(name));
+        }
+        s
+    }
+}
+
+/// A style span with half-open Unicode char offsets `[start, end)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyleSpan {
+    pub start: usize,
+    pub end: usize,
+    pub styles: InlineStyle,
+}
+
+impl StyleSpan {
+    pub fn new(start: usize, end: usize, styles: InlineStyle) -> Self {
+        Self { start, end, styles }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RichText {
+    pub text: String,
+    pub spans: Vec<StyleSpan>,
+}
+
+impl RichText {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            spans: Vec::new(),
+        }
+    }
+
+    pub fn new(text: impl Into<String>, raw_spans: Vec<StyleSpan>) -> Self {
+        let text = text.into();
+        if raw_spans.is_empty() {
+            return Self { text, spans: Vec::new() };
+        }
+        let char_len = text.chars().count();
+        let mut boundaries: BTreeMap<usize, [i32; 3]> = BTreeMap::new();
+        for span in raw_spans {
+            let start = span.start.min(char_len);
+            let end = span.end.min(char_len);
+            if start >= end || span.styles.is_empty() {
+                continue;
+            }
+            for (bit, flag) in [
+                (0, InlineStyle::BOLD),
+                (1, InlineStyle::ITALIC),
+                (2, InlineStyle::UNDERLINE),
+            ] {
+                if span.styles.contains(flag) {
+                    boundaries.entry(start).or_insert([0; 3])[bit] += 1;
+                    boundaries.entry(end).or_insert([0; 3])[bit] -= 1;
+                }
+            }
+        }
+
+        let mut spans: Vec<StyleSpan> = Vec::new();
+        let mut active = [0i32; 3];
+        let mut prev = 0usize;
+        for (idx, delta) in boundaries {
+            let mut st = InlineStyle::NONE;
+            if active[0] > 0 {
+                st = st.union(InlineStyle::BOLD);
+            }
+            if active[1] > 0 {
+                st = st.union(InlineStyle::ITALIC);
+            }
+            if active[2] > 0 {
+                st = st.union(InlineStyle::UNDERLINE);
+            }
+            if prev < idx && !st.is_empty() {
+                if let Some(last) = spans.last_mut() {
+                    if last.end == prev && last.styles == st {
+                        last.end = idx;
+                    } else {
+                        spans.push(StyleSpan::new(prev, idx, st));
+                    }
+                } else {
+                    spans.push(StyleSpan::new(prev, idx, st));
+                }
+            }
+            for i in 0..3 {
+                active[i] += delta[i];
+            }
+            prev = idx;
+        }
+        Self { text, spans }
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    /// Slice by UTF-8 byte offsets `[byte_start, byte_end)` (must lie on char boundaries).
+    pub fn slice_bytes(&self, byte_start: usize, byte_end: usize) -> Self {
+        let byte_start = byte_start.min(self.text.len());
+        let byte_end = byte_end.min(self.text.len()).max(byte_start);
+        if self.spans.is_empty() {
+            return Self::plain(&self.text[byte_start..byte_end]);
+        }
+        let char_start = self.text[..byte_start].chars().count();
+        let char_end = char_start + self.text[byte_start..byte_end].chars().count();
+        self.slice_chars(char_start, char_end)
+    }
+
+    /// Slice by Unicode char offsets `[char_start, char_end)`.
+    pub fn slice_chars(&self, char_start: usize, char_end: usize) -> Self {
+        let (b_start, b_end) = char_range_to_bytes(&self.text, char_start, char_end);
+        let slice_text = self.text[b_start..b_end].to_string();
+        if self.spans.is_empty() {
+            return Self::plain(slice_text);
+        }
+        let mut out = Vec::new();
+        for sp in &self.spans {
+            if sp.start < char_end && sp.end > char_start {
+                let s = sp.start.max(char_start) - char_start;
+                let e = sp.end.min(char_end) - char_start;
+                if s < e {
+                    out.push(StyleSpan::new(s, e, sp.styles));
+                }
+            }
+        }
+        Self::new(slice_text, out)
+    }
+
+    pub fn strip(&self) -> Self {
+        let trimmed_start = self.text.trim_start();
+        let b_start = self.text.len() - trimmed_start.len();
+        let trimmed = trimmed_start.trim_end();
+        let b_end = b_start + trimmed.len();
+        self.slice_bytes(b_start, b_end)
+    }
+
+    pub fn join(parts: &[RichText]) -> Self {
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        let mut char_offset = 0usize;
+        for part in parts {
+            text.push_str(&part.text);
+            for sp in &part.spans {
+                spans.push(StyleSpan::new(
+                    sp.start + char_offset,
+                    sp.end + char_offset,
+                    sp.styles,
+                ));
+            }
+            char_offset += part.char_len();
+        }
+        Self::new(text, spans)
+    }
+
+    pub fn spans_to_json(&self) -> String {
+        let arr: Vec<(usize, usize, Vec<&'static str>)> = self
+            .spans
+            .iter()
+            .map(|s| (s.start, s.end, s.styles.to_names()))
+            .collect();
+        serde_json::to_string(&arr).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    pub fn from_db(text: String, spans_json: &str, max_chars: usize) -> Result<Self, String> {
+        if text.chars().count() > max_chars {
+            return Err("Invalid stored text".into());
+        }
+        let val: serde_json::Value =
+            serde_json::from_str(spans_json).map_err(|_| "Invalid stored styles".to_string())?;
+        let arr = val.as_array().ok_or("Invalid stored styles")?;
+        let mut spans = Vec::with_capacity(arr.len());
+        for item in arr {
+            let tuple = item.as_array().ok_or("Invalid stored style")?;
+            if tuple.len() != 3 {
+                return Err("Invalid stored style".into());
+            }
+            let start = tuple[0]
+                .as_u64()
+                .ok_or("Invalid stored style")? as usize;
+            let end = tuple[1]
+                .as_u64()
+                .ok_or("Invalid stored style")? as usize;
+            let style_arr = tuple[2].as_array().ok_or("Invalid stored style")?;
+            let mut st = InlineStyle::NONE;
+            for name in style_arr {
+                let s = name.as_str().ok_or("Invalid stored style")?;
+                st = st.union(InlineStyle::from_name(s));
+            }
+            spans.push(StyleSpan::new(start, end, st));
+        }
+        Ok(Self::new(text, spans))
+    }
+
+    /// Export-compatible representation matching Python's `asdict(RichText)`.
+    pub fn to_export_value(&self) -> ExportRichText {
+        ExportRichText {
+            text: self.text.clone(),
+            spans: self
+                .spans
+                .iter()
+                .map(|s| ExportStyleSpan {
+                    start: s.start,
+                    end: s.end,
+                    styles: s.styles.to_names().into_iter().map(String::from).collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExportStyleSpan {
+    pub start: usize,
+    pub end: usize,
+    pub styles: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExportRichText {
+    pub text: String,
+    pub spans: Vec<ExportStyleSpan>,
+}
+
+pub fn char_range_to_bytes(text: &str, char_start: usize, char_end: usize) -> (usize, usize) {
+    let mut b_start = text.len();
+    let mut b_end = text.len();
+    let mut found_start = char_start == 0;
+    if found_start {
+        b_start = 0;
+    }
+    if char_end == 0 {
+        return (0, 0);
+    }
+    for (ci, (bi, ch)) in text.char_indices().enumerate() {
+        if !found_start && ci == char_start {
+            b_start = bi;
+            found_start = true;
+        }
+        if ci + 1 == char_end {
+            b_end = bi + ch.len_utf8();
+            break;
+        }
+    }
+    if !found_start {
+        b_start = text.len();
+    }
+    if b_end < b_start {
+        b_end = b_start;
+    }
+    (b_start, b_end)
+}
+
+pub fn byte_to_char_offset(text: &str, byte_idx: usize) -> usize {
+    text[..byte_idx.min(text.len())].chars().count()
+}

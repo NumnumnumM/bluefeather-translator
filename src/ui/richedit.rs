@@ -1,0 +1,590 @@
+//! Seamless Win32 RichEdit 4.1 (`MSFTEDIT.DLL`) wrapper embedded inside Direct2D
+//! rounded cards: full Chinese IME, undo/redo, rich inline bold/italic/underline spans,
+//! O(1) incremental streaming append, and precise height measurement.
+
+use crate::core::rich_text::{InlineStyle, RichText};
+use crate::platform::theme::{apply_dark_control_theme, rgb_to_colorref, window_dpi};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use windows::core::{w, HSTRING};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+use windows::Win32::UI::Controls::RichEdit::{
+    CFE_BOLD, CFE_ITALIC, CFE_UNDERLINE, CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE,
+    CFM_UNDERLINE, CHARFORMAT2W, CHARRANGE, EM_EXSETSEL, EM_GETSCROLLPOS, EM_GETTEXTEX,
+    EM_GETTEXTLENGTHEX, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK, EM_SETPARAFORMAT,
+    EM_SETSCROLLPOS, EM_SETTEXTEX, ENM_CHANGE, GETTEXTEX, GETTEXTLENGTHEX, GTL_DEFAULT,
+    GTL_NUMCHARS, PARAFORMAT2, PFM_LINESPACING, PFM_SPACEAFTER, SCF_ALL, SCF_SELECTION, SETTEXTEX,
+    ST_DEFAULT,
+};
+use windows::Win32::UI::Controls::{
+    EM_POSFROMCHAR, EM_REPLACESEL, EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, CreateWindowExW, GetClientRect, GetParent, MoveWindow, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
+    ES_WANTRETURN, GWLP_WNDPROC, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYUP, WM_LBUTTONUP,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+};
+
+static MSFTEDIT: OnceLock<()> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollState {
+    pub ratio_top: f32,
+    pub ratio_size: f32,
+    pub max_scroll: i32,
+}
+
+#[derive(Clone, Copy)]
+struct SubclassEntry {
+    orig_proc: isize,
+    font_pt: i32,
+    spacing_px: i32,
+}
+
+thread_local! {
+    static RICH_SUBCLASSES: RefCell<HashMap<isize, SubclassEntry>> = RefCell::new(HashMap::new());
+}
+
+fn query_scroll_metrics(hwnd: HWND, font_pt: i32, spacing_px: i32) -> Option<ScrollState> {
+    unsafe {
+        let mut rc = RECT::default();
+        if GetClientRect(hwnd, &mut rc).is_err() {
+            return None;
+        }
+        let client_h = (rc.bottom - rc.top).max(1);
+        let gtl = GETTEXTLENGTHEX {
+            flags: GTL_NUMCHARS | GTL_DEFAULT,
+            codepage: 1200,
+        };
+        let len = SendMessageW(
+            hwnd,
+            EM_GETTEXTLENGTHEX,
+            WPARAM(&gtl as *const GETTEXTLENGTHEX as usize),
+            LPARAM(0),
+        )
+        .0 as isize;
+        if len <= 0 {
+            return None;
+        }
+        let mut cur_pt = POINT::default();
+        SendMessageW(
+            hwnd,
+            EM_GETSCROLLPOS,
+            WPARAM(0),
+            LPARAM(&mut cur_pt as *mut POINT as isize),
+        );
+        let mut p0 = POINT::default();
+        let mut p1 = POINT::default();
+        SendMessageW(
+            hwnd,
+            EM_POSFROMCHAR,
+            WPARAM(&mut p0 as *mut POINT as usize),
+            LPARAM(0),
+        );
+        SendMessageW(
+            hwnd,
+            EM_POSFROMCHAR,
+            WPARAM(&mut p1 as *mut POINT as usize),
+            LPARAM(len),
+        );
+        let dpi = window_dpi(hwnd) as f32;
+        let line_h =
+            ((font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.65).ceil() as i32 + spacing_px + 8;
+        let total_h = (p1.y - p0.y + line_h).max(client_h);
+        let max_scroll = (total_h - client_h).max(0);
+        if max_scroll <= 2 {
+            return None;
+        }
+        let ratio_size = (client_h as f32 / total_h as f32).clamp(0.14, 0.92);
+        let ratio_top = (cur_pt.y as f32 / max_scroll as f32).clamp(0.0, 1.0);
+        Some(ScrollState {
+            ratio_top,
+            ratio_size,
+            max_scroll,
+        })
+    }
+}
+
+unsafe extern "system" fn richedit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let entry = RICH_SUBCLASSES.with(|m| m.borrow().get(&(hwnd.0 as isize)).copied());
+    let Some(info) = entry else {
+        return LRESULT(0);
+    };
+    let orig: WNDPROC = Some(std::mem::transmute::<isize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(info.orig_proc));
+
+    match msg {
+        WM_NCDESTROY => {
+            RICH_SUBCLASSES.with(|m| {
+                m.borrow_mut().remove(&(hwnd.0 as isize));
+            });
+            return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            if let Some(st) = query_scroll_metrics(hwnd, info.font_pt, info.spacing_px) {
+                let mut pt = POINT::default();
+                SendMessageW(
+                    hwnd,
+                    EM_GETSCROLLPOS,
+                    WPARAM(0),
+                    LPARAM(&mut pt as *mut POINT as isize),
+                );
+                let step = (delta * 54) / 120;
+                pt.y = (pt.y - step).clamp(0, st.max_scroll);
+                SendMessageW(
+                    hwnd,
+                    EM_SETSCROLLPOS,
+                    WPARAM(0),
+                    LPARAM(&pt as *const POINT as isize),
+                );
+                if let Ok(parent) = GetParent(hwnd) {
+                    if !parent.0.is_null() {
+                        let _ = InvalidateRect(parent, None, false);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_KEYUP | WM_LBUTTONUP | WM_VSCROLL => {
+            let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            if let Ok(parent) = GetParent(hwnd) {
+                if !parent.0.is_null() {
+                    let _ = InvalidateRect(parent, None, false);
+                }
+            }
+            return res;
+        }
+        _ => {}
+    }
+    CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+}
+
+pub fn ensure_richedit_loaded() {
+    MSFTEDIT.get_or_init(|| unsafe {
+        let _ = LoadLibraryW(w!("msftedit.dll"));
+    });
+}
+
+pub struct RichEditBox {
+    pub hwnd: HWND,
+    pub read_only: bool,
+    last_plain: String,
+    has_spans: bool,
+    bg_rgb: u32,
+    fg_rgb: u32,
+    font_family: String,
+    font_pt: i32,
+    spacing_px: i32,
+}
+
+impl RichEditBox {
+    pub fn create(
+        parent: HWND,
+        control_id: usize,
+        read_only: bool,
+        bg_rgb: u32,
+        fg_rgb: u32,
+        font_family: &str,
+        font_pt: i32,
+        spacing_px: i32,
+    ) -> Result<Self, String> {
+        Self::create_with_scrollbar(
+            parent,
+            control_id,
+            read_only,
+            bg_rgb,
+            fg_rgb,
+            font_family,
+            font_pt,
+            spacing_px,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_with_scrollbar(
+        parent: HWND,
+        control_id: usize,
+        read_only: bool,
+        bg_rgb: u32,
+        fg_rgb: u32,
+        font_family: &str,
+        font_pt: i32,
+        spacing_px: i32,
+        native_vscroll: bool,
+    ) -> Result<Self, String> {
+        ensure_richedit_loaded();
+        let mut style = WS_CHILD.0
+            | WS_VISIBLE.0
+            | (ES_MULTILINE as u32)
+            | (ES_AUTOVSCROLL as u32)
+            | (ES_WANTRETURN as u32);
+        if native_vscroll {
+            style |= WS_VSCROLL.0;
+        }
+        if read_only {
+            style |= ES_READONLY as u32;
+        } else {
+            style |= WS_TABSTOP.0;
+        }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("RICHEDIT50W"),
+                w!(""),
+                WINDOW_STYLE(style),
+                0,
+                0,
+                100,
+                100,
+                parent,
+                HMENU(control_id as _),
+                hinst,
+                None,
+            )
+            .map_err(|_| "无法创建文本编辑控件。".to_string())?
+        };
+        unsafe {
+            SendMessageW(hwnd, EM_SETEVENTMASK, WPARAM(0), LPARAM(ENM_CHANGE as isize));
+            if read_only {
+                SendMessageW(hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+            }
+            if !native_vscroll {
+                let prev = SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_WNDPROC,
+                    richedit_subclass_proc as *const () as isize,
+                );
+                if prev != 0 {
+                    RICH_SUBCLASSES.with(|m| {
+                        m.borrow_mut().insert(
+                            hwnd.0 as isize,
+                            SubclassEntry {
+                                orig_proc: prev,
+                                font_pt,
+                                spacing_px,
+                            },
+                        );
+                    });
+                }
+            }
+        }
+        let bx = Self {
+            hwnd,
+            read_only,
+            last_plain: String::new(),
+            has_spans: false,
+            bg_rgb,
+            fg_rgb,
+            font_family: if font_family.is_empty() {
+                "Microsoft YaHei UI".into()
+            } else {
+                font_family.into()
+            },
+            font_pt,
+            spacing_px,
+        };
+        bx.apply_style();
+        Ok(bx)
+    }
+
+    pub fn scroll_state(&self) -> Option<ScrollState> {
+        query_scroll_metrics(self.hwnd, self.font_pt, self.spacing_px)
+    }
+
+    pub fn scroll_to_fraction(&self, frac: f32) {
+        if let Some(st) = self.scroll_state() {
+            let y = (frac.clamp(0.0, 1.0) * st.max_scroll as f32).round() as i32;
+            let pt = POINT { x: 0, y };
+            unsafe {
+                SendMessageW(
+                    self.hwnd,
+                    EM_SETSCROLLPOS,
+                    WPARAM(0),
+                    LPARAM(&pt as *const POINT as isize),
+                );
+            }
+        }
+    }
+
+    pub fn set_bounds(&self, x: i32, y: i32, w: i32, h: i32) {
+        unsafe {
+            let _ = MoveWindow(self.hwnd, x, y, w.max(1), h.max(1), true);
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    pub fn update_appearance(
+        &mut self,
+        bg_rgb: u32,
+        fg_rgb: u32,
+        font_family: &str,
+        font_pt: i32,
+        spacing_px: i32,
+    ) {
+        let fam = if font_family.is_empty() {
+            "Microsoft YaHei UI"
+        } else {
+            font_family
+        };
+        if self.bg_rgb == bg_rgb
+            && self.fg_rgb == fg_rgb
+            && self.font_family == fam
+            && self.font_pt == font_pt
+            && self.spacing_px == spacing_px
+        {
+            return;
+        }
+        self.bg_rgb = bg_rgb;
+        self.fg_rgb = fg_rgb;
+        self.font_family = fam.to_string();
+        self.font_pt = font_pt;
+        self.spacing_px = spacing_px;
+        RICH_SUBCLASSES.with(|m| {
+            if let Some(entry) = m.borrow_mut().get_mut(&(self.hwnd.0 as isize)) {
+                entry.font_pt = font_pt;
+                entry.spacing_px = spacing_px;
+            }
+        });
+        self.apply_style();
+    }
+
+    pub fn set_text_color(&mut self, fg_rgb: u32) {
+        if self.fg_rgb == fg_rgb {
+            return;
+        }
+        self.fg_rgb = fg_rgb;
+        self.apply_style();
+    }
+
+    fn apply_style(&self) {
+        let is_dark = ((self.bg_rgb >> 16) & 0xFF) < 128;
+        apply_dark_control_theme(self.hwnd, is_dark);
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let bg = rgb_to_colorref(self.bg_rgb);
+            SendMessageW(hwnd_raw(self.hwnd), EM_SETBKGNDCOLOR, WPARAM(0), LPARAM(bg as isize));
+
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+            cf.Base.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
+            cf.Base.yHeight = self.font_pt.clamp(6, 36) * 20; // twips
+            cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.fg_rgb));
+            cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(0);
+            let face_u16: Vec<u16> = self.font_family.encode_utf16().collect();
+            let copy_len = face_u16.len().min(cf.Base.szFaceName.len() - 1);
+            cf.Base.szFaceName[..copy_len].copy_from_slice(&face_u16[..copy_len]);
+            SendMessageW(
+                self.hwnd,
+                EM_SETCHARFORMAT,
+                WPARAM(SCF_ALL as usize),
+                LPARAM(&cf as *const CHARFORMAT2W as isize),
+            );
+
+            // Apply paragraph spacing & comfortable line height
+            let mut pf = PARAFORMAT2::default();
+            pf.Base.cbSize = std::mem::size_of::<PARAFORMAT2>() as u32;
+            pf.Base.dwMask = PFM_SPACEAFTER | PFM_LINESPACING;
+            pf.dySpaceAfter = (self.spacing_px.max(0) * 15) as i32; // px -> twips
+            pf.bLineSpacingRule = 5; // multiple of 20 (24 = 1.2x + spacing)
+            pf.dyLineSpacing = 22 + (self.spacing_px.clamp(0, 16) / 2);
+            let sel = CHARRANGE { cpMin: 0, cpMax: -1 };
+            SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&sel as *const CHARRANGE as isize));
+            SendMessageW(
+                self.hwnd,
+                EM_SETPARAFORMAT,
+                WPARAM(0),
+                LPARAM(&pf as *const PARAFORMAT2 as isize),
+            );
+            let home = CHARRANGE { cpMin: 0, cpMax: 0 };
+            SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&home as *const CHARRANGE as isize));
+        }
+    }
+
+    pub fn get_text(&self) -> String {
+        unsafe {
+            let gtl = GETTEXTLENGTHEX {
+                flags: GTL_NUMCHARS | GTL_DEFAULT,
+                codepage: 1200, // UTF-16LE
+            };
+            let len = SendMessageW(
+                self.hwnd,
+                EM_GETTEXTLENGTHEX,
+                WPARAM(&gtl as *const GETTEXTLENGTHEX as usize),
+                LPARAM(0),
+            )
+            .0;
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; (len as usize) + 2];
+            let gt = GETTEXTEX {
+                cb: (buf.len() * 2) as u32,
+                flags: windows::Win32::UI::Controls::RichEdit::GT_DEFAULT,
+                codepage: 1200,
+                ..Default::default()
+            };
+            let got = SendMessageW(
+                self.hwnd,
+                EM_GETTEXTEX,
+                WPARAM(&gt as *const GETTEXTEX as usize),
+                LPARAM(buf.as_mut_ptr() as isize),
+            )
+            .0 as usize;
+            let end = got.min(buf.len());
+            String::from_utf16_lossy(&buf[..end])
+                .replace("\r\n", "\n")
+                .replace('\r', "\n")
+        }
+    }
+
+    /// Set full `RichText` with O(1) incremental append optimization during streaming!
+    pub fn set_rich_text(&mut self, content: &RichText) {
+        let normalized = content.text.replace("\r\n", "\n").replace('\r', "\n");
+
+        // O(1) streaming fast path: plain text growing monotonically
+        if content.spans.is_empty()
+            && !self.has_spans
+            && !self.last_plain.is_empty()
+            && normalized.starts_with(&self.last_plain)
+        {
+            let suffix = &normalized[self.last_plain.len()..];
+            if !suffix.is_empty() {
+                unsafe {
+                    if self.read_only {
+                        SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+                    }
+                    let end = CHARRANGE { cpMin: -1, cpMax: -1 };
+                    SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&end as *const CHARRANGE as isize));
+                    let wide = HSTRING::from(suffix);
+                    SendMessageW(self.hwnd, EM_REPLACESEL, WPARAM(0), LPARAM(wide.as_ptr() as isize));
+                    if self.read_only {
+                        SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+                    }
+                }
+                self.last_plain = normalized;
+            }
+            return;
+        }
+
+        // Full update (initial render, revised snapshot, or rich styled text)
+        unsafe {
+            if self.read_only {
+                SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+            }
+            let st = SETTEXTEX {
+                flags: ST_DEFAULT,
+                codepage: 1200,
+            };
+            let wide = HSTRING::from(&normalized);
+            SendMessageW(
+                self.hwnd,
+                EM_SETTEXTEX,
+                WPARAM(&st as *const SETTEXTEX as usize),
+                LPARAM(wide.as_ptr() as isize),
+            );
+            self.apply_style();
+
+            if !content.spans.is_empty() {
+                // Convert Unicode scalar offsets to UTF-16 code unit offsets for RichEdit
+                let mut utf16_map: Vec<i32> = Vec::with_capacity(normalized.chars().count() + 1);
+                let mut u16_pos = 0i32;
+                for ch in normalized.chars() {
+                    utf16_map.push(u16_pos);
+                    u16_pos += ch.len_utf16() as i32;
+                }
+                utf16_map.push(u16_pos);
+
+                for sp in &content.spans {
+                    let s = *utf16_map.get(sp.start).unwrap_or(&u16_pos);
+                    let e = *utf16_map.get(sp.end).unwrap_or(&u16_pos);
+                    if s >= e {
+                        continue;
+                    }
+                    let cr = CHARRANGE { cpMin: s, cpMax: e };
+                    SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&cr as *const CHARRANGE as isize));
+                    let mut cf = CHARFORMAT2W::default();
+                    cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+                    cf.Base.dwMask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
+                    let mut eff = 0u32;
+                    if sp.styles.contains(InlineStyle::BOLD) {
+                        eff |= CFE_BOLD.0;
+                    }
+                    if sp.styles.contains(InlineStyle::ITALIC) {
+                        eff |= CFE_ITALIC.0;
+                    }
+                    if sp.styles.contains(InlineStyle::UNDERLINE) {
+                        eff |= CFE_UNDERLINE.0;
+                    }
+                    cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(eff);
+                    SendMessageW(
+                        self.hwnd,
+                        EM_SETCHARFORMAT,
+                        WPARAM(SCF_SELECTION as usize),
+                        LPARAM(&cf as *const CHARFORMAT2W as isize),
+                    );
+                }
+                let home = CHARRANGE { cpMin: 0, cpMax: 0 };
+                SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&home as *const CHARRANGE as isize));
+            }
+            SendMessageW(self.hwnd, EM_SETMODIFY, WPARAM(0), LPARAM(0));
+            if self.read_only {
+                SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+            }
+        }
+        self.last_plain = normalized;
+        self.has_spans = !content.spans.is_empty();
+    }
+
+    pub fn set_plain(&mut self, text: &str) {
+        self.set_rich_text(&RichText::plain(text));
+    }
+
+    pub fn select_all(&self) {
+        unsafe {
+            SendMessageW(self.hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        }
+    }
+
+    pub fn reposition_noactivate(&self, r: RECT) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND::default(),
+                r.left,
+                r.top,
+                (r.right - r.left).max(1),
+                (r.bottom - r.top).max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+fn hwnd_raw(h: HWND) -> HWND {
+    h
+}

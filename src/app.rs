@@ -1,0 +1,2588 @@
+//! Zero-polling event-driven application controller wiring Direct2D UI,
+//! local/cloud streaming translation engines, SQLite history/cache,
+//! native Win32 hooks (hotkeys, WH_MOUSE_LL, UIA, SetWinEventHook),
+//! SAPI5 speech, Tesseract OCR, and system tray.
+
+use crate::core::backend::{IncrementalCallbacks, TranslationEngine, TranslationError};
+use crate::core::cloud::CloudBackend;
+use crate::core::config::{
+    cloud_provider_origin, load_display_settings, load_glossary, load_interaction_settings,
+    load_legacy_model_settings, load_preferences, save_display_settings, save_glossary,
+    save_interaction_settings, save_preferences, validate_cloud_settings, DisplaySettings,
+    InteractionSettings, ModelProfile, ModelProfilesStore, ModelSettings, Preferences,
+};
+use crate::core::glossary::Glossary;
+use crate::core::history::{cache_key, HistoryRecord, HistoryStore};
+use crate::core::languages::{is_word, language_label, resolve_document_target, resolve_target};
+use crate::core::local_engine::{app_directory, LocalEngine, MODEL_FILE};
+use crate::core::prompt::WORD_PROMPT;
+use crate::core::rich_text::RichText;
+use crate::core::{CONTACT_EMAIL, PRODUCT_NAME};
+use crate::platform::clipboard::copy_formatted_text;
+use crate::platform::hotkeys::{HotkeyEvent, HotkeyManager};
+use crate::platform::lifecycle::{SingleInstance, StartupRegistration};
+use crate::platform::mouse_hook::{MouseEvent, MouseHook};
+use crate::platform::screenshot::{
+    capture_region_gray, check_tesseract_available, crop_snapshots_gray, encode_grayscale_bmp,
+    run_tesseract_ocr, snapshot_all_monitors,
+};
+use crate::platform::speech::Speech;
+use crate::platform::theme::{application_name, is_system_dark_mode, open_shell_target};
+use crate::platform::tray::{TrayEvent, TrayIcon};
+use crate::platform::uia::UiaReader;
+use crate::ui::dialogs::{
+    confirm_yes_no, open_aligned_reading, open_glossary_dialog, open_history_dialog,
+    open_interaction_dialog, open_profile_name_dialog, open_prompt_dialog, open_source_editor,
+    pick_gguf_file, show_error, show_info,
+};
+use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection, WM_APP_EVENT};
+use crate::ui::overlay::{close_screen_overlay, show_screen_overlay, OverlayResult};
+use crate::ui::palette::Palette;
+use crate::ui::popup::{PopupAction, SelectionPopup};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::UI::Accessibility::{
+    SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_RETURN};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, KillTimer, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
+    PostQuitMessage, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, PM_REMOVE,
+    QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_QUIT,
+};
+
+const TIMER_IDLE_UNLOAD: usize = 1001;
+const TIMER_MAIN_COPY_FEEDBACK: usize = 1002;
+const TIMER_POPUP_COPY_FEEDBACK: usize = 1003;
+const TIMER_GEOM_SAVE: usize = 1004;
+
+// ---------------------------------------------------------------------------
+// Cross-thread Event Bus (strictly push-based, zero polling)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobOrigin {
+    Main,
+    MainWordCard,
+    Popup,
+    PopupWordCard,
+    Screenshot,
+}
+
+impl JobOrigin {
+    fn is_main(self) -> bool {
+        matches!(self, Self::Main | Self::MainWordCard)
+    }
+
+    fn is_word_card(self) -> bool {
+        matches!(self, Self::MainWordCard | Self::PopupWordCard)
+    }
+
+    fn history_kind(self) -> &'static str {
+        match self {
+            Self::Main => "window",
+            Self::MainWordCard | Self::PopupWordCard => "word",
+            Self::Popup => "selection",
+            Self::Screenshot => "screenshot",
+        }
+    }
+}
+
+enum AppEvent {
+    Main(MainAction),
+    Popup(PopupAction),
+    Tray(TrayEvent),
+    Hotkey(HotkeyEvent),
+    Mouse(MouseEvent),
+    ForegroundChanged(isize),
+    SpeechError(String),
+    UiaHoverResult {
+        serial: u64,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        text: Option<RichText>,
+    },
+    UiaRichResult {
+        job_id: u64,
+        text: RichText,
+    },
+    OcrFinished {
+        ocr_id: u64,
+        cursor: POINT,
+        result: Result<String, String>,
+    },
+    ModelStatus {
+        state: String,
+        message: Option<String>,
+        is_error: bool,
+    },
+    TranslateWaiting {
+        id: u64,
+        origin: JobOrigin,
+        status: String,
+    },
+    TranslatePartial {
+        id: u64,
+        origin: JobOrigin,
+        partial: RichText,
+        status: String,
+    },
+    TranslateProgress {
+        id: u64,
+        origin: JobOrigin,
+        partial: RichText,
+        done: usize,
+        total: usize,
+    },
+    TranslateDone {
+        id: u64,
+        origin: JobOrigin,
+        source: RichText,
+        result: RichText,
+        segments: Vec<(RichText, RichText)>,
+        target_code: String,
+        record_id: Option<i64>,
+        elapsed_ms: u64,
+        cached: bool,
+    },
+    TranslateCancelled {
+        id: u64,
+        origin: JobOrigin,
+    },
+    TranslateError {
+        id: u64,
+        origin: JobOrigin,
+        message: String,
+    },
+    CloudTestFinished {
+        req_id: u64,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Clone)]
+struct EventBridge {
+    tx: mpsc::Sender<AppEvent>,
+    hwnd: Arc<Mutex<isize>>,
+}
+
+impl EventBridge {
+    fn new(tx: mpsc::Sender<AppEvent>) -> Self {
+        Self {
+            tx,
+            hwnd: Arc::new(Mutex::new(0)),
+        }
+    }
+
+    fn attach_hwnd(&self, hwnd: HWND) {
+        *self.hwnd.lock().unwrap() = hwnd.0 as isize;
+    }
+
+    fn send(&self, ev: AppEvent) {
+        let _ = self.tx.send(ev);
+        let h = *self.hwnd.lock().unwrap();
+        if h != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(h as _), WM_APP_EVENT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Foreground Window Change WinEvent Hook (replaces 35ms focus polling)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static FG_BRIDGE: RefCell<Option<EventBridge>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn fg_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    FG_BRIDGE.with(|cell| {
+        if let Some(ref b) = *cell.borrow() {
+            b.send(AppEvent::ForegroundChanged(hwnd.0 as isize));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Latest-Only UIA Background Worker
+// ---------------------------------------------------------------------------
+
+enum UiaTask {
+    Hover {
+        serial: u64,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+    },
+    Rich {
+        job_id: u64,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        fallback: RichText,
+    },
+    Shutdown,
+}
+
+struct UiaWorker {
+    slot: Arc<(Mutex<Option<UiaTask>>, Condvar)>,
+    latest_serial: Arc<Mutex<u64>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl UiaWorker {
+    fn start(bridge: EventBridge) -> Self {
+        let slot = Arc::new((Mutex::new(None::<UiaTask>), Condvar::new()));
+        let latest_serial = Arc::new(Mutex::new(0u64));
+        let slot_bg = Arc::clone(&slot);
+        let serial_bg = Arc::clone(&latest_serial);
+
+        let handle = thread::Builder::new()
+            .name("uia-worker".into())
+            .spawn(move || {
+                let Ok(reader) = UiaReader::new() else {
+                    return;
+                };
+                loop {
+                    let task = {
+                        let (lock, cv) = &*slot_bg;
+                        let mut guard = lock.lock().unwrap();
+                        while guard.is_none() {
+                            guard = cv.wait(guard).unwrap();
+                        }
+                        guard.take().unwrap()
+                    };
+                    match task {
+                        UiaTask::Shutdown => break,
+                        UiaTask::Hover { serial, hwnd, x, y } => {
+                            // Brief settle window so target app finishes updating UIA selection range
+                            thread::sleep(Duration::from_millis(25));
+                            if *serial_bg.lock().unwrap() != serial {
+                                continue;
+                            }
+                            let mut found = reader.read(hwnd, x, y, false);
+                            if found.is_none() {
+                                thread::sleep(Duration::from_millis(55));
+                                if *serial_bg.lock().unwrap() != serial {
+                                    continue;
+                                }
+                                found = reader.read(hwnd, x, y, false);
+                            }
+                            if *serial_bg.lock().unwrap() != serial {
+                                continue;
+                            }
+                            bridge.send(AppEvent::UiaHoverResult {
+                                serial,
+                                hwnd,
+                                x,
+                                y,
+                                text: found,
+                            });
+                        }
+                        UiaTask::Rich {
+                            job_id,
+                            hwnd,
+                            x,
+                            y,
+                            fallback,
+                        } => {
+                            let upgraded = reader
+                                .read(hwnd, x, y, true)
+                                .filter(|r| r.text.trim() == fallback.text.trim())
+                                .unwrap_or(fallback);
+                            bridge.send(AppEvent::UiaRichResult {
+                                job_id,
+                                text: upgraded,
+                            });
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            slot,
+            latest_serial,
+            handle,
+        }
+    }
+
+    fn note_serial(&self, serial: u64) {
+        *self.latest_serial.lock().unwrap() = serial;
+    }
+
+    fn probe_hover(&self, serial: u64, hwnd: isize, x: i32, y: i32) {
+        *self.latest_serial.lock().unwrap() = serial;
+        let (lock, cv) = &*self.slot;
+        *lock.lock().unwrap() = Some(UiaTask::Hover { serial, hwnd, x, y });
+        cv.notify_one();
+    }
+
+    fn upgrade_rich(&self, job_id: u64, hwnd: isize, x: i32, y: i32, fallback: RichText) {
+        let (lock, cv) = &*self.slot;
+        *lock.lock().unwrap() = Some(UiaTask::Rich {
+            job_id,
+            hwnd,
+            x,
+            y,
+            fallback,
+        });
+        cv.notify_one();
+    }
+
+    fn stop(&mut self) {
+        let (lock, cv) = &*self.slot;
+        *lock.lock().unwrap() = Some(UiaTask::Shutdown);
+        cv.notify_one();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Translation & Local Engine Background Worker
+// ---------------------------------------------------------------------------
+
+struct TranslateJob {
+    id: u64,
+    origin: JobOrigin,
+    source: RichText,
+    target_code: String,
+    glossary: Glossary,
+    prompt_template: Option<String>,
+    model_settings: ModelSettings,
+    inference_device: String,
+    use_cache: bool,
+    save_history: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+enum WorkerCmd {
+    LoadLocal {
+        model_path: Option<PathBuf>,
+        inference_device: String,
+        force_reload: bool,
+    },
+    UnloadLocal,
+    IdleUnload,
+    Translate(TranslateJob),
+    Shutdown,
+}
+
+struct TranslationWorker {
+    tx: mpsc::Sender<WorkerCmd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl TranslationWorker {
+    fn start(
+        engine: Arc<LocalEngine>,
+        history: Arc<HistoryStore>,
+        bridge: EventBridge,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<WorkerCmd>();
+        let handle = thread::Builder::new()
+            .name("translation-worker".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WorkerCmd::Shutdown => {
+                            engine.close();
+                            break;
+                        }
+                        WorkerCmd::UnloadLocal => {
+                            engine.unload();
+                            bridge.send(AppEvent::ModelStatus {
+                                state: "idle".into(),
+                                message: Some("已卸载本地模型并释放内存。".into()),
+                                is_error: false,
+                            });
+                        }
+                        WorkerCmd::IdleUnload => {
+                            if engine.is_ready() {
+                                engine.unload();
+                                bridge.send(AppEvent::ModelStatus {
+                                    state: "idle".into(),
+                                    message: Some("本地模型空闲已自动释放，下次翻译按需重新加载。".into()),
+                                    is_error: false,
+                                });
+                            }
+                        }
+                        WorkerCmd::LoadLocal {
+                            model_path,
+                            inference_device,
+                            force_reload,
+                        } => {
+                            engine.set_model(model_path);
+                            engine.set_preference(&inference_device);
+                            bridge.send(AppEvent::ModelStatus {
+                                state: "loading".into(),
+                                message: Some("正在加载本地模型…".into()),
+                                is_error: false,
+                            });
+                            match engine.warm_up(force_reload) {
+                                Ok(_) => {
+                                    let (_, backend, fallback) = engine.active_info();
+                                    let msg = match (backend.as_deref(), fallback) {
+                                        (Some("vulkan"), _) => "本地模型已就绪（Vulkan GPU 加速）。".into(),
+                                        (_, Some(reason)) => format!("本地模型已就绪（CPU 回退：{reason}）。"),
+                                        _ => "本地模型已就绪（CPU 推理）。".into(),
+                                    };
+                                    bridge.send(AppEvent::ModelStatus {
+                                        state: "ready".into(),
+                                        message: Some(msg),
+                                        is_error: false,
+                                    });
+                                }
+                                Err(e) => {
+                                    bridge.send(AppEvent::ModelStatus {
+                                        state: "failed".into(),
+                                        message: Some(e.message().to_string()),
+                                        is_error: true,
+                                    });
+                                }
+                            }
+                        }
+                        WorkerCmd::Translate(job) => {
+                            run_translation_job(&engine, &history, &bridge, job);
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self { tx, handle }
+    }
+
+    fn send(&self, cmd: WorkerCmd) {
+        let _ = self.tx.send(cmd);
+    }
+
+    fn stop(&mut self) {
+        let _ = self.tx.send(WorkerCmd::Shutdown);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_translation_job(
+    engine: &LocalEngine,
+    history: &HistoryStore,
+    bridge: &EventBridge,
+    job: TranslateJob,
+) {
+    let started = Instant::now();
+    if job.cancel.load(Ordering::Relaxed) {
+        bridge.send(AppEvent::TranslateCancelled {
+            id: job.id,
+            origin: job.origin,
+        });
+        return;
+    }
+
+    let source = job.source.strip();
+    if source.text.trim().is_empty() {
+        bridge.send(AppEvent::TranslateError {
+            id: job.id,
+            origin: job.origin,
+            message: "请先输入或选中要翻译的文字。".into(),
+        });
+        return;
+    }
+
+    let is_wc = job.origin.is_word_card();
+    let effective_target = if is_wc {
+        match resolve_target(&source.text, &job.target_code) {
+            Ok(c) => c,
+            Err(e) => {
+                bridge.send(AppEvent::TranslateError {
+                    id: job.id,
+                    origin: job.origin,
+                    message: e,
+                });
+                return;
+            }
+        }
+    } else {
+        match resolve_document_target(&source.text, &job.target_code) {
+            Ok(c) => c,
+            Err(e) => {
+                bridge.send(AppEvent::TranslateError {
+                    id: job.id,
+                    origin: job.origin,
+                    message: e,
+                });
+                return;
+            }
+        }
+    };
+
+    let backend_name = job.model_settings.backend.as_str();
+    let (model_identity, model_label) = if backend_name == "cloud" {
+        (
+            serde_json::json!({
+                "backend": "cloud",
+                "base_url": job.model_settings.cloud.base_url,
+                "model": job.model_settings.cloud.model,
+            }),
+            format!("云端 · {}", job.model_settings.cloud.model),
+        )
+    } else {
+        let mp = job
+            .model_settings
+            .model_path
+            .clone()
+            .unwrap_or_else(|| engine.directory.join("model").join(MODEL_FILE));
+        let label = mp
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| MODEL_FILE.into());
+        (
+            serde_json::json!({
+                "backend": "local",
+                "path": mp.to_string_lossy().to_lowercase(),
+            }),
+            label,
+        )
+    };
+    let glossary_opt = if job.glossary.entries.is_empty() && !job.glossary.protect_literals {
+        None
+    } else {
+        Some(&job.glossary)
+    };
+    let prompt_for_cache = if is_wc {
+        Some(WORD_PROMPT)
+    } else {
+        job.prompt_template.as_deref()
+    };
+
+    // 1. Check SQLite persistent cache
+    let ckey = cache_key(
+        &source,
+        &effective_target,
+        &model_identity,
+        prompt_for_cache,
+        glossary_opt,
+    );
+    if job.use_cache && !is_wc {
+        if let Ok(Some((cached_rt, cached_segs))) = history.cache_get_full(&ckey) {
+            let record_id = if job.save_history {
+                history
+                    .record(
+                        &source,
+                        &cached_rt,
+                        &effective_target,
+                        &model_label,
+                        job.origin.history_kind(),
+                        &cached_segs,
+                    )
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            bridge.send(AppEvent::TranslateDone {
+                id: job.id,
+                origin: job.origin,
+                source,
+                result: cached_rt,
+                segments: cached_segs,
+                target_code: effective_target,
+                record_id,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cached: true,
+            });
+            return;
+        }
+    }
+
+    // 2. Acquire active engine (cloud or local)
+    let cloud_backend: Option<CloudBackend>;
+    let local_backend: Option<Arc<crate::core::local_engine::LlamaCppBackend>>;
+
+    if backend_name == "cloud" {
+        let validated = match validate_cloud_settings(&job.model_settings.cloud) {
+            Ok(v) => v,
+            Err(e) => {
+                bridge.send(AppEvent::TranslateError {
+                    id: job.id,
+                    origin: job.origin,
+                    message: e,
+                });
+                return;
+            }
+        };
+        match CloudBackend::new(&validated.base_url, &validated.model, &validated.api_key, 120) {
+            Ok(cb) => {
+                cloud_backend = Some(cb);
+                local_backend = None;
+            }
+            Err(e) => {
+                bridge.send(AppEvent::TranslateError {
+                    id: job.id,
+                    origin: job.origin,
+                    message: e.message().to_string(),
+                });
+                return;
+            }
+        }
+    } else {
+        engine.set_model(job.model_settings.model_path.clone());
+        engine.set_preference(&job.inference_device);
+        if engine.needs_load() {
+            bridge.send(AppEvent::ModelStatus {
+                state: "loading".into(),
+                message: Some("正在加载本地模型…".into()),
+                is_error: false,
+            });
+            bridge.send(AppEvent::TranslateWaiting {
+                id: job.id,
+                origin: job.origin,
+                status: "正在加载本地模型，请稍候…".into(),
+            });
+        }
+        match engine.warm_up(false) {
+            Ok(lb) => {
+                bridge.send(AppEvent::ModelStatus {
+                    state: "ready".into(),
+                    message: None,
+                    is_error: false,
+                });
+                local_backend = Some(lb);
+                cloud_backend = None;
+            }
+            Err(e) => {
+                bridge.send(AppEvent::ModelStatus {
+                    state: "failed".into(),
+                    message: Some(e.message().to_string()),
+                    is_error: true,
+                });
+                bridge.send(AppEvent::TranslateError {
+                    id: job.id,
+                    origin: job.origin,
+                    message: e.message().to_string(),
+                });
+                return;
+            }
+        }
+    }
+
+    if job.cancel.load(Ordering::Relaxed) {
+        bridge.send(AppEvent::TranslateCancelled {
+            id: job.id,
+            origin: job.origin,
+        });
+        return;
+    }
+
+    // 3. Execute streaming translation
+    let engine_ref: &dyn TranslationEngine = if let Some(ref cb) = cloud_backend {
+        cb
+    } else {
+        local_backend.as_deref().unwrap()
+    };
+
+    let mut segments: Vec<(RichText, RichText)> = Vec::new();
+    let res: Result<RichText, TranslationError> = if is_wc {
+        let mut on_part = |partial_str: &str| {
+            bridge.send(AppEvent::TranslatePartial {
+                id: job.id,
+                origin: job.origin,
+                partial: RichText::plain(partial_str),
+                status: "正在生成词卡…".into(),
+            });
+        };
+        engine_ref
+            .translate_plain(
+                &source.text,
+                &effective_target,
+                Some(WORD_PROMPT),
+                "",
+                Some(&job.cancel),
+                Some(&mut on_part),
+            )
+            .map(RichText::plain)
+    } else {
+        let glossary_opt = if job.glossary.entries.is_empty() {
+            None
+        } else {
+            Some(&job.glossary)
+        };
+        let mut on_partial = |partial: RichText| {
+            bridge.send(AppEvent::TranslatePartial {
+                id: job.id,
+                origin: job.origin,
+                partial,
+                status: "正在流式翻译…".into(),
+            });
+        };
+        let mut on_progress = |partial: RichText, done: usize, total: usize| {
+            bridge.send(AppEvent::TranslateProgress {
+                id: job.id,
+                origin: job.origin,
+                partial,
+                done,
+                total,
+            });
+        };
+        let mut on_segment = |src: RichText, tr: RichText| {
+            segments.push((src, tr));
+        };
+        engine_ref.translate_incrementally(
+            &source,
+            &effective_target,
+            glossary_opt,
+            job.prompt_template.as_deref(),
+            Some(&job.cancel),
+            IncrementalCallbacks {
+                on_partial: Some(&mut on_partial),
+                on_progress: Some(&mut on_progress),
+                on_segment: Some(&mut on_segment),
+            },
+        )
+    };
+
+    match res {
+        Ok(translated) => {
+            if job.cancel.load(Ordering::Relaxed) {
+                bridge.send(AppEvent::TranslateCancelled {
+                    id: job.id,
+                    origin: job.origin,
+                });
+                return;
+            }
+            if job.use_cache && !is_wc {
+                let _ = history.cache_put(&ckey, &translated, &segments);
+            }
+            let record_id = if job.save_history {
+                history
+                    .record(
+                        &source,
+                        &translated,
+                        &effective_target,
+                        &model_label,
+                        job.origin.history_kind(),
+                        &segments,
+                    )
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            bridge.send(AppEvent::TranslateDone {
+                id: job.id,
+                origin: job.origin,
+                source,
+                result: translated,
+                segments,
+                target_code: effective_target,
+                record_id,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cached: false,
+            });
+        }
+        Err(e) => {
+            if e.is_cancelled() || job.cancel.load(Ordering::Relaxed) {
+                bridge.send(AppEvent::TranslateCancelled {
+                    id: job.id,
+                    origin: job.origin,
+                });
+            } else {
+                bridge.send(AppEvent::TranslateError {
+                    id: job.id,
+                    origin: job.origin,
+                    message: e.message().to_string(),
+                });
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Main Application Controller State
+// ---------------------------------------------------------------------------
+
+struct ActiveJob {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+struct PendingPopupTrigger {
+    job_id: u64,
+    source_hwnd: isize,
+    anchor: POINT,
+}
+
+struct App {
+    app_dir: PathBuf,
+    bridge: EventBridge,
+    main_win: MainWindow,
+    popup: SelectionPopup,
+    tray: Option<TrayIcon>,
+    hotkeys: Option<HotkeyManager>,
+    mouse_hook: Option<MouseHook>,
+    uia: UiaWorker,
+    worker: TranslationWorker,
+    engine: Arc<LocalEngine>,
+    history: Arc<HistoryStore>,
+    profiles: ModelProfilesStore,
+    speech: Speech,
+    startup: StartupRegistration,
+    fg_hook: HWINEVENTHOOK,
+
+    // Persisted configs
+    palette: Palette,
+    preferences: Preferences,
+    display: DisplaySettings,
+    interaction: InteractionSettings,
+    glossary: Glossary,
+    target_code: String,
+
+    // Model UI state
+    model_state: String,
+    cloud_test_seq: u64,
+
+    // Job tracking
+    next_job_id: u64,
+    main_job: Option<ActiveJob>,
+    popup_job: Option<ActiveJob>,
+    ocr_job: Option<ActiveJob>,
+    pending_rich_trigger: Option<PendingPopupTrigger>,
+
+    // Current results (for Copy / Favourite / Aligned / Speech)
+    main_source: RichText,
+    main_result: RichText,
+    main_segments: Vec<(RichText, RichText)>,
+    main_record_id: Option<i64>,
+    main_favourite: bool,
+
+    popup_segments: Vec<(RichText, RichText)>,
+    popup_record_id: Option<i64>,
+    popup_favourite: bool,
+    popup_speaking: bool,
+
+    // Latest mouse serial to ignore stale UIA results
+    latest_mouse_serial: u64,
+
+    // Debounced window geometry
+    pending_geom: Option<(i32, i32, i32, i32, bool)>,
+    exiting: bool,
+}
+
+impl App {
+    fn alloc_job(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.next_job_id += 1;
+        (self.next_job_id, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn cancel_main_job(&mut self) {
+        if let Some(j) = self.main_job.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn cancel_popup_job(&mut self) {
+        self.pending_rich_trigger = None;
+        if let Some(j) = self.popup_job.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(j) = self.ocr_job.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn arm_idle_timer(&self) {
+        let hwnd = self.main_win.hwnd();
+        let mins = self.preferences.idle_minutes;
+        if self.profiles.current().settings.backend == "local"
+            && self.engine.is_ready()
+            && mins > 0
+        {
+            let ms = (mins as u32).saturating_mul(60_000).max(60_000);
+            unsafe {
+                let _ = SetTimer(hwnd, TIMER_IDLE_UNLOAD, ms, None);
+            }
+        } else {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_IDLE_UNLOAD);
+            }
+        }
+    }
+
+    fn resolved_local_model_path(&self, settings: &ModelSettings) -> PathBuf {
+        settings
+            .model_path
+            .clone()
+            .unwrap_or_else(|| self.app_dir.join("model").join(MODEL_FILE))
+    }
+
+    fn compute_model_labels(&self) -> (String, String, String, String) {
+        let profile = self.profiles.current();
+        let s = &profile.settings;
+        if s.backend == "cloud" {
+            let configured = !s.cloud.base_url.trim().is_empty()
+                && !s.cloud.model.trim().is_empty()
+                && (!s.cloud.api_key.trim().is_empty() || s.cloud.credential_unavailable);
+            if configured {
+                let short_model = shorten_label(&s.cloud.model, 22);
+                let host = cloud_provider_origin(&s.cloud.base_url)
+                    .unwrap_or_else(|_| s.cloud.base_url.clone());
+                let state = if s.cloud.credential_unavailable {
+                    "cloud_unconfigured".into()
+                } else {
+                    "cloud".into()
+                };
+                let pill = if s.cloud.credential_unavailable {
+                    format!("云端 · 需重填密钥")
+                } else {
+                    format!("云端 · {short_model}")
+                };
+                (state, pill, s.cloud.model.clone(), host)
+            } else {
+                (
+                    "cloud_unconfigured".into(),
+                    "云端 · 未配置".into(),
+                    "未配置云端模型".into(),
+                    "请在下方填写接口地址、模型名称和 API Key".into(),
+                )
+            }
+        } else {
+            let mp = self.resolved_local_model_path(s);
+            let file_name = mp
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| MODEL_FILE.into());
+            let short = shorten_model_filename(&file_name);
+            let (_, active_backend, fallback) = self.engine.active_info();
+            if !mp.is_file() {
+                (
+                    "missing".into(),
+                    "本地模型缺失".into(),
+                    file_name,
+                    "请点击“浏览选择 GGUF 模型”或检查安装目录".into(),
+                )
+            } else if self.model_state == "loading" {
+                (
+                    "loading".into(),
+                    "正在加载模型…".into(),
+                    file_name,
+                    "正在初始化本地推理进程…".into(),
+                )
+            } else if self.engine.is_ready() {
+                let (tag, dev_desc) = match (active_backend.as_deref(), fallback) {
+                    (Some("vulkan"), _) => ("GPU", "Vulkan GPU 加速运行中".into()),
+                    (_, Some(r)) => ("CPU", format!("CPU 推理运行中（GPU 回退：{r}）")),
+                    _ => ("CPU", "CPU 推理运行中".into()),
+                };
+                (
+                    "ready".into(),
+                    format!("{short} · {tag}"),
+                    file_name,
+                    dev_desc,
+                )
+            } else if self.model_state == "failed" {
+                (
+                    "failed".into(),
+                    format!("{short} · 加载失败"),
+                    file_name,
+                    "点击“重新加载”或检查推理设备".into(),
+                )
+            } else {
+                let pref_txt = if profile.inference_device == "cpu" {
+                    "待机 · 将以 CPU 按需加载"
+                } else {
+                    "待机 · 将优先 Vulkan GPU 按需加载"
+                };
+                (
+                    "idle".into(),
+                    format!("{short} · 待机"),
+                    file_name,
+                    pref_txt.into(),
+                )
+            }
+        }
+    }
+
+    fn sync_main_view(&self) {
+        let profile = self.profiles.current();
+        let (state, pill, detail_name, detail_dev) = self.compute_model_labels();
+        let profiles_list = self.profiles.names();
+        let active_name = self.profiles.active_name();
+        let startup_en = self.startup.enabled();
+        let display = self.display.clone();
+        let interaction = self.interaction.clone();
+        let preferences = self.preferences.clone();
+        let glossary = self.glossary.clone();
+        let target_code = self.target_code.clone();
+        let palette = self.palette;
+
+        self.main_win.with_state(|s| {
+            s.palette = palette;
+            s.target_code = target_code;
+            s.model_state = state;
+            s.model_pill_label = pill;
+            s.model_detail_name = detail_name;
+            s.model_detail_device = detail_dev;
+            s.profiles = profiles_list;
+            s.active_profile = active_name;
+            s.model_settings = profile.settings;
+            s.inference_device = profile.inference_device;
+            s.display = display;
+            s.interaction = interaction;
+            s.preferences = preferences;
+            s.glossary = glossary;
+            s.startup_enabled = startup_en;
+        });
+        if let Some(ref tray) = self.tray {
+            tray.set_startup_enabled(startup_en);
+        }
+    }
+
+    fn set_main_status(&self, text: &str, is_error: bool, is_success: bool) {
+        let t = text.to_string();
+        self.main_win.with_state(|s| {
+            s.status_text = t;
+            s.status_is_error = is_error;
+            s.status_is_success = is_success;
+        });
+    }
+
+    fn start_main_translation(&mut self, word_card: bool) {
+        let plain = self.main_win.get_source_text();
+        if plain.trim().is_empty() {
+            self.set_main_status("请先在左侧输入要翻译的内容。", true, false);
+            return;
+        }
+        if word_card && !is_word(&plain) {
+            self.set_main_status("词卡仅适用于单个词或短词组。", true, false);
+            return;
+        }
+        let source = RichText::plain(plain);
+        let src_lower = source.text.to_lowercase();
+        let hits = self
+            .glossary
+            .active_entries(&self.target_code)
+            .iter()
+            .filter(|e| src_lower.contains(&e.source.to_lowercase()))
+            .count();
+        self.cancel_main_job();
+        let (id, cancel) = self.alloc_job();
+        self.main_job = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+        self.main_source = source.clone();
+        self.main_result = RichText::default();
+        self.main_segments.clear();
+        self.main_record_id = None;
+        self.main_favourite = false;
+
+        let profile = self.profiles.current();
+        self.main_win.with_state(|s| {
+            s.translating = true;
+            s.has_result = false;
+            s.has_segments = false;
+            s.is_favourite = false;
+            s.result_badge.clear();
+            s.glossary_hits = hits;
+            s.status_text = if word_card {
+                "正在生成词卡…".into()
+            } else {
+                "正在翻译…".into()
+            };
+            s.status_is_error = false;
+            s.status_is_success = false;
+        });
+        self.main_win.set_result_rich(&RichText::default());
+
+        self.worker.send(WorkerCmd::Translate(TranslateJob {
+            id,
+            origin: if word_card {
+                JobOrigin::MainWordCard
+            } else {
+                JobOrigin::Main
+            },
+            source,
+            target_code: self.target_code.clone(),
+            glossary: self.glossary.clone(),
+            prompt_template: profile.settings.prompt_template.clone(),
+            model_settings: profile.settings,
+            inference_device: profile.inference_device,
+            use_cache: self.preferences.cache_enabled,
+            save_history: self.preferences.history_enabled,
+            cancel,
+        }));
+    }
+
+    fn start_popup_translation(
+        &mut self,
+        source: RichText,
+        source_hwnd: isize,
+        anchor: POINT,
+        origin: JobOrigin,
+        dismiss_on_focus_loss: bool,
+    ) {
+        self.cancel_popup_job();
+        let (id, cancel) = self.alloc_job();
+        self.popup_job = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+        self.popup_segments.clear();
+        self.popup_record_id = None;
+        self.popup_favourite = false;
+        self.popup_speaking = false;
+
+        let heading = match origin {
+            JobOrigin::Screenshot => "截屏翻译",
+            JobOrigin::PopupWordCard => "词卡释义",
+            _ => "译文",
+        };
+        let status = if origin.is_word_card() {
+            "正在生成词卡…"
+        } else {
+            "正在翻译…"
+        };
+        self.popup.start_card(
+            source.clone(),
+            source_hwnd,
+            anchor.x,
+            anchor.y,
+            heading,
+            status,
+            origin == JobOrigin::Screenshot,
+            dismiss_on_focus_loss,
+        );
+
+        let profile = self.profiles.current();
+        self.worker.send(WorkerCmd::Translate(TranslateJob {
+            id,
+            origin,
+            source,
+            target_code: self.target_code.clone(),
+            glossary: self.glossary.clone(),
+            prompt_template: profile.settings.prompt_template.clone(),
+            model_settings: profile.settings,
+            inference_device: profile.inference_device,
+            use_cache: self.preferences.cache_enabled,
+            save_history: self.preferences.history_enabled,
+            cancel,
+        }));
+    }
+
+    fn begin_screenshot(&mut self, from_main_window: bool) {
+        if let Err(e) = check_tesseract_available(&self.app_dir) {
+            if from_main_window {
+                show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+            } else {
+                self.set_main_status(&e, true, false);
+                self.main_win.show(false);
+            }
+            return;
+        }
+        self.cancel_popup_job();
+        self.popup.dismiss();
+        if from_main_window {
+            self.main_win.hide();
+            thread::sleep(Duration::from_millis(120));
+        }
+
+        let snapshots = Arc::new(snapshot_all_monitors());
+        let bridge = self.bridge.clone();
+        let app_dir = self.app_dir.clone();
+        let ocr_layout = self.preferences.ocr_layout.clone();
+
+        let (ocr_id, ocr_cancel) = self.alloc_job();
+        self.ocr_job = Some(ActiveJob {
+            id: ocr_id,
+            cancel: Arc::clone(&ocr_cancel),
+        });
+
+        let overlay_res = show_screen_overlay(move |res| match res {
+            OverlayResult::Cancelled => {
+                bridge.send(AppEvent::OcrFinished {
+                    ocr_id,
+                    cursor: POINT::default(),
+                    result: Err("__cancelled__".into()),
+                });
+            }
+            OverlayResult::Selected { bounds, cursor } => {
+                // Immediately notify UI to open the "正在识别文字…" popup card
+                bridge.send(AppEvent::TranslateWaiting {
+                    id: ocr_id,
+                    origin: JobOrigin::Screenshot,
+                    status: format!("__ocr_start__:{}:{}", cursor.x, cursor.y),
+                });
+                let snaps = Arc::clone(&snapshots);
+                let cancel = Arc::clone(&ocr_cancel);
+                let b2 = bridge.clone();
+                let dir = app_dir.clone();
+                let layout = ocr_layout.clone();
+                let _ = thread::Builder::new().name("ocr-worker".into()).spawn(move || {
+                    let result = run_ocr_pipeline(&dir, &snaps, bounds, &layout, &cancel);
+                    b2.send(AppEvent::OcrFinished {
+                        ocr_id,
+                        cursor,
+                        result,
+                    });
+                });
+            }
+        });
+
+        if let Err(e) = overlay_res {
+            self.ocr_job = None;
+            show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+        }
+    }
+
+    fn apply_profile_change(&mut self, profile: ModelProfile, reload_if_local: bool) {
+        self.engine.set_model(profile.settings.model_path.clone());
+        self.engine.set_preference(&profile.inference_device);
+        if profile.settings.backend == "cloud" {
+            self.engine.unload();
+            self.model_state = "cloud".into();
+            self.arm_idle_timer();
+        } else if reload_if_local && self.engine.is_ready() {
+            self.worker.send(WorkerCmd::LoadLocal {
+                model_path: profile.settings.model_path.clone(),
+                inference_device: profile.inference_device.clone(),
+                force_reload: true,
+            });
+        } else {
+            self.model_state = "idle".into();
+        }
+        self.sync_main_view();
+    }
+
+    fn handle_event(&mut self, ev: AppEvent) {
+        if self.exiting {
+            return;
+        }
+        match ev {
+            AppEvent::Main(act) => self.handle_main_action(act),
+            AppEvent::Popup(act) => self.handle_popup_action(act),
+            AppEvent::Tray(te) => self.handle_tray_event(te),
+            AppEvent::Hotkey(he) => self.handle_hotkey_event(he),
+            AppEvent::Mouse(me) => self.handle_mouse_event(me),
+            AppEvent::ForegroundChanged(fg) => {
+                if self.popup.is_visible()
+                    && !self.popup.is_pinned()
+                    && self.popup.dismiss_on_focus_loss()
+                    && !self.popup.is_dragging()
+                {
+                    let pop_h = self.popup.hwnd().0 as isize;
+                    let main_h = self.main_win.hwnd().0 as isize;
+                    let src_h = self.popup.source_hwnd();
+                    if fg != 0 && fg != pop_h && fg != main_h && (src_h == 0 || fg != src_h) {
+                        self.cancel_popup_job();
+                        self.popup.dismiss();
+                    }
+                }
+            }
+            AppEvent::SpeechError(msg) => {
+                self.popup_speaking = false;
+                self.set_main_status(&msg, true, false);
+            }
+            AppEvent::UiaHoverResult {
+                serial,
+                hwnd,
+                x,
+                y,
+                text,
+            } => {
+                if serial != self.latest_mouse_serial || !self.preferences.popup_enabled {
+                    return;
+                }
+                if let Some(rt) = text {
+                    if !rt.text.trim().is_empty() {
+                        self.popup.offer_badge(rt, hwnd, x, y);
+                    }
+                }
+            }
+            AppEvent::UiaRichResult { job_id, text } => {
+                let Some(pending) = self.pending_rich_trigger.take() else {
+                    return;
+                };
+                if pending.job_id != job_id {
+                    return;
+                }
+                self.start_popup_translation(
+                    text,
+                    pending.source_hwnd,
+                    pending.anchor,
+                    JobOrigin::Popup,
+                    true,
+                );
+            }
+            AppEvent::OcrFinished {
+                ocr_id,
+                cursor,
+                result,
+            } => {
+                let is_active = self.ocr_job.as_ref().is_some_and(|j| j.id == ocr_id);
+                if !is_active {
+                    return;
+                }
+                self.ocr_job = None;
+                match result {
+                    Ok(text) => {
+                        self.start_popup_translation(
+                            RichText::plain(text),
+                            0,
+                            cursor,
+                            JobOrigin::Screenshot,
+                            false,
+                        );
+                    }
+                    Err(msg) if msg == "__cancelled__" => {}
+                    Err(msg) => {
+                        self.popup
+                            .complete(&RichText::plain(msg), true, "", false, None);
+                    }
+                }
+            }
+            AppEvent::ModelStatus {
+                state,
+                message,
+                is_error,
+            } => {
+                self.model_state = state;
+                self.sync_main_view();
+                self.arm_idle_timer();
+                if let Some(msg) = message {
+                    self.set_main_status(&msg, is_error, !is_error && self.model_state == "ready");
+                }
+            }
+            AppEvent::TranslateWaiting { id, origin, status } => {
+                if origin == JobOrigin::Screenshot && status.starts_with("__ocr_start__:") {
+                    let is_active = self.ocr_job.as_ref().is_some_and(|j| j.id == id);
+                    if is_active {
+                        let parts: Vec<&str> = status.split(':').collect();
+                        let x = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                        let y = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                        self.popup.start_card(
+                            RichText::default(),
+                            0,
+                            x,
+                            y,
+                            "截屏翻译",
+                            "正在识别文字…",
+                            true,
+                            false,
+                        );
+                    }
+                    return;
+                }
+                if origin.is_main() {
+                    if self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                        self.set_main_status(&status, false, false);
+                    }
+                } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
+                    self.popup.update_waiting(&status);
+                }
+            }
+            AppEvent::TranslatePartial {
+                id,
+                origin,
+                partial,
+                status,
+            } => {
+                if origin.is_main() {
+                    if self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                        self.main_win.set_result_rich(&partial);
+                        self.set_main_status(&status, false, false);
+                    }
+                } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
+                    self.popup.update_progress(&partial, &status);
+                }
+            }
+            AppEvent::TranslateProgress {
+                id,
+                origin,
+                partial,
+                done,
+                total,
+            } => {
+                let status = format!("正在翻译第 {done}/{total} 段…");
+                if origin.is_main() {
+                    if self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                        self.main_win.set_result_rich(&partial);
+                        self.set_main_status(&status, false, false);
+                    }
+                } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
+                    self.popup.update_progress(&partial, &status);
+                }
+            }
+            AppEvent::TranslateDone {
+                id,
+                origin,
+                source,
+                result,
+                segments,
+                target_code,
+                record_id,
+                elapsed_ms,
+                cached,
+            } => {
+                let badge = if cached {
+                    "缓存命中".into()
+                } else if elapsed_ms < 1000 {
+                    format!("{elapsed_ms} ms")
+                } else {
+                    format!("{:.1} s", elapsed_ms as f64 / 1000.0)
+                };
+                let lang_name = language_label(&target_code).unwrap_or("译文");
+                let has_segs = segments.len() > 1;
+                self.arm_idle_timer();
+
+                if origin.is_main() {
+                    if !self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                        return;
+                    }
+                    self.main_job = None;
+                    self.main_source = source;
+                    self.main_result = result.clone();
+                    self.main_segments = segments;
+                    self.main_record_id = record_id;
+                    self.main_favourite = false;
+                    self.main_win.set_result_rich(&result);
+                    self.main_win.with_state(|s| {
+                        s.translating = false;
+                        s.has_result = !result.text.is_empty();
+                        s.has_segments = has_segs;
+                        s.is_favourite = false;
+                        s.result_badge = format!("{lang_name} · {badge}");
+                        s.status_text = if cached {
+                            "已命中本地翻译缓存".into()
+                        } else if origin.is_word_card() {
+                            format!("词卡生成完成（{badge}）")
+                        } else {
+                            format!("翻译完成（{badge}）")
+                        };
+                        s.status_is_error = false;
+                        s.status_is_success = true;
+                    });
+                } else {
+                    if !self.popup_job.as_ref().is_some_and(|j| j.id == id) {
+                        return;
+                    }
+                    self.popup_job = None;
+                    self.popup_segments = segments;
+                    self.popup_record_id = record_id;
+                    self.popup_favourite = false;
+                    let heading = if origin.is_word_card() {
+                        Some("词卡释义")
+                    } else if origin == JobOrigin::Screenshot {
+                        Some("截屏翻译")
+                    } else {
+                        None
+                    };
+                    self.popup
+                        .complete(&result, false, &badge, has_segs, heading);
+                }
+            }
+            AppEvent::TranslateCancelled { id, origin } => {
+                if origin.is_main() {
+                    if self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                        self.main_job = None;
+                        self.main_win.with_state(|s| {
+                            s.translating = false;
+                            s.status_text = "已取消翻译。".into();
+                            s.status_is_error = false;
+                            s.status_is_success = false;
+                        });
+                    }
+                } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
+                    self.popup_job = None;
+                    self.popup.set_cancelled();
+                }
+            }
+            AppEvent::TranslateError {
+                id,
+                origin,
+                message,
+            } => {
+                if origin.is_main() {
+                    if self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                        self.main_job = None;
+                        self.main_win.with_state(|s| {
+                            s.translating = false;
+                            s.status_text = message;
+                            s.status_is_error = true;
+                            s.status_is_success = false;
+                        });
+                    }
+                } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
+                    self.popup_job = None;
+                    self.popup
+                        .complete(&RichText::plain(message), true, "", false, None);
+                }
+            }
+            AppEvent::CloudTestFinished { req_id, result } => {
+                if req_id != self.cloud_test_seq {
+                    return;
+                }
+                self.main_win.with_state(|s| {
+                    s.cloud_testing = false;
+                    match result {
+                        Ok(()) => {
+                            s.cloud_feedback = "连接成功！接口与模型响应正常。".into();
+                            s.cloud_feedback_error = false;
+                        }
+                        Err(e) => {
+                            s.cloud_feedback = e;
+                            s.cloud_feedback_error = true;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn handle_main_action(&mut self, act: MainAction) {
+        match act {
+            MainAction::DrainAppEvents => {}
+            MainAction::Translate => self.start_main_translation(false),
+            MainAction::WordCard => self.start_main_translation(true),
+            MainAction::CancelTranslation => {
+                self.cancel_main_job();
+                self.main_win.with_state(|s| {
+                    s.translating = false;
+                    s.status_text = "已取消翻译。".into();
+                    s.status_is_error = false;
+                    s.status_is_success = false;
+                });
+            }
+            MainAction::ChangeTarget(code) => {
+                self.target_code = code.clone();
+                self.preferences.target = code.clone();
+                let _ = save_preferences(&self.preferences, None);
+                self.main_win.with_state(|s| s.target_code = code);
+            }
+            MainAction::Screenshot => self.begin_screenshot(true),
+            MainAction::AlignedReading => {
+                if !self.main_segments.is_empty() {
+                    open_aligned_reading(self.main_win.hwnd(), &self.main_segments, self.palette);
+                }
+            }
+            MainAction::SpeakTranslation => {
+                if !self.main_result.text.trim().is_empty() {
+                    self.speech.speak(&self.main_result.text);
+                    self.set_main_status("正在朗读译文…", false, false);
+                }
+            }
+            MainAction::SpeakSource => {
+                let src = self.main_win.get_source_text();
+                if !src.trim().is_empty() {
+                    self.speech.speak(&src);
+                    self.set_main_status("正在朗读原文…", false, false);
+                }
+            }
+            MainAction::StopSpeech => {
+                self.speech.stop();
+                self.popup_speaking = false;
+                self.set_main_status("已停止朗读。", false, false);
+            }
+            MainAction::CopyResult => {
+                if !self.main_result.text.is_empty() {
+                    if let Err(e) = copy_formatted_text(self.main_win.hwnd(), &self.main_result) {
+                        self.set_main_status(&e, true, false);
+                    } else {
+                        self.main_win.with_state(|s| s.copied_feedback = true);
+                        unsafe {
+                            let _ = SetTimer(
+                                self.main_win.hwnd(),
+                                TIMER_MAIN_COPY_FEEDBACK,
+                                1600,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            MainAction::ToggleFavourite => {
+                let Some(rid) = self.main_record_id else {
+                    self.set_main_status("当前结果未保存历史记录，无法收藏。", true, false);
+                    return;
+                };
+                let next = !self.main_favourite;
+                if self.history.set_favourite(rid, next).is_ok() {
+                    self.main_favourite = next;
+                    self.main_win.with_state(|s| s.is_favourite = next);
+                }
+            }
+            MainAction::EditMainSource => {
+                let current = self.main_win.get_source_text();
+                if let Some(edited) =
+                    open_source_editor(self.main_win.hwnd(), &current, self.palette)
+                {
+                    self.main_win.set_source_text(&edited);
+                    self.start_main_translation(false);
+                }
+            }
+            MainAction::OpenHistory => {
+                if let Some(rec) =
+                    open_history_dialog(self.main_win.hwnd(), &self.history, self.palette)
+                {
+                    self.apply_history_record(rec);
+                }
+            }
+            MainAction::ModelLoadOrReload => {
+                let p = self.profiles.current();
+                if p.settings.backend == "local" {
+                    self.worker.send(WorkerCmd::LoadLocal {
+                        model_path: p.settings.model_path,
+                        inference_device: p.inference_device,
+                        force_reload: true,
+                    });
+                }
+            }
+            MainAction::ModelUnload => {
+                self.worker.send(WorkerCmd::UnloadLocal);
+            }
+            MainAction::SelectProfile(name) => {
+                match self.profiles.get(&name) {
+                    Ok(p) => {
+                        match self
+                            .profiles
+                            .commit(p.settings.clone(), &p.inference_device, Some(&p.name))
+                        {
+                            Ok(saved) => self.apply_profile_change(saved, true),
+                            Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
+                        }
+                    }
+                    Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
+                }
+            }
+            MainAction::SaveAsProfile => {
+                if let Some(name) =
+                    open_profile_name_dialog(self.main_win.hwnd(), "另存为配置", "", self.palette)
+                {
+                    let cur = self.profiles.current();
+                    match self
+                        .profiles
+                        .commit(cur.settings, &cur.inference_device, Some(&name))
+                    {
+                        Ok(saved) => self.apply_profile_change(saved, false),
+                        Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
+                    }
+                }
+            }
+            MainAction::RenameProfile => {
+                let cur_name = self.profiles.active_name();
+                if let Some(new_name) = open_profile_name_dialog(
+                    self.main_win.hwnd(),
+                    "重命名配置",
+                    &cur_name,
+                    self.palette,
+                ) {
+                    if let Err(e) = self.profiles.rename(&new_name) {
+                        show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+                    } else {
+                        self.sync_main_view();
+                    }
+                }
+            }
+            MainAction::DeleteProfile => {
+                let cur_name = self.profiles.active_name();
+                if self.profiles.names().len() <= 1 {
+                    show_info(self.main_win.hwnd(), PRODUCT_NAME, "至少需要保留一套模型配置。");
+                    return;
+                }
+                if confirm_yes_no(
+                    self.main_win.hwnd(),
+                    "删除配置",
+                    &format!("确定要删除配置“{cur_name}”吗？"),
+                ) {
+                    if let Err(e) = self.profiles.delete(&cur_name) {
+                        show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+                    } else {
+                        let next = self.profiles.current();
+                        self.apply_profile_change(next, true);
+                    }
+                }
+            }
+            MainAction::BrowseLocalModel => {
+                let cur = self.profiles.current();
+                let init_dir = cur
+                    .settings
+                    .model_path
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| self.app_dir.join("model"));
+                if let Some(chosen) = pick_gguf_file(self.main_win.hwnd(), Some(&init_dir)) {
+                    let mut next = cur.settings;
+                    next.model_path = Some(chosen);
+                    next.backend = "local".into();
+                    match self.profiles.commit(next, &cur.inference_device, None) {
+                        Ok(saved) => self.apply_profile_change(saved, true),
+                        Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
+                    }
+                }
+            }
+            MainAction::SelectBackend(backend) => {
+                let mut cur = self.profiles.current();
+                if cur.settings.backend == backend {
+                    return;
+                }
+                cur.settings.backend = backend.clone();
+                if backend == "cloud" {
+                    // Only commit immediately if cloud is already valid; otherwise update view for user editing
+                    if validate_cloud_settings(&cur.settings.cloud).is_ok() {
+                        if let Ok(saved) =
+                            self.profiles.commit(cur.settings, &cur.inference_device, None)
+                        {
+                            self.apply_profile_change(saved, false);
+                            return;
+                        }
+                    }
+                    self.main_win.with_state(|s| {
+                        s.model_settings.backend = "cloud".into();
+                        s.cloud_feedback = "请填写接口地址、模型名称和 API Key 后点击保存。".into();
+                        s.cloud_feedback_error = false;
+                    });
+                } else {
+                    match self.profiles.commit(cur.settings, &cur.inference_device, None) {
+                        Ok(saved) => self.apply_profile_change(saved, false),
+                        Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
+                    }
+                }
+            }
+            MainAction::SelectInferenceDevice(dev) => {
+                let cur = self.profiles.current();
+                if cur.inference_device == dev {
+                    return;
+                }
+                match self.profiles.commit(cur.settings, &dev, None) {
+                    Ok(saved) => self.apply_profile_change(saved, true),
+                    Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
+                }
+            }
+            MainAction::SaveCloud {
+                base_url,
+                model,
+                api_key,
+            } => {
+                let mut cur = self.profiles.current();
+                cur.settings.backend = "cloud".into();
+                cur.settings.cloud.base_url = base_url;
+                cur.settings.cloud.model = model;
+                // Keep existing key if user left password box unchanged or typed new one
+                if !api_key.is_empty() {
+                    cur.settings.cloud.api_key = api_key;
+                    cur.settings.cloud.credential_unavailable = false;
+                    cur.settings.cloud.protected_key.clear();
+                }
+                match self.profiles.commit(cur.settings, &cur.inference_device, None) {
+                    Ok(saved) => {
+                        self.apply_profile_change(saved, false);
+                        self.main_win.with_state(|s| {
+                            s.cloud_feedback = "云端模型配置已通过 Windows DPAPI 加密保存。".into();
+                            s.cloud_feedback_error = false;
+                        });
+                    }
+                    Err(e) => {
+                        self.main_win.with_state(|s| {
+                            s.cloud_feedback = e;
+                            s.cloud_feedback_error = true;
+                        });
+                    }
+                }
+            }
+            MainAction::TestCloud {
+                base_url,
+                model,
+                api_key,
+            } => {
+                let mut test_cloud = self.profiles.current().settings.cloud;
+                test_cloud.base_url = base_url;
+                test_cloud.model = model;
+                if !api_key.is_empty() {
+                    test_cloud.api_key = api_key;
+                    test_cloud.credential_unavailable = false;
+                }
+                let validated = match validate_cloud_settings(&test_cloud) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.main_win.with_state(|s| {
+                            s.cloud_feedback = e;
+                            s.cloud_feedback_error = true;
+                        });
+                        return;
+                    }
+                };
+                self.cloud_test_seq += 1;
+                let req_id = self.cloud_test_seq;
+                self.main_win.with_state(|s| {
+                    s.cloud_testing = true;
+                    s.cloud_feedback = "正在测试云端接口连通性…".into();
+                    s.cloud_feedback_error = false;
+                });
+                let bridge = self.bridge.clone();
+                let _ = thread::Builder::new().name("cloud-test".into()).spawn(move || {
+                    let res = CloudBackend::new(
+                        &validated.base_url,
+                        &validated.model,
+                        &validated.api_key,
+                        25,
+                    )
+                    .and_then(|cb| cb.test_connection(None))
+                    .map_err(|e| e.message().to_string());
+                    bridge.send(AppEvent::CloudTestFinished { req_id, result: res });
+                });
+            }
+            MainAction::EditPrompt => {
+                let cur = self.profiles.current();
+                if let Some(new_tpl) = open_prompt_dialog(
+                    self.main_win.hwnd(),
+                    cur.settings.prompt_template.as_deref(),
+                    self.palette,
+                ) {
+                    let mut next = cur.settings;
+                    next.prompt_template = new_tpl;
+                    match self.profiles.commit(next, &cur.inference_device, None) {
+                        Ok(_) => self.sync_main_view(),
+                        Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
+                    }
+                }
+            }
+            MainAction::EditGlossary => {
+                if let Some(next) =
+                    open_glossary_dialog(self.main_win.hwnd(), &self.glossary, self.palette)
+                {
+                    if let Err(e) = save_glossary(&next, None) {
+                        show_error(self.main_win.hwnd(), PRODUCT_NAME, &format!("保存术语表失败：{e}"));
+                    } else {
+                        self.glossary = next;
+                        self.sync_main_view();
+                    }
+                }
+            }
+            MainAction::UpdateDisplay(next) => {
+                self.display = next.clone();
+                let _ = save_display_settings(&self.display, None);
+                self.popup.set_display(next);
+                self.sync_main_view();
+            }
+            MainAction::EditInteraction => {
+                if let Some(next) =
+                    open_interaction_dialog(self.main_win.hwnd(), &self.interaction, self.palette)
+                {
+                    if let Some(ref hk) = self.hotkeys {
+                        if let Err(e) = hk.reconfigure(next.clone()) {
+                            show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+                            return;
+                        }
+                    }
+                    if let Err(e) = save_interaction_settings(&next, None) {
+                        show_error(
+                            self.main_win.hwnd(),
+                            PRODUCT_NAME,
+                            &format!("保存快捷键配置失败：{e}"),
+                        );
+                    } else {
+                        self.interaction = next;
+                        self.sync_main_view();
+                    }
+                }
+            }
+            MainAction::TogglePopupEnabled => {
+                self.preferences.popup_enabled = !self.preferences.popup_enabled;
+                let _ = save_preferences(&self.preferences, None);
+                if !self.preferences.popup_enabled {
+                    self.popup.dismiss();
+                }
+                self.sync_main_view();
+            }
+            MainAction::ToggleStartup => {
+                let target = !self.startup.enabled();
+                if let Err(e) = self.startup.set_enabled(target) {
+                    show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+                }
+                self.sync_main_view();
+            }
+            MainAction::ToggleHistoryEnabled => {
+                self.preferences.history_enabled = !self.preferences.history_enabled;
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+            }
+            MainAction::ToggleCacheEnabled => {
+                self.preferences.cache_enabled = !self.preferences.cache_enabled;
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+            }
+            MainAction::ClearCache => {
+                if confirm_yes_no(
+                    self.main_win.hwnd(),
+                    "清理翻译缓存",
+                    "确定要清空所有本地翻译缓存吗？（历史记录和收藏不受影响）",
+                ) {
+                    if let Err(e) = self.history.clear_cache() {
+                        show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+                    } else {
+                        show_info(self.main_win.hwnd(), PRODUCT_NAME, "已清空翻译缓存。");
+                    }
+                }
+            }
+            MainAction::SetIdleMinutes(mins) => {
+                self.preferences.idle_minutes = mins;
+                let _ = save_preferences(&self.preferences, None);
+                self.arm_idle_timer();
+                self.sync_main_view();
+            }
+            MainAction::SetOcrLayout(layout) => {
+                self.preferences.ocr_layout = layout;
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+            }
+            MainAction::CopyContactEmail => {
+                let _ = copy_formatted_text(self.main_win.hwnd(), &RichText::plain(CONTACT_EMAIL));
+                show_info(
+                    self.main_win.hwnd(),
+                    PRODUCT_NAME,
+                    &format!("已复制联系邮箱：{CONTACT_EMAIL}"),
+                );
+            }
+            MainAction::OpenExternal(url) => {
+                let _ = open_shell_target(&url);
+            }
+            MainAction::OpenLicenses(ocr) => {
+                let target = if ocr {
+                    self.app_dir.join("ocr").join("licenses")
+                } else {
+                    self.app_dir.join("licenses")
+                };
+                if target.exists() {
+                    let _ = open_shell_target(&target.to_string_lossy());
+                } else {
+                    let fallback = self.app_dir.join("THIRD_PARTY_NOTICES.md");
+                    if fallback.exists() {
+                        let _ = open_shell_target(&fallback.to_string_lossy());
+                    } else {
+                        show_info(
+                            self.main_win.hwnd(),
+                            PRODUCT_NAME,
+                            "当前目录未找到开源许可证文件夹。",
+                        );
+                    }
+                }
+            }
+            MainAction::WindowGeometryChanged {
+                x,
+                y,
+                width_logical,
+                height_logical,
+                maximized,
+            } => {
+                self.pending_geom = Some((x, y, width_logical, height_logical, maximized));
+                unsafe {
+                    let _ = SetTimer(self.main_win.hwnd(), TIMER_GEOM_SAVE, 500, None);
+                }
+            }
+            MainAction::ThemeChanged => {
+                let dark = is_system_dark_mode();
+                if dark != self.palette.dark {
+                    self.palette = Palette::for_dark(dark);
+                    self.popup.set_theme(self.palette);
+                    self.sync_main_view();
+                }
+            }
+            MainAction::HideToTray => {
+                self.main_win.hide();
+            }
+            MainAction::ExitApp => {
+                self.shutdown();
+            }
+            MainAction::Timer(id) => match id {
+                TIMER_IDLE_UNLOAD => {
+                    unsafe {
+                        let _ = KillTimer(self.main_win.hwnd(), TIMER_IDLE_UNLOAD);
+                    }
+                    if self.main_job.is_none() && self.popup_job.is_none() {
+                        self.worker.send(WorkerCmd::IdleUnload);
+                    } else {
+                        self.arm_idle_timer();
+                    }
+                }
+                TIMER_MAIN_COPY_FEEDBACK => {
+                    unsafe {
+                        let _ = KillTimer(self.main_win.hwnd(), TIMER_MAIN_COPY_FEEDBACK);
+                    }
+                    self.main_win.with_state(|s| s.copied_feedback = false);
+                }
+                TIMER_POPUP_COPY_FEEDBACK => {
+                    unsafe {
+                        let _ = KillTimer(self.main_win.hwnd(), TIMER_POPUP_COPY_FEEDBACK);
+                    }
+                    self.popup.set_copied_feedback(false);
+                }
+                TIMER_GEOM_SAVE => {
+                    unsafe {
+                        let _ = KillTimer(self.main_win.hwnd(), TIMER_GEOM_SAVE);
+                    }
+                    self.flush_pending_geom();
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn handle_popup_action(&mut self, act: PopupAction) {
+        match act {
+            PopupAction::TriggerTranslate => {
+                let sel = self.popup.selection();
+                let src_hwnd = self.popup.source_hwnd();
+                let anchor = self.popup.anchor();
+                if sel.text.trim().is_empty() {
+                    self.popup.dismiss();
+                    return;
+                }
+                // Upgrade selection with rich-text spans via UIA before starting translation
+                let (job_id, _) = self.alloc_job();
+                self.pending_rich_trigger = Some(PendingPopupTrigger {
+                    job_id,
+                    source_hwnd: src_hwnd,
+                    anchor,
+                });
+                self.popup.start_card(
+                    sel.clone(),
+                    src_hwnd,
+                    anchor.x,
+                    anchor.y,
+                    "译文",
+                    "正在准备翻译…",
+                    false,
+                    true,
+                );
+                if src_hwnd != 0 {
+                    self.uia
+                        .upgrade_rich(job_id, src_hwnd, anchor.x, anchor.y, sel);
+                } else {
+                    self.pending_rich_trigger = None;
+                    self.start_popup_translation(sel, src_hwnd, anchor, JobOrigin::Popup, true);
+                }
+            }
+            PopupAction::Copy => {
+                let res = self.popup.result();
+                if !res.text.is_empty() {
+                    if copy_formatted_text(self.popup.hwnd(), &res).is_ok() {
+                        self.popup.set_copied_feedback(true);
+                        unsafe {
+                            let _ = SetTimer(
+                                self.main_win.hwnd(),
+                                TIMER_POPUP_COPY_FEEDBACK,
+                                1600,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            PopupAction::Close => {
+                self.cancel_popup_job();
+                self.speech.stop();
+                self.popup_speaking = false;
+                self.popup.dismiss();
+            }
+            PopupAction::Cancel => {
+                self.cancel_popup_job();
+                self.popup.set_cancelled();
+            }
+            PopupAction::EditSource => {
+                let sel = self.popup.selection();
+                let src_hwnd = self.popup.source_hwnd();
+                let anchor = self.popup.anchor();
+                if let Some(edited) =
+                    open_source_editor(self.main_win.hwnd(), &sel.text, self.palette)
+                {
+                    self.start_popup_translation(
+                        RichText::plain(edited),
+                        src_hwnd,
+                        anchor,
+                        JobOrigin::Popup,
+                        false,
+                    );
+                }
+            }
+            PopupAction::WordCard => {
+                let sel = self.popup.selection();
+                let src_hwnd = self.popup.source_hwnd();
+                let anchor = self.popup.anchor();
+                if is_word(&sel.text) {
+                    self.start_popup_translation(
+                        sel,
+                        src_hwnd,
+                        anchor,
+                        JobOrigin::PopupWordCard,
+                        false,
+                    );
+                }
+            }
+            PopupAction::AlignedReading => {
+                if !self.popup_segments.is_empty() {
+                    open_aligned_reading(self.main_win.hwnd(), &self.popup_segments, self.palette);
+                }
+            }
+            PopupAction::ToggleFavourite => {
+                if let Some(rid) = self.popup_record_id {
+                    let next = !self.popup_favourite;
+                    if self.history.set_favourite(rid, next).is_ok() {
+                        self.popup_favourite = next;
+                        self.popup.set_favourite_state(next);
+                    }
+                }
+            }
+            PopupAction::ToggleSpeech => {
+                if self.popup_speaking {
+                    self.speech.stop();
+                    self.popup_speaking = false;
+                } else {
+                    let res = self.popup.result();
+                    if !res.text.trim().is_empty() {
+                        self.speech.speak(&res.text);
+                        self.popup_speaking = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_tray_event(&mut self, ev: TrayEvent) {
+        match ev {
+            TrayEvent::Open => self.main_win.show(self.preferences.maximized),
+            TrayEvent::Screenshot => self.begin_screenshot(false),
+            TrayEvent::ToggleStartup => self.handle_main_action(MainAction::ToggleStartup),
+            TrayEvent::Exit => self.shutdown(),
+        }
+    }
+
+    fn handle_hotkey_event(&mut self, ev: HotkeyEvent) {
+        match ev {
+            HotkeyEvent::Screenshot => self.begin_screenshot(false),
+            HotkeyEvent::Selection { text, x, y } => {
+                self.start_popup_translation(
+                    text,
+                    0,
+                    POINT { x, y },
+                    JobOrigin::Popup,
+                    false,
+                );
+            }
+            HotkeyEvent::SelectionError { message, x, y } => {
+                self.popup.start_card(
+                    RichText::default(),
+                    0,
+                    x,
+                    y,
+                    "划词翻译",
+                    "",
+                    false,
+                    false,
+                );
+                self.popup
+                    .complete(&RichText::plain(message), true, "", false, None);
+            }
+        }
+    }
+
+    fn handle_mouse_event(&mut self, ev: MouseEvent) {
+        match ev {
+            MouseEvent::Press { serial, x, y } => {
+                self.latest_mouse_serial = serial;
+                self.uia.note_serial(serial);
+                if self.popup.is_visible()
+                    && !self.popup.is_pinned()
+                    && !self.popup.contains_point(x, y)
+                {
+                    self.cancel_popup_job();
+                    self.popup.dismiss();
+                }
+            }
+            MouseEvent::Gesture { serial, hwnd, x, y } => {
+                self.latest_mouse_serial = serial;
+                if !self.preferences.popup_enabled {
+                    return;
+                }
+                let app_name = application_name(HWND(hwnd as _));
+                if !app_name.is_empty() && self.interaction.shortcut_only.contains(&app_name) {
+                    return;
+                }
+                self.uia.probe_hover(serial, hwnd, x, y);
+            }
+        }
+    }
+
+    fn apply_history_record(&mut self, rec: HistoryRecord) {
+        self.cancel_main_job();
+        self.main_source = rec.source.clone();
+        self.main_result = rec.result.clone();
+        self.main_segments = rec.segments.clone();
+        self.main_record_id = Some(rec.id);
+        self.main_favourite = rec.favourite;
+        self.target_code = rec.target.clone();
+
+        self.main_win.set_source_text(&rec.source.text);
+        self.main_win.set_result_rich(&rec.result);
+        let lang_name = language_label(&rec.target).unwrap_or("译文");
+        self.main_win.with_state(|s| {
+            s.settings_open = false;
+            s.target_code = rec.target;
+            s.translating = false;
+            s.has_result = !rec.result.text.is_empty();
+            s.has_segments = rec.segments.len() > 1;
+            s.is_favourite = rec.favourite;
+            s.result_badge = format!("{lang_name} · 历史回填");
+            s.status_text = "已从历史记录载入。".into();
+            s.status_is_error = false;
+            s.status_is_success = true;
+        });
+    }
+
+    fn flush_pending_geom(&mut self) {
+        if let Some((x, y, w, h, max)) = self.pending_geom.take() {
+            self.preferences.window_x = Some(x);
+            self.preferences.window_y = Some(y);
+            self.preferences.window_width = w;
+            self.preferences.window_height = h;
+            self.preferences.maximized = max;
+            let _ = save_preferences(&self.preferences, None);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if self.exiting {
+            return;
+        }
+        self.exiting = true;
+        close_screen_overlay();
+        self.cancel_main_job();
+        self.cancel_popup_job();
+        self.flush_pending_geom();
+        let hwnd = self.main_win.hwnd();
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_IDLE_UNLOAD);
+            let _ = KillTimer(hwnd, TIMER_MAIN_COPY_FEEDBACK);
+            let _ = KillTimer(hwnd, TIMER_POPUP_COPY_FEEDBACK);
+            let _ = KillTimer(hwnd, TIMER_GEOM_SAVE);
+            if !self.fg_hook.0.is_null() {
+                let _ = UnhookWinEvent(self.fg_hook);
+            }
+        }
+        FG_BRIDGE.with(|c| *c.borrow_mut() = None);
+        self.popup.dismiss();
+        self.main_win.hide();
+        self.speech.stop();
+        self.mouse_hook.take();
+        self.hotkeys.take();
+        self.tray.take();
+        self.uia.stop();
+        self.engine.close();
+        self.worker.stop();
+        unsafe {
+            PostQuitMessage(0);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OCR Helper Pipeline
+// ---------------------------------------------------------------------------
+
+fn run_ocr_pipeline(
+    app_dir: &std::path::Path,
+    snapshots: &[crate::platform::screenshot::MonitorSnapshot],
+    bounds: RECT,
+    layout: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("__cancelled__".into());
+    }
+    let (w, h, gray) = match crop_snapshots_gray(snapshots, bounds) {
+        Ok(v) => v,
+        Err(_) => capture_region_gray(bounds)?,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Err("__cancelled__".into());
+    }
+    let bmp = encode_grayscale_bmp(w, h, &gray);
+    run_tesseract_ocr(app_dir, &bmp, layout, Some(cancel))
+}
+
+fn shorten_label(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        out.push('…');
+        out
+    }
+}
+
+fn shorten_model_filename(name: &str) -> String {
+    let base = name
+        .strip_suffix(".gguf")
+        .or_else(|| name.strip_suffix(".GGUF"))
+        .unwrap_or(name);
+    let compact = base.replace("-Q4_K_M", "").replace("-q4_k_m", "");
+    shorten_label(&compact, 18)
+}
+
+// ---------------------------------------------------------------------------
+// Public Application Entry Point (Zero-Polling MsgWaitForMultipleObjects Loop)
+// ---------------------------------------------------------------------------
+
+pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
+    let app_dir = app_directory();
+    let palette = Palette::for_dark(is_system_dark_mode());
+    let preferences = load_preferences(None);
+    let initial_target = preferences.target.clone();
+    let display = load_display_settings(None);
+    let interaction = load_interaction_settings(None);
+    let glossary = load_glossary(None);
+    let (legacy_settings, legacy_dev) = load_legacy_model_settings(Some(&app_dir));
+    let profiles = ModelProfilesStore::new(legacy_settings, legacy_dev, Some(app_dir.clone()), None);
+    let startup = StartupRegistration::current();
+    let history = Arc::new(HistoryStore::open(None)?);
+    let engine = Arc::new(LocalEngine::new(app_dir.clone()));
+
+    let active_profile = profiles.current();
+    engine.set_model(active_profile.settings.model_path.clone());
+    engine.set_preference(&active_profile.inference_device);
+
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    let bridge = EventBridge::new(tx);
+
+    let initial_view = MainViewState {
+        palette,
+        target_code: initial_target.clone(),
+        model_state: "idle".into(),
+        model_pill_label: "正在准备…".into(),
+        model_detail_name: String::new(),
+        model_detail_device: String::new(),
+        result_badge: String::new(),
+        status_text: "就绪 · 划词或输入文本开始翻译".into(),
+        status_is_error: false,
+        status_is_success: false,
+        translating: false,
+        has_result: false,
+        has_segments: false,
+        is_favourite: false,
+        copied_feedback: false,
+        source_chars: 0,
+        glossary_hits: 0,
+        settings_open: false,
+        section: SettingsSection::Model,
+        profiles: profiles.names(),
+        active_profile: profiles.active_name(),
+        model_settings: active_profile.settings.clone(),
+        inference_device: active_profile.inference_device.clone(),
+        cloud_feedback: String::new(),
+        cloud_feedback_error: false,
+        cloud_testing: false,
+        display: display.clone(),
+        interaction: interaction.clone(),
+        preferences: preferences.clone(),
+        glossary: glossary.clone(),
+        startup_enabled: startup.enabled(),
+    };
+
+    // Re-entrancy-safe event drain handle installed once App is constructed
+    let drain_fn: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let drain_for_wnd = Rc::clone(&drain_fn);
+    let bridge_main = bridge.clone();
+    let main_win = MainWindow::create(initial_view, move |act| {
+        if matches!(act, MainAction::DrainAppEvents) {
+            if let Some(ref f) = *drain_for_wnd.borrow() {
+                f();
+            }
+        } else {
+            bridge_main.send(AppEvent::Main(act));
+        }
+    })?;
+    bridge.attach_hwnd(main_win.hwnd());
+
+    let bridge_popup = bridge.clone();
+    let popup = SelectionPopup::create(palette, display.clone(), move |act| {
+        bridge_popup.send(AppEvent::Popup(act));
+    })?;
+
+    let bridge_speech = bridge.clone();
+    let speech = Speech::new(move |msg| {
+        bridge_speech.send(AppEvent::SpeechError(msg));
+    });
+
+    let icon_path = app_dir.join("assets").join("translator.ico");
+    let icon_opt = if icon_path.is_file() {
+        Some(icon_path)
+    } else {
+        None
+    };
+    let bridge_tray = bridge.clone();
+    let tray = TrayIcon::start(icon_opt, startup.enabled(), move |te| {
+        bridge_tray.send(AppEvent::Tray(te));
+    })
+    .ok();
+
+    let bridge_hk = bridge.clone();
+    let hotkeys = HotkeyManager::start(interaction.clone(), move |he| {
+        bridge_hk.send(AppEvent::Hotkey(he));
+    })
+    .ok();
+
+    let bridge_mouse = bridge.clone();
+    let mouse_hook = MouseHook::start(move |me| {
+        bridge_mouse.send(AppEvent::Mouse(me));
+    })
+    .ok();
+
+    let uia = UiaWorker::start(bridge.clone());
+    let worker = TranslationWorker::start(Arc::clone(&engine), Arc::clone(&history), bridge.clone());
+
+    FG_BRIDGE.with(|c| *c.borrow_mut() = Some(bridge.clone()));
+    let fg_hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            HMODULE::default(),
+            Some(fg_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+
+    let main_source_hwnd = main_win.source_hwnd();
+    let show_maximized = preferences.maximized;
+
+    let app = Rc::new(RefCell::new(App {
+        app_dir,
+        bridge: bridge.clone(),
+        main_win,
+        popup,
+        tray,
+        hotkeys,
+        mouse_hook,
+        uia,
+        worker,
+        engine,
+        history,
+        profiles,
+        speech,
+        startup,
+        fg_hook,
+        palette,
+        preferences,
+        display,
+        interaction,
+        glossary,
+        target_code: initial_target,
+        model_state: "idle".into(),
+        cloud_test_seq: 0,
+        next_job_id: 0,
+        main_job: None,
+        popup_job: None,
+        ocr_job: None,
+        pending_rich_trigger: None,
+        main_source: RichText::default(),
+        main_result: RichText::default(),
+        main_segments: Vec::new(),
+        main_record_id: None,
+        main_favourite: false,
+        popup_segments: Vec::new(),
+        popup_record_id: None,
+        popup_favourite: false,
+        popup_speaking: false,
+        latest_mouse_serial: 0,
+        pending_geom: None,
+        exiting: false,
+    }));
+
+    app.borrow().sync_main_view();
+    if !background {
+        app.borrow().main_win.show(show_maximized);
+    }
+
+    // Install re-entrancy-safe drain closure (never double-borrows across modal dialogs)
+    let in_dispatch = Rc::new(Cell::new(false));
+    let rx_rc = Rc::new(RefCell::new(rx));
+    {
+        let app_d = Rc::clone(&app);
+        let in_d = Rc::clone(&in_dispatch);
+        let rx_d = Rc::clone(&rx_rc);
+        *drain_fn.borrow_mut() = Some(Box::new(move || {
+            if in_d.get() {
+                return;
+            }
+            in_d.set(true);
+            loop {
+                let next = rx_d.borrow().try_recv().ok();
+                let Some(ev) = next else {
+                    break;
+                };
+                app_d.borrow_mut().handle_event(ev);
+            }
+            in_d.set(false);
+        }));
+    }
+
+    // Zero-polling Win32 main event loop with kernel single-instance event wakeup
+    let show_handle = instance.show_event_handle();
+    let handles = [show_handle];
+    let mut msg = MSG::default();
+
+    'main_loop: loop {
+        while unsafe { PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                break 'main_loop;
+            }
+            // Intercept Ctrl+Enter inside source RichEdit so it translates cleanly without inserting a newline
+            if msg.message == WM_KEYDOWN
+                && msg.hwnd == main_source_hwnd
+                && msg.wParam.0 == VK_RETURN.0 as usize
+                && ((unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16) & 0x8000) != 0
+            {
+                bridge.send(AppEvent::Main(MainAction::Translate));
+                continue;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // Block with 0.00% CPU until either a Win32 message OR second-instance Show event arrives
+        let wait = unsafe {
+            MsgWaitForMultipleObjects(Some(&handles), false, u32::MAX, QS_ALLINPUT)
+        };
+        if wait == WAIT_OBJECT_0 {
+            let max = app.borrow().preferences.maximized;
+            app.borrow().main_win.show(max);
+        }
+    }
+
+    // Ensure clean teardown if loop exited via external WM_QUIT
+    app.borrow_mut().shutdown();
+    Ok(())
+}

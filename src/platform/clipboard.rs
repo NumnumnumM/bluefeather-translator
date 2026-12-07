@@ -1,0 +1,747 @@
+//! Win32 clipboard rich HTML (`CF_HTML`) + `CF_UNICODETEXT` encoding/decoding,
+//! lossless clipboard backup/restore, and `SendInput` Ctrl+C foreground selection capture.
+
+use crate::core::backend::{unescape_xml_text, MAX_DOCUMENT_CHARS};
+use crate::core::rich_text::{char_range_to_bytes, InlineStyle, RichText, StyleSpan};
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use windows::core::w;
+use windows::Win32::Foundation::{
+    GetLastError, GlobalFree, SetLastError, HANDLE, HGLOBAL, HWND, WIN32_ERROR,
+};
+use windows::Win32::Graphics::Gdi::{
+    CopyEnhMetaFileW, DeleteEnhMetaFile, DeleteMetaFile, DeleteObject, HENHMETAFILE, HGDIOBJ,
+    HMETAFILE,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
+    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows::Win32::System::Ole::{OleDuplicateData, CLIPBOARD_FORMAT};
+
+#[repr(C)]
+struct MetafilePict {
+    mm: i32,
+    x_ext: i32,
+    y_ext: i32,
+    h_mf: HMETAFILE,
+}
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+const CF_BITMAP: u32 = 2;
+const CF_METAFILEPICT: u32 = 3;
+const CF_PALETTE: u32 = 9;
+const CF_UNICODETEXT: u32 = 13;
+const CF_ENHMETAFILE: u32 = 14;
+const CF_OWNERDISPLAY: u32 = 0x0080;
+const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+
+static CF_HTML_ID: OnceLock<u32> = OnceLock::new();
+
+fn cf_html() -> u32 {
+    *CF_HTML_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("HTML Format")) })
+}
+
+// ---------------------------------------------------------------------------
+// CF_HTML Encoder / Decoder (1:1 parity with rich_clipboard.py)
+// ---------------------------------------------------------------------------
+
+fn escape_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let norm = text.replace("\r\n", "\n").replace('\r', "\n");
+    for ch in norm.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("<br>"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn encode_cf_html(content: &RichText) -> Vec<u8> {
+    let mut frag = String::from(r#"<div style="white-space:pre-wrap">"#);
+    let mut prev = 0usize;
+    let total = content.char_len();
+    for sp in &content.spans {
+        let (b0, b1) = char_range_to_bytes(&content.text, prev, sp.start);
+        frag.push_str(&escape_html(&content.text[b0..b1]));
+        let mut tags: Vec<&str> = Vec::new();
+        if sp.styles.contains(InlineStyle::BOLD) {
+            tags.push("b");
+        }
+        if sp.styles.contains(InlineStyle::ITALIC) {
+            tags.push("i");
+        }
+        if sp.styles.contains(InlineStyle::UNDERLINE) {
+            tags.push("u");
+        }
+        for t in &tags {
+            frag.push('<');
+            frag.push_str(t);
+            frag.push('>');
+        }
+        let (s0, s1) = char_range_to_bytes(&content.text, sp.start, sp.end);
+        frag.push_str(&escape_html(&content.text[s0..s1]));
+        for t in tags.iter().rev() {
+            frag.push_str("</");
+            frag.push_str(t);
+            frag.push('>');
+        }
+        prev = sp.end;
+    }
+    let (tb, _) = char_range_to_bytes(&content.text, prev, total);
+    frag.push_str(&escape_html(&content.text[tb..]));
+    frag.push_str("</div>");
+
+    let prefix = b"<!doctype html><html><body><!--StartFragment-->";
+    let suffix = b"<!--EndFragment--></body></html>";
+    let header_len =
+        "Version:1.0\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n"
+            .len();
+    let start_html = header_len;
+    let start_frag = start_html + prefix.len();
+    let end_frag = start_frag + frag.len();
+    let end_html = end_frag + suffix.len();
+    let header = format!(
+        "Version:1.0\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n"
+    );
+    let mut out = Vec::with_capacity(end_html + 1);
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(frag.as_bytes());
+    out.extend_from_slice(suffix);
+    out.push(0);
+    out
+}
+
+pub fn decode_cf_html(data: &[u8], plain_text: &str) -> RichText {
+    if data.is_empty()
+        || plain_text.is_empty()
+        || data.len() > MAX_HTML_BYTES
+        || plain_text.len() > 64 * 1024
+    {
+        return RichText::plain(plain_text);
+    }
+    let header_scan = &data[..data.len().min(16 * 1024)];
+    let header_str = String::from_utf8_lossy(header_scan);
+    let mut start_html: Option<usize> = None;
+    let mut start_frag: Option<usize> = None;
+    let mut end_frag: Option<usize> = None;
+    for line in header_str.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim().parse::<isize>().ok().filter(|&n| n >= 0).map(|n| n as usize);
+            match k.as_str() {
+                "starthtml" if start_html.is_none() => start_html = v,
+                "startfragment" if start_frag.is_none() => start_frag = v,
+                "endfragment" if end_frag.is_none() => end_frag = v,
+                _ => {}
+            }
+        }
+    }
+    let (sf, ef) = match (start_frag, end_frag) {
+        (Some(s), Some(e)) if s <= e && e <= data.len() => (s, e),
+        _ => return RichText::plain(plain_text),
+    };
+    let mut parser = MiniHtmlParser::new();
+    if let Some(sh) = start_html {
+        if sh < sf {
+            if let Ok(pre) = std::str::from_utf8(&data[sh..sf]) {
+                parser.feed(pre, false);
+            }
+        }
+    }
+    let Ok(frag) = std::str::from_utf8(&data[sf..ef]) else {
+        return RichText::plain(plain_text);
+    };
+    parser.feed(frag, true);
+    let spans = align_html_spans(&parser.parts, plain_text);
+    RichText::new(plain_text, spans)
+}
+
+struct MiniHtmlParser {
+    stack: Vec<(String, InlineStyle, bool)>,
+    parts: Vec<(String, InlineStyle)>,
+}
+
+impl MiniHtmlParser {
+    fn new() -> Self {
+        Self {
+            stack: vec![(String::new(), InlineStyle::NONE, false)],
+            parts: Vec::new(),
+        }
+    }
+
+    fn feed(&mut self, html: &str, include_text: bool) {
+        let mut i = 0;
+        let bytes = html.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                if html[i..].starts_with("<!--") {
+                    i = html[i + 4..].find("-->").map_or(bytes.len(), |p| i + 4 + p + 3);
+                    continue;
+                }
+                let Some(close_rel) = html[i + 1..].find('>') else {
+                    break;
+                };
+                let raw_tag = html[i + 1..i + 1 + close_rel].trim();
+                i += close_rel + 2;
+                if raw_tag.is_empty() || raw_tag.starts_with('!') || raw_tag.starts_with('?') {
+                    continue;
+                }
+                if let Some(end_name) = raw_tag.strip_prefix('/') {
+                    let name = end_name
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if let Some(pos) = self.stack.iter().rposition(|(t, _, _)| *t == name) {
+                        if pos > 0 {
+                            self.stack.truncate(pos);
+                        }
+                    }
+                    if is_block_tag(&name) && include_text && !self.stack.last().unwrap().2 {
+                        self.parts.push(("\n".into(), InlineStyle::NONE));
+                    }
+                } else {
+                    let self_closing = raw_tag.ends_with('/');
+                    let inner = raw_tag.trim_end_matches('/').trim();
+                    let name_end = inner
+                        .find(|c: char| c.is_whitespace())
+                        .unwrap_or(inner.len());
+                    let name = inner[..name_end].to_ascii_lowercase();
+                    let attrs = &inner[name_end..];
+                    let cur_style = self.stack.last().unwrap().1;
+                    let cur_hidden = self.stack.last().unwrap().2;
+                    if name == "br" {
+                        if include_text && !cur_hidden {
+                            self.parts.push(("\n".into(), cur_style));
+                        }
+                        continue;
+                    }
+                    if is_block_tag(&name) && include_text && !cur_hidden {
+                        self.parts.push(("\n".into(), InlineStyle::NONE));
+                    }
+                    if self_closing || is_void_tag(&name) || self.stack.len() >= 128 {
+                        continue;
+                    }
+                    let css = extract_style_attr(attrs);
+                    let style = compute_tag_style(&name, &css, cur_style);
+                    let hidden = cur_hidden
+                        || matches!(name.as_str(), "head" | "script" | "style" | "template")
+                        || css.contains("display:none")
+                        || css.contains("display: none");
+                    self.stack.push((name, style, hidden));
+                }
+            } else {
+                let next_lt = html[i..].find('<').map_or(bytes.len(), |p| i + p);
+                if include_text && !self.stack.last().unwrap().2 {
+                    let text = unescape_xml_text(&html[i..next_lt]);
+                    if !text.is_empty() {
+                        self.parts.push((text, self.stack.last().unwrap().1));
+                    }
+                }
+                i = next_lt;
+            }
+        }
+    }
+}
+
+fn is_block_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "address" | "blockquote" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            | "li" | "ol" | "p" | "pre" | "section" | "table" | "td" | "th" | "tr" | "ul"
+    )
+}
+
+fn is_void_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta"
+            | "param" | "source" | "track" | "wbr"
+    )
+}
+
+fn extract_style_attr(attrs: &str) -> String {
+    let lower = attrs.to_ascii_lowercase();
+    let Some(pos) = lower.find("style=") else {
+        return String::new();
+    };
+    let rest = &attrs[pos + 6..].trim_start();
+    if let Some(q) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+        if let Some(end) = rest[1..].find(q) {
+            return rest[1..1 + end].to_ascii_lowercase();
+        }
+    }
+    String::new()
+}
+
+fn compute_tag_style(tag: &str, css: &str, inherited: InlineStyle) -> InlineStyle {
+    let mut st = inherited;
+    match tag {
+        "b" | "strong" => st = st.union(InlineStyle::BOLD),
+        "i" | "em" => st = st.union(InlineStyle::ITALIC),
+        "u" | "ins" => st = st.union(InlineStyle::UNDERLINE),
+        _ => {}
+    }
+    for decl in css.split(';') {
+        let Some((k, v)) = decl.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.split("!important").next().unwrap_or("").trim();
+        match key {
+            "font-weight" => {
+                if val == "bold" || val == "bolder" || val.parse::<u32>().is_ok_and(|w| w >= 600) {
+                    st = st.union(InlineStyle::BOLD);
+                } else if val == "normal" || val == "lighter" || val.parse::<u32>().is_ok() {
+                    st = st.difference(InlineStyle::BOLD);
+                }
+            }
+            "font-style" => {
+                if val == "italic" || val.starts_with("oblique") {
+                    st = st.union(InlineStyle::ITALIC);
+                } else if val == "normal" {
+                    st = st.difference(InlineStyle::ITALIC);
+                }
+            }
+            "text-decoration" | "text-decoration-line" => {
+                if val.split_whitespace().any(|w| w == "underline") {
+                    st = st.union(InlineStyle::UNDERLINE);
+                }
+            }
+            _ => {}
+        }
+    }
+    st
+}
+
+fn comparison_units(text: &str) -> Vec<(char, usize, usize)> {
+    // Each unit is (representative char: ' ' for any whitespace run, char_start, char_end)
+    let mut units = Vec::new();
+    let mut ws_start: Option<usize> = None;
+    let mut ci = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if ws_start.is_none() {
+                ws_start = Some(ci);
+            }
+        } else {
+            if let Some(ws) = ws_start.take() {
+                units.push((' ', ws, ci));
+            }
+            units.push((ch, ci, ci + 1));
+        }
+        ci += 1;
+    }
+    if let Some(ws) = ws_start {
+        units.push((' ', ws, ci));
+    }
+    if units.first().is_some_and(|u| u.0 == ' ') {
+        units.remove(0);
+    }
+    if units.last().is_some_and(|u| u.0 == ' ') {
+        units.pop();
+    }
+    units
+}
+
+fn align_html_spans(parts: &[(String, InlineStyle)], plain_text: &str) -> Vec<StyleSpan> {
+    let mut html_text = String::new();
+    let mut styles_by_char: Vec<InlineStyle> = Vec::new();
+    for (txt, st) in parts {
+        html_text.push_str(txt);
+        for _ in txt.chars() {
+            styles_by_char.push(*st);
+        }
+    }
+    if html_text.len() > 64 * 1024 {
+        return Vec::new();
+    }
+    let hu = comparison_units(&html_text);
+    let pu = comparison_units(plain_text);
+    if hu.len() != pu.len() || hu.iter().zip(&pu).any(|(a, b)| a.0 != b.0) {
+        return Vec::new();
+    }
+    let mut spans: Vec<StyleSpan> = Vec::new();
+    for (&(_, hs, he), &(_, ps, pe)) in hu.iter().zip(&pu) {
+        let st = styles_by_char[hs];
+        if st.is_empty() || styles_by_char[hs + 1..he].iter().any(|&s| s != st) {
+            continue;
+        }
+        if let Some(last) = spans.last_mut() {
+            if last.end == ps && last.styles == st {
+                last.end = pe;
+                continue;
+            }
+        }
+        spans.push(StyleSpan::new(ps, pe, st));
+    }
+    spans
+}
+
+// ---------------------------------------------------------------------------
+// Win32 Clipboard Read / Write & Backup / Restore
+// ---------------------------------------------------------------------------
+
+fn open_clipboard_retry(hwnd: HWND) -> Result<(), String> {
+    for _ in 0..10 {
+        if unsafe { OpenClipboard(hwnd) }.is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    Err("剪贴板正被其他程序占用，请重试。".into())
+}
+
+fn alloc_global(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    unsafe {
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+            .map_err(|_| "无法分配剪贴板内存。".to_string())?;
+        let ptr = GlobalLock(h);
+        if ptr.is_null() {
+            let _ = GlobalFree(h);
+            return Err("无法锁定剪贴板内存。".into());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+        let _ = GlobalUnlock(h);
+        Ok(h)
+    }
+}
+
+pub fn copy_formatted_text(hwnd: HWND, content: &RichText) -> Result<(), String> {
+    let mut wide: Vec<u16> = content
+        .text
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .collect();
+    wide.push(0);
+    let wide_bytes =
+        unsafe { std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2) };
+
+    open_clipboard_retry(hwnd)?;
+    let res = (|| -> Result<(), String> {
+        unsafe {
+            EmptyClipboard().map_err(|_| "无法清空剪贴板。".to_string())?;
+            let h_text = alloc_global(wide_bytes)?;
+            if SetClipboardData(CF_UNICODETEXT, HANDLE(h_text.0)).is_err() {
+                let _ = GlobalFree(h_text);
+                return Err("写入纯文本到剪贴板失败。".into());
+            }
+            if !content.spans.is_empty() {
+                let html = encode_cf_html(content);
+                let h_html = alloc_global(&html)?;
+                if SetClipboardData(cf_html(), HANDLE(h_html.0)).is_err() {
+                    let _ = GlobalFree(h_html);
+                }
+            }
+        }
+        Ok(())
+    })();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    res
+}
+
+fn display_format_kind(fmt: u32) -> u32 {
+    match fmt {
+        0x0082 => CF_BITMAP,
+        0x0083 => CF_METAFILEPICT,
+        0x008E => CF_ENHMETAFILE,
+        _ => fmt,
+    }
+}
+
+fn free_duplicate(fmt: u32, handle: HANDLE) {
+    unsafe {
+        match display_format_kind(fmt) {
+            CF_BITMAP | CF_PALETTE => {
+                let _ = DeleteObject(HGDIOBJ(handle.0));
+            }
+            CF_ENHMETAFILE => {
+                let _ = DeleteEnhMetaFile(HENHMETAFILE(handle.0));
+            }
+            CF_METAFILEPICT => {
+                let hg = HGLOBAL(handle.0);
+                let ptr = GlobalLock(hg);
+                if !ptr.is_null() {
+                    let mfp = &*(ptr as *const MetafilePict);
+                    let _ = DeleteMetaFile(mfp.h_mf);
+                    let _ = GlobalUnlock(hg);
+                }
+                let _ = GlobalFree(hg);
+            }
+            _ => {
+                let _ = GlobalFree(HGLOBAL(handle.0));
+            }
+        }
+    }
+}
+
+fn backup_clipboard() -> Result<HashMap<u32, HANDLE>, String> {
+    let mut duplicates = HashMap::new();
+    let mut fmt = 0u32;
+    loop {
+        unsafe {
+            SetLastError(WIN32_ERROR(0));
+            fmt = EnumClipboardFormats(fmt);
+            if fmt == 0 {
+                if GetLastError().0 != 0 {
+                    for (f, h) in duplicates {
+                        free_duplicate(f, h);
+                    }
+                    return Err("无法读取原剪贴板内容，请再试一次。".into());
+                }
+                break;
+            }
+            if fmt == CF_OWNERDISPLAY || (0x0200..=0x03FF).contains(&fmt) {
+                for (f, h) in duplicates {
+                    free_duplicate(f, h);
+                }
+                return Err("原剪贴板包含无法保留的应用专用格式。可以手动复制并粘贴待译文字。".into());
+            }
+            SetLastError(WIN32_ERROR(0));
+            let Ok(data) = GetClipboardData(fmt) else {
+                if GetLastError().0 == 0 && fmt >= 0xC000 {
+                    let mut name = [0u16; 256];
+                    let n = GetClipboardFormatNameW(fmt, &mut name);
+                    if n > 0
+                        && String::from_utf16_lossy(&name[..n as usize])
+                            == "EnterpriseDataProtectionId"
+                    {
+                        continue;
+                    }
+                }
+                for (f, h) in duplicates {
+                    free_duplicate(f, h);
+                }
+                return Err("暂时无法备份原剪贴板。可以重试，或手动复制并粘贴待译文字。".into());
+            };
+            let kind = display_format_kind(fmt);
+            let dup = if kind == CF_ENHMETAFILE {
+                let h = CopyEnhMetaFileW(HENHMETAFILE(data.0), None);
+                HANDLE(h.0)
+            } else {
+                OleDuplicateData(data, CLIPBOARD_FORMAT(kind as u16), GMEM_MOVEABLE)
+            };
+            if dup.is_invalid() {
+                for (f, h) in duplicates {
+                    free_duplicate(f, h);
+                }
+                return Err("暂时无法备份原剪贴板。可以重试，或手动复制并粘贴待译文字。".into());
+            }
+            duplicates.insert(fmt, dup);
+        }
+    }
+    Ok(duplicates)
+}
+
+fn restore_clipboard(mut duplicates: HashMap<u32, HANDLE>) {
+    unsafe {
+        if EmptyClipboard().is_ok() {
+            let keys: Vec<u32> = duplicates.keys().copied().collect();
+            for fmt in keys {
+                if let Some(h) = duplicates.remove(&fmt) {
+                    if SetClipboardData(fmt, h).is_err() {
+                        free_duplicate(fmt, h);
+                    }
+                }
+            }
+        }
+        for (fmt, h) in duplicates {
+            free_duplicate(fmt, h);
+        }
+    }
+}
+
+fn read_clipboard_rich() -> Option<RichText> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+        let hg = HGLOBAL(handle.0);
+        let size = GlobalSize(hg);
+        if size < 2 {
+            return None;
+        }
+        let ptr = GlobalLock(hg);
+        if ptr.is_null() {
+            return None;
+        }
+        let u16_slice = std::slice::from_raw_parts(ptr as *const u16, size / 2);
+        let end = u16_slice.iter().position(|&c| c == 0).unwrap_or(u16_slice.len());
+        let plain = String::from_utf16_lossy(&u16_slice[..end]);
+        let _ = GlobalUnlock(hg);
+
+        if plain.trim().is_empty() {
+            return None;
+        }
+        if plain.chars().count() > MAX_DOCUMENT_CHARS {
+            return Some(RichText::plain(
+                plain.chars().take(MAX_DOCUMENT_CHARS + 1).collect::<String>(),
+            ));
+        }
+
+        let html_fmt = cf_html();
+        if IsClipboardFormatAvailable(html_fmt).is_ok() {
+            if let Ok(hh) = GetClipboardData(html_fmt) {
+                let hhg = HGLOBAL(hh.0);
+                let hsize = GlobalSize(hhg);
+                if hsize > 0 && hsize <= MAX_HTML_BYTES {
+                    let hptr = GlobalLock(hhg);
+                    if !hptr.is_null() {
+                        let bytes = std::slice::from_raw_parts(hptr as *const u8, hsize);
+                        let trimmed = bytes
+                            .iter()
+                            .position(|&b| b == 0)
+                            .map_or(bytes, |p| &bytes[..p]);
+                        let rich = decode_cf_html(trimmed, &plain);
+                        let _ = GlobalUnlock(hhg);
+                        return Some(rich);
+                    }
+                }
+            }
+        }
+        Some(RichText::plain(plain))
+    }
+}
+
+fn key_input(vk: VIRTUAL_KEY, keyup: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if keyup {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn wait_modifiers_released() {
+    let deadline = Instant::now() + Duration::from_millis(600);
+    let mods = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+    while Instant::now() < deadline {
+        let down = mods
+            .iter()
+            .any(|&vk| unsafe { (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0 });
+        if !down {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+}
+
+fn window_pid(hwnd: HWND) -> u32 {
+    let mut pid = 0u32;
+    if !hwnd.0.is_null() {
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+    }
+    pid
+}
+
+/// Capture the foreground application's selection via Ctrl+C while faithfully
+/// preserving and restoring the user's previous clipboard contents.
+pub fn capture_foreground_selection(owner_hwnd: HWND) -> Result<RichText, String> {
+    wait_modifiers_released();
+    let target = unsafe { GetForegroundWindow() };
+    let target_pid = window_pid(target);
+    if target.0.is_null() || target_pid == std::process::id() {
+        return Err("请先在目标应用中选中要翻译的文字。".into());
+    }
+
+    open_clipboard_retry(owner_hwnd)?;
+    let backup = backup_clipboard();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    let duplicates = backup?;
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+    let events = [
+        key_input(VK_CONTROL, false),
+        key_input(VIRTUAL_KEY(b'C' as u16), false),
+        key_input(VIRTUAL_KEY(b'C' as u16), true),
+        key_input(VK_CONTROL, true),
+    ];
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent != events.len() as u32 {
+        if sent > 0 {
+            let rel = [events[2], events[3]];
+            unsafe {
+                SendInput(&rel, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+        for (f, h) in duplicates {
+            free_duplicate(f, h);
+        }
+        return Err("无法向当前窗口发送复制快捷键。可以手动复制，再粘贴到翻译窗口。".into());
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(850);
+    let mut copied: Option<RichText> = None;
+    let mut seq_after = seq_before;
+
+    while Instant::now() < deadline {
+        let now_seq = unsafe { GetClipboardSequenceNumber() };
+        if now_seq != seq_before {
+            seq_after = now_seq;
+            let clip_owner_pid = window_pid(unsafe { GetClipboardOwner().unwrap_or_default() });
+            if clip_owner_pid == 0 || clip_owner_pid == target_pid {
+                if open_clipboard_retry(owner_hwnd).is_ok() {
+                    copied = read_clipboard_rich();
+                    unsafe {
+                        let _ = CloseClipboard();
+                    }
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(12));
+    }
+
+    // Restore original clipboard if no third-party modified it afterwards
+    if unsafe { GetClipboardSequenceNumber() } == seq_after && seq_after != seq_before {
+        if open_clipboard_retry(owner_hwnd).is_ok() {
+            restore_clipboard(duplicates);
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        } else {
+            for (f, h) in duplicates {
+                free_duplicate(f, h);
+            }
+        }
+    } else {
+        for (f, h) in duplicates {
+            free_duplicate(f, h);
+        }
+    }
+
+    copied.ok_or_else(|| "未读取到选中的文字，请先选中文字后重试。".into())
+}

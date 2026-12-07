@@ -1,0 +1,49 @@
+pub mod backend;
+pub mod cloud;
+pub mod config;
+pub mod crypto;
+pub mod document;
+pub mod glossary;
+pub mod history;
+pub mod languages;
+pub mod local_engine;
+pub mod prompt;
+pub mod rich_text;
+
+pub const PRODUCT_NAME: &str = "蓝羽翻译";
+pub const APP_VERSION: &str = "2.0.0";
+pub const AUTHOR: &str = "石帅";
+pub const CONTACT_EMAIL: &str = "shuaishek@gmail.com";
+
+pub const COMPONENTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "翻译模型",
+        "腾讯混元 Hy-MT2-1.8B-GGUF",
+        "Q4_K_M · Apache-2.0",
+        "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF",
+    ),
+    (
+        "可选翻译模型",
+        "腾讯混元 Hy-MT2-7B-GGUF",
+        "Q4_K_M · Apache-2.0",
+        "https://huggingface.co/tencent/Hy-MT2-7B-GGUF",
+    ),
+    (
+        "推理引擎",
+        "llama.cpp b12306",
+        "CPU / Vulkan 共享运行库 · MIT",
+        "https://github.com/ggml-org/llama.cpp/releases/tag/b12306",
+    ),
+    (
+        "OCR 引擎",
+        "Tesseract 5.5.4",
+        "MSYS2 UCRT64 构建 · Apache-2.0",
+        "https://github.com/tesseract-ocr/tesseract/releases/tag/5.5.4",
+    ),
+    (
+        "OCR 语言数据",
+        "tessdata_fast 4.1.0",
+        "英语和简体中文 · Apache-2.0",
+        "https://github.com/tesseract-ocr/tessdata_fast/releases/tag/4.1.0",
+    ),
+];

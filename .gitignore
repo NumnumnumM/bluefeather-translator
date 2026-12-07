@@ -1,8 +1,5 @@
-# Python and editors
-__pycache__/
-*.py[cod]
-.venv/
-venv/
+# Rust & editors
+target/
 .vscode/
 .idea/
 
@@ -17,7 +14,6 @@ model/
 ocr/
 installer/build-online/
 installer/app-dist/
-HyMT-Translate-version.txt
 *.exe
 *.dll
 *.pdb

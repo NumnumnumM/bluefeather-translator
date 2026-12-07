@@ -1,0 +1,1056 @@
+//! Hardware-accelerated Direct2D + DirectWrite rendering engine for 方案 A · 晴空流体.
+//! Renders crisp rounded cards, pill buttons, Fluent toggles, segmented controls,
+//! vector icons, and the authentic Bluefeather quill Bézier logo at any Per-Monitor DPI.
+
+use crate::ui::palette::{d2d_color, Palette};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::OnceLock;
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_MULTI_THREADED,
+    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Foundation::Numerics::Matrix3x2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IconKind {
+    Brand,
+    History,
+    Settings,
+    Copy,
+    Pin,
+    Screenshot,
+    Speaker,
+    Star,
+    StarFilled,
+    Book,
+    Columns,
+    Chevron,
+    ArrowLR,
+    Close,
+    Wand,
+    Reload,
+    Back,
+    Exit,
+    Model,
+    Type,
+    Keyboard,
+    Info,
+    Zap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TextKey {
+    pub size_tenths: u16,
+    pub weight: u8, // 0=normal, 1=semibold, 2=bold
+    pub align: u8,  // 0=left, 1=center, 2=right
+    pub wrap: bool,
+}
+
+struct SharedFactories {
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    feather_geo: Option<ID2D1PathGeometry>,
+    shaft_geo: Option<ID2D1PathGeometry>,
+}
+
+unsafe impl Send for SharedFactories {}
+unsafe impl Sync for SharedFactories {}
+
+static FACTORIES: OnceLock<SharedFactories> = OnceLock::new();
+
+fn factories() -> &'static SharedFactories {
+    FACTORIES.get_or_init(|| unsafe {
+        let d2d: ID2D1Factory =
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).expect("D2D1CreateFactory");
+        let dwrite: IDWriteFactory =
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DWriteCreateFactory");
+        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            miterLimit: 4.0,
+            ..Default::default()
+        };
+        let round_stroke = d2d.CreateStrokeStyle(&stroke_props, None).ok();
+        let feather_geo = build_feather_geometry(&d2d).ok();
+        let shaft_geo = build_shaft_geometry(&d2d).ok();
+        SharedFactories {
+            d2d,
+            dwrite,
+            round_stroke,
+            feather_geo,
+            shaft_geo,
+        }
+    })
+}
+
+fn pt(x: f32, y: f32) -> D2D_POINT_2F {
+    D2D_POINT_2F { x, y }
+}
+
+unsafe fn build_feather_geometry(d2d: &ID2D1Factory) -> windows::core::Result<ID2D1PathGeometry> {
+    let geo = d2d.CreatePathGeometry()?;
+    let sink = geo.Open()?;
+    sink.BeginFigure(pt(20.85, 3.45), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(20.6, 7.5),
+        point2: pt(19.25, 11.58),
+        point3: pt(15.58, 12.82),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(16.38, 12.92),
+        point2: pt(17.46, 12.77),
+        point3: pt(18.53, 12.32),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(17.37, 15.87),
+        point2: pt(14.57, 17.63),
+        point3: pt(10.86, 17.88),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(8.71, 18.02),
+        point2: pt(6.67, 19.27),
+        point3: pt(5.17, 21.05),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(4.74, 21.56),
+        point2: pt(4.03, 21.62),
+        point3: pt(3.54, 21.23),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(3.07, 20.86),
+        point2: pt(3.02, 20.2),
+        point3: pt(3.4, 19.71),
+    });
+    sink.AddLine(pt(5.73, 16.78));
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(4.92, 13.48),
+        point2: pt(6.1, 9.86),
+        point3: pt(9.55, 7.7),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(13.05, 5.49),
+        point2: pt(17.47, 4.83),
+        point3: pt(20.85, 3.45),
+    });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(geo)
+}
+
+unsafe fn build_shaft_geometry(d2d: &ID2D1Factory) -> windows::core::Result<ID2D1PathGeometry> {
+    let geo = d2d.CreatePathGeometry()?;
+    let sink = geo.Open()?;
+    sink.BeginFigure(pt(4.96, 19.4), D2D1_FIGURE_BEGIN_FILLED);
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(7.7, 14.29),
+        point2: pt(11.99, 10.19),
+        point3: pt(17.32, 7.59),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(13.92, 10.33),
+        point2: pt(10.5, 13.97),
+        point3: pt(7.11, 17.83),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(6.32, 18.2),
+        point2: pt(5.6, 18.79),
+        point3: pt(4.96, 19.4),
+    });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(geo)
+}
+
+pub struct D2dSurface {
+    hwnd: HWND,
+    target: Option<ID2D1DCRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    buf_w: i32,
+    buf_h: i32,
+    formats: HashMap<TextKey, IDWriteTextFormat>,
+}
+
+impl Drop for D2dSurface {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+impl D2dSurface {
+    pub fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            target: None,
+            brush: None,
+            mem_dc: HDC::default(),
+            mem_bmp: HBITMAP::default(),
+            buf_w: 0,
+            buf_h: 0,
+            formats: HashMap::new(),
+        }
+    }
+
+    pub fn discard(&mut self) {
+        self.brush = None;
+        self.target = None;
+        unsafe {
+            if !self.mem_bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                self.mem_bmp = HBITMAP::default();
+            }
+            if !self.mem_dc.0.is_null() {
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+        }
+        self.buf_w = 0;
+        self.buf_h = 0;
+    }
+
+    pub fn resize(&mut self, _width: u32, _height: u32) {
+        // Offscreen DIB automatically resizes on next paint_hdc
+    }
+
+    fn ensure_target(&mut self) -> Result<(), ()> {
+        if self.target.is_some() {
+            return Ok(());
+        }
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let rt = unsafe {
+            factories()
+                .d2d
+                .CreateDCRenderTarget(&rt_props)
+                .map_err(|_| ())?
+        };
+        unsafe {
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetDpi(96.0, 96.0);
+        }
+        let brush = unsafe {
+            rt.CreateSolidColorBrush(&d2d_color(0x000000, 1.0), None)
+                .map_err(|_| ())?
+        };
+        self.target = Some(rt);
+        self.brush = Some(brush);
+        Ok(())
+    }
+
+    fn ensure_backbuffer(&mut self, hdc: HDC, w: i32, h: i32) -> bool {
+        if !self.mem_dc.0.is_null() && !self.mem_bmp.0.is_null() && self.buf_w == w && self.buf_h == h
+        {
+            return true;
+        }
+        unsafe {
+            if !self.mem_bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                self.mem_bmp = HBITMAP::default();
+            }
+            if self.mem_dc.0.is_null() {
+                self.mem_dc = CreateCompatibleDC(hdc);
+                if self.mem_dc.0.is_null() {
+                    return false;
+                }
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            match CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) => {
+                    SelectObject(self.mem_dc, HGDIOBJ(bmp.0));
+                    self.mem_bmp = bmp;
+                    self.buf_w = w;
+                    self.buf_h = h;
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    pub fn paint_hdc<F>(&mut self, hdc: HDC, draw_fn: F)
+    where
+        F: FnOnce(&mut Canvas<'_>),
+    {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        if self.ensure_target().is_err() || !self.ensure_backbuffer(hdc, w, h) {
+            return;
+        }
+        let rt = self.target.as_ref().unwrap().clone();
+        let brush = self.brush.as_ref().unwrap().clone();
+        let bind_rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        if unsafe { rt.BindDC(self.mem_dc, &bind_rc) }.is_err() {
+            self.discard();
+            return;
+        }
+        unsafe {
+            rt.BeginDraw();
+        }
+        {
+            let mut canvas = Canvas {
+                rt: &rt,
+                brush: &brush,
+                formats: &mut self.formats,
+            };
+            draw_fn(&mut canvas);
+        }
+        let end_res = unsafe { rt.EndDraw(None, None) };
+        if end_res.is_ok() {
+            unsafe {
+                let _ = BitBlt(hdc, 0, 0, w, h, self.mem_dc, 0, 0, SRCCOPY);
+            }
+        } else {
+            self.discard();
+        }
+    }
+}
+
+pub struct Canvas<'a> {
+    rt: &'a ID2D1DCRenderTarget,
+    brush: &'a ID2D1SolidColorBrush,
+    formats: &'a mut HashMap<TextKey, IDWriteTextFormat>,
+}
+
+impl<'a> Canvas<'a> {
+    pub fn clear(&self, rgb: u32) {
+        unsafe {
+            self.rt.Clear(Some(&d2d_color(rgb, 1.0)));
+        }
+    }
+
+    fn set_color(&self, rgb: u32, alpha: f32) {
+        unsafe {
+            self.brush.SetColor(&d2d_color(rgb, alpha));
+        }
+    }
+
+    pub fn fill_rect(&self, r: D2D_RECT_F, rgb: u32, alpha: f32) {
+        self.set_color(rgb, alpha);
+        unsafe {
+            self.rt.FillRectangle(&r, self.brush);
+        }
+    }
+
+    pub fn fill_round_rect(&self, r: D2D_RECT_F, radius: f32, rgb: u32, alpha: f32) {
+        self.set_color(rgb, alpha);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.rt.FillRoundedRectangle(&rr, self.brush);
+        }
+    }
+
+    pub fn stroke_round_rect(&self, r: D2D_RECT_F, radius: f32, rgb: u32, alpha: f32, width: f32) {
+        self.set_color(rgb, alpha);
+        let inset = width * 0.5;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: r.left + inset,
+                top: r.top + inset,
+                right: r.right - inset,
+                bottom: r.bottom - inset,
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.rt.DrawRoundedRectangle(&rr, self.brush, width, None);
+        }
+    }
+
+    pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, rgb: u32, alpha: f32, width: f32) {
+        self.set_color(rgb, alpha);
+        unsafe {
+            self.rt.DrawLine(
+                pt(x1, y1),
+                pt(x2, y2),
+                self.brush,
+                width,
+                factories().round_stroke.as_ref(),
+            );
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, radius: f32, rgb: u32, alpha: f32) {
+        self.set_color(rgb, alpha);
+        let el = D2D1_ELLIPSE {
+            point: pt(cx, cy),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.rt.FillEllipse(&el, self.brush);
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, radius: f32, rgb: u32, alpha: f32, width: f32) {
+        self.set_color(rgb, alpha);
+        let el = D2D1_ELLIPSE {
+            point: pt(cx, cy),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.rt.DrawEllipse(&el, self.brush, width, None);
+        }
+    }
+
+    /// Draw a Fluent Mica elevated card with subtle shadow layer + crisp 1px border.
+    pub fn draw_card(&self, r: D2D_RECT_F, radius: f32, fill: u32, border: u32, dark: bool) {
+        let shadow_alpha = if dark { 0.24 } else { 0.045 };
+        let sh = D2D_RECT_F {
+            left: r.left,
+            top: r.top + 2.0,
+            right: r.right,
+            bottom: r.bottom + 3.0,
+        };
+        self.fill_round_rect(sh, radius + 1.0, 0x0F1C38, shadow_alpha);
+        self.fill_round_rect(r, radius, fill, 1.0);
+        self.stroke_round_rect(r, radius, border, 1.0, 1.0);
+    }
+
+    fn format(&mut self, key: TextKey) -> &IDWriteTextFormat {
+        self.formats.entry(key).or_insert_with(|| unsafe {
+            let weight = match key.weight {
+                2 => DWRITE_FONT_WEIGHT_BOLD,
+                1 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                _ => DWRITE_FONT_WEIGHT_NORMAL,
+            };
+            let fmt = factories()
+                .dwrite
+                .CreateTextFormat(
+                    w!("Microsoft YaHei UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    (key.size_tenths as f32) / 10.0,
+                    w!("zh-CN"),
+                )
+                .expect("CreateTextFormat");
+            let _ = fmt.SetTextAlignment(match key.align {
+                1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+                2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+            });
+            let _ = fmt.SetParagraphAlignment(if key.wrap {
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+            } else {
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+            });
+            let _ = fmt.SetWordWrapping(if key.wrap {
+                DWRITE_WORD_WRAPPING_WRAP
+            } else {
+                DWRITE_WORD_WRAPPING_NO_WRAP
+            });
+            if !key.wrap {
+                let trim = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    ..Default::default()
+                };
+                let _ = fmt.SetTrimming(&trim, None);
+            }
+            fmt
+        })
+    }
+
+    pub fn draw_text(
+        &mut self,
+        text: &str,
+        rect: D2D_RECT_F,
+        size_px: f32,
+        weight: u8,
+        align: u8,
+        rgb: u32,
+        wrap: bool,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let key = TextKey {
+            size_tenths: (size_px * 10.0).round().max(80.0) as u16,
+            weight,
+            align,
+            wrap,
+        };
+        let fmt = self.format(key).clone();
+        self.set_color(rgb, 1.0);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            self.rt.DrawText(
+                &wide,
+                &fmt,
+                &rect,
+                self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    pub fn draw_brand_logo(&self, r: D2D_RECT_F) {
+        let size = (r.right - r.left).min(r.bottom - r.top);
+        let radius = size * (5.5 / 24.0);
+        self.fill_round_rect(r, radius, 0x2157CF, 1.0);
+        self.draw_feather_glyph(r, 0x2157CF);
+    }
+
+    /// Full-bleed borderless Bluefeather hover badge (relies on DWM rounded corners, zero outer frame).
+    pub fn draw_brand_badge_full(&self, r: D2D_RECT_F, bg_rgb: u32) {
+        self.clear(bg_rgb);
+        let size = (r.right - r.left).min(r.bottom - r.top);
+        let inset = (size * 0.09).max(2.0);
+        let inner = D2D_RECT_F {
+            left: r.left + inset,
+            top: r.top + inset,
+            right: r.right - inset,
+            bottom: r.bottom - inset,
+        };
+        self.draw_feather_glyph(inner, bg_rgb);
+    }
+
+    fn draw_feather_glyph(&self, r: D2D_RECT_F, shaft_rgb: u32) {
+        let size = (r.right - r.left).min(r.bottom - r.top);
+        let scale = size / 24.0;
+        let tx = r.left + ((r.right - r.left) - size) * 0.5;
+        let ty = r.top + ((r.bottom - r.top) - size) * 0.5;
+        let xf = Matrix3x2 {
+            M11: scale,
+            M12: 0.0,
+            M21: 0.0,
+            M22: scale,
+            M31: tx,
+            M32: ty,
+        };
+        unsafe {
+            let mut prev = Matrix3x2::identity();
+            self.rt.GetTransform(&mut prev);
+            self.rt.SetTransform(&xf);
+            if let Some(ref fgeo) = factories().feather_geo {
+                self.set_color(0xF7FAFF, 1.0);
+                self.rt.FillGeometry(fgeo, self.brush, None);
+            }
+            if let Some(ref sgeo) = factories().shaft_geo {
+                self.set_color(shaft_rgb, 1.0);
+                self.rt.FillGeometry(sgeo, self.brush, None);
+            }
+            self.rt.SetTransform(&prev);
+        }
+    }
+
+    pub fn draw_icon(&self, kind: IconKind, r: D2D_RECT_F, rgb: u32) {
+        if kind == IconKind::Brand {
+            self.draw_brand_logo(r);
+            return;
+        }
+        let size = (r.right - r.left).min(r.bottom - r.top);
+        let ox = r.left + ((r.right - r.left) - size) * 0.5;
+        let oy = r.top + ((r.bottom - r.top) - size) * 0.5;
+        let s = size / 24.0;
+        let sw = (1.75 * s).max(1.2);
+        let p = |x: f32, y: f32| (ox + x * s, oy + y * s);
+        let line = |x1: f32, y1: f32, x2: f32, y2: f32| {
+            let (ax, ay) = p(x1, y1);
+            let (bx, by) = p(x2, y2);
+            self.draw_line(ax, ay, bx, by, rgb, 1.0, sw);
+        };
+        let poly = |pts: &[(f32, f32)]| {
+            for w in pts.windows(2) {
+                line(w[0].0, w[0].1, w[1].0, w[1].1);
+            }
+        };
+
+        match kind {
+            IconKind::Close => {
+                line(6.0, 6.0, 18.0, 18.0);
+                line(18.0, 6.0, 6.0, 18.0);
+            }
+            IconKind::Chevron => {
+                poly(&[(6.0, 9.5), (12.0, 15.5), (18.0, 9.5)]);
+            }
+            IconKind::Back => {
+                poly(&[(11.0, 5.0), (4.0, 12.0), (11.0, 19.0)]);
+                line(4.5, 12.0, 20.0, 12.0);
+            }
+            IconKind::ArrowLR => {
+                line(4.5, 9.0, 19.5, 9.0);
+                poly(&[(16.0, 5.5), (19.5, 9.0), (16.0, 12.5)]);
+                line(19.5, 15.5, 4.5, 15.5);
+                poly(&[(8.0, 12.0), (4.5, 15.5), (8.0, 19.0)]);
+            }
+            IconKind::Copy => {
+                let front = D2D_RECT_F {
+                    left: ox + 8.5 * s,
+                    top: oy + 8.5 * s,
+                    right: ox + 20.5 * s,
+                    bottom: oy + 20.5 * s,
+                };
+                self.stroke_round_rect(front, 2.0 * s, rgb, 1.0, sw);
+                poly(&[
+                    (5.5, 15.5),
+                    (4.0, 15.5),
+                    (4.0, 4.0),
+                    (15.5, 4.0),
+                    (15.5, 5.5),
+                ]);
+            }
+            IconKind::Pin => {
+                poly(&[
+                    (9.0, 3.5),
+                    (15.0, 3.5),
+                    (14.5, 9.0),
+                    (18.0, 13.5),
+                    (6.0, 13.5),
+                    (9.5, 9.0),
+                    (9.0, 3.5),
+                ]);
+                line(12.0, 13.5, 12.0, 21.0);
+            }
+            IconKind::Screenshot => {
+                poly(&[(3.0, 8.0), (3.0, 3.5), (8.0, 3.5)]);
+                poly(&[(16.0, 3.5), (21.0, 3.5), (21.0, 8.0)]);
+                poly(&[(21.0, 16.0), (21.0, 20.5), (16.0, 20.5)]);
+                poly(&[(8.0, 20.5), (3.0, 20.5), (3.0, 16.0)]);
+                let inner = D2D_RECT_F {
+                    left: ox + 7.5 * s,
+                    top: oy + 8.5 * s,
+                    right: ox + 16.5 * s,
+                    bottom: oy + 15.5 * s,
+                };
+                self.stroke_round_rect(inner, 1.4 * s, rgb, 1.0, sw * 0.9);
+            }
+            IconKind::History => {
+                let (cx, cy) = p(12.0, 12.0);
+                self.stroke_circle(cx, cy, 8.2 * s, rgb, 1.0, sw);
+                poly(&[(12.0, 7.2), (12.0, 12.0), (15.8, 14.2)]);
+            }
+            IconKind::Settings => {
+                let (cx, cy) = p(12.0, 12.0);
+                self.stroke_circle(cx, cy, 3.2 * s, rgb, 1.0, sw);
+                self.stroke_circle(cx, cy, 7.6 * s, rgb, 1.0, sw);
+                for deg in (0..360).step_by(45) {
+                    let rad = (deg as f32).to_radians();
+                    line(
+                        12.0 + 7.6 * rad.cos(),
+                        12.0 + 7.6 * rad.sin(),
+                        12.0 + 10.0 * rad.cos(),
+                        12.0 + 10.0 * rad.sin(),
+                    );
+                }
+            }
+            IconKind::Speaker => {
+                poly(&[
+                    (3.0, 9.5),
+                    (7.0, 9.5),
+                    (11.5, 5.5),
+                    (11.5, 18.5),
+                    (7.0, 14.5),
+                    (3.0, 14.5),
+                    (3.0, 9.5),
+                ]);
+                poly(&[(15.5, 8.5), (17.2, 12.0), (15.5, 15.5)]);
+                poly(&[(18.8, 6.2), (21.0, 12.0), (18.8, 17.8)]);
+            }
+            IconKind::Star | IconKind::StarFilled => {
+                let pts = [
+                    (12.0, 2.8),
+                    (14.9, 8.6),
+                    (21.2, 9.5),
+                    (16.6, 13.9),
+                    (17.7, 20.2),
+                    (12.0, 17.2),
+                    (6.3, 20.2),
+                    (7.4, 13.9),
+                    (2.8, 9.5),
+                    (9.1, 8.6),
+                    (12.0, 2.8),
+                ];
+                if kind == IconKind::StarFilled {
+                    if let Ok(geo) = unsafe { factories().d2d.CreatePathGeometry() } {
+                        if let Ok(sink) = unsafe { geo.Open() } {
+                            unsafe {
+                                let (x0, y0) = p(pts[0].0, pts[0].1);
+                                sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_FILLED);
+                                for &(px, py) in &pts[1..] {
+                                    let (x, y) = p(px, py);
+                                    sink.AddLine(pt(x, y));
+                                }
+                                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                                let _ = sink.Close();
+                                self.set_color(rgb, 1.0);
+                                self.rt.FillGeometry(&geo, self.brush, None);
+                            }
+                        }
+                    }
+                } else {
+                    poly(&pts);
+                }
+            }
+            IconKind::Book => {
+                let rect = D2D_RECT_F {
+                    left: ox + 4.5 * s,
+                    top: oy + 3.0 * s,
+                    right: ox + 19.5 * s,
+                    bottom: oy + 21.0 * s,
+                };
+                self.stroke_round_rect(rect, 2.0 * s, rgb, 1.0, sw);
+                line(4.5, 17.0, 19.5, 17.0);
+                line(8.5, 7.5, 15.5, 7.5);
+                line(8.5, 11.5, 13.5, 11.5);
+            }
+            IconKind::Columns => {
+                let rect = D2D_RECT_F {
+                    left: ox + 3.5 * s,
+                    top: oy + 4.0 * s,
+                    right: ox + 20.5 * s,
+                    bottom: oy + 20.0 * s,
+                };
+                self.stroke_round_rect(rect, 2.2 * s, rgb, 1.0, sw);
+                line(12.0, 4.0, 12.0, 20.0);
+            }
+            IconKind::Wand => {
+                line(4.0, 20.0, 14.5, 9.5);
+                line(15.0, 3.0, 15.0, 6.0);
+                line(19.0, 9.0, 21.5, 9.0);
+                line(18.0, 5.2, 19.8, 3.4);
+                line(18.0, 12.2, 19.8, 14.0);
+                line(11.0, 5.2, 9.2, 3.4);
+            }
+            IconKind::Reload => {
+                let (cx, cy) = p(12.0, 12.0);
+                self.stroke_circle(cx, cy, 7.5 * s, rgb, 1.0, sw);
+                poly(&[(18.5, 4.5), (19.0, 9.5), (14.0, 9.5)]);
+            }
+            IconKind::Exit => {
+                poly(&[(13.0, 4.0), (4.5, 4.0), (4.5, 20.0), (13.0, 20.0)]);
+                line(9.5, 12.0, 20.5, 12.0);
+                poly(&[(16.5, 8.0), (20.5, 12.0), (16.5, 16.0)]);
+            }
+            IconKind::Model => {
+                poly(&[
+                    (12.0, 3.0),
+                    (20.5, 7.8),
+                    (20.5, 16.2),
+                    (12.0, 21.0),
+                    (3.5, 16.2),
+                    (3.5, 7.8),
+                    (12.0, 3.0),
+                ]);
+                poly(&[(3.5, 7.8), (12.0, 12.5), (20.5, 7.8)]);
+                line(12.0, 12.5, 12.0, 21.0);
+            }
+            IconKind::Type => {
+                poly(&[(4.0, 19.0), (9.5, 5.0), (15.0, 19.0)]);
+                line(6.0, 14.2, 13.0, 14.2);
+                poly(&[(16.5, 13.0), (20.5, 13.0), (20.5, 19.0), (16.5, 19.0), (16.5, 16.0), (20.5, 16.0)]);
+            }
+            IconKind::Keyboard => {
+                let rect = D2D_RECT_F {
+                    left: ox + 3.0 * s,
+                    top: oy + 6.0 * s,
+                    right: ox + 21.0 * s,
+                    bottom: oy + 18.0 * s,
+                };
+                self.stroke_round_rect(rect, 2.0 * s, rgb, 1.0, sw);
+                line(6.5, 10.0, 8.0, 10.0);
+                line(11.2, 10.0, 12.8, 10.0);
+                line(16.0, 10.0, 17.5, 10.0);
+                line(7.5, 14.2, 16.5, 14.2);
+            }
+            IconKind::Info => {
+                let (cx, cy) = p(12.0, 12.0);
+                self.stroke_circle(cx, cy, 8.8 * s, rgb, 1.0, sw);
+                line(12.0, 11.0, 12.0, 16.5);
+                self.fill_circle(ox + 12.0 * s, oy + 7.8 * s, 1.1 * s, rgb, 1.0);
+            }
+            IconKind::Zap => {
+                poly(&[
+                    (13.5, 2.5),
+                    (4.5, 13.5),
+                    (11.5, 13.5),
+                    (10.5, 21.5),
+                    (19.5, 10.5),
+                    (12.5, 10.5),
+                    (13.5, 2.5),
+                ]);
+            }
+            IconKind::Brand => {}
+        }
+    }
+
+    pub fn draw_toggle(&self, r: D2D_RECT_F, on: bool, pal: &Palette) {
+        let h = r.bottom - r.top;
+        let rad = h * 0.5;
+        let bg = if on { pal.accent } else { pal.border };
+        self.fill_round_rect(r, rad, bg, 1.0);
+        let knob_r = (h * 0.5) - 2.5;
+        let cx = if on { r.right - rad } else { r.left + rad };
+        let cy = r.top + rad;
+        self.fill_circle(cx, cy, knob_r.max(3.0), 0xFFFFFF, 1.0);
+    }
+
+    pub fn draw_pill_button(
+        &mut self,
+        r: D2D_RECT_F,
+        label: &str,
+        icon: Option<IconKind>,
+        style: BtnStyle,
+        hovered: bool,
+        pressed: bool,
+        disabled: bool,
+        dpi: u32,
+        pal: &Palette,
+    ) {
+        let sc = dpi as f32 / 96.0;
+        let radius = match style {
+            BtnStyle::Pill | BtnStyle::EnginePill => (r.bottom - r.top) * 0.5,
+            _ => 8.0 * sc,
+        };
+        let (fill, border, fg) = if disabled {
+            (pal.disabled, Some(pal.border), pal.disabled_ink)
+        } else {
+            match style {
+                BtnStyle::Primary => {
+                    let bg = if pressed {
+                        pal.accent_press
+                    } else if hovered {
+                        pal.accent_hover
+                    } else {
+                        pal.accent
+                    };
+                    (bg, None, pal.accent_ink)
+                }
+                BtnStyle::SoftAccent => {
+                    let bg = if pressed {
+                        pal.pressed
+                    } else if hovered {
+                        pal.hover
+                    } else {
+                        pal.accent_soft
+                    };
+                    (bg, Some(pal.border_accent), pal.accent_text)
+                }
+                BtnStyle::Secondary | BtnStyle::Pill => {
+                    let bg = if pressed {
+                        pal.pressed
+                    } else if hovered {
+                        pal.hover
+                    } else {
+                        pal.card
+                    };
+                    (bg, Some(pal.border), pal.ink)
+                }
+                BtnStyle::EnginePill => {
+                    let bg = if pressed {
+                        pal.pressed
+                    } else if hovered {
+                        pal.accent_soft
+                    } else {
+                        pal.card
+                    };
+                    (bg, Some(pal.border_accent), pal.accent_text)
+                }
+                BtnStyle::Ghost => {
+                    let bg = if pressed {
+                        pal.pressed
+                    } else if hovered {
+                        pal.hover
+                    } else {
+                        0
+                    };
+                    (bg, None, pal.muted)
+                }
+                BtnStyle::NavSelected => (pal.accent_soft, None, pal.accent_text),
+            }
+        };
+
+        if style != BtnStyle::Ghost || hovered || pressed {
+            if style == BtnStyle::Primary && !disabled {
+                let sh = D2D_RECT_F {
+                    left: r.left,
+                    top: r.top + 2.0 * sc,
+                    right: r.right,
+                    bottom: r.bottom + 2.0 * sc,
+                };
+                self.fill_round_rect(sh, radius, pal.accent, 0.24);
+            }
+            self.fill_round_rect(r, radius, fill, 1.0);
+        }
+        if let Some(bc) = border {
+            self.stroke_round_rect(r, radius, bc, 1.0, 1.0);
+        }
+
+        let compact = (r.bottom - r.top) <= 26.5 * sc;
+        let icon_sz = if compact { 12.5 * sc } else { 14.0 * sc };
+        let pad_x = if compact { 8.0 * sc } else { 10.0 * sc };
+        let gap_x = if compact { 4.5 * sc } else { 6.0 * sc };
+        let font_sz = if compact { 11.5 * sc } else { 12.5 * sc };
+        if label.is_empty() {
+            if let Some(ic) = icon {
+                let ir = D2D_RECT_F {
+                    left: (r.left + r.right - icon_sz) * 0.5,
+                    top: (r.top + r.bottom - icon_sz) * 0.5,
+                    right: (r.left + r.right + icon_sz) * 0.5,
+                    bottom: (r.top + r.bottom + icon_sz) * 0.5,
+                };
+                self.draw_icon(ic, ir, fg);
+            }
+            return;
+        }
+        let mut text_rect = r;
+        if let Some(ic) = icon {
+            let ix = r.left + pad_x;
+            let iy = (r.top + r.bottom - icon_sz) * 0.5;
+            self.draw_icon(
+                ic,
+                D2D_RECT_F {
+                    left: ix,
+                    top: iy,
+                    right: ix + icon_sz,
+                    bottom: iy + icon_sz,
+                },
+                fg,
+            );
+            text_rect.left = ix + icon_sz + gap_x;
+            text_rect.right -= pad_x * 0.7;
+            let weight = if matches!(style, BtnStyle::Primary | BtnStyle::NavSelected | BtnStyle::EnginePill) {
+                1
+            } else {
+                0
+            };
+            self.draw_text(label, text_rect, font_sz, weight, 0, fg, false);
+        } else {
+            let weight = if matches!(style, BtnStyle::Primary | BtnStyle::NavSelected) {
+                1
+            } else {
+                0
+            };
+            self.draw_text(label, text_rect, font_sz, weight, 1, fg, false);
+        }
+    }
+
+    /// Sleek Fluent thin rounded-pill overlay scrollbar (zero mismatched gutter in light or dark mode).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_fluent_scrollbar(
+        &self,
+        track: D2D_RECT_F,
+        ratio_top: f32,
+        ratio_size: f32,
+        hovered: bool,
+        dragging: bool,
+        sc: f32,
+        pal: &Palette,
+    ) {
+        let track_h = (track.bottom - track.top).max(1.0);
+        let thumb_h = (track_h * ratio_size).clamp(24.0 * sc, track_h);
+        let travel = (track_h - thumb_h).max(0.0);
+        let top = track.top + travel * ratio_top.clamp(0.0, 1.0);
+        let thick = if hovered || dragging {
+            6.0 * sc
+        } else {
+            4.0 * sc
+        };
+        let cx = (track.left + track.right) * 0.5;
+        let thumb = D2D_RECT_F {
+            left: cx - thick * 0.5,
+            top,
+            right: cx + thick * 0.5,
+            bottom: top + thumb_h,
+        };
+        let (rgb, alpha) = if dragging {
+            (pal.accent, 0.85)
+        } else if hovered {
+            (pal.muted, if pal.dark { 0.72 } else { 0.62 })
+        } else {
+            (pal.muted, if pal.dark { 0.42 } else { 0.36 })
+        };
+        self.fill_round_rect(thumb, thick * 0.5, rgb, alpha);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BtnStyle {
+    Primary,
+    Secondary,
+    SoftAccent,
+    Pill,
+    EnginePill,
+    Ghost,
+    NavSelected,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HitBox<Id: Copy> {
+    pub id: Id,
+    pub rect: D2D_RECT_F,
+    pub enabled: bool,
+}
+
+impl<Id: Copy> HitBox<Id> {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.enabled
+            && x >= self.rect.left
+            && x <= self.rect.right
+            && y >= self.rect.top
+            && y <= self.rect.bottom
+    }
+}

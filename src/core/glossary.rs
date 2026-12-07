@@ -1,0 +1,921 @@
+//! Local terminology glossary and zero-regex literal protection (inline code,
+//! CLI commands, URLs, file paths, snake_case identifiers, and --flags).
+
+use crate::core::languages::is_cjk;
+use crate::core::rich_text::{InlineStyle, RichText, StyleSpan};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+
+pub const MAX_ENTRIES: usize = 300;
+pub const MAX_TERM_LENGTH: usize = 160;
+pub const MAX_PROMPT_TERMS: usize = 12;
+
+const CJK_OPENING: &str = "（「『【《〈“‘";
+const CJK_CLOSING: &str = "，。！？；：、）」』】》〉”’";
+
+const FILE_EXTS: &[&str] = &[
+    "bat", "cfg", "cmd", "conf", "cpp", "cs", "css", "csv", "dll", "doc", "docx", "exe", "gguf",
+    "go", "h", "hpp", "htm", "html", "ini", "java", "js", "json", "jsonl", "jsx", "lock", "log",
+    "md", "mjs", "onnx", "pdf", "php", "png", "ps1", "py", "rb", "rs", "rst", "safetensors", "sh",
+    "sql", "svg", "toml", "ts", "tsx", "txt", "whl", "xls", "xlsx", "xml", "yaml", "yml", "zip",
+];
+
+const CLI_STOPWORDS: &[&str] = &[
+    "and", "as", "before", "first", "for", "if", "in", "is", "or", "then", "to", "with",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlossaryEntry {
+    pub source: String,
+    #[serde(default)]
+    pub translation: String,
+    #[serde(default)]
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Glossary {
+    #[serde(default)]
+    pub entries: Vec<GlossaryEntry>,
+    #[serde(default = "default_true")]
+    pub protect_literals: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for Glossary {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            protect_literals: true,
+        }
+    }
+}
+
+pub fn validate_term_field(value: &str, limit: usize) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.chars().count() > limit || trimmed.chars().any(|c| (c as u32) < 32) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+impl Glossary {
+    pub fn sanitize(self) -> Self {
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in self.entries.into_iter().take(MAX_ENTRIES) {
+            let Some(source) = validate_term_field(&raw.source, MAX_TERM_LENGTH) else {
+                continue;
+            };
+            if source.is_empty() {
+                continue;
+            }
+            let Some(translation) = validate_term_field(&raw.translation, MAX_TERM_LENGTH) else {
+                continue;
+            };
+            let Some(target) = validate_term_field(&raw.target, 16) else {
+                continue;
+            };
+            let key = (source.to_lowercase(), target.clone());
+            if seen.insert(key) {
+                entries.push(GlossaryEntry {
+                    source,
+                    translation,
+                    target,
+                });
+            }
+        }
+        Self {
+            entries,
+            protect_literals: self.protect_literals,
+        }
+    }
+
+    pub fn active_entries(&self, target: &str) -> Vec<&GlossaryEntry> {
+        let mut chosen: HashMap<String, &GlossaryEntry> = HashMap::new();
+        for entry in &self.entries {
+            let key = entry.source.to_lowercase();
+            if entry.target == target || (entry.target.is_empty() && !chosen.contains_key(&key)) {
+                chosen.insert(key, entry);
+            }
+        }
+        let mut list: Vec<&GlossaryEntry> = chosen.into_values().collect();
+        list.sort_by(|a, b| b.source.chars().count().cmp(&a.source.chars().count()));
+        list
+    }
+}
+
+fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_token_prev_blocked(text: &str, byte_pos: usize) -> bool {
+    if byte_pos == 0 {
+        return false;
+    }
+    let b = text.as_bytes()[byte_pos - 1];
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+}
+
+fn is_token_next_blocked(text: &str, byte_end: usize) -> bool {
+    if byte_end >= text.len() {
+        return false;
+    }
+    let b = text.as_bytes()[byte_end];
+    if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+        return true;
+    }
+    if b == b'.' && byte_end + 1 < text.len() && text.as_bytes()[byte_end + 1].is_ascii_alphanumeric()
+    {
+        return true;
+    }
+    false
+}
+
+/// Find non-overlapping matches of `term` (case-insensitive, ASCII whole-word boundary).
+fn find_term_matches(text: &str, term: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if term.is_empty() {
+        return out;
+    }
+    let lower_text = text.to_lowercase();
+    let lower_term = term.to_lowercase();
+    // Safe fallback if case-folding alters byte length (non-ASCII exotic chars): scan char-by-char
+    if lower_text.len() != text.len() {
+        let t_chars: Vec<char> = term.chars().flat_map(|c| c.to_lowercase()).collect();
+        let text_ci: Vec<(usize, char)> = text.char_indices().collect();
+        let mut i = 0;
+        while i + t_chars.len() <= text_ci.len() {
+            let mut matched = true;
+            for (k, &tc) in t_chars.iter().enumerate() {
+                let c = text_ci[i + k].1;
+                if c.to_lowercase().next() != Some(tc) {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let s = text_ci[i].0;
+                let e = if i + t_chars.len() < text_ci.len() {
+                    text_ci[i + t_chars.len()].0
+                } else {
+                    text.len()
+                };
+                out.push((s, e));
+                i += t_chars.len();
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+
+    let term_first = term.as_bytes()[0];
+    let term_last = *term.as_bytes().last().unwrap();
+    let check_left = term_first.is_ascii() && is_ascii_word(term_first);
+    let check_right = term_last.is_ascii() && is_ascii_word(term_last);
+
+    let mut search_from = 0;
+    while let Some(rel) = lower_text[search_from..].find(&lower_term) {
+        let start = search_from + rel;
+        let end = start + lower_term.len();
+        let left_ok = !check_left || start == 0 || !is_ascii_word(text.as_bytes()[start - 1]);
+        let right_ok = !check_right || end == text.len() || !is_ascii_word(text.as_bytes()[end]);
+        if left_ok && right_ok {
+            out.push((start, end));
+            search_from = end;
+        } else {
+            search_from = start + 1;
+            while search_from < lower_text.len() && !lower_text.is_char_boundary(search_from) {
+                search_from += 1;
+            }
+        }
+    }
+    out
+}
+
+fn scan_inline_code(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' && (i == 0 || bytes[i - 1] != b'`') {
+            let start = i;
+            let mut ticks = 0;
+            while i < bytes.len() && bytes[i] == b'`' {
+                ticks += 1;
+                i += 1;
+            }
+            let content_start = i;
+            let mut j = i;
+            let mut found = None;
+            while j < bytes.len() && bytes[j] != b'\r' && bytes[j] != b'\n' {
+                if bytes[j] == b'`' {
+                    let close_start = j;
+                    let mut close_ticks = 0;
+                    while j < bytes.len() && bytes[j] == b'`' {
+                        close_ticks += 1;
+                        j += 1;
+                    }
+                    if close_ticks == ticks && close_start > content_start {
+                        found = Some(j);
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = found {
+                out.push((start, end));
+                i = end;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn scan_shell_commands(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut line_start = 0;
+    for raw in text.split('\n') {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+            i += 1;
+        }
+        if i < b.len() && b[i] == b'$' {
+            i += 1;
+            let sp = i;
+            while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+                i += 1;
+            }
+            if i > sp && i < b.len() && b[i].is_ascii_alphabetic() {
+                out.push((line_start, line_start + line.len()));
+            }
+        }
+        line_start += raw.len() + 1;
+    }
+    out
+}
+
+fn scan_cli_operand(text: &str, pos: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut i = pos;
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    if i == pos || i >= b.len() || !b[i].is_ascii_alphanumeric() {
+        return None;
+    }
+    let word_start = i;
+    while i < b.len()
+        && (b[i].is_ascii_alphanumeric()
+            || matches!(b[i], b'_' | b'.' | b'/' | b':' | b'@' | b'-'))
+    {
+        i += 1;
+    }
+    let token = &text[word_start..i];
+    if CLI_STOPWORDS.contains(&token.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    Some(i)
+}
+
+fn scan_commands(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if is_token_prev_blocked(text, i) {
+            i += 1;
+            continue;
+        }
+        let rest = &text[i..];
+        let matched_end = (|| -> Option<usize> {
+            // Helper to parse `prefix + spaces + subcommand`
+            let parse_sub = |prefix_len: usize, with_op: &[&str], no_op: &[&str]| -> Option<usize> {
+                let mut j = i + prefix_len;
+                while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                    j += 1;
+                }
+                if j == i + prefix_len {
+                    return None;
+                }
+                let sub_start = j;
+                while j < b.len() && b[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let sub = &text[sub_start..j];
+                if with_op.contains(&sub) {
+                    if let Some(op_end) = scan_cli_operand(text, j) {
+                        if !is_token_next_blocked(text, op_end) {
+                            return Some(op_end);
+                        }
+                    }
+                    if !is_token_next_blocked(text, j) {
+                        return Some(j);
+                    }
+                } else if no_op.contains(&sub) && !is_token_next_blocked(text, j) {
+                    return Some(j);
+                }
+                None
+            };
+
+            if rest.starts_with("git") {
+                return parse_sub(
+                    3,
+                    &["checkout", "clone", "merge", "switch"],
+                    &[
+                        "add", "branch", "commit", "diff", "fetch", "log", "pull", "push",
+                        "rebase", "reset", "status",
+                    ],
+                );
+            }
+            if rest.starts_with("pip3") {
+                return parse_sub(4, &["install", "uninstall", "show"], &["list", "freeze"]);
+            }
+            if rest.starts_with("pip") {
+                return parse_sub(3, &["install", "uninstall", "show"], &["list", "freeze"]);
+            }
+            if rest.starts_with("uv pip") {
+                return parse_sub(6, &["install", "uninstall", "show"], &["list", "freeze"]);
+            }
+            if rest.starts_with("npm") {
+                return parse_sub(3, &["install", "run", "uninstall"], &["test", "update"]);
+            }
+            if rest.starts_with("docker") {
+                return parse_sub(
+                    6,
+                    &["exec", "logs", "pull", "run", "stop"],
+                    &["build", "compose", "images", "ps"],
+                );
+            }
+            if rest.starts_with("python") {
+                let mut j = i + 6;
+                if j < b.len() && b[j] == b'3' {
+                    j += 1;
+                    if j + 1 < b.len() && b[j] == b'.' && b[j + 1].is_ascii_digit() {
+                        j += 1;
+                        while j < b.len() && b[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                    }
+                }
+                let sp1 = j;
+                while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                    j += 1;
+                }
+                if j > sp1 && text[j..].starts_with("-m") {
+                    j += 2;
+                    let sp2 = j;
+                    while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                        j += 1;
+                    }
+                    if j > sp2 && j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'_') {
+                        while j < b.len()
+                            && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.')
+                        {
+                            j += 1;
+                        }
+                        if !is_token_next_blocked(text, j) {
+                            return Some(j);
+                        }
+                    }
+                }
+            }
+            None
+        })();
+
+        if let Some(end) = matched_end {
+            out.push((i, end));
+            i = end;
+        } else {
+            i += 1;
+            while i < b.len() && !text.is_char_boundary(i) {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn scan_tokens(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        if is_token_prev_blocked(text, i) {
+            i += 1;
+            continue;
+        }
+        let rest = &text[i..];
+        let matched = (|| -> Option<usize> {
+            // 1. URLs
+            if rest.len() >= 8
+                && (rest[..7].eq_ignore_ascii_case("http://")
+                    || rest[..8].eq_ignore_ascii_case("https://"))
+            {
+                let mut j = i;
+                for (off, ch) in rest.char_indices() {
+                    if ch.is_whitespace()
+                        || matches!(
+                            ch,
+                            '<' | '>' | '"' | '`' | '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】'
+                        )
+                    {
+                        break;
+                    }
+                    j = i + off + ch.len_utf8();
+                }
+                if j > i + 8 {
+                    return Some(j);
+                }
+            }
+
+            // 2. CLI --flag[=value]
+            if rest.starts_with("--") && rest.len() >= 3 && b[i + 2].is_ascii_alphabetic() {
+                let mut j = i + 3;
+                while j < b.len()
+                    && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-')
+                {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b'=' {
+                    let eq = j + 1;
+                    let mut k = eq;
+                    while k < b.len()
+                        && (b[k].is_ascii_alphanumeric()
+                            || matches!(b[k], b'_' | b'.' | b':' | b'/' | b'\\' | b'-'))
+                    {
+                        k += 1;
+                    }
+                    if k > eq {
+                        j = k;
+                    }
+                }
+                return Some(j);
+            }
+
+            // 3. Drive or relative paths: C:\foo\bar, ./foo/bar, ../foo
+            let path_prefix = if rest.len() >= 3
+                && b[i].is_ascii_alphabetic()
+                && b[i + 1] == b':'
+                && (b[i + 2] == b'\\' || b[i + 2] == b'/')
+            {
+                Some(3)
+            } else if rest.starts_with("./") || rest.starts_with(".\\") {
+                Some(2)
+            } else if rest.starts_with("../") || rest.starts_with("..\\") {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(plen) = path_prefix {
+                let mut j = i + plen;
+                let mut seg_start = j;
+                while j < b.len()
+                    && (b[j].is_ascii_alphanumeric()
+                        || matches!(b[j], b'_' | b'.' | b'-' | b'/' | b'\\'))
+                {
+                    if b[j] == b'/' || b[j] == b'\\' {
+                        seg_start = j + 1;
+                    }
+                    j += 1;
+                }
+                if j > seg_start
+                    && (b[seg_start].is_ascii_alphanumeric()
+                        || b[seg_start] == b'_'
+                        || b[seg_start] == b'-')
+                {
+                    return Some(j);
+                }
+            }
+
+            // 4. Filenames with known extensions or snake_case identifiers
+            if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-' {
+                let mut j = i;
+                while j < b.len()
+                    && (b[j].is_ascii_alphanumeric()
+                        || matches!(b[j], b'_' | b'.' | b'-' | b'/' | b'\\'))
+                {
+                    j += 1;
+                }
+                let candidate = text[i..j].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+                let cand_end = i + candidate.len();
+                if let Some(dot) = candidate.rfind('.') {
+                    let ext = &candidate[dot + 1..];
+                    if FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+                        && dot > 0
+                        && !is_token_next_blocked(text, cand_end)
+                    {
+                        let base_start = candidate[..dot]
+                            .rfind(['/', '\\'])
+                            .map_or(0, |p| p + 1);
+                        let first_b = candidate.as_bytes()[base_start];
+                        if first_b.is_ascii_alphanumeric() || first_b == b'_' || first_b == b'-' {
+                            return Some(cand_end);
+                        }
+                    }
+                }
+                // snake_case identifier: [A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+
+                if b[i].is_ascii_alphabetic() {
+                    let mut k = i + 1;
+                    while k < b.len() && b[k].is_ascii_alphanumeric() {
+                        k += 1;
+                    }
+                    if k < b.len() && b[k] == b'_' {
+                        let after_us = k + 1;
+                        let mut m = after_us;
+                        while m < b.len() && is_ascii_word(b[m]) {
+                            m += 1;
+                        }
+                        if m > after_us {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+            None
+        })();
+
+        if let Some(raw_end) = matched {
+            let trimmed = text[i..raw_end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+            let end = i + trimmed.len();
+            if end > i {
+                out.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn reserve_range(
+    occupied: &mut [bool],
+    ranges: &mut Vec<(usize, usize, String)>,
+    start: usize,
+    end: usize,
+    translation: Option<String>,
+) {
+    if start < end && end <= occupied.len() && !occupied[start..end].iter().any(|&x| x) {
+        if let Some(tr) = translation {
+            ranges.push((start, end, tr));
+        }
+        for slot in &mut occupied[start..end] {
+            *slot = true;
+        }
+    }
+}
+
+fn select_ranges(
+    text: &str,
+    glossary: Option<&Glossary>,
+    target: &str,
+    include_translations: bool,
+) -> Vec<(usize, usize, String)> {
+    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
+    let mut occupied = vec![false; text.len()];
+
+    let protect = glossary.is_some_and(|g| g.protect_literals);
+    if protect {
+        for (s, e) in scan_inline_code(text) {
+            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+        }
+        for (s, e) in scan_shell_commands(text) {
+            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+        }
+    }
+    if let Some(g) = glossary {
+        for entry in g.active_entries(target) {
+            for (s, e) in find_term_matches(text, &entry.source) {
+                if include_translations || entry.translation.is_empty() {
+                    reserve_range(&mut occupied, &mut ranges, s, e, Some(entry.translation.clone()));
+                } else {
+                    reserve_range(&mut occupied, &mut ranges, s, e, None);
+                }
+            }
+        }
+    }
+    if protect {
+        for (s, e) in scan_commands(text) {
+            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+        }
+        for (s, e) in scan_tokens(text) {
+            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+        }
+    }
+    ranges.sort_by_key(|r| r.0);
+    ranges
+}
+
+fn uniform_styles(content: &RichText) -> InlineStyle {
+    let total = content.char_len();
+    if total == 0 || content.spans.is_empty() {
+        return InlineStyle::NONE;
+    }
+    let mut end = 0usize;
+    let mut shared: Option<InlineStyle> = None;
+    for sp in &content.spans {
+        if sp.start > end {
+            return InlineStyle::NONE;
+        }
+        shared = Some(match shared {
+            None => sp.styles,
+            Some(prev) => prev.intersection(sp.styles),
+        });
+        end = sp.end;
+    }
+    if end == total {
+        shared.unwrap_or(InlineStyle::NONE)
+    } else {
+        InlineStyle::NONE
+    }
+}
+
+fn styled_text(text: impl Into<String>, styles: InlineStyle) -> RichText {
+    let text = text.into();
+    if styles.is_empty() || text.is_empty() {
+        RichText::plain(text)
+    } else {
+        let len = text.chars().count();
+        RichText::new(text, vec![StyleSpan::new(0, len, styles)])
+    }
+}
+
+fn compact_term_spaces(
+    prose: &RichText,
+    previous: Option<&Literal>,
+    following: Option<&Literal>,
+) -> RichText {
+    let text = &prose.text;
+    let mut b_start = 0usize;
+    let mut b_end = text.len();
+
+    if text.starts_with(' ') {
+        if let Some(prev) = previous {
+            if prev.translation.chars().last().is_some_and(is_cjk) {
+                let right = text[1..]
+                    .chars()
+                    .next()
+                    .or_else(|| following.and_then(|f| f.translation.chars().next()));
+                if let Some(rc) = right {
+                    if is_cjk(rc) || CJK_CLOSING.contains(rc) {
+                        b_start = 1;
+                    }
+                }
+            }
+        }
+    }
+    if b_end > b_start && text[b_start..b_end].ends_with(' ') {
+        if let Some(next) = following {
+            if next.translation.chars().next().is_some_and(is_cjk) {
+                let left = text[b_start..b_end - 1]
+                    .chars()
+                    .last()
+                    .or_else(|| previous.and_then(|p| p.translation.chars().last()));
+                if let Some(lc) = left {
+                    if is_cjk(lc) || CJK_OPENING.contains(lc) {
+                        b_end -= 1;
+                    }
+                }
+            }
+        }
+    }
+    prose.slice_bytes(b_start, b_end)
+}
+
+#[derive(Debug, Clone)]
+pub struct Literal {
+    pub start: usize, // byte offset in original.text
+    pub end: usize,   // byte offset in original.text
+    pub marker: String,
+    pub output: RichText,
+    pub translation: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtectedText {
+    pub original: RichText,
+    pub content: RichText,
+    pub literals: Vec<Literal>,
+    pub prefix: String,
+}
+
+impl ProtectedText {
+    pub fn active(&self) -> bool {
+        !self.literals.is_empty()
+    }
+
+    pub fn has_prose(&self) -> bool {
+        let mut end = 0;
+        for lit in &self.literals {
+            if self.original.text[end..lit.start]
+                .chars()
+                .any(|c| c.is_alphabetic())
+            {
+                return true;
+            }
+            end = lit.end;
+        }
+        self.original.text[end..]
+            .chars()
+            .any(|c| c.is_alphabetic())
+    }
+
+    pub fn hint(&self) -> String {
+        if self.literals.is_empty() {
+            return String::new();
+        }
+        let example = &self.literals[0].marker;
+        let mut hint = format!(
+            "正文中形如 {example} 的占位符分别代表词语。每个占位符必须原样输出一次，可随词序移动。\n"
+        );
+        let meanings: Vec<String> = self
+            .literals
+            .iter()
+            .filter(|l| !l.translation.is_empty())
+            .take(MAX_PROMPT_TERMS)
+            .map(|l| {
+                let quoted = serde_json::to_string(&self.original.text[l.start..l.end])
+                    .unwrap_or_default();
+                format!("{} 表示 {}", l.marker, quoted)
+            })
+            .collect();
+        if !meanings.is_empty() {
+            hint.push_str("参考占位符含义，仅用于理解正文。\n");
+            hint.push_str(&meanings.join("\n"));
+            hint.push('\n');
+        }
+        hint
+    }
+
+    pub fn restore(&self, translated: &RichText) -> Option<RichText> {
+        if self.literals.is_empty() {
+            return Some(translated.clone());
+        }
+        let by_marker: HashMap<&str, &Literal> = self
+            .literals
+            .iter()
+            .map(|l| (l.marker.as_str(), l))
+            .collect();
+        let open_prefix = format!("⟦{}", self.prefix);
+        let prefix_lower = self.prefix.to_lowercase();
+
+        let mut parts: Vec<RichText> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut end = 0usize;
+        let mut previous: Option<&Literal> = None;
+
+        let text = &translated.text;
+        let mut search = 0usize;
+        while let Some(rel) = text[search..].find(&open_prefix) {
+            let m_start = search + rel;
+            let num_start = m_start + open_prefix.len();
+            let rest = &text[num_start..];
+            let close_rel = rest.find('⟧')?;
+            let digits = &rest[..close_rel];
+            if digits.is_empty()
+                || digits.len() > 5
+                || digits.starts_with('0')
+                || !digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let m_end = num_start + close_rel + '⟧'.len_utf8();
+            let token = &text[m_start..m_end];
+            let lit = *by_marker.get(token)?;
+            if !seen.insert(token) {
+                return None;
+            }
+            let before = translated.slice_bytes(end, m_start);
+            if before.text.to_lowercase().contains(&prefix_lower) {
+                return None;
+            }
+            parts.push(compact_term_spaces(&before, previous, Some(lit)));
+            let styles = uniform_styles(&translated.slice_bytes(m_start, m_end));
+            let mut output = lit.output.clone();
+            if !styles.is_empty() {
+                let len = output.char_len();
+                let mut sp = output.spans;
+                sp.push(StyleSpan::new(0, len, styles));
+                output = RichText::new(output.text, sp);
+            }
+            parts.push(output);
+            end = m_end;
+            search = m_end;
+            previous = Some(lit);
+        }
+
+        let tail = translated.slice_bytes(end, text.len());
+        if seen.len() != by_marker.len() || tail.text.to_lowercase().contains(&prefix_lower) {
+            return None;
+        }
+        parts.push(compact_term_spaces(&tail, previous, None));
+        Some(RichText::join(&parts))
+    }
+
+    pub fn translate_fallback<F>(&self, mut translate: F) -> Result<RichText, String>
+    where
+        F: FnMut(RichText) -> Result<RichText, String>,
+    {
+        let mut parts = Vec::new();
+        let mut end = 0usize;
+        for lit in &self.literals {
+            parts.push(self.translate_part(end, lit.start, &mut translate)?);
+            parts.push(lit.output.clone());
+            end = lit.end;
+        }
+        parts.push(self.translate_part(end, self.original.text.len(), &mut translate)?);
+        Ok(RichText::join(&parts))
+    }
+
+    fn translate_part<F>(
+        &self,
+        start: usize,
+        end: usize,
+        translate: &mut F,
+    ) -> Result<RichText, String>
+    where
+        F: FnMut(RichText) -> Result<RichText, String>,
+    {
+        let part = self.original.slice_bytes(start, end);
+        if !part.text.chars().any(|c| c.is_alphabetic()) {
+            return Ok(part);
+        }
+        let trimmed_start = part.text.trim_start();
+        let before = part.text.len() - trimmed_start.len();
+        let trimmed = trimmed_start.trim_end();
+        let after = before + trimmed.len();
+        let translated = translate(part.slice_bytes(before, after))?;
+        Ok(RichText::join(&[
+            part.slice_bytes(0, before),
+            translated,
+            part.slice_bytes(after, part.text.len()),
+        ]))
+    }
+}
+
+pub fn protect_literals(
+    content: &RichText,
+    glossary: Option<&Glossary>,
+    target: &str,
+    include_translations: bool,
+) -> ProtectedText {
+    let ranges = select_ranges(&content.text, glossary, target, include_translations);
+    let mut prefix = String::from("BFTL");
+    let lowered = content.text.to_lowercase();
+    while lowered.contains(&prefix.to_lowercase()) {
+        prefix.push('X');
+    }
+    if ranges.is_empty() {
+        return ProtectedText {
+            original: content.clone(),
+            content: content.clone(),
+            literals: Vec::new(),
+            prefix,
+        };
+    }
+
+    let mut literals = Vec::with_capacity(ranges.len());
+    let mut parts = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut prev = 0usize;
+    for (idx, (start, end, translation)) in ranges.into_iter().enumerate() {
+        let original_piece = content.slice_bytes(start, end);
+        let styles = uniform_styles(&original_piece);
+        let marker = format!("⟦{prefix}{}⟧", idx + 1);
+        let output = if !translation.is_empty() {
+            styled_text(translation.clone(), styles)
+        } else {
+            original_piece
+        };
+        literals.push(Literal {
+            start,
+            end,
+            marker: marker.clone(),
+            output,
+            translation,
+        });
+        parts.push(content.slice_bytes(prev, start));
+        parts.push(styled_text(marker, styles));
+        prev = end;
+    }
+    parts.push(content.slice_bytes(prev, content.text.len()));
+    ProtectedText {
+        original: content.clone(),
+        content: RichText::join(&parts),
+        literals,
+        prefix,
+    }
+}
