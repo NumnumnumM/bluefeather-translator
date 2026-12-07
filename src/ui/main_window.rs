@@ -8,7 +8,7 @@ use crate::core::config::{
 use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::core::local_engine::MODEL_FILE;
-use crate::core::{APP_VERSION, AUTHOR, COMPONENTS, CONTACT_EMAIL, PRODUCT_NAME};
+use crate::core::{APP_VERSION, COMPONENTS, CONTACT_EMAIL, PRODUCT_NAME};
 use crate::platform::theme::{decorate_window, monitor_at, rgb_to_colorref, scale_px, window_dpi};
 use crate::ui::d2d::{BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
 use crate::ui::palette::Palette;
@@ -2031,7 +2031,7 @@ fn paint_settings_view(
             c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
             c.draw_brand_logo(D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 18.0 * sc, right: c1.left + 56.0 * sc, bottom: c1.top + 58.0 * sc });
             c.draw_text(&format!("{PRODUCT_NAME}  v{APP_VERSION}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 14.0 * sc, right: c1.right - 110.0 * sc, bottom: c1.top + 38.0 * sc }, 15.0 * sc, 2, 0, pal.ink, false);
-            c.draw_text(&format!("作者 {AUTHOR}  ·  {CONTACT_EMAIL}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 40.0 * sc, right: c1.right - 110.0 * sc, bottom: c1.top + 60.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
+            c.draw_text(&format!("联系邮箱：{CONTACT_EMAIL}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 40.0 * sc, right: c1.right - 110.0 * sc, bottom: c1.top + 60.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
             let em_r = D2D_RECT_F { left: c1.right - 16.0 * sc - 84.0 * sc, top: c1.top + 24.0 * sc, right: c1.right - 16.0 * sc, bottom: c1.top + 52.0 * sc };
             c.draw_pill_button(em_r, "复制邮箱", None, BtnStyle::Secondary, hover == Some(MainHit::CopyEmailBtn), pressed == Some(MainHit::CopyEmailBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::CopyEmailBtn, rect: em_r, enabled: true });

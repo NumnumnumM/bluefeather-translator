@@ -35,7 +35,7 @@ CreateUninstallRegKey=yes
 UninstallDisplayIcon={app}\{#AppExe}
 #endif
 AppVersion={#AppVersion}
-AppPublisher=石帅
+AppPublisher=Bluefeather Translator
 AppContact=shuaishek@gmail.com
 UsePreviousAppDir=yes
 DisableDirPage=auto

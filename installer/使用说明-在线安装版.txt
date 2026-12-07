@@ -1,7 +1,6 @@
 ﻿蓝羽翻译 · Windows x64 安装版
 
 版本 2.0.0
-作者 石帅
 联系邮箱 shuaishek@gmail.com
 
 2.0.0 全面重构

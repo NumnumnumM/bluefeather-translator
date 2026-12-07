@@ -2,7 +2,7 @@
 name = "bluefeather-translator"
 version = "2.0.0"
 edition = "2021"
-authors = ["石帅 <shuaishek@gmail.com>"]
+authors = ["shuaishek@gmail.com"]
 description = "蓝羽翻译 · Windows 原生高性能划词与截屏翻译工具"
 
 [[bin]]

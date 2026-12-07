@@ -87,7 +87,7 @@ fn build_version_info() -> Vec<u8> {
     push_u32(&mut fixed, 0);
 
     let pairs = [
-        ("CompanyName", "石帅"),
+        ("CompanyName", "Bluefeather Translator"),
         ("FileDescription", "蓝羽翻译"),
         ("FileVersion", "2.0.0.0"),
         ("InternalName", "Bluefeather-Translator"),

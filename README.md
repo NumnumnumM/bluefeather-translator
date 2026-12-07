@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.0.0** · 作者 **石帅** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.0.0** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>

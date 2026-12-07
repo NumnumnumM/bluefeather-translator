@@ -12,7 +12,6 @@ pub mod rich_text;
 
 pub const PRODUCT_NAME: &str = "蓝羽翻译";
 pub const APP_VERSION: &str = "2.0.0";
-pub const AUTHOR: &str = "石帅";
 pub const CONTACT_EMAIL: &str = "shuaishek@gmail.com";
 
 pub const COMPONENTS: &[(&str, &str, &str, &str)] = &[
