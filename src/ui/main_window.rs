@@ -3,8 +3,8 @@
 
 use crate::core::cloud::PROVIDER_PRESETS;
 use crate::core::config::{
-    DisplaySettings, InteractionSettings, ModelSettings, Preferences, MAX_FONT_SIZE, MAX_SPACING,
-    MIN_FONT_SIZE, MIN_SPACING,
+    recent_target_language_items, DisplaySettings, InteractionSettings, ModelSettings, Preferences,
+    MAX_FONT_SIZE, MAX_SPACING, MIN_FONT_SIZE, MIN_SPACING,
 };
 use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
@@ -37,20 +37,30 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DeferWindowPos, DestroyMenu, EndDeferWindowPos, GetClientRect, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadImageW, RegisterClassExW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
-    TrackPopupMenuEx, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, IDC_ARROW, IDC_HAND, IMAGE_ICON,
-    LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_TOPALIGN, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR,
-    WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, LoadImageW,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenuEx, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
+    MINMAXINFO, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
 pub const WM_APP_EVENT: u32 = WM_APP + 1;
+
+const ID_CLOUD_URL: u16 = 301;
+const ID_CLOUD_MODEL: u16 = 302;
+const ID_CLOUD_KEY: u16 = 303;
+const EN_SETFOCUS: u16 = 0x0100;
+const EN_KILLFOCUS: u16 = 0x0200;
+const EN_CHANGE: u16 = 0x0300;
+const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const TIMER_MAIN_TOOLTIP: usize = 2001;
+const TOOLTIP_DELAY_MS: u32 = 400;
 
 const FONT_CHOICES: &[(&str, &str)] = &[
     ("默认（随应用）", ""),
@@ -206,6 +216,7 @@ enum MainHit {
     ModelUnloadBtn,
     CloudPresetBtn,
     CloudFetchModelsBtn,
+    CloudKeyEyeBtn,
     CloudTestBtn,
     CloudSaveBtn,
     EditPromptBtn,
@@ -254,6 +265,7 @@ enum MainHit {
 pub struct MainViewState {
     pub palette: Palette,
     pub target_code: String,
+    pub recent_target_languages: Vec<String>,
     pub model_state: String,      // idle, loading, ready, missing, failed, cloud, cloud_unconfigured
     pub model_pill_label: String, // e.g. "Hy-MT2 1.8B · GPU"
     pub model_detail_name: String,
@@ -301,10 +313,13 @@ struct MainInner {
     edit_font: HFONT,
     edit_brush: HBRUSH,
     cloud_edits_synced: bool,
+    cloud_key_visible: bool,
+    focused_cloud_edit: Option<usize>,
     state: MainViewState,
     hits: Vec<HitBox<MainHit>>,
     hover: Option<MainHit>,
     pressed: Option<MainHit>,
+    tooltip_ready: bool,
     scroll_drag: Option<(MainHit, D2D_RECT_F)>,
     src_scroll_track: Option<D2D_RECT_F>,
     res_scroll_track: Option<D2D_RECT_F>,
@@ -457,9 +472,9 @@ impl MainWindow {
             }
             h
         };
-        let cloud_url_edit = make_edit(301, false);
-        let cloud_model_edit = make_edit(302, false);
-        let cloud_key_edit = make_edit(303, true);
+        let cloud_url_edit = make_edit(ID_CLOUD_URL as usize, false);
+        let cloud_model_edit = make_edit(ID_CLOUD_MODEL as usize, false);
+        let cloud_key_edit = make_edit(ID_CLOUD_KEY as usize, true);
 
         let mut inner = MainInner {
             hwnd,
@@ -473,10 +488,13 @@ impl MainWindow {
             edit_font,
             edit_brush,
             cloud_edits_synced: false,
+            cloud_key_visible: false,
+            focused_cloud_edit: None,
             state: initial,
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            tooltip_ready: false,
             scroll_drag: None,
             src_scroll_track: None,
             res_scroll_track: None,
@@ -578,6 +596,8 @@ impl MainWindow {
         MAIN_INST.with(|c| {
             if let Ok(mut b) = c.try_borrow_mut() {
                 if let Some(m) = b.as_mut() {
+                    m.clear_tooltip();
+                    m.hover = None;
                     m.surface.discard();
                 }
             }
@@ -664,6 +684,8 @@ impl MainWindow {
                     || m.state.section != prev_sec
                     || m.state.model_settings.backend != prev_backend
                 {
+                    m.clear_tooltip();
+                    m.hover = None;
                     m.settings_scroll_y = 0.0;
                     m.layout();
                 } else if m.state.status_text.is_empty() != prev_status_empty {
@@ -748,6 +770,26 @@ impl MainInner {
         }
     }
 
+    fn clear_tooltip(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_MAIN_TOOLTIP);
+        }
+        self.tooltip_ready = false;
+    }
+
+    fn arm_tooltip_for_hover(&mut self) {
+        self.clear_tooltip();
+        if self.scroll_drag.is_none()
+            && self
+                .hover
+                .is_some_and(|h| main_hit_tooltip(h, &self.state, self.cloud_key_visible).is_some())
+        {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_MAIN_TOOLTIP, TOOLTIP_DELAY_MS, None);
+            }
+        }
+    }
+
     fn clamp_settings_scroll(&mut self, h_px: i32) {
         let sc = (self.dpi as f32 / 96.0).max(0.5);
         let h_log = (h_px as f32) / sc;
@@ -765,6 +807,7 @@ impl MainInner {
         let h = (rc.bottom - rc.top).max(1);
 
         if !self.state.settings_open {
+            self.focused_cloud_edit = None;
             // Hide settings native edits
             for h_ed in [self.cloud_url_edit, self.cloud_model_edit, self.cloud_key_edit] {
                 unsafe {
@@ -827,6 +870,11 @@ impl MainInner {
                                 .round() as i32;
                         let shell_bot = shell_top + self.px(30);
                         let ey = shell_top + self.px(5);
+                        let ed_w = if i == 2 {
+                            (field_w - self.px(26)).max(self.px(80))
+                        } else {
+                            field_w
+                        };
                         let visible = shell_top >= clip_top && shell_bot <= clip_bot;
                         let flags = if visible {
                             visible_edits.push(ed);
@@ -846,7 +894,7 @@ impl MainInner {
                                 HWND::default(),
                                 field_x,
                                 ey,
-                                field_w,
+                                ed_w,
                                 field_h,
                                 flags,
                             )
@@ -857,7 +905,7 @@ impl MainInner {
                                 HWND::default(),
                                 field_x,
                                 ey,
-                                field_w,
+                                ed_w,
                                 field_h,
                                 flags,
                             );
@@ -871,6 +919,7 @@ impl MainInner {
                     }
                 }
             } else {
+                self.focused_cloud_edit = None;
                 for h_ed in [self.cloud_url_edit, self.cloud_model_edit, self.cloud_key_edit] {
                     unsafe {
                         let _ = ShowWindow(h_ed, SW_HIDE);
@@ -891,6 +940,9 @@ impl MainInner {
         let dpi = self.dpi;
         let hover = self.hover;
         let pressed = self.pressed;
+        let tooltip_ready = self.tooltip_ready;
+        let cloud_key_visible = self.cloud_key_visible;
+        let focused_cloud_edit = self.focused_cloud_edit;
 
         let src_scroll = if !self.state.settings_open {
             self.source_box.scroll_state()
@@ -986,6 +1038,8 @@ impl MainInner {
                     hover,
                     pressed,
                     set_scroll_y,
+                    focused_cloud_edit,
+                    cloud_key_visible,
                     &mut new_hits,
                 );
                 if set_max_scroll > 1.0 {
@@ -1014,6 +1068,41 @@ impl MainInner {
                         rect: tr,
                         enabled: true,
                     });
+                }
+            }
+
+            // Paint lightweight Fluent tooltip pill last (after Settings pop_clip) so it is never clipped.
+            if tooltip_ready {
+                if let Some(hov) = hover {
+                    if let Some(tip) = main_hit_tooltip(hov, st, cloud_key_visible) {
+                        if let Some(hb) = new_hits.iter().find(|hb| hb.id == hov && hb.enabled) {
+                            // Card header micro-buttons sit just above WS_CLIPCHILDREN RichEdit boxes;
+                            // bound their tooltip above ed_top so it flips upward into pure D2D chrome.
+                            let max_bottom = if !st.settings_open
+                                && matches!(
+                                    hov,
+                                    MainHit::PolishBtn
+                                        | MainHit::ClearSourceBtn
+                                        | MainHit::EditSourceBtn
+                                        | MainHit::SpeakSourceBtn
+                                        | MainHit::SwapBtn
+                                        | MainHit::BackTranslateBtn
+                                        | MainHit::FavBtn
+                                        | MainHit::CopyBtn
+                                ) {
+                                (52.0 + 14.0 + 42.0) * sc
+                            } else {
+                                h
+                            };
+                            let tip_bounds = D2D_RECT_F {
+                                left: 0.0,
+                                top: 0.0,
+                                right: w,
+                                bottom: max_bottom,
+                            };
+                            c.draw_tooltip_pill(hb.rect, tip_bounds, tip, sc, &pal);
+                        }
+                    }
                 }
             }
         });
@@ -2004,6 +2093,8 @@ fn paint_settings_view(
     hover: Option<MainHit>,
     pressed: Option<MainHit>,
     scroll_y: f32,
+    focused_cloud_edit: Option<usize>,
+    cloud_key_visible: bool,
     hits: &mut Vec<HitBox<MainHit>>,
 ) {
     let pal = st.palette;
@@ -2370,7 +2461,40 @@ fn paint_settings_view(
                         bottom: y + 30.0 * sc,
                     };
                     c.fill_round_rect(shell, 8.0 * sc, pal.card, 1.0);
-                    c.stroke_round_rect(shell, 8.0 * sc, pal.border, 1.0, 1.0);
+                    if focused_cloud_edit == Some(i) {
+                        c.stroke_round_rect(shell, 8.0 * sc, pal.accent, 1.0, 1.5 * sc);
+                    } else {
+                        c.stroke_round_rect(shell, 8.0 * sc, pal.border, 1.0, 1.0);
+                    }
+                    if i == 2 {
+                        let eye_w = 26.0 * sc;
+                        let eye_r = D2D_RECT_F {
+                            left: shell.right - 2.0 * sc - eye_w,
+                            top: shell.top + 2.0 * sc,
+                            right: shell.right - 2.0 * sc,
+                            bottom: shell.bottom - 2.0 * sc,
+                        };
+                        c.draw_pill_button(
+                            eye_r,
+                            "",
+                            Some(if cloud_key_visible {
+                                IconKind::EyeOff
+                            } else {
+                                IconKind::Eye
+                            }),
+                            BtnStyle::Ghost,
+                            hover == Some(MainHit::CloudKeyEyeBtn),
+                            pressed == Some(MainHit::CloudKeyEyeBtn),
+                            false,
+                            dpi,
+                            &pal,
+                        );
+                        hits.push(HitBox {
+                            id: MainHit::CloudKeyEyeBtn,
+                            rect: eye_r,
+                            enabled: true,
+                        });
+                    }
                 }
                 let by = c2.bottom - 42.0 * sc;
                 let sv = D2D_RECT_F { left: c2.right - 16.0 * sc - 96.0 * sc, top: by, right: c2.right - 16.0 * sc, bottom: by + 28.0 * sc };
@@ -2762,6 +2886,25 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_MAIN_TOOLTIP {
+                MAIN_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(m) = b.as_mut() {
+                            let _ = KillTimer(m.hwnd, TIMER_MAIN_TOOLTIP);
+                            if m.scroll_drag.is_none()
+                                && m.pressed.is_none()
+                                && m.hover.is_some_and(|h| {
+                                    main_hit_tooltip(h, &m.state, m.cloud_key_visible).is_some()
+                                })
+                            {
+                                m.tooltip_ready = true;
+                                m.repaint();
+                            }
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
             dispatch_main_action(MainAction::Timer(wparam.0));
             return LRESULT(0);
         }
@@ -2877,7 +3020,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as u16;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
-            if id == 101 && code == 0x0300 {
+            if id == 101 && code == EN_CHANGE {
                 // EN_CHANGE from source RichEdit (skip if re-entrant during programmatic set_source_text)
                 MAIN_INST.with(|c| {
                     if let Ok(mut b) = c.try_borrow_mut() {
@@ -2885,6 +3028,27 @@ unsafe extern "system" fn main_wnd_proc(
                             let txt = m.source_box.get_text();
                             m.state.source_chars = txt.chars().count();
                             m.repaint();
+                        }
+                    }
+                });
+            } else if matches!(id, ID_CLOUD_URL | ID_CLOUD_MODEL | ID_CLOUD_KEY)
+                && (code == EN_SETFOCUS || code == EN_KILLFOCUS)
+            {
+                let idx = (id - ID_CLOUD_URL) as usize;
+                MAIN_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(m) = b.as_mut() {
+                            let next = if code == EN_SETFOCUS {
+                                Some(idx)
+                            } else if m.focused_cloud_edit == Some(idx) {
+                                None
+                            } else {
+                                m.focused_cloud_edit
+                            };
+                            if next != m.focused_cloud_edit {
+                                m.focused_cloud_edit = next;
+                                m.repaint();
+                            }
                         }
                     }
                 });
@@ -2902,6 +3066,8 @@ unsafe extern "system" fn main_wnd_proc(
                     MAIN_INST.with(|c| {
                         if let Ok(mut b) = c.try_borrow_mut() {
                             if let Some(m) = b.as_mut() {
+                                m.clear_tooltip();
+                                m.hover = None;
                                 m.state.settings_open = false;
                                 m.layout();
                                 m.repaint();
@@ -2962,6 +3128,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
                         if let Some((kind, tr)) = m.scroll_drag {
+                            m.clear_tooltip();
                             let h_tr = (tr.bottom - tr.top).max(1.0);
                             let frac = ((y - tr.top) / h_tr).clamp(0.0, 1.0);
                             if kind == MainHit::SourceScroll {
@@ -2980,6 +3147,7 @@ unsafe extern "system" fn main_wnd_proc(
                         let next = m.hit_test(x, y);
                         if next != m.hover {
                             m.hover = next;
+                            m.arm_tooltip_for_hover();
                             m.repaint();
                         }
                     }
@@ -2999,8 +3167,10 @@ unsafe extern "system" fn main_wnd_proc(
             MAIN_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
-                        if m.hover.is_some() {
-                            m.hover = None;
+                        let had_visual = m.hover.is_some() || m.tooltip_ready;
+                        m.clear_tooltip();
+                        m.hover = None;
+                        if had_visual {
                             m.repaint();
                         }
                     }
@@ -3018,6 +3188,9 @@ unsafe extern "system" fn main_wnd_proc(
             MAIN_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
+                        let had_tip = m.tooltip_ready;
+                        m.clear_tooltip();
+                        let mut repainted = false;
                         if m.state.settings_open {
                             if m.settings_max_scroll > 0.5 {
                                 let step = (delta as f32 / 120.0) * 44.0;
@@ -3027,6 +3200,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     m.settings_scroll_y = next;
                                     m.layout();
                                     m.repaint();
+                                    repainted = true;
                                     settings_scrolled = true;
                                 }
                             }
@@ -3041,7 +3215,11 @@ unsafe extern "system" fn main_wnd_proc(
                             };
                             if changed {
                                 m.repaint();
+                                repainted = true;
                             }
+                        }
+                        if had_tip && !repainted {
+                            m.repaint();
                         }
                     }
                 }
@@ -3063,6 +3241,7 @@ unsafe extern "system" fn main_wnd_proc(
             MAIN_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
+                        m.clear_tooltip();
                         let hit = m.hit_test(x, y);
                         m.pressed = hit;
                         if matches!(
@@ -3144,6 +3323,7 @@ unsafe extern "system" fn main_wnd_proc(
 fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
     let mut act: Option<MainAction> = None;
     let mut pending_menu: Option<(HWND, D2D_RECT_F, MainHit, Vec<(String, bool)>)> = None;
+    let mut pending_lang_codes: Vec<Option<&'static str>> = Vec::new();
 
     MAIN_INST.with(|c| {
         let Ok(mut borrow) = c.try_borrow_mut() else {
@@ -3160,10 +3340,11 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
         let anchor = hit_box.unwrap().rect;
         match hit.unwrap() {
             MainHit::LangPicker => {
-                let items: Vec<(String, bool)> = TARGET_LANGUAGES
-                    .iter()
-                    .map(|&(code, label)| (label.to_string(), code == m.state.target_code))
-                    .collect();
+                let (items, codes) = build_main_lang_menu(
+                    &m.state.recent_target_languages,
+                    &m.state.target_code,
+                );
+                pending_lang_codes = codes;
                 pending_menu = Some((m.hwnd, anchor, MainHit::LangPicker, items));
             }
             MainHit::TonePicker => {
@@ -3198,36 +3379,50 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::VocabBtn | MainHit::OpenVocabBtn => act = Some(MainAction::OpenVocabReview),
             MainHit::HistoryBtn | MainHit::OpenHistoryBtn => act = Some(MainAction::OpenHistory),
             MainHit::SettingsBtn => {
+                m.clear_tooltip();
+                m.hover = None;
                 m.state.settings_open = true;
                 m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::BackBtn => {
+                m.clear_tooltip();
+                m.hover = None;
                 m.state.settings_open = false;
                 m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavModel => {
+                m.clear_tooltip();
+                m.hover = None;
                 m.state.section = SettingsSection::Model;
                 m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavDisplay => {
+                m.clear_tooltip();
+                m.hover = None;
                 m.state.section = SettingsSection::Display;
                 m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavInteraction => {
+                m.clear_tooltip();
+                m.hover = None;
                 m.state.section = SettingsSection::Interaction;
                 m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavData => {
+                m.clear_tooltip();
+                m.hover = None;
                 m.state.section = SettingsSection::Data;
                 m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavAbout => {
+                m.clear_tooltip();
+                m.hover = None;
                 m.state.section = SettingsSection::About;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -3291,6 +3486,20 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                     base_url: get_edit_text(m.cloud_url_edit),
                     api_key: get_edit_text(m.cloud_key_edit),
                 });
+            }
+            MainHit::CloudKeyEyeBtn => {
+                m.cloud_key_visible = !m.cloud_key_visible;
+                m.clear_tooltip();
+                let ch: usize = if m.cloud_key_visible { 0 } else { 0x25CF };
+                unsafe {
+                    SendMessageW(
+                        m.cloud_key_edit,
+                        EM_SETPASSWORDCHAR,
+                        WPARAM(ch),
+                        LPARAM(0),
+                    );
+                    let _ = InvalidateRect(m.cloud_key_edit, None, true);
+                }
             }
             MainHit::CloudTestBtn => {
                 act = Some(MainAction::TestCloud {
@@ -3401,7 +3610,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                 let Some(m) = borrow.as_mut() else { return };
                 match menu_hit {
                     MainHit::LangPicker => {
-                        if let Some(&(code, _)) = TARGET_LANGUAGES.get(idx) {
+                        if let Some(Some(code)) = pending_lang_codes.get(idx).copied() {
                             act = Some(MainAction::ChangeTarget(code.to_string()));
                         }
                     }
@@ -3414,6 +3623,8 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                         let is_cloud = m.state.model_settings.backend == "cloud";
                         if idx == 2 {
                             if is_cloud {
+                                m.clear_tooltip();
+                                m.hover = None;
                                 m.state.settings_open = true;
                                 m.state.section = SettingsSection::Model;
                                 m.settings_scroll_y = 0.0;
@@ -3426,6 +3637,8 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                         } else if idx == items.len() - 2 {
                             act = Some(MainAction::OpenModelManager);
                         } else if idx == items.len() - 1 {
+                            m.clear_tooltip();
+                            m.hover = None;
                             m.state.settings_open = true;
                             m.state.section = SettingsSection::Model;
                             m.settings_scroll_y = 0.0;
@@ -3505,6 +3718,73 @@ fn notify_window_geometry(hwnd: HWND) {
     }
 }
 
+fn main_hit_tooltip(
+    hit: MainHit,
+    st: &MainViewState,
+    cloud_key_visible: bool,
+) -> Option<&'static str> {
+    match hit {
+        MainHit::LangPicker => Some("切换目标语言"),
+        MainHit::TonePicker => Some("切换译文风格"),
+        MainHit::EnginePill => Some("切换或管理翻译引擎"),
+        MainHit::VocabBtn => Some("生词本闪卡复习"),
+        MainHit::HistoryBtn => Some("历史与收藏"),
+        MainHit::SettingsBtn => Some("设置"),
+        MainHit::PolishBtn => Some("AI 写作润色"),
+        MainHit::ClearSourceBtn => Some("清空原文"),
+        MainHit::EditSourceBtn => Some("校正原文文本"),
+        MainHit::SpeakSourceBtn => Some("朗读原文"),
+        MainHit::SwapBtn => Some("互换语言与译文"),
+        MainHit::BackTranslateBtn => Some("回译核对"),
+        MainHit::FavBtn => Some(if st.is_favourite {
+            "取消收藏"
+        } else {
+            "收藏译文"
+        }),
+        MainHit::CopyBtn => Some(if st.copied_feedback {
+            "已复制译文"
+        } else {
+            "复制译文"
+        }),
+        MainHit::SpeakBtn => Some("朗读译文"),
+        MainHit::StopSpeakBtn => Some("停止朗读"),
+        MainHit::CloudKeyEyeBtn => Some(if cloud_key_visible {
+            "隐藏 API 密钥"
+        } else {
+            "显示 API 密钥"
+        }),
+        MainHit::ThemeSystem => Some("切换明暗主题（跟随系统）"),
+        MainHit::ThemeLight => Some("切换浅色主题"),
+        MainHit::ThemeDark => Some("切换深色主题"),
+        _ => None,
+    }
+}
+
+fn build_main_lang_menu(
+    recent: &[String],
+    current_code: &str,
+) -> (Vec<(String, bool)>, Vec<Option<&'static str>>) {
+    let recent_items = recent_target_language_items(recent);
+    let mut items = Vec::with_capacity(TARGET_LANGUAGES.len() + recent_items.len() + 1);
+    let mut codes = Vec::with_capacity(TARGET_LANGUAGES.len() + recent_items.len() + 1);
+
+    if !recent_items.is_empty() {
+        for &(code, label) in &recent_items {
+            items.push((label.to_string(), code == current_code));
+            codes.push(Some(code));
+        }
+        items.push(("---".to_string(), false));
+        codes.push(None);
+    }
+
+    for &(code, label) in TARGET_LANGUAGES {
+        items.push((label.to_string(), code == current_code));
+        codes.push(Some(code));
+    }
+
+    (items, codes)
+}
+
 fn dispatch_main_action(act: MainAction) {
     let cb = MAIN_INST.with(|c| {
         c.try_borrow_mut()
@@ -3522,5 +3802,87 @@ fn dispatch_main_action(act: MainAction) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_lang_menu_pins_recent_items_and_maps_indices_accurately() {
+        let (empty_items, empty_codes) = build_main_lang_menu(&[], "zh");
+        assert_eq!(empty_items.len(), TARGET_LANGUAGES.len());
+        assert_eq!(empty_codes.len(), TARGET_LANGUAGES.len());
+        assert!(!empty_items.iter().any(|(l, _)| l == "---"));
+        assert_eq!(empty_codes[0], Some("auto"));
+
+        let recent = vec![
+            "ja".to_string(),
+            "en".to_string(),
+            "invalid".to_string(),
+            "ja".to_string(),
+            "fr".to_string(),
+            "de".to_string(),
+            "ko".to_string(),
+            "ru".to_string(),
+        ];
+        let (items, codes) = build_main_lang_menu(&recent, "en");
+        // 5 valid deduped MRU + 1 separator + 39 full languages
+        assert_eq!(items.len(), 5 + 1 + TARGET_LANGUAGES.len());
+        assert_eq!(codes.len(), items.len());
+        assert_eq!(codes[0], Some("ja"));
+        assert_eq!(codes[1], Some("en"));
+        assert!(items[1].1, "current target code should be checked in recent section");
+        assert_eq!(codes[4], Some("ko"));
+        assert_eq!(items[5].0, "---");
+        assert_eq!(codes[5], None);
+        assert_eq!(codes[6], Some(TARGET_LANGUAGES[0].0));
+        assert_eq!(codes.last().copied().flatten(), Some(TARGET_LANGUAGES.last().unwrap().0));
+    }
+
+    #[test]
+    fn main_window_tooltip_labels_cover_icon_and_eye_buttons() {
+        let st = MainViewState {
+            palette: Palette::for_dark(false),
+            target_code: "zh".into(),
+            recent_target_languages: Vec::new(),
+            model_state: "idle".into(),
+            model_pill_label: String::new(),
+            model_detail_name: String::new(),
+            model_detail_device: String::new(),
+            result_badge: String::new(),
+            status_text: String::new(),
+            status_is_error: false,
+            status_is_success: false,
+            translating: false,
+            has_result: true,
+            has_segments: false,
+            is_favourite: false,
+            copied_feedback: false,
+            source_chars: 5,
+            glossary_hits: 0,
+            settings_open: false,
+            section: SettingsSection::Model,
+            profiles: Vec::new(),
+            active_profile: String::new(),
+            model_settings: ModelSettings::default(),
+            inference_device: "auto".into(),
+            cloud_feedback: String::new(),
+            cloud_feedback_error: false,
+            cloud_testing: false,
+            cloud_fetching_models: false,
+            checking_update: false,
+            display: DisplaySettings::default(),
+            interaction: InteractionSettings::default(),
+            preferences: Preferences::default(),
+            glossary: Glossary::default(),
+            startup_enabled: false,
+        };
+        assert_eq!(main_hit_tooltip(MainHit::VocabBtn, &st, false), Some("生词本闪卡复习"));
+        assert_eq!(main_hit_tooltip(MainHit::HistoryBtn, &st, false), Some("历史与收藏"));
+        assert_eq!(main_hit_tooltip(MainHit::SettingsBtn, &st, false), Some("设置"));
+        assert_eq!(main_hit_tooltip(MainHit::CloudKeyEyeBtn, &st, false), Some("显示 API 密钥"));
+        assert_eq!(main_hit_tooltip(MainHit::CloudKeyEyeBtn, &st, true), Some("隐藏 API 密钥"));
     }
 }

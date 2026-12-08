@@ -407,6 +407,9 @@ impl TrayIcon {
             tip
         };
         if let Ok(mut guard) = self.pending_tooltip.lock() {
+            if *guard == effective {
+                return;
+            }
             *guard = effective.to_string();
         }
         if self.hwnd != 0 {

@@ -40,7 +40,9 @@ use crate::platform::screenshot::{
     is_supported_image_file, run_ocr_with_engine, snapshot_all_monitors, winrt_ocr_available,
 };
 use crate::platform::speech::Speech;
-use crate::platform::theme::{application_name, is_system_dark_mode, open_shell_target};
+use crate::platform::theme::{
+    application_name, is_system_dark_mode, open_shell_target, sync_app_theme_mode,
+};
 use crate::platform::tray::{TrayEvent, TrayIcon};
 use crate::platform::uia::UiaReader;
 use crate::ui::dialogs::{
@@ -67,9 +69,9 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, KillTimer, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
-    PostQuitMessage, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, PM_REMOVE,
-    QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_QUIT,
+    DispatchMessageW, IsWindowVisible, KillTimer, MsgWaitForMultipleObjects, PeekMessageW,
+    PostMessageW, PostQuitMessage, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
+    PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_QUIT,
 };
 
 const TIMER_IDLE_UNLOAD: usize = 1001;
@@ -1334,15 +1336,34 @@ impl App {
         }
     }
 
+    fn compute_tray_tooltip(&self) -> String {
+        let profile = self.profiles.current();
+        let default_model = self.app_dir.join("model").join(MODEL_FILE);
+        format_tray_tooltip(&profile.settings, &default_model)
+    }
+
+    fn open_vocab_review(&self, owner: HWND) {
+        let speech = Rc::clone(&self.speech);
+        open_vocab_review_dialog(
+            owner,
+            &self.history,
+            self.palette,
+            move |text| speech.speak(text),
+        );
+    }
+
     fn sync_main_view(&self) {
         let profile = self.profiles.current();
         let (state, pill, detail_name, detail_dev) = self.compute_model_labels();
+        let tray_tip = self.compute_tray_tooltip();
         let profiles_list = self.profiles.names();
         let active_name = self.profiles.active_name();
         let startup_en = self.startup.enabled();
+        let selection_en = self.preferences.popup_enabled;
         let display = self.display.clone();
         let interaction = self.interaction.clone();
         let preferences = self.preferences.clone();
+        let recent_langs = self.preferences.recent_target_languages.clone();
         let glossary = self.glossary.clone();
         let target_code = self.target_code.clone();
         let palette = self.palette;
@@ -1350,6 +1371,7 @@ impl App {
         self.main_win.with_state(|s| {
             s.palette = palette;
             s.target_code = target_code;
+            s.recent_target_languages = recent_langs;
             s.model_state = state;
             s.model_pill_label = pill;
             s.model_detail_name = detail_name;
@@ -1366,6 +1388,8 @@ impl App {
         });
         if let Some(ref tray) = self.tray {
             tray.set_startup_enabled(startup_en);
+            tray.set_selection_enabled(selection_en);
+            tray.set_tooltip(&tray_tip);
         }
     }
 
@@ -2683,9 +2707,16 @@ impl App {
             MainAction::ChangeTarget(code) => {
                 self.target_code = code.clone();
                 self.preferences.target = code.clone();
+                self.preferences.record_recent_target_language(&code);
                 let _ = save_preferences(&self.preferences, None);
+                let recent = self.preferences.recent_target_languages.clone();
                 self.popup.set_target_code(&code);
-                self.main_win.with_state(|s| s.target_code = code);
+                self.popup.set_recent_target_languages(recent.clone());
+                self.main_win.with_state(|s| {
+                    s.target_code = code;
+                    s.recent_target_languages = recent.clone();
+                    s.preferences.recent_target_languages = recent;
+                });
             }
             MainAction::SelectTone(code) => {
                 let parsed = TranslationTone::from_code(&code);
@@ -2817,13 +2848,7 @@ impl App {
                 }
             }
             MainAction::OpenVocabReview => {
-                let speech = Rc::clone(&self.speech);
-                open_vocab_review_dialog(
-                    self.main_win.hwnd(),
-                    &self.history,
-                    self.palette,
-                    move |text| speech.speak(text),
-                );
+                self.open_vocab_review(self.main_win.hwnd());
             }
             MainAction::OcrClipboardImage {
                 width,
@@ -3107,9 +3132,12 @@ impl App {
                 }
             }
             MainAction::EditGlossary => {
-                if let Some(next) =
-                    open_glossary_dialog(self.main_win.hwnd(), &self.glossary, self.palette)
-                {
+                if let Some(next) = open_glossary_dialog(
+                    self.main_win.hwnd(),
+                    &self.glossary,
+                    &self.preferences.recent_target_languages,
+                    self.palette,
+                ) {
                     if let Err(e) = save_glossary(&next, None) {
                         show_error(self.main_win.hwnd(), PRODUCT_NAME, &format!("保存术语表失败：{e}"));
                     } else {
@@ -3132,6 +3160,7 @@ impl App {
                 };
                 self.preferences.theme_mode = normalized.to_string();
                 let _ = save_preferences(&self.preferences, None);
+                sync_app_theme_mode(&self.preferences.theme_mode);
                 let dark = resolve_dark_mode(&self.preferences.theme_mode);
                 self.palette = Palette::for_dark(dark);
                 self.popup.set_theme(self.palette);
@@ -3185,9 +3214,16 @@ impl App {
                 self.preferences.popup_enabled = !self.preferences.popup_enabled;
                 let _ = save_preferences(&self.preferences, None);
                 if !self.preferences.popup_enabled {
+                    self.cancel_popup_job();
                     self.popup.dismiss();
                 }
                 self.sync_main_view();
+                let status = if self.preferences.popup_enabled {
+                    "已开启划词浮窗翻译。"
+                } else {
+                    "已暂停划词浮窗翻译。"
+                };
+                self.set_main_status(status, false, self.preferences.popup_enabled);
             }
             MainAction::ToggleStartup => {
                 let target = !self.startup.enabled();
@@ -3280,6 +3316,9 @@ impl App {
                 }
             }
             MainAction::ThemeChanged => {
+                if self.preferences.theme_mode == "system" {
+                    sync_app_theme_mode("system");
+                }
                 let dark = resolve_dark_mode(&self.preferences.theme_mode);
                 if dark != self.palette.dark {
                     self.palette = Palette::for_dark(dark);
@@ -3369,7 +3408,15 @@ impl App {
                 }
             }
             PopupAction::ChangeTarget(code) => {
+                self.preferences.record_recent_target_language(&code);
+                let _ = save_preferences(&self.preferences, None);
+                let recent = self.preferences.recent_target_languages.clone();
                 self.popup.set_target_code(&code);
+                self.popup.set_recent_target_languages(recent.clone());
+                self.main_win.with_state(|s| {
+                    s.recent_target_languages = recent.clone();
+                    s.preferences.recent_target_languages = recent;
+                });
                 let sel = self.popup.selection();
                 if !sel.text.trim().is_empty() {
                     let src_hwnd = self.popup.source_hwnd();
@@ -3512,7 +3559,17 @@ impl App {
             TrayEvent::Open => self.main_win.show(self.preferences.maximized),
             TrayEvent::Screenshot => self.begin_screenshot(false, false),
             TrayEvent::OcrOnly => self.begin_screenshot(false, true),
-            TrayEvent::OpenVocab | TrayEvent::ToggleSelectionEnabled => {}
+            TrayEvent::OpenVocab => {
+                let owner = if unsafe { IsWindowVisible(self.main_win.hwnd()).as_bool() } {
+                    self.main_win.hwnd()
+                } else {
+                    HWND::default()
+                };
+                self.open_vocab_review(owner);
+            }
+            TrayEvent::ToggleSelectionEnabled => {
+                self.handle_main_action(MainAction::TogglePopupEnabled);
+            }
             TrayEvent::ToggleStartup => self.handle_main_action(MainAction::ToggleStartup),
             TrayEvent::Exit => self.shutdown(),
         }
@@ -3724,6 +3781,24 @@ fn shorten_model_filename(name: &str) -> String {
     shorten_label(&compact, 18)
 }
 
+fn format_tray_tooltip(settings: &ModelSettings, default_model_path: &std::path::Path) -> String {
+    if settings.backend == "cloud" {
+        let model = settings.cloud.model.trim();
+        if model.is_empty() {
+            format!("{PRODUCT_NAME} · 云端未配置")
+        } else {
+            format!("{PRODUCT_NAME} · {}", shorten_label(model, 40))
+        }
+    } else {
+        let mp = settings.model_path.as_deref().unwrap_or(default_model_path);
+        let stem = mp
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Hy-MT2".into());
+        format!("{PRODUCT_NAME} · 本地 GGUF ({})", shorten_label(&stem, 36))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public Application Entry Point (Zero-Polling MsgWaitForMultipleObjects Loop)
 // ---------------------------------------------------------------------------
@@ -3731,6 +3806,7 @@ fn shorten_model_filename(name: &str) -> String {
 pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let app_dir = app_directory();
     let preferences = load_preferences(None);
+    sync_app_theme_mode(&preferences.theme_mode);
     let palette = Palette::for_dark(resolve_dark_mode(&preferences.theme_mode));
     let initial_target = preferences.target.clone();
     let display = load_display_settings(None);
@@ -3753,6 +3829,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let initial_view = MainViewState {
         palette,
         target_code: initial_target.clone(),
+        recent_target_languages: preferences.recent_target_languages.clone(),
         model_state: "idle".into(),
         model_pill_label: "正在准备…".into(),
         model_detail_name: String::new(),
@@ -3806,6 +3883,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         bridge_popup.send(AppEvent::Popup(act));
     })?;
     popup.set_target_code(&initial_target);
+    popup.set_recent_target_languages(preferences.recent_target_languages.clone());
 
     let bridge_speech_err = bridge.clone();
     let bridge_speech_done = bridge.clone();
@@ -4000,4 +4078,52 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     // Ensure clean teardown if loop exited via external WM_QUIT
     app.borrow_mut().shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::config::CloudSettings;
+    use std::path::Path;
+
+    #[test]
+    fn format_tray_tooltip_describes_active_cloud_or_local_engine() {
+        let default_model = Path::new("model/Hy-MT2-1.8B-Q4_K_M.gguf");
+        let local = ModelSettings {
+            backend: "local".into(),
+            model_path: None,
+            cloud: CloudSettings::default(),
+            prompt_template: None,
+        };
+        assert_eq!(
+            format_tray_tooltip(&local, default_model),
+            "蓝羽翻译 · 本地 GGUF (Hy-MT2-1.8B-Q4_K_M)"
+        );
+
+        let cloud = ModelSettings {
+            backend: "cloud".into(),
+            model_path: None,
+            cloud: CloudSettings {
+                base_url: "https://api.openai.com/v1".into(),
+                model: "gpt-4o-mini".into(),
+                ..Default::default()
+            },
+            prompt_template: None,
+        };
+        assert_eq!(
+            format_tray_tooltip(&cloud, default_model),
+            "蓝羽翻译 · gpt-4o-mini"
+        );
+
+        let cloud_empty = ModelSettings {
+            backend: "cloud".into(),
+            model_path: None,
+            cloud: CloudSettings::default(),
+            prompt_template: None,
+        };
+        assert_eq!(
+            format_tray_tooltip(&cloud_empty, default_model),
+            "蓝羽翻译 · 云端未配置"
+        );
+    }
 }

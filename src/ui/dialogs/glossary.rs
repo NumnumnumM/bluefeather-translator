@@ -6,6 +6,7 @@ use super::host::{
     pick_glossary_export_file, pick_glossary_import_file, rect_contains, run_fluent_dialog,
     set_win_text, show_dropdown_menu, FluentDialogModel,
 };
+use crate::core::config::recent_target_language_items;
 use crate::core::glossary::{Glossary, GlossaryEntry, MAX_ENTRIES, MAX_TERM_LENGTH};
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::platform::theme::scale_px;
@@ -29,6 +30,7 @@ struct GlossaryModel {
     scroll_track: Option<D2D_RECT_F>,
     dragging_scroll: bool,
     lang_choices: Vec<(String, String)>,
+    recent_targets: Vec<String>,
     selected_lang: usize,
     ed_src: HWND,
     ed_tr: HWND,
@@ -501,14 +503,15 @@ impl FluentDialogModel for GlossaryModel {
         }
         match id {
             23 => {
-                let items: Vec<(String, bool)> = self
-                    .lang_choices
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, lbl))| (lbl.clone(), i == self.selected_lang))
-                    .collect();
-                if let Some(idx) = show_dropdown_menu(hwnd, anchor, &items) {
-                    self.selected_lang = idx;
+                let (items, idx_map) = build_glossary_lang_menu(
+                    &self.lang_choices,
+                    &self.recent_targets,
+                    self.selected_lang,
+                );
+                if let Some(menu_idx) = show_dropdown_menu(hwnd, anchor, &items) {
+                    if let Some(Some(choice_idx)) = idx_map.get(menu_idx).copied() {
+                        self.selected_lang = choice_idx;
+                    }
                 }
                 false
             }
@@ -651,11 +654,53 @@ impl FluentDialogModel for GlossaryModel {
     }
 }
 
-pub fn open_glossary_dialog(owner: HWND, current: &Glossary, palette: Palette) -> Option<Glossary> {
+fn build_glossary_lang_menu(
+    lang_choices: &[(String, String)],
+    recent_targets: &[String],
+    selected_lang: usize,
+) -> (Vec<(String, bool)>, Vec<Option<usize>>) {
+    let recent_non_auto: Vec<(&'static str, &'static str)> = recent_target_language_items(recent_targets)
+        .into_iter()
+        .filter(|&(code, _)| code != "auto")
+        .collect();
+    let mut items = Vec::with_capacity(lang_choices.len() + recent_non_auto.len() + 1);
+    let mut idx_map = Vec::with_capacity(lang_choices.len() + recent_non_auto.len() + 1);
+
+    if let Some((_, all_lbl)) = lang_choices.first() {
+        items.push((all_lbl.clone(), selected_lang == 0));
+        idx_map.push(Some(0));
+    }
+
+    if !recent_non_auto.is_empty() {
+        for &(code, label) in &recent_non_auto {
+            if let Some(pos) = lang_choices.iter().position(|(c, _)| c == code) {
+                items.push((label.to_string(), pos == selected_lang));
+                idx_map.push(Some(pos));
+            }
+        }
+        items.push(("---".to_string(), false));
+        idx_map.push(None);
+    }
+
+    for (pos, (_, lbl)) in lang_choices.iter().enumerate().skip(1) {
+        items.push((lbl.clone(), pos == selected_lang));
+        idx_map.push(Some(pos));
+    }
+
+    (items, idx_map)
+}
+
+pub fn open_glossary_dialog(
+    owner: HWND,
+    current: &Glossary,
+    recent_targets: &[String],
+    palette: Palette,
+) -> Option<Glossary> {
     let result = Arc::new(RefCell::new(None));
     let out = Arc::clone(&result);
     let init_entries = current.entries.clone();
     let protect_init = current.protect_literals;
+    let recent_init = recent_targets.to_vec();
     let mut lang_choices = vec![("".to_string(), "全部目标语言".to_string())];
     for &(code, label) in TARGET_LANGUAGES {
         if code != "auto" {
@@ -707,6 +752,7 @@ pub fn open_glossary_dialog(owner: HWND, current: &Glossary, palette: Palette) -
             scroll_track: None,
             dragging_scroll: false,
             lang_choices,
+            recent_targets: recent_init,
             selected_lang: 1,
             ed_src,
             ed_tr,

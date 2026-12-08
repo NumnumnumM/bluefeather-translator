@@ -1754,3 +1754,52 @@ fn selection_popup_first_show_and_cross_dpi_badge_size_stays_exact() {
         );
     }
 }
+
+#[test]
+fn manual_theme_override_and_recent_target_languages_mru_regression() {
+    use bluefeather_translator::core::config::{
+        load_preferences, recent_target_language_items, save_preferences, Preferences,
+        MAX_RECENT_TARGET_LANGUAGES,
+    };
+    use bluefeather_translator::platform::theme::{
+        is_effective_dark_mode, is_system_dark_mode, sync_app_theme_mode,
+    };
+
+    // 1. Manual Light/Dark override syncs process-wide effective theme and restores "system" cleanly.
+    sync_app_theme_mode("dark");
+    assert!(is_effective_dark_mode(), "expected dark mode when overridden to dark");
+
+    sync_app_theme_mode("light");
+    assert!(!is_effective_dark_mode(), "expected light mode when overridden to light");
+
+    sync_app_theme_mode("system");
+    assert_eq!(
+        is_effective_dark_mode(),
+        is_system_dark_mode(),
+        "restoring system mode should match OS theme"
+    );
+
+    // 2. MRU target languages preserve recency order, dedup, ignore invalid codes, cap at 5, and roundtrip on disk.
+    let mut prefs = Preferences::default();
+    for code in ["en", "ja", "fr", "bogus-xx", "de", "ko", "es", "ja"] {
+        prefs.record_recent_target_language(code);
+    }
+    assert_eq!(prefs.recent_target_languages.len(), MAX_RECENT_TARGET_LANGUAGES);
+    assert_eq!(prefs.recent_target_languages, vec!["ja", "es", "ko", "de", "fr"]);
+
+    let items = recent_target_language_items(&[
+        "ru".into(),
+        "invalid".into(),
+        "ru".into(),
+        "en".into(),
+        "zh".into(),
+    ]);
+    let codes: Vec<&str> = items.iter().map(|&(c, _)| c).collect();
+    assert_eq!(codes, vec!["ru", "en", "zh"]);
+
+    let tmp = TempDir::new("recent-langs");
+    let pref_path = tmp.0.join("preferences.json");
+    save_preferences(&prefs, Some(&pref_path)).expect("save preferences");
+    let reloaded = load_preferences(Some(&pref_path));
+    assert_eq!(reloaded.recent_target_languages, vec!["ja", "es", "ko", "de", "fr"]);
+}

@@ -31,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW,
     ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW,
-    IDC_HAND, MF_CHECKED, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN,
+    IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW,
+    TPM_LEFTALIGN,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
     WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
@@ -454,13 +455,17 @@ pub(super) fn show_dropdown_menu(
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         for (i, (label, checked)) in items.iter().enumerate() {
-            let wlabel = HSTRING::from(label.as_str());
-            let flags = if *checked {
-                MF_STRING | MF_CHECKED
+            if label == "---" {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(menu, flags, i + 1, &wlabel);
+                let wlabel = HSTRING::from(label.as_str());
+                let flags = if *checked {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(menu, flags, i + 1, &wlabel);
+            }
         }
         let mut pt = POINT {
             x: anchor.left as i32,
@@ -888,7 +893,14 @@ pub(super) fn run_fluent_dialog<F>(
             cy = (orc.top + orc.bottom) / 2;
         }
     }
-    let mon = monitor_at(cx, cy);
+    let mon = if !owner.0.is_null() {
+        monitor_at(cx, cy)
+    } else {
+        let m = monitor_at(0, 0);
+        cx = (m.work.left + m.work.right) / 2;
+        cy = (m.work.top + m.work.bottom) / 2;
+        m
+    };
     let w = scale_px(logical_w, init_dpi).min(mon.work.right - mon.work.left - 24);
     let h = scale_px(logical_h, init_dpi).min(mon.work.bottom - mon.work.top - 48);
     let x = (cx - w / 2).clamp(mon.work.left + 12, (mon.work.right - w - 12).max(mon.work.left));
@@ -958,6 +970,7 @@ pub(super) fn run_fluent_dialog<F>(
     }
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
         repaint_hwnd(hwnd);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {

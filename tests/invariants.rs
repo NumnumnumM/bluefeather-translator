@@ -192,6 +192,7 @@ fn documented_behavioral_limits_match_executable_constants() {
     assert_eq!(prefs.theme_mode, "system");
     assert_eq!(prefs.speech_rate, "1.0x");
     assert_eq!(prefs.review_profile, "");
+    assert!(prefs.recent_target_languages.is_empty());
 
     // Legacy preferences JSON without v2.2 fields must deserialize cleanly with defaults.
     let legacy_json = r#"{
@@ -213,6 +214,7 @@ fn documented_behavioral_limits_match_executable_constants() {
     assert_eq!(parsed.theme_mode, "system");
     assert_eq!(parsed.speech_rate, "1.0x");
     assert_eq!(parsed.review_profile, "");
+    assert!(parsed.recent_target_languages.is_empty());
 
     let inter = InteractionSettings::default();
     assert_eq!(inter.selection.label(), "Ctrl + Alt + T");
@@ -288,6 +290,8 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
         ("src/ui/dialogs/host.rs", "unsafe extern \"system\" fn fluent_modal_wnd_proc("),
         ("src/ui/overlay.rs", "unsafe extern \"system\" fn overlay_wnd_proc("),
         ("src/ui/richedit.rs", "unsafe extern \"system\" fn richedit_subclass_proc("),
+        ("src/platform/mouse_hook.rs", "unsafe extern \"system\" fn low_level_mouse_proc("),
+        ("src/platform/tray.rs", "unsafe extern \"system\" fn tray_wnd_proc("),
     ];
     for (file, marker) in wndprocs {
         let src = read_repo_file(file);
@@ -358,6 +362,17 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
             && main_win.contains("SWP_NOCOPYBITS")
             && main_win.contains("BeginDeferWindowPos"),
         "src/ui/main_window.rs must support WM_MOUSEWHEEL, SettingsScroll, push_clip, and SWP_NOCOPYBITS atomic EDIT moves"
+    );
+
+    // 6. Fluent message dialogs must follow effective app theme override (never bypass manual Light/Dark via is_system_dark_mode).
+    let msg_dlg = read_repo_file("src/ui/dialogs/message.rs");
+    assert!(
+        msg_dlg.contains("is_effective_dark_mode()"),
+        "src/ui/dialogs/message.rs must use is_effective_dark_mode()"
+    );
+    assert!(
+        !msg_dlg.contains("is_system_dark_mode("),
+        "src/ui/dialogs/message.rs must not call is_system_dark_mode()"
     );
 }
 
