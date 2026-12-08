@@ -189,6 +189,30 @@ fn documented_behavioral_limits_match_executable_constants() {
     assert_eq!(prefs.ocr_engine, "auto");
     assert_eq!(prefs.ocr_layout, "auto");
     assert_eq!(prefs.tone, "standard");
+    assert_eq!(prefs.theme_mode, "system");
+    assert_eq!(prefs.speech_rate, "1.0x");
+    assert_eq!(prefs.review_profile, "");
+
+    // Legacy preferences JSON without v2.2 fields must deserialize cleanly with defaults.
+    let legacy_json = r#"{
+        "target": "zh",
+        "popup_enabled": true,
+        "window_width": 920,
+        "window_height": 540,
+        "window_x": null,
+        "window_y": null,
+        "maximized": false,
+        "history_enabled": true,
+        "cache_enabled": true,
+        "idle_minutes": 10,
+        "ocr_layout": "auto",
+        "ocr_engine": "auto",
+        "tone": "standard"
+    }"#;
+    let parsed: Preferences = serde_json::from_str(legacy_json).expect("legacy prefs serde");
+    assert_eq!(parsed.theme_mode, "system");
+    assert_eq!(parsed.speech_rate, "1.0x");
+    assert_eq!(parsed.review_profile, "");
 
     let inter = InteractionSettings::default();
     assert_eq!(inter.selection.label(), "Ctrl + Alt + T");

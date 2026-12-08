@@ -11,9 +11,10 @@ pub mod local_engine;
 pub mod model_manager;
 pub mod prompt;
 pub mod rich_text;
+pub mod updater;
 
 pub const PRODUCT_NAME: &str = "蓝羽翻译";
-pub const APP_VERSION: &str = "2.1.0";
+pub const APP_VERSION: &str = "2.2.0";
 pub const CONTACT_EMAIL: &str = "shuaishek@gmail.com";
 
 pub const COMPONENTS: &[(&str, &str, &str, &str)] = &[

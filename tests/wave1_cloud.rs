@@ -13,7 +13,6 @@ use bluefeather_translator::core::prompt::{
     build_polish_instruction, polish_prompt_template, PolishMode, POLISH_CHOICES,
 };
 use bluefeather_translator::core::rich_text::RichText;
-use bluefeather_translator::platform;
 use bluefeather_translator::platform::winhttp::{HttpClient, HttpError, ParsedUrl};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -23,8 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-#[path = "../src/core/updater.rs"]
-pub mod updater;
+use bluefeather_translator::core::updater;
 
 // ---------------------------------------------------------------------------
 // Local Mock HTTP Server Helpers

@@ -118,6 +118,18 @@ pub fn atomic_write_bytes(destination: &Path, data: &[u8]) -> std::io::Result<()
 // Preferences (`preferences.json`)
 // ---------------------------------------------------------------------------
 
+fn default_theme_mode() -> String {
+    "system".into()
+}
+
+fn default_speech_rate() -> String {
+    "1.0x".into()
+}
+
+fn default_review_profile() -> String {
+    String::new()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     pub target: String,
@@ -133,6 +145,12 @@ pub struct Preferences {
     pub ocr_layout: String,
     pub ocr_engine: String, // "auto" | "winrt" | "tesseract"
     pub tone: String,       // "standard" | "academic" | "technical" | "concise"
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String, // "system" | "light" | "dark"
+    #[serde(default = "default_speech_rate")]
+    pub speech_rate: String, // "0.8x" | "1.0x" | "1.25x" | "1.5x"
+    #[serde(default = "default_review_profile")]
+    pub review_profile: String, // "" = auto-pick first other profile
 }
 
 impl Default for Preferences {
@@ -151,6 +169,9 @@ impl Default for Preferences {
             ocr_layout: "auto".into(),
             ocr_engine: "auto".into(),
             tone: "standard".into(),
+            theme_mode: default_theme_mode(),
+            speech_rate: default_speech_rate(),
+            review_profile: default_review_profile(),
         }
     }
 }
@@ -222,6 +243,22 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
     if let Some(s) = obj.get("tone").and_then(|v| v.as_str()) {
         if matches!(s, "standard" | "academic" | "technical" | "concise") {
             pref.tone = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("theme_mode").and_then(|v| v.as_str()) {
+        if matches!(s, "system" | "light" | "dark") {
+            pref.theme_mode = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("speech_rate").and_then(|v| v.as_str()) {
+        if matches!(s, "0.8x" | "1.0x" | "1.25x" | "1.5x") {
+            pref.speech_rate = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("review_profile").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.contains('\0') && trimmed.chars().count() <= MAX_PROFILE_NAME {
+            pref.review_profile = trimmed.to_string();
         }
     }
     pref

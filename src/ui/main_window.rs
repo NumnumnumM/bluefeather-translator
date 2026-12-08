@@ -1,6 +1,7 @@
 //! 方案 A · 晴空流体 (Fluent Mica) Main Window + Embedded 5-Section Settings View.
 //! Hardware-accelerated Direct2D + DirectWrite chrome with seamless RichEdit 4.1 panes.
 
+use crate::core::cloud::PROVIDER_PRESETS;
 use crate::core::config::{
     DisplaySettings, InteractionSettings, ModelSettings, Preferences, MAX_FONT_SIZE, MAX_SPACING,
     MIN_FONT_SIZE, MIN_SPACING,
@@ -8,8 +9,9 @@ use crate::core::config::{
 use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::core::local_engine::MODEL_FILE;
-use crate::core::prompt::{TranslationTone, TONE_CHOICES};
+use crate::core::prompt::{TranslationTone, POLISH_CHOICES, TONE_CHOICES};
 use crate::core::{APP_VERSION, COMPONENTS, CONTACT_EMAIL, PRODUCT_NAME};
+use crate::platform::speech::SPEECH_RATES;
 use crate::platform::theme::{decorate_window, monitor_at, rgb_to_colorref, scale_px, window_dpi};
 use crate::ui::d2d::{BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
 use crate::ui::palette::Palette;
@@ -88,7 +90,18 @@ pub enum MainAction {
     CopyResult,
     ToggleFavourite,
     EditMainSource,
+    ClearSource,
+    SwapSourceResult,
+    BackTranslate,
+    PolishText(String),
+    CompareReview,
     OpenHistory,
+    OpenVocabReview,
+    OcrClipboardImage {
+        width: i32,
+        height: i32,
+        gray: Vec<u8>,
+    },
     ModelLoadOrReload,
     ModelUnload,
     SelectProfile(String),
@@ -109,9 +122,16 @@ pub enum MainAction {
         model: String,
         api_key: String,
     },
+    FetchCloudModels {
+        base_url: String,
+        api_key: String,
+    },
     EditPrompt,
     EditGlossary,
     UpdateDisplay(DisplaySettings),
+    SetThemeMode(String),
+    SetSpeechRate(String),
+    CheckUpdate,
     EditInteraction,
     TogglePopupEnabled,
     ToggleStartup,
@@ -143,16 +163,22 @@ enum MainHit {
     LangPicker,
     TonePicker,
     EnginePill,
+    VocabBtn,
     HistoryBtn,
     SettingsBtn,
+    PolishBtn,
+    ClearSourceBtn,
     EditSourceBtn,
     SpeakSourceBtn,
+    SwapBtn,
+    BackTranslateBtn,
     FavBtn,
     CopyBtn,
     ScreenshotBtn,
     DocTranslateBtn,
     AlignedBtn,
     WordCardBtn,
+    CompareBtn,
     SpeakBtn,
     StopSpeakBtn,
     CancelBtn,
@@ -178,6 +204,8 @@ enum MainHit {
     DevCpu,
     ModelLoadBtn,
     ModelUnloadBtn,
+    CloudPresetBtn,
+    CloudFetchModelsBtn,
     CloudTestBtn,
     CloudSaveBtn,
     EditPromptBtn,
@@ -191,6 +219,9 @@ enum MainHit {
     BtnSizeSmall,
     BtnSizeMedium,
     BtnSizeLarge,
+    ThemeSystem,
+    ThemeLight,
+    ThemeDark,
     // Settings: Interaction
     EditRulesBtn,
     TogglePopup,
@@ -199,6 +230,7 @@ enum MainHit {
     ToggleHistory,
     ToggleCache,
     OpenHistoryBtn,
+    OpenVocabBtn,
     ClearCacheBtn,
     IdlePicker,
     OcrEngAuto,
@@ -207,7 +239,9 @@ enum MainHit {
     OcrAuto,
     OcrBlock,
     OcrSparse,
+    SpeechRate(usize),
     // Settings: About
+    CheckUpdateBtn,
     CopyEmailBtn,
     CompSource(usize),
     OpenLicensesBtn,
@@ -245,6 +279,8 @@ pub struct MainViewState {
     pub cloud_feedback: String,
     pub cloud_feedback_error: bool,
     pub cloud_testing: bool,
+    pub cloud_fetching_models: bool,
+    pub checking_update: bool,
     pub display: DisplaySettings,
     pub interaction: InteractionSettings,
     pub preferences: Preferences,
@@ -468,6 +504,63 @@ impl MainWindow {
         })
     }
 
+    pub fn is_settings_open(&self) -> bool {
+        MAIN_INST.with(|c| {
+            c.try_borrow()
+                .ok()
+                .is_some_and(|b| b.as_ref().is_some_and(|m| m.state.settings_open))
+        })
+    }
+
+    pub fn set_cloud_model_text(&self, model: &str) {
+        MAIN_INST.with(|c| {
+            if let Ok(b) = c.try_borrow() {
+                if let Some(m) = b.as_ref() {
+                    set_edit_text(m.cloud_model_edit, model);
+                }
+            }
+        });
+    }
+
+    pub fn pick_cloud_model_popup(&self, models: &[String]) -> Option<String> {
+        if models.is_empty() {
+            return None;
+        }
+        let anchor_opt = MAIN_INST.with(|c| {
+            c.try_borrow().ok().and_then(|b| {
+                b.as_ref().and_then(|m| {
+                    if !m.state.settings_open
+                        || m.state.section != SettingsSection::Model
+                        || m.state.model_settings.backend != "cloud"
+                    {
+                        return None;
+                    }
+                    let rect = m
+                        .hits
+                        .iter()
+                        .find(|hb| hb.id == MainHit::CloudFetchModelsBtn)
+                        .map(|hb| hb.rect)
+                        .unwrap_or(D2D_RECT_F {
+                            left: 360.0,
+                            top: 260.0,
+                            right: 460.0,
+                            bottom: 290.0,
+                        });
+                    let cur_model = get_edit_text(m.cloud_model_edit);
+                    Some((m.hwnd, rect, cur_model))
+                })
+            })
+        });
+        let (hwnd, anchor, cur_model) = anchor_opt?;
+        let capped: Vec<&String> = models.iter().take(60).collect();
+        let items: Vec<(String, bool)> = capped
+            .iter()
+            .map(|id| ((*id).clone(), id.as_str() == cur_model.trim()))
+            .collect();
+        let idx = show_popup_menu_hwnd(hwnd, anchor, &items)?;
+        capped.get(idx).map(|s| (*s).clone())
+    }
+
     pub fn open_settings(&self, section: SettingsSection) {
         self.with_state(|s| {
             s.settings_open = true;
@@ -577,6 +670,9 @@ impl MainWindow {
                         let _ = DeleteObject(HGDIOBJ(m.edit_brush.0));
                         m.edit_brush =
                             CreateSolidBrush(COLORREF(rgb_to_colorref(m.state.palette.card)));
+                        for ed in [m.cloud_url_edit, m.cloud_model_edit, m.cloud_key_edit] {
+                            let _ = InvalidateRect(ed, None, true);
+                        }
                     }
                     m.sync_editors();
                 } else if m.state.display != prev_disp {
@@ -750,7 +846,7 @@ impl MainInner {
                     let mut visible_edits = Vec::with_capacity(edits.len());
                     for (i, ed) in edits.into_iter().enumerate() {
                         let shell_top =
-                            ((164.0 + 89.0 + (i as f32) * 38.0 - self.settings_scroll_y) * sc)
+                            ((164.0 + 120.0 + (i as f32) * 38.0 - self.settings_scroll_y) * sc)
                                 .round() as i32;
                         let shell_bot = shell_top + self.px(30);
                         let ey = shell_top + self.px(5);
@@ -1212,12 +1308,35 @@ fn paint_translation_view(
         enabled: true,
     });
 
+    let vocab_r = D2D_RECT_F {
+        left: hist_r.left - 6.0 * sc - ico_sz,
+        top: ico_y,
+        right: hist_r.left - 6.0 * sc,
+        bottom: ico_y + ico_sz,
+    };
+    c.draw_pill_button(
+        vocab_r,
+        "",
+        Some(IconKind::Book),
+        BtnStyle::Ghost,
+        hover == Some(MainHit::VocabBtn),
+        pressed == Some(MainHit::VocabBtn),
+        false,
+        dpi,
+        &pal,
+    );
+    hits.push(HitBox {
+        id: MainHit::VocabBtn,
+        rect: vocab_r,
+        enabled: true,
+    });
+
     // Engine Status Pill with live colored indicator dot
     let eng_w = ((st.model_pill_label.chars().count() as f32) * 8.2 + 54.0).clamp(130.0, 235.0) * sc;
     let eng_r = D2D_RECT_F {
-        left: (hist_r.left - 10.0 * sc - eng_w).max(tone_r.right + 10.0 * sc),
+        left: (vocab_r.left - 10.0 * sc - eng_w).max(tone_r.right + 10.0 * sc),
         top: (topbar_h - 30.0 * sc) * 0.5,
-        right: hist_r.left - 10.0 * sc,
+        right: vocab_r.left - 10.0 * sc,
         bottom: (topbar_h + 30.0 * sc) * 0.5,
     };
     if eng_r.right - eng_r.left > 90.0 * sc {
@@ -1314,7 +1433,7 @@ fn paint_translation_view(
         false,
     );
 
-    // Source header micro-buttons: `朗读` icon + `校正原文`
+    // Source header micro-buttons: `润色 ▾` + `清空` + `校正原文` + `朗读` icon
     let mb_h = 24.0 * sc;
     let mb_y = left_card.top + (head_h - mb_h) * 0.5;
     let spk_src_r = D2D_RECT_F {
@@ -1340,15 +1459,17 @@ fn paint_translation_view(
         enabled: st.source_chars > 0,
     });
 
+    let narrow_card = card_w < 335.0 * sc;
+    let edit_w = if narrow_card { 58.0 * sc } else { 84.0 * sc };
     let edit_src_r = D2D_RECT_F {
-        left: spk_src_r.left - 6.0 * sc - 92.0 * sc,
+        left: spk_src_r.left - 5.0 * sc - edit_w,
         top: mb_y,
-        right: spk_src_r.left - 6.0 * sc,
+        right: spk_src_r.left - 5.0 * sc,
         bottom: mb_y + mb_h,
     };
     c.draw_pill_button(
         edit_src_r,
-        "校正原文",
+        if narrow_card { "校正" } else { "校正原文" },
         Some(IconKind::Wand),
         BtnStyle::Secondary,
         hover == Some(MainHit::EditSourceBtn),
@@ -1362,6 +1483,58 @@ fn paint_translation_view(
         rect: edit_src_r,
         enabled: true,
     });
+
+    let clear_src_r = D2D_RECT_F {
+        left: edit_src_r.left - 5.0 * sc - 44.0 * sc,
+        top: mb_y,
+        right: edit_src_r.left - 5.0 * sc,
+        bottom: mb_y + mb_h,
+    };
+    c.draw_pill_button(
+        clear_src_r,
+        "清空",
+        None,
+        BtnStyle::Secondary,
+        hover == Some(MainHit::ClearSourceBtn),
+        pressed == Some(MainHit::ClearSourceBtn),
+        st.source_chars == 0,
+        dpi,
+        &pal,
+    );
+    hits.push(HitBox {
+        id: MainHit::ClearSourceBtn,
+        rect: clear_src_r,
+        enabled: st.source_chars > 0,
+    });
+
+    let polish_r = D2D_RECT_F {
+        left: clear_src_r.left - 5.0 * sc - 62.0 * sc,
+        top: mb_y,
+        right: clear_src_r.left - 5.0 * sc,
+        bottom: mb_y + mb_h,
+    };
+    if polish_r.left >= left_card.left + 52.0 * sc {
+        c.draw_pill_button(
+            polish_r,
+            "润色 ▾",
+            None,
+            if st.source_chars > 0 {
+                BtnStyle::SoftAccent
+            } else {
+                BtnStyle::Secondary
+            },
+            hover == Some(MainHit::PolishBtn),
+            pressed == Some(MainHit::PolishBtn),
+            st.source_chars == 0,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: MainHit::PolishBtn,
+            rect: polish_r,
+            enabled: st.source_chars > 0,
+        });
+    }
 
     // Source card footer
     c.draw_line(
@@ -1392,11 +1565,26 @@ fn paint_translation_view(
         pal.muted,
         false,
     );
-    if card_w >= 260.0 * sc {
+    if card_w >= 335.0 * sc {
         c.draw_text(
-            "支持拖入 .txt / .md / .srt 文档",
+            "拖入文档/图片 · Ctrl+V 贴图识字",
             D2D_RECT_F {
                 left: left_card.left + 130.0 * sc,
+                top: left_card.bottom - foot_h,
+                right: left_card.right - 16.0 * sc,
+                bottom: left_card.bottom,
+            },
+            10.5 * sc,
+            0,
+            2,
+            pal.muted,
+            false,
+        );
+    } else if card_w >= 250.0 * sc {
+        c.draw_text(
+            "支持拖入文档或图片",
+            D2D_RECT_F {
+                left: left_card.left + 120.0 * sc,
                 top: left_card.bottom - foot_h,
                 right: left_card.right - 16.0 * sc,
                 bottom: left_card.bottom,
@@ -1440,20 +1628,8 @@ fn paint_translation_view(
         pal.muted,
         false,
     );
-    if !st.result_badge.is_empty() {
-        let bw = ((st.result_badge.chars().count() as f32) * 9.0 + 18.0).clamp(58.0, 150.0) * sc;
-        let br = D2D_RECT_F {
-            left: right_card.left + 52.0 * sc,
-            top: right_card.top + (head_h - 20.0 * sc) * 0.5,
-            right: right_card.left + 52.0 * sc + bw,
-            bottom: right_card.top + (head_h + 20.0 * sc) * 0.5,
-        };
-        c.fill_round_rect(br, 6.0 * sc, pal.accent_soft, 1.0);
-        c.draw_text(&st.result_badge, br, 10.5 * sc, 1, 1, pal.accent_text, false);
-    }
-
-    // Result header micro-buttons: `复制` + `收藏`
-    let copy_w = if st.copied_feedback { 66.0 * sc } else { 62.0 * sc };
+    // Result header micro-buttons: `互换` + `回译` + `收藏` + `复制`
+    let copy_w = if st.copied_feedback { 66.0 * sc } else { 60.0 * sc };
     let copy_r = D2D_RECT_F {
         left: right_card.right - 14.0 * sc - copy_w,
         top: mb_y,
@@ -1478,9 +1654,9 @@ fn paint_translation_view(
     });
 
     let fav_r = D2D_RECT_F {
-        left: copy_r.left - 6.0 * sc - 62.0 * sc,
+        left: copy_r.left - 5.0 * sc - 58.0 * sc,
         top: mb_y,
-        right: copy_r.left - 6.0 * sc,
+        right: copy_r.left - 5.0 * sc,
         bottom: mb_y + mb_h,
     };
     c.draw_pill_button(
@@ -1507,6 +1683,91 @@ fn paint_translation_view(
         rect: fav_r,
         enabled: st.has_result,
     });
+
+    let mut leftmost_res_btn = fav_r.left;
+    let back_tr_r = D2D_RECT_F {
+        left: fav_r.left - 5.0 * sc - 44.0 * sc,
+        top: mb_y,
+        right: fav_r.left - 5.0 * sc,
+        bottom: mb_y + mb_h,
+    };
+    if back_tr_r.left >= right_card.left + 52.0 * sc {
+        c.draw_pill_button(
+            back_tr_r,
+            "回译",
+            None,
+            BtnStyle::Secondary,
+            hover == Some(MainHit::BackTranslateBtn),
+            pressed == Some(MainHit::BackTranslateBtn),
+            !st.has_result,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: MainHit::BackTranslateBtn,
+            rect: back_tr_r,
+            enabled: st.has_result,
+        });
+        leftmost_res_btn = back_tr_r.left;
+
+        let swap_r = D2D_RECT_F {
+            left: back_tr_r.left - 5.0 * sc - 44.0 * sc,
+            top: mb_y,
+            right: back_tr_r.left - 5.0 * sc,
+            bottom: mb_y + mb_h,
+        };
+        if swap_r.left >= right_card.left + 52.0 * sc {
+            c.draw_pill_button(
+                swap_r,
+                "互换",
+                None,
+                BtnStyle::Secondary,
+                hover == Some(MainHit::SwapBtn),
+                pressed == Some(MainHit::SwapBtn),
+                !st.has_result,
+                dpi,
+                &pal,
+            );
+            hits.push(HitBox {
+                id: MainHit::SwapBtn,
+                rect: swap_r,
+                enabled: st.has_result,
+            });
+            leftmost_res_btn = swap_r.left;
+        }
+    }
+
+    if !st.result_badge.is_empty() {
+        let badge_left = right_card.left + 50.0 * sc;
+        let max_badge_right = leftmost_res_btn - 6.0 * sc;
+        let avail = max_badge_right - badge_left;
+        if avail >= 42.0 * sc {
+            let bw = ((st.result_badge.chars().count() as f32) * 8.6 + 16.0)
+                .clamp(52.0, 152.0)
+                * sc;
+            let br = D2D_RECT_F {
+                left: badge_left,
+                top: right_card.top + (head_h - 20.0 * sc) * 0.5,
+                right: (badge_left + bw).min(max_badge_right),
+                bottom: right_card.top + (head_h + 20.0 * sc) * 0.5,
+            };
+            c.fill_round_rect(br, 6.0 * sc, pal.accent_soft, 1.0);
+            c.draw_text(
+                &st.result_badge,
+                D2D_RECT_F {
+                    left: br.left + 4.0 * sc,
+                    top: br.top,
+                    right: br.right - 4.0 * sc,
+                    bottom: br.bottom,
+                },
+                10.5 * sc,
+                1,
+                1,
+                pal.accent_text,
+                false,
+            );
+        }
+    }
 
     // Result card footer
     c.draw_line(
@@ -1630,7 +1891,7 @@ fn paint_translation_view(
     let ocr_r = D2D_RECT_F {
         left: lx,
         top: by,
-        right: lx + 110.0 * sc,
+        right: lx + 104.0 * sc,
         bottom: by + bh,
     };
     c.draw_pill_button(
@@ -1649,15 +1910,22 @@ fn paint_translation_view(
         rect: ocr_r,
         enabled: true,
     });
-    lx = ocr_r.right + 7.0 * sc;
+    lx = ocr_r.right + 6.0 * sc;
 
-    for (id, label, icon, enabled) in [
-        (MainHit::DocTranslateBtn, "文档翻译", IconKind::Type, true),
-        (MainHit::AlignedBtn, "段落对照", IconKind::Columns, st.has_segments),
-        (MainHit::WordCardBtn, "生词卡", IconKind::Book, st.source_chars > 0),
-        (MainHit::SpeakBtn, "朗读", IconKind::Speaker, st.has_result),
+    for (id, label, icon, enabled, bw_log) in [
+        (MainHit::DocTranslateBtn, "文档/图片", IconKind::Type, true, 98.0f32),
+        (MainHit::AlignedBtn, "段落对照", IconKind::Columns, st.has_segments, 94.0),
+        (MainHit::WordCardBtn, "生词卡", IconKind::Book, st.source_chars > 0, 80.0),
+        (
+            MainHit::CompareBtn,
+            "精翻复核",
+            IconKind::Zap,
+            st.has_result && st.source_chars > 0,
+            94.0,
+        ),
+        (MainHit::SpeakBtn, "朗读", IconKind::Speaker, st.has_result, 68.0),
     ] {
-        let bw = (label.chars().count() as f32 * 13.5 + 52.0) * sc;
+        let bw = bw_log * sc;
         let br = D2D_RECT_F {
             left: lx,
             top: by,
@@ -1681,14 +1949,14 @@ fn paint_translation_view(
                 rect: br,
                 enabled,
             });
-            lx = br.right + 7.0 * sc;
+            lx = br.right + 6.0 * sc;
         }
     }
 
     let stop_r = D2D_RECT_F {
         left: lx,
         top: by,
-        right: lx + 54.0 * sc,
+        right: lx + 48.0 * sc,
         bottom: by + bh,
     };
     if stop_r.right <= right_limit {
@@ -1736,14 +2004,14 @@ fn settings_content_bottom_logical(st: &MainViewState) -> f32 {
     match st.section {
         SettingsSection::Model => {
             if st.model_settings.backend == "cloud" {
-                516.0
+                548.0
             } else {
                 472.0
             }
         }
-        SettingsSection::Display => 372.0,
+        SettingsSection::Display => 426.0,
         SettingsSection::Interaction => 382.0,
-        SettingsSection::Data => 468.0,
+        SettingsSection::Data => 524.0,
         SettingsSection::About => 176.0 + (COMPONENTS.len() as f32) * 48.0 + 12.0 + 12.0 + 28.0 + 22.0,
     }
 }
@@ -1975,7 +2243,7 @@ fn paint_settings_view(
                 left: cx,
                 top: 164.0 * sc + sy,
                 right: cx + cw,
-                bottom: (if is_cloud { 422.0 } else { 378.0 }) * sc + sy,
+                bottom: (if is_cloud { 446.0 } else { 378.0 }) * sc + sy,
             };
             c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
             c.draw_text(
@@ -2041,10 +2309,74 @@ fn paint_settings_view(
                 hits.push(HitBox { id: MainHit::ModelLoadBtn, rect: ld, enabled: st.model_state != "loading" });
                 hits.push(HitBox { id: MainHit::ModelUnloadBtn, rect: ul, enabled: st.model_state == "ready" });
             } else {
+                // Provider presets & /models discovery row
+                let py_row = c2.top + 80.0 * sc;
+                c.draw_text(
+                    "快捷预设",
+                    D2D_RECT_F { left: c2.left + 16.0 * sc, top: py_row, right: c2.left + 108.0 * sc, bottom: py_row + 28.0 * sc },
+                    12.0 * sc,
+                    0,
+                    0,
+                    pal.muted,
+                    false,
+                );
+                let preset_r = D2D_RECT_F {
+                    left: c2.left + 114.0 * sc,
+                    top: py_row,
+                    right: c2.left + 228.0 * sc,
+                    bottom: py_row + 28.0 * sc,
+                };
+                let fetch_r = D2D_RECT_F {
+                    left: preset_r.right + 8.0 * sc,
+                    top: py_row,
+                    right: preset_r.right + 96.0 * sc,
+                    bottom: py_row + 28.0 * sc,
+                };
+                c.draw_pill_button(
+                    preset_r,
+                    "常用服务商 ▾",
+                    None,
+                    BtnStyle::SoftAccent,
+                    hover == Some(MainHit::CloudPresetBtn),
+                    pressed == Some(MainHit::CloudPresetBtn),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                c.draw_pill_button(
+                    fetch_r,
+                    if st.cloud_fetching_models { "拉取中…" } else { "拉取模型" },
+                    None,
+                    BtnStyle::Secondary,
+                    hover == Some(MainHit::CloudFetchModelsBtn),
+                    pressed == Some(MainHit::CloudFetchModelsBtn),
+                    st.cloud_fetching_models,
+                    dpi,
+                    &pal,
+                );
+                hits.push(HitBox { id: MainHit::CloudPresetBtn, rect: preset_r, enabled: true });
+                hits.push(HitBox { id: MainHit::CloudFetchModelsBtn, rect: fetch_r, enabled: !st.cloud_fetching_models });
+                if c2.right - 16.0 * sc - (fetch_r.right + 10.0 * sc) >= 110.0 * sc {
+                    c.draw_text(
+                        "支持 OpenAI 兼容 /models",
+                        D2D_RECT_F {
+                            left: fetch_r.right + 10.0 * sc,
+                            top: py_row,
+                            right: c2.right - 16.0 * sc,
+                            bottom: py_row + 28.0 * sc,
+                        },
+                        11.0 * sc,
+                        0,
+                        0,
+                        pal.muted,
+                        false,
+                    );
+                }
+
                 // Cloud fields labels + Fluent rounded input shells (native HWND edits placed by layout())
                 let labels = ["API 地址", "模型名称", "API 密钥"];
                 for (i, lbl) in labels.iter().enumerate() {
-                    let y = c2.top + (89.0 + (i as f32) * 38.0) * sc;
+                    let y = c2.top + (120.0 + (i as f32) * 38.0) * sc;
                     c.draw_text(
                         lbl,
                         D2D_RECT_F { left: c2.left + 16.0 * sc, top: y, right: c2.left + 108.0 * sc, bottom: y + 30.0 * sc },
@@ -2116,8 +2448,8 @@ fn paint_settings_view(
         }
 
         SettingsSection::Display => {
-            let split = (cw * 0.56).max(260.0 * sc);
-            let left = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + split, bottom: 350.0 * sc + sy };
+            let split = (cw * 0.58).max(276.0 * sc).min((cw - 140.0 * sc).max(240.0 * sc));
+            let left = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + split, bottom: 404.0 * sc + sy };
             c.draw_card(left, 12.0 * sc, pal.card, pal.border, pal.dark);
 
             // Row 1: Font Family
@@ -2173,8 +2505,25 @@ fn paint_settings_view(
                 bx += 48.0 * sc;
             }
 
+            // Row 5: Manual Theme Mode (`跟随系统` / `浅色` / `深色`)
+            let r5y = r4y + 54.0 * sc;
+            c.draw_line(left.left + 16.0 * sc, r5y - 12.0 * sc, left.right - 16.0 * sc, r5y - 12.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_text("界面主题", D2D_RECT_F { left: left.left + 16.0 * sc, top: r5y, right: left.left + 84.0 * sc, bottom: r5y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
+            let mut tx = left.right - 16.0 * sc - 166.0 * sc;
+            for (hit, key, lbl, bw) in [
+                (MainHit::ThemeSystem, "system", "跟随系统", 68.0 * sc),
+                (MainHit::ThemeLight, "light", "浅色", 44.0 * sc),
+                (MainHit::ThemeDark, "dark", "深色", 44.0 * sc),
+            ] {
+                let tr = D2D_RECT_F { left: tx, top: r5y, right: tx + bw, bottom: r5y + 28.0 * sc };
+                let on = st.preferences.theme_mode == key;
+                c.draw_pill_button(tr, lbl, None, if on { BtnStyle::Primary } else { BtnStyle::Secondary }, hover == Some(hit), pressed == Some(hit), false, dpi, &pal);
+                hits.push(HitBox { id: hit, rect: tr, enabled: true });
+                tx += bw + 5.0 * sc;
+            }
+
             // Right Live Preview Card
-            let prev = D2D_RECT_F { left: left.right + 16.0 * sc, top: 88.0 * sc + sy, right: cx + cw, bottom: 350.0 * sc + sy };
+            let prev = D2D_RECT_F { left: left.right + 16.0 * sc, top: 88.0 * sc + sy, right: cx + cw, bottom: 404.0 * sc + sy };
             c.draw_card(prev, 12.0 * sc, pal.card, pal.border_accent, pal.dark);
             c.draw_text("实时预览", D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.top + 12.0 * sc, right: prev.right - 16.0 * sc, bottom: prev.top + 34.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
             let sample_box = D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.top + 44.0 * sc, right: prev.right - 16.0 * sc, bottom: prev.bottom - 78.0 * sc };
@@ -2228,13 +2577,16 @@ fn paint_settings_view(
             c.draw_line(c1.left + 16.0 * sc, c1.top + 62.0 * sc, c1.right - 16.0 * sc, c1.top + 62.0 * sc, pal.border, 0.7, 1.0);
             draw_toggle_row(c, c1.left, c1.right, c1.top + 72.0 * sc, "复用翻译缓存", "相同内容与配置再次翻译时，毫秒级直接返回已有译文。", st.preferences.cache_enabled, MainHit::ToggleCache, sc, &pal, hits);
             let hb = D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.bottom - 38.0 * sc, right: c1.left + 114.0 * sc, bottom: c1.bottom - 12.0 * sc };
-            let cb = D2D_RECT_F { left: hb.right + 8.0 * sc, top: hb.top, right: hb.right + 96.0 * sc, bottom: hb.bottom };
+            let vb = D2D_RECT_F { left: hb.right + 8.0 * sc, top: hb.top, right: hb.right + 106.0 * sc, bottom: hb.bottom };
+            let cb = D2D_RECT_F { left: vb.right + 8.0 * sc, top: hb.top, right: vb.right + 96.0 * sc, bottom: hb.bottom };
             c.draw_pill_button(hb, "历史与收藏", None, BtnStyle::Secondary, hover == Some(MainHit::OpenHistoryBtn), pressed == Some(MainHit::OpenHistoryBtn), false, dpi, &pal);
+            c.draw_pill_button(vb, "生词本复习", None, BtnStyle::SoftAccent, hover == Some(MainHit::OpenVocabBtn), pressed == Some(MainHit::OpenVocabBtn), false, dpi, &pal);
             c.draw_pill_button(cb, "清空缓存", None, BtnStyle::Secondary, hover == Some(MainHit::ClearCacheBtn), pressed == Some(MainHit::ClearCacheBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::OpenHistoryBtn, rect: hb, enabled: true });
+            hits.push(HitBox { id: MainHit::OpenVocabBtn, rect: vb, enabled: true });
             hits.push(HitBox { id: MainHit::ClearCacheBtn, rect: cb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 266.0 * sc + sy, right: cx + cw, bottom: 446.0 * sc + sy };
+            let c2 = D2D_RECT_F { left: cx, top: 266.0 * sc + sy, right: cx + cw, bottom: 502.0 * sc + sy };
             c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
             let y1 = c2.top + 12.0 * sc;
             c.draw_text("空闲释放本地模型", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y1, right: c2.right - 160.0 * sc, bottom: y1 + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
@@ -2279,16 +2631,42 @@ fn paint_settings_view(
                 hits.push(HitBox { id: hit, rect: r, enabled: true });
                 ox += 80.0 * sc;
             }
+
+            c.draw_line(c2.left + 16.0 * sc, c2.top + 176.0 * sc, c2.right - 16.0 * sc, c2.top + 176.0 * sc, pal.border, 0.7, 1.0);
+            let y4 = c2.top + 188.0 * sc;
+            c.draw_text("朗读语速", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y4, right: c2.left + 140.0 * sc, bottom: y4 + 28.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            let mut sx_rate = c2.right - 16.0 * sc - (58.0 * 4.0 + 6.0 * 3.0) * sc;
+            for (idx, &(code, _full_lbl)) in SPEECH_RATES.iter().enumerate() {
+                let short_lbl = code.replace('x', "×");
+                let r = D2D_RECT_F { left: sx_rate, top: y4, right: sx_rate + 58.0 * sc, bottom: y4 + 28.0 * sc };
+                let on = st.preferences.speech_rate == code;
+                c.draw_pill_button(
+                    r,
+                    &short_lbl,
+                    None,
+                    if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary },
+                    hover == Some(MainHit::SpeechRate(idx)),
+                    pressed == Some(MainHit::SpeechRate(idx)),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                hits.push(HitBox { id: MainHit::SpeechRate(idx), rect: r, enabled: true });
+                sx_rate += 64.0 * sc;
+            }
         }
 
         SettingsSection::About => {
             let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 164.0 * sc + sy };
             c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
             c.draw_brand_logo(D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 18.0 * sc, right: c1.left + 56.0 * sc, bottom: c1.top + 58.0 * sc });
-            c.draw_text(&format!("{PRODUCT_NAME}  v{APP_VERSION}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 14.0 * sc, right: c1.right - 110.0 * sc, bottom: c1.top + 38.0 * sc }, 15.0 * sc, 2, 0, pal.ink, false);
-            c.draw_text(&format!("联系邮箱：{CONTACT_EMAIL}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 40.0 * sc, right: c1.right - 110.0 * sc, bottom: c1.top + 60.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
             let em_r = D2D_RECT_F { left: c1.right - 16.0 * sc - 84.0 * sc, top: c1.top + 24.0 * sc, right: c1.right - 16.0 * sc, bottom: c1.top + 52.0 * sc };
+            let upd_r = D2D_RECT_F { left: em_r.left - 8.0 * sc - 84.0 * sc, top: c1.top + 24.0 * sc, right: em_r.left - 8.0 * sc, bottom: c1.top + 52.0 * sc };
+            c.draw_text(&format!("{PRODUCT_NAME}  v{APP_VERSION}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 14.0 * sc, right: upd_r.left - 10.0 * sc, bottom: c1.top + 38.0 * sc }, 15.0 * sc, 2, 0, pal.ink, false);
+            c.draw_text(&format!("联系邮箱：{CONTACT_EMAIL}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 40.0 * sc, right: upd_r.left - 10.0 * sc, bottom: c1.top + 60.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
+            c.draw_pill_button(upd_r, if st.checking_update { "检查中…" } else { "检查更新" }, None, BtnStyle::SoftAccent, hover == Some(MainHit::CheckUpdateBtn), pressed == Some(MainHit::CheckUpdateBtn), st.checking_update, dpi, &pal);
             c.draw_pill_button(em_r, "复制邮箱", None, BtnStyle::Secondary, hover == Some(MainHit::CopyEmailBtn), pressed == Some(MainHit::CopyEmailBtn), false, dpi, &pal);
+            hits.push(HitBox { id: MainHit::CheckUpdateBtn, rect: upd_r, enabled: !st.checking_update });
             hits.push(HitBox { id: MainHit::CopyEmailBtn, rect: em_r, enabled: true });
 
             let c2 = D2D_RECT_F { left: cx, top: 176.0 * sc + sy, right: cx + cw, bottom: 176.0 * sc + sy + (COMPONENTS.len() as f32) * 48.0 * sc + 12.0 * sc };
@@ -2840,6 +3218,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                 items.push(("打开模型与提示词设置".into(), false));
                 pending_menu = Some((m.hwnd, anchor, MainHit::EnginePill, items));
             }
+            MainHit::VocabBtn | MainHit::OpenVocabBtn => act = Some(MainAction::OpenVocabReview),
             MainHit::HistoryBtn | MainHit::OpenHistoryBtn => act = Some(MainAction::OpenHistory),
             MainHit::SettingsBtn => {
                 m.state.settings_open = true;
@@ -2877,14 +3256,25 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                 m.layout();
             }
             MainHit::ExitBtn => act = Some(MainAction::ExitApp),
+            MainHit::PolishBtn => {
+                let items: Vec<(String, bool)> = POLISH_CHOICES
+                    .iter()
+                    .map(|&(_code, label)| (label.to_string(), false))
+                    .collect();
+                pending_menu = Some((m.hwnd, anchor, MainHit::PolishBtn, items));
+            }
+            MainHit::ClearSourceBtn => act = Some(MainAction::ClearSource),
             MainHit::EditSourceBtn => act = Some(MainAction::EditMainSource),
             MainHit::SpeakSourceBtn => act = Some(MainAction::SpeakSource),
+            MainHit::SwapBtn => act = Some(MainAction::SwapSourceResult),
+            MainHit::BackTranslateBtn => act = Some(MainAction::BackTranslate),
             MainHit::FavBtn => act = Some(MainAction::ToggleFavourite),
             MainHit::CopyBtn => act = Some(MainAction::CopyResult),
             MainHit::ScreenshotBtn => act = Some(MainAction::Screenshot),
             MainHit::DocTranslateBtn => act = Some(MainAction::TranslateDocument(None)),
             MainHit::AlignedBtn => act = Some(MainAction::AlignedReading),
             MainHit::WordCardBtn => act = Some(MainAction::WordCard),
+            MainHit::CompareBtn => act = Some(MainAction::CompareReview),
             MainHit::SpeakBtn => act = Some(MainAction::SpeakTranslation),
             MainHit::StopSpeakBtn => act = Some(MainAction::StopSpeech),
             MainHit::CancelBtn => act = Some(MainAction::CancelTranslation),
@@ -2911,6 +3301,20 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::DevCpu => act = Some(MainAction::SelectInferenceDevice("cpu".into())),
             MainHit::ModelLoadBtn => act = Some(MainAction::ModelLoadOrReload),
             MainHit::ModelUnloadBtn => act = Some(MainAction::ModelUnload),
+            MainHit::CloudPresetBtn => {
+                let cur_url = get_edit_text(m.cloud_url_edit);
+                let items: Vec<(String, bool)> = PROVIDER_PRESETS
+                    .iter()
+                    .map(|p| (format!("{}  ({})", p.name, p.default_model), cur_url.trim().eq_ignore_ascii_case(p.base_url)))
+                    .collect();
+                pending_menu = Some((m.hwnd, anchor, MainHit::CloudPresetBtn, items));
+            }
+            MainHit::CloudFetchModelsBtn => {
+                act = Some(MainAction::FetchCloudModels {
+                    base_url: get_edit_text(m.cloud_url_edit),
+                    api_key: get_edit_text(m.cloud_key_edit),
+                });
+            }
             MainHit::CloudTestBtn => {
                 act = Some(MainAction::TestCloud {
                     base_url: get_edit_text(m.cloud_url_edit),
@@ -2966,6 +3370,9 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                 .to_string();
                 act = Some(MainAction::UpdateDisplay(d));
             }
+            MainHit::ThemeSystem => act = Some(MainAction::SetThemeMode("system".into())),
+            MainHit::ThemeLight => act = Some(MainAction::SetThemeMode("light".into())),
+            MainHit::ThemeDark => act = Some(MainAction::SetThemeMode("dark".into())),
 
             // Settings: Interaction & Data & About
             MainHit::EditRulesBtn => act = Some(MainAction::EditInteraction),
@@ -2988,6 +3395,12 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::OcrAuto => act = Some(MainAction::SetOcrLayout("auto".into())),
             MainHit::OcrBlock => act = Some(MainAction::SetOcrLayout("block".into())),
             MainHit::OcrSparse => act = Some(MainAction::SetOcrLayout("sparse".into())),
+            MainHit::SpeechRate(idx) => {
+                if let Some(&(code, _)) = SPEECH_RATES.get(idx) {
+                    act = Some(MainAction::SetSpeechRate(code.to_string()));
+                }
+            }
+            MainHit::CheckUpdateBtn => act = Some(MainAction::CheckUpdate),
             MainHit::CopyEmailBtn => act = Some(MainAction::CopyContactEmail),
             MainHit::CompSource(idx) => {
                 if let Some(&(_, _, _, url)) = COMPONENTS.get(idx) {
@@ -3058,6 +3471,23 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                         let opts = [0, 5, 10, 15, 30, 60];
                         if let Some(&min) = opts.get(idx) {
                             act = Some(MainAction::SetIdleMinutes(min));
+                        }
+                    }
+                    MainHit::PolishBtn => {
+                        if let Some(&(code, _)) = POLISH_CHOICES.get(idx) {
+                            act = Some(MainAction::PolishText(code.to_string()));
+                        }
+                    }
+                    MainHit::CloudPresetBtn => {
+                        if let Some(preset) = PROVIDER_PRESETS.get(idx) {
+                            set_edit_text(m.cloud_url_edit, preset.base_url);
+                            set_edit_text(m.cloud_model_edit, preset.default_model);
+                            m.state.cloud_feedback = if preset.requires_key {
+                                format!("已填入 {} 预设，请填写 API 密钥后保存。", preset.name)
+                            } else {
+                                format!("已填入 {} 本地预设，可直接测试连接或保存。", preset.name)
+                            };
+                            m.state.cloud_feedback_error = false;
                         }
                     }
                     _ => {}

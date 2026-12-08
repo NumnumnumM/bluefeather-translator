@@ -3,8 +3,12 @@
 //! native Win32 hooks (hotkeys, WH_MOUSE_LL, UIA, SetWinEventHook),
 //! SAPI5 speech, Tesseract OCR, and system tray.
 
-use crate::core::backend::{IncrementalCallbacks, TranslationEngine, TranslationError};
-use crate::core::cloud::CloudBackend;
+use crate::core::backend::{
+    IncrementalCallbacks, TranslationEngine, TranslationError, MAX_SOURCE_CHARS,
+};
+use crate::core::cloud::{
+    cloud_models_url, fetch_cloud_models_with_client, CloudBackend, CloudClientPool,
+};
 use crate::core::config::{
     cloud_provider_origin, load_display_settings, load_glossary, load_interaction_settings,
     load_legacy_model_settings, load_preferences, save_display_settings, save_glossary,
@@ -18,31 +22,39 @@ use crate::core::glossary::Glossary;
 use crate::core::history::{cache_key, HistoryRecord, HistoryStore};
 use crate::core::languages::{is_word, language_label, resolve_document_target, resolve_target};
 use crate::core::local_engine::{app_directory, LocalEngine, MODEL_FILE};
-use crate::core::prompt::{compose_effective_prompt, TranslationTone, WORD_PROMPT};
+use crate::core::prompt::{
+    build_polish_instruction, compose_effective_prompt, polish_prompt_template, PolishMode,
+    TranslationTone, WORD_PROMPT,
+};
 use crate::core::rich_text::RichText;
-use crate::core::{CONTACT_EMAIL, PRODUCT_NAME};
-use crate::platform::clipboard::{copy_formatted_text, paste_replacement_to_foreground};
+use crate::core::updater::{self, ReleaseInfo, DEFAULT_GITHUB_REPO};
+use crate::core::{APP_VERSION, CONTACT_EMAIL, PRODUCT_NAME};
+use crate::platform::clipboard::{
+    copy_formatted_text, paste_replacement_to_foreground, read_clipboard_image_gray,
+};
 use crate::platform::hotkeys::{HotkeyEvent, HotkeyManager};
 use crate::platform::lifecycle::{SingleInstance, StartupRegistration};
 use crate::platform::mouse_hook::{MouseEvent, MouseHook};
 use crate::platform::screenshot::{
-    capture_region_gray, check_tesseract_available, crop_snapshots_gray, run_ocr_with_engine,
-    snapshot_all_monitors, winrt_ocr_available,
+    capture_region_gray, check_tesseract_available, crop_snapshots_gray, decode_image_file_gray,
+    is_supported_image_file, run_ocr_with_engine, snapshot_all_monitors, winrt_ocr_available,
 };
 use crate::platform::speech::Speech;
 use crate::platform::theme::{application_name, is_system_dark_mode, open_shell_target};
 use crate::platform::tray::{TrayEvent, TrayIcon};
 use crate::platform::uia::UiaReader;
 use crate::ui::dialogs::{
-    confirm_yes_no, open_aligned_reading, open_glossary_dialog, open_history_dialog,
-    open_interaction_dialog, open_model_manager_dialog, open_profile_name_dialog,
-    open_prompt_dialog, open_source_editor, pick_doc_file, pick_gguf_file, show_error, show_info,
+    confirm_yes_no, open_aligned_reading, open_compare_dialog, open_glossary_dialog,
+    open_history_dialog, open_interaction_dialog, open_model_manager_dialog,
+    open_profile_name_dialog, open_prompt_dialog, open_source_editor, open_vocab_review_dialog,
+    pick_gguf_file, pick_image_or_doc_file, show_error, show_info, CompareUpdate,
 };
 use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection, WM_APP_EVENT};
-use crate::ui::overlay::{close_screen_overlay, show_screen_overlay, OverlayResult};
+use crate::ui::overlay::{close_screen_overlay, show_screen_overlay_v2, OverlayAction};
 use crate::ui::palette::Palette;
 use crate::ui::popup::{PopupAction, SelectionPopup};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,7 +65,7 @@ use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT
 use windows::Win32::UI::Accessibility::{
     SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, KillTimer, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW,
     PostQuitMessage, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG, PM_REMOVE,
@@ -74,29 +86,52 @@ const TIMER_POPUP_SRC_COPY_FEEDBACK: usize = 1005;
 enum JobOrigin {
     Main,
     MainWordCard,
+    MainBackTranslate,
+    MainPolish(PolishMode),
     Popup,
     PopupWordCard,
+    PopupPolish(PolishMode),
     Screenshot,
     Replace,
 }
 
 impl JobOrigin {
     fn is_main(self) -> bool {
-        matches!(self, Self::Main | Self::MainWordCard)
+        matches!(
+            self,
+            Self::Main | Self::MainWordCard | Self::MainBackTranslate | Self::MainPolish(_)
+        )
     }
 
     fn is_word_card(self) -> bool {
         matches!(self, Self::MainWordCard | Self::PopupWordCard)
     }
 
+    fn polish_mode(self) -> Option<PolishMode> {
+        match self {
+            Self::MainPolish(m) | Self::PopupPolish(m) => Some(m),
+            _ => None,
+        }
+    }
+
     fn history_kind(self) -> &'static str {
         match self {
             Self::Main => "window",
             Self::MainWordCard | Self::PopupWordCard => "word",
+            Self::MainBackTranslate => "back_translate",
+            Self::MainPolish(_) | Self::PopupPolish(_) => "polish",
             Self::Popup => "selection",
             Self::Screenshot => "screenshot",
             Self::Replace => "replace",
         }
+    }
+}
+
+fn resolve_dark_mode(theme_mode: &str) -> bool {
+    match theme_mode {
+        "dark" => true,
+        "light" => false,
+        _ => is_system_dark_mode(),
     }
 }
 
@@ -108,6 +143,7 @@ enum AppEvent {
     Mouse(MouseEvent),
     ForegroundChanged(isize),
     SpeechError(String),
+    SpeechFinished,
     UiaHoverResult {
         serial: u64,
         hwnd: isize,
@@ -123,6 +159,10 @@ enum AppEvent {
         ocr_id: u64,
         cursor: POINT,
         ocr_only: bool,
+        result: Result<String, String>,
+    },
+    ImageOcrFinished {
+        id: u64,
         result: Result<String, String>,
     },
     ReplacePasteFinished {
@@ -189,6 +229,11 @@ enum AppEvent {
         req_id: u64,
         result: Result<(), String>,
     },
+    CloudModelsFetched {
+        req_id: u64,
+        result: Result<Vec<String>, String>,
+    },
+    UpdateChecked(Result<Option<ReleaseInfo>, String>),
 }
 
 #[derive(Clone)]
@@ -433,6 +478,7 @@ struct TranslationWorker {
 impl TranslationWorker {
     fn start(
         engine: Arc<LocalEngine>,
+        cloud_pool: Arc<CloudClientPool>,
         history: Arc<HistoryStore>,
         bridge: EventBridge,
     ) -> Self {
@@ -500,10 +546,10 @@ impl TranslationWorker {
                             }
                         }
                         WorkerCmd::Translate(job) => {
-                            run_translation_job(&engine, &history, &bridge, job);
+                            run_translation_job(&engine, &cloud_pool, &history, &bridge, job);
                         }
                         WorkerCmd::TranslateDoc(job) => {
-                            run_doc_job(&engine, &bridge, job);
+                            run_doc_job(&engine, &cloud_pool, &bridge, job);
                         }
                     }
                 }
@@ -525,8 +571,78 @@ impl TranslationWorker {
     }
 }
 
+fn run_polish_streaming(
+    engine_ref: &dyn TranslationEngine,
+    text: &str,
+    mode: PolishMode,
+    cancel: &AtomicBool,
+    bridge: &EventBridge,
+    job_id: u64,
+    origin: JobOrigin,
+) -> Result<RichText, TranslationError> {
+    let status = format!("正在{}…", mode.label());
+    if text.chars().count() <= MAX_SOURCE_CHARS {
+        let instruction = build_polish_instruction(mode, text);
+        let mut on_part = |partial_str: &str| {
+            bridge.send(AppEvent::TranslatePartial {
+                id: job_id,
+                origin,
+                partial: RichText::plain(partial_str),
+                status: status.clone(),
+            });
+        };
+        return engine_ref
+            .complete_instruction(&instruction, 0.5, Some(cancel), Some(&mut on_part))
+            .map(RichText::plain);
+    }
+
+    let chunks: Vec<&str> = text
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let total = chunks.len().max(1);
+    let mut done_parts: Vec<String> = Vec::with_capacity(total);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(TranslationError::Cancelled);
+        }
+        let instruction = build_polish_instruction(mode, chunk);
+        let prefix = if done_parts.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n\n", done_parts.join("\n\n"))
+        };
+        let mut on_part = |partial_str: &str| {
+            let combined = format!("{prefix}{partial_str}");
+            bridge.send(AppEvent::TranslatePartial {
+                id: job_id,
+                origin,
+                partial: RichText::plain(combined),
+                status: format!("正在{}（{}/{total}）…", mode.label(), idx + 1),
+            });
+        };
+        let revised = engine_ref.complete_instruction(
+            &instruction,
+            0.5,
+            Some(cancel),
+            Some(&mut on_part),
+        )?;
+        done_parts.push(revised);
+        bridge.send(AppEvent::TranslateProgress {
+            id: job_id,
+            origin,
+            partial: RichText::plain(done_parts.join("\n\n")),
+            done: idx + 1,
+            total,
+        });
+    }
+    Ok(RichText::plain(done_parts.join("\n\n")))
+}
+
 fn run_translation_job(
     engine: &LocalEngine,
+    cloud_pool: &CloudClientPool,
     history: &HistoryStore,
     bridge: &EventBridge,
     job: TranslateJob,
@@ -551,7 +667,10 @@ fn run_translation_job(
     }
 
     let is_wc = job.origin.is_word_card();
-    let effective_target = if is_wc {
+    let polish_mode = job.origin.polish_mode();
+    let effective_target = if let Some(pm) = polish_mode {
+        format!("polish:{}", pm.code())
+    } else if is_wc {
         match resolve_target(&source.text, &job.target_code) {
             Ok(c) => c,
             Err(e) => {
@@ -605,13 +724,17 @@ fn run_translation_job(
             label,
         )
     };
-    let glossary_opt = if job.glossary.entries.is_empty() && !job.glossary.protect_literals {
+    let glossary_opt = if polish_mode.is_some()
+        || (job.glossary.entries.is_empty() && !job.glossary.protect_literals)
+    {
         None
     } else {
         Some(&job.glossary)
     };
     let prompt_for_cache = if is_wc {
         Some(WORD_PROMPT)
+    } else if let Some(pm) = polish_mode {
+        Some(polish_prompt_template(pm))
     } else {
         job.prompt_template.as_deref()
     };
@@ -656,7 +779,7 @@ fn run_translation_job(
         }
     }
 
-    // 2. Acquire active engine (cloud or local)
+    // 2. Acquire active engine (cloud via persistent WinHTTP pool, or local)
     let cloud_backend: Option<CloudBackend>;
     let local_backend: Option<Arc<crate::core::local_engine::LlamaCppBackend>>;
 
@@ -672,7 +795,7 @@ fn run_translation_job(
                 return;
             }
         };
-        match CloudBackend::new(&validated.base_url, &validated.model, &validated.api_key, 120) {
+        match cloud_pool.backend(&validated.base_url, &validated.model, &validated.api_key, 120) {
             Ok(cb) => {
                 cloud_backend = Some(cb);
                 local_backend = None;
@@ -735,7 +858,7 @@ fn run_translation_job(
         return;
     }
 
-    // 3. Execute streaming translation
+    // 3. Execute streaming translation / polish / word card
     let engine_ref: &dyn TranslationEngine = if let Some(ref cb) = cloud_backend {
         cb
     } else {
@@ -743,7 +866,17 @@ fn run_translation_job(
     };
 
     let mut segments: Vec<(RichText, RichText)> = Vec::new();
-    let res: Result<RichText, TranslationError> = if is_wc {
+    let res: Result<RichText, TranslationError> = if let Some(pm) = polish_mode {
+        run_polish_streaming(
+            engine_ref,
+            &source.text,
+            pm,
+            &job.cancel,
+            bridge,
+            job.id,
+            job.origin,
+        )
+    } else if is_wc {
         let mut on_part = |partial_str: &str| {
             bridge.send(AppEvent::TranslatePartial {
                 id: job.id,
@@ -858,7 +991,12 @@ fn run_translation_job(
     }
 }
 
-fn run_doc_job(engine: &LocalEngine, bridge: &EventBridge, job: DocJob) {
+fn run_doc_job(
+    engine: &LocalEngine,
+    cloud_pool: &CloudClientPool,
+    bridge: &EventBridge,
+    job: DocJob,
+) {
     if job.cancel.load(Ordering::Relaxed) {
         bridge.send(AppEvent::DocFinished {
             id: job.id,
@@ -885,7 +1023,7 @@ fn run_doc_job(engine: &LocalEngine, bridge: &EventBridge, job: DocJob) {
                 return;
             }
         };
-        match CloudBackend::new(&validated.base_url, &validated.model, &validated.api_key, 120) {
+        match cloud_pool.backend(&validated.base_url, &validated.model, &validated.api_key, 120) {
             Ok(cb) => {
                 cloud_backend = Some(cb);
                 local_backend = None;
@@ -1007,9 +1145,10 @@ struct App {
     uia: UiaWorker,
     worker: TranslationWorker,
     engine: Arc<LocalEngine>,
+    cloud_pool: Arc<CloudClientPool>,
     history: Arc<HistoryStore>,
     profiles: ModelProfilesStore,
-    speech: Speech,
+    speech: Rc<Speech>,
     startup: StartupRegistration,
     fg_hook: HWINEVENTHOOK,
 
@@ -1021,9 +1160,11 @@ struct App {
     glossary: Glossary,
     target_code: String,
 
-    // Model UI state
+    // Model & update UI state
     model_state: String,
     cloud_test_seq: u64,
+    cloud_models_seq: u64,
+    checking_update: bool,
 
     // Job tracking
     next_job_id: u64,
@@ -1034,9 +1175,10 @@ struct App {
     pending_replace: Option<(u64, isize, POINT)>,
     popup_is_screenshot: bool,
 
-    // Current results (for Copy / Favourite / Aligned / Speech)
+    // Current results (for Copy / Favourite / Aligned / Speech / BackTranslate / Compare)
     main_source: RichText,
     main_result: RichText,
+    main_last_target: String,
     main_segments: Vec<(RichText, RichText)>,
     main_record_id: Option<i64>,
     main_favourite: bool,
@@ -1111,8 +1253,7 @@ impl App {
         let s = &profile.settings;
         if s.backend == "cloud" {
             let configured = !s.cloud.base_url.trim().is_empty()
-                && !s.cloud.model.trim().is_empty()
-                && (!s.cloud.api_key.trim().is_empty() || s.cloud.credential_unavailable);
+                && !s.cloud.model.trim().is_empty();
             if configured {
                 let short_model = shorten_label(&s.cloud.model, 22);
                 let host = cloud_provider_origin(&s.cloud.base_url)
@@ -1305,6 +1446,108 @@ impl App {
         }));
     }
 
+    fn start_main_polish(&mut self, mode: PolishMode) {
+        let plain = self.main_win.get_source_text();
+        if plain.trim().is_empty() {
+            self.set_main_status("请先在左侧输入要润色的内容。", true, false);
+            return;
+        }
+        let source = RichText::plain(plain);
+        self.cancel_main_job();
+        let (id, cancel) = self.alloc_job();
+        self.main_job = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+        self.main_source = source.clone();
+        self.main_result = RichText::default();
+        self.main_segments.clear();
+        self.main_record_id = None;
+        self.main_favourite = false;
+
+        let profile = self.profiles.current();
+        self.main_win.with_state(|s| {
+            s.translating = true;
+            s.has_result = false;
+            s.has_segments = false;
+            s.is_favourite = false;
+            s.result_badge.clear();
+            s.glossary_hits = 0;
+            s.status_text = format!("正在{}…", mode.label());
+            s.status_is_error = false;
+            s.status_is_success = false;
+        });
+        self.main_win.set_result_rich(&RichText::default());
+
+        self.worker.send(WorkerCmd::Translate(TranslateJob {
+            id,
+            origin: JobOrigin::MainPolish(mode),
+            source,
+            target_code: format!("polish:{}", mode.code()),
+            glossary: Glossary::default(),
+            prompt_template: None,
+            model_settings: profile.settings,
+            inference_device: profile.inference_device,
+            use_cache: self.preferences.cache_enabled,
+            save_history: self.preferences.history_enabled,
+            cancel,
+        }));
+    }
+
+    fn start_main_back_translate(&mut self) {
+        if self.main_result.text.trim().is_empty() {
+            self.set_main_status("暂无可回译校验的译文。", true, false);
+            return;
+        }
+        let back_source = self.main_result.clone();
+        let back_target = if self.main_last_target == "zh" || self.main_last_target == "zh-Hant" {
+            "en".to_string()
+        } else if !self.main_last_target.is_empty() && !self.main_last_target.starts_with("polish:") {
+            "zh".to_string()
+        } else {
+            resolve_document_target(&back_source.text, "auto").unwrap_or_else(|_| "zh".into())
+        };
+
+        self.cancel_main_job();
+        let (id, cancel) = self.alloc_job();
+        self.main_job = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+        self.main_segments.clear();
+        self.main_record_id = None;
+        self.main_favourite = false;
+
+        let profile = self.profiles.current();
+        let lang_lbl = language_label(&back_target).unwrap_or("原文语言");
+        self.main_win.with_state(|s| {
+            s.translating = true;
+            s.has_result = false;
+            s.has_segments = false;
+            s.is_favourite = false;
+            s.result_badge.clear();
+            s.status_text = format!("正在回译校验为{lang_lbl}…");
+            s.status_is_error = false;
+            s.status_is_success = false;
+        });
+        self.main_win.set_result_rich(&RichText::default());
+
+        let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
+        self.worker.send(WorkerCmd::Translate(TranslateJob {
+            id,
+            origin: JobOrigin::MainBackTranslate,
+            source: back_source,
+            target_code: back_target,
+            glossary: self.glossary.clone(),
+            prompt_template: effective_tpl,
+            model_settings: profile.settings,
+            inference_device: profile.inference_device,
+            use_cache: self.preferences.cache_enabled,
+            save_history: false,
+            cancel,
+        }));
+    }
+
     fn start_popup_translation(
         &mut self,
         source: RichText,
@@ -1324,18 +1567,30 @@ impl App {
         self.popup_record_id = None;
         self.popup_favourite = false;
         self.popup_speaking = false;
+        self.popup.set_speaking_state(false);
         self.popup_is_screenshot = origin == JobOrigin::Screenshot;
 
         let effective_target = target_override.unwrap_or_else(|| self.target_code.clone());
-        self.popup.set_target_code(&effective_target);
+        if origin.polish_mode().is_none() {
+            self.popup.set_target_code(&effective_target);
+        }
 
-        let heading = match origin {
+        let heading_owned: String;
+        let heading: &str = match origin {
             JobOrigin::Screenshot => "截屏翻译",
             JobOrigin::PopupWordCard => "词卡释义",
             JobOrigin::Replace => "原地替换",
+            JobOrigin::PopupPolish(pm) => {
+                heading_owned = format!("润色 · {}", pm.label());
+                &heading_owned
+            }
             _ => "译文",
         };
-        let status = if origin.is_word_card() {
+        let status_owned: String;
+        let status: &str = if let Some(pm) = origin.polish_mode() {
+            status_owned = format!("正在{}…", pm.label());
+            &status_owned
+        } else if origin.is_word_card() {
             "正在生成词卡…"
         } else if origin == JobOrigin::Replace {
             "正在翻译并原地替换…"
@@ -1373,26 +1628,29 @@ impl App {
         }));
     }
 
-    fn begin_screenshot(&mut self, from_main_window: bool, ocr_only: bool) {
-        let engine_pref = self.preferences.ocr_engine.clone();
-        let avail_err: Option<String> = match engine_pref.as_str() {
-            "tesseract" => check_tesseract_available(&self.app_dir).err(),
+    fn check_ocr_available(&self) -> Result<(), String> {
+        match self.preferences.ocr_engine.as_str() {
+            "tesseract" => check_tesseract_available(&self.app_dir),
             "winrt" => {
                 if winrt_ocr_available() {
-                    None
+                    Ok(())
                 } else {
-                    Some("当前系统未检测到可用的 Windows OCR 语言包，请在设置中切换为「自动」或「Tesseract」。".into())
+                    Err("当前系统未检测到可用的 Windows OCR 语言包，请在设置中切换为「自动」或「Tesseract」。".into())
                 }
             }
             _ => {
                 if winrt_ocr_available() {
-                    None
+                    Ok(())
                 } else {
-                    check_tesseract_available(&self.app_dir).err()
+                    check_tesseract_available(&self.app_dir)
                 }
             }
-        };
-        if let Some(e) = avail_err {
+        }
+    }
+
+    fn begin_screenshot(&mut self, from_main_window: bool, ocr_only: bool) {
+        let engine_pref = self.preferences.ocr_engine.clone();
+        if let Err(e) = self.check_ocr_available() {
             if from_main_window {
                 show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
             } else {
@@ -1419,17 +1677,18 @@ impl App {
             cancel: Arc::clone(&ocr_cancel),
         });
 
-        let overlay_res = show_screen_overlay(move |res| match res {
-            OverlayResult::Cancelled => {
+        let overlay_res = show_screen_overlay_v2(ocr_only, move |action, bounds, cursor| match action {
+            OverlayAction::Cancelled => {
                 bridge.send(AppEvent::OcrFinished {
                     ocr_id,
                     cursor: POINT::default(),
-                    ocr_only,
+                    ocr_only: false,
                     result: Err("__cancelled__".into()),
                 });
             }
-            OverlayResult::Selected { bounds, cursor } => {
-                let tag = if ocr_only { "ocr_copy" } else { "ocr_tr" };
+            OverlayAction::Translate | OverlayAction::OcrOnly => {
+                let chosen_ocr_only = action == OverlayAction::OcrOnly;
+                let tag = if chosen_ocr_only { "ocr_copy" } else { "ocr_tr" };
                 bridge.send(AppEvent::TranslateWaiting {
                     id: ocr_id,
                     origin: JobOrigin::Screenshot,
@@ -1446,7 +1705,7 @@ impl App {
                     b2.send(AppEvent::OcrFinished {
                         ocr_id,
                         cursor,
-                        ocr_only,
+                        ocr_only: chosen_ocr_only,
                         result,
                     });
                 });
@@ -1459,10 +1718,85 @@ impl App {
         }
     }
 
+    fn begin_image_file_ocr(&mut self, image_path: PathBuf) {
+        if let Err(e) = self.check_ocr_available() {
+            show_error(self.main_win.hwnd(), "图片识字翻译", &e);
+            return;
+        }
+        let file_name = image_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| image_path.to_string_lossy().into_owned());
+        self.cancel_main_job();
+        let (id, cancel) = self.alloc_job();
+        self.main_job = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+        self.main_win.with_state(|s| {
+            s.settings_open = false;
+            s.translating = true;
+            s.status_text = format!("正在识别图片文字：{file_name}…");
+            s.status_is_error = false;
+            s.status_is_success = false;
+        });
+
+        let bridge = self.bridge.clone();
+        let app_dir = self.app_dir.clone();
+        let eng = self.preferences.ocr_engine.clone();
+        let layout = self.preferences.ocr_layout.clone();
+        let _ = thread::Builder::new().name("img-file-ocr".into()).spawn(move || {
+            let res = decode_image_file_gray(&image_path).and_then(|(w, h, gray)| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("__cancelled__".into());
+                }
+                run_ocr_with_engine(&app_dir, w, h, &gray, &eng, &layout, Some(&cancel))
+            });
+            bridge.send(AppEvent::ImageOcrFinished { id, result: res });
+        });
+    }
+
+    fn begin_clipboard_image_ocr(&mut self, width: i32, height: i32, gray: Vec<u8>) {
+        if let Err(e) = self.check_ocr_available() {
+            self.set_main_status(&e, true, false);
+            return;
+        }
+        self.cancel_main_job();
+        let (id, cancel) = self.alloc_job();
+        self.main_job = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+        self.main_win.with_state(|s| {
+            s.settings_open = false;
+            s.translating = true;
+            s.status_text = format!("正在识别剪贴板图片（{width}×{height}）…");
+            s.status_is_error = false;
+            s.status_is_success = false;
+        });
+
+        let bridge = self.bridge.clone();
+        let app_dir = self.app_dir.clone();
+        let eng = self.preferences.ocr_engine.clone();
+        let layout = self.preferences.ocr_layout.clone();
+        let _ = thread::Builder::new().name("img-clip-ocr".into()).spawn(move || {
+            let res = if cancel.load(Ordering::Relaxed) {
+                Err("__cancelled__".into())
+            } else {
+                run_ocr_with_engine(&app_dir, width, height, &gray, &eng, &layout, Some(&cancel))
+            };
+            bridge.send(AppEvent::ImageOcrFinished { id, result: res });
+        });
+    }
+
     fn begin_doc_translation(&mut self, opt_path: Option<PathBuf>) {
-        let Some(input_path) = opt_path.or_else(|| pick_doc_file(self.main_win.hwnd())) else {
+        let Some(input_path) = opt_path.or_else(|| pick_image_or_doc_file(self.main_win.hwnd())) else {
             return;
         };
+        if is_supported_image_file(&input_path) {
+            self.begin_image_file_ocr(input_path);
+            return;
+        }
         if let Err(e) = DocFileFormat::from_path(&input_path) {
             show_error(self.main_win.hwnd(), "文档翻译", &e);
             return;
@@ -1519,6 +1853,216 @@ impl App {
         }));
     }
 
+    fn open_compare_review(&mut self, from_popup: bool) {
+        let (source_text, primary_result, target_code) = if from_popup {
+            (
+                self.popup.selection().text,
+                self.popup.result().text,
+                self.popup.target_code(),
+            )
+        } else {
+            let src = if self.main_source.text.trim().is_empty() {
+                self.main_win.get_source_text()
+            } else {
+                self.main_source.text.clone()
+            };
+            (src, self.main_result.text.clone(), self.target_code.clone())
+        };
+        if source_text.trim().is_empty() || primary_result.trim().is_empty() {
+            self.set_main_status("请先完成一次翻译后再进行多引擎复核。", true, false);
+            return;
+        }
+
+        let all_profiles = self.profiles.names();
+        let active_name = self.profiles.active_name();
+        let mut profiles_map: HashMap<String, ModelProfile> = HashMap::new();
+        for name in &all_profiles {
+            if let Ok(p) = self.profiles.get(name) {
+                profiles_map.insert(name.clone(), p);
+            }
+        }
+        let initial_review_profile = if !self.preferences.review_profile.is_empty()
+            && all_profiles.contains(&self.preferences.review_profile)
+        {
+            self.preferences.review_profile.clone()
+        } else {
+            all_profiles
+                .iter()
+                .find(|n| **n != active_name)
+                .cloned()
+                .unwrap_or_else(|| active_name.clone())
+        };
+
+        let profiles_arc = Arc::new(profiles_map);
+        let cloud_pool = Arc::clone(&self.cloud_pool);
+        let local_engine = Arc::clone(&self.engine);
+        let glossary = self.glossary.clone();
+        let tone = self.preferences.tone.clone();
+        let src_rt = RichText::plain(source_text.clone());
+        let last_selected = Arc::new(Mutex::new(initial_review_profile.clone()));
+        let last_selected_cb = Arc::clone(&last_selected);
+
+        let adopted = open_compare_dialog(
+            self.main_win.hwnd(),
+            &source_text,
+            &active_name,
+            &primary_result,
+            &all_profiles,
+            &initial_review_profile,
+            self.palette,
+            move |profile_name, cancel, tx| {
+                if let Ok(mut g) = last_selected_cb.lock() {
+                    *g = profile_name.clone();
+                }
+                let Some(profile) = profiles_arc.get(&profile_name).cloned() else {
+                    let _ = tx.send(CompareUpdate::Error(format!("未找到配置：{profile_name}")));
+                    return;
+                };
+                let pool = Arc::clone(&cloud_pool);
+                let eng = Arc::clone(&local_engine);
+                let glos = glossary.clone();
+                let tone_c = tone.clone();
+                let src = src_rt.clone();
+                let tgt = target_code.clone();
+                let _ = thread::Builder::new().name("compare-review".into()).spawn(move || {
+                    let started = Instant::now();
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let effective_target = match resolve_document_target(&src.text, &tgt) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = tx.send(CompareUpdate::Error(e));
+                            return;
+                        }
+                    };
+                    let effective_tpl =
+                        compose_effective_prompt(profile.settings.prompt_template.as_deref(), &tone_c);
+                    let cloud_backend: Option<CloudBackend>;
+                    let local_backend: Option<Arc<crate::core::local_engine::LlamaCppBackend>>;
+
+                    if profile.settings.backend == "cloud" {
+                        let validated = match validate_cloud_settings(&profile.settings.cloud) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                let _ = tx.send(CompareUpdate::Error(e));
+                                return;
+                            }
+                        };
+                        match pool.backend(&validated.base_url, &validated.model, &validated.api_key, 120) {
+                            Ok(cb) => {
+                                cloud_backend = Some(cb);
+                                local_backend = None;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(CompareUpdate::Error(e.message().to_string()));
+                                return;
+                            }
+                        }
+                    } else {
+                        eng.set_model(profile.settings.model_path.clone());
+                        eng.set_preference(&profile.inference_device);
+                        match eng.warm_up(false) {
+                            Ok(lb) => {
+                                local_backend = Some(lb);
+                                cloud_backend = None;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(CompareUpdate::Error(e.message().to_string()));
+                                return;
+                            }
+                        }
+                    }
+
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let engine_ref: &dyn TranslationEngine = if let Some(ref cb) = cloud_backend {
+                        cb
+                    } else {
+                        local_backend.as_deref().unwrap()
+                    };
+                    let glos_opt = if glos.entries.is_empty() && !glos.protect_literals {
+                        None
+                    } else {
+                        Some(&glos)
+                    };
+                    let tx_part = tx.clone();
+                    let tx_prog = tx.clone();
+                    let mut on_partial = |p: RichText| {
+                        let _ = tx_part.send(CompareUpdate::Partial(p.text));
+                    };
+                    let mut on_progress = |p: RichText, _done: usize, _total: usize| {
+                        let _ = tx_prog.send(CompareUpdate::Partial(p.text));
+                    };
+                    let res = engine_ref.translate_incrementally(
+                        &src,
+                        &effective_target,
+                        glos_opt,
+                        effective_tpl.as_deref(),
+                        Some(&cancel),
+                        IncrementalCallbacks {
+                            on_partial: Some(&mut on_partial),
+                            on_progress: Some(&mut on_progress),
+                            on_segment: None,
+                        },
+                    );
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match res {
+                        Ok(tr) => {
+                            let _ = tx.send(CompareUpdate::Done {
+                                text: tr.text,
+                                elapsed_ms: started.elapsed().as_millis() as u64,
+                            });
+                        }
+                        Err(e) => {
+                            if !e.is_cancelled() {
+                                let _ = tx.send(CompareUpdate::Error(e.message().to_string()));
+                            }
+                        }
+                    }
+                });
+            },
+        );
+
+        // Restore active local engine model preference if compare switched local models
+        let cur_profile = self.profiles.current();
+        self.engine.set_model(cur_profile.settings.model_path);
+        self.engine.set_preference(&cur_profile.inference_device);
+
+        // Persist user's preferred review profile when switched to another profile
+        if let Ok(chosen) = last_selected.lock() {
+            if !chosen.is_empty()
+                && *chosen != active_name
+                && *chosen != self.preferences.review_profile
+            {
+                self.preferences.review_profile = chosen.clone();
+                let _ = save_preferences(&self.preferences, None);
+            }
+        }
+
+        if let Some(adopted_text) = adopted {
+            let rt = RichText::plain(adopted_text);
+            if from_popup {
+                let _ = copy_formatted_text(self.popup.hwnd(), &rt);
+                self.popup
+                    .complete(&rt, false, "已采用复核", false, None);
+            } else {
+                self.main_result = rt.clone();
+                self.main_win.set_result_rich(&rt);
+                self.main_win.with_state(|s| {
+                    s.has_result = !rt.text.is_empty();
+                    s.result_badge = "已采用复核译文".into();
+                    s.status_text = "已采用复核译文。".into();
+                    s.status_is_error = false;
+                    s.status_is_success = true;
+                });
+            }
+        }
+    }
+
     fn apply_profile_change(&mut self, profile: ModelProfile, reload_if_local: bool) {
         self.engine.set_model(profile.settings.model_path.clone());
         self.engine.set_preference(&profile.inference_device);
@@ -1565,7 +2109,19 @@ impl App {
             }
             AppEvent::SpeechError(msg) => {
                 self.popup_speaking = false;
+                self.popup.set_speaking_state(false);
                 self.set_main_status(&msg, true, false);
+            }
+            AppEvent::SpeechFinished => {
+                self.popup_speaking = false;
+                self.popup.set_speaking_state(false);
+                self.main_win.with_state(|s| {
+                    if s.status_text.starts_with("正在朗读") {
+                        s.status_text.clear();
+                        s.status_is_error = false;
+                        s.status_is_success = false;
+                    }
+                });
             }
             AppEvent::UiaHoverResult {
                 serial,
@@ -1665,6 +2221,43 @@ impl App {
                     Err(msg) => {
                         self.popup
                             .complete(&RichText::plain(msg), true, "", false, None);
+                    }
+                }
+            }
+            AppEvent::ImageOcrFinished { id, result } => {
+                if !self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                    return;
+                }
+                self.main_job = None;
+                match result {
+                    Ok(text) => {
+                        if text.trim().is_empty() {
+                            self.main_win.with_state(|s| {
+                                s.translating = false;
+                                s.status_text = "未在图片中识别到文字。".into();
+                                s.status_is_error = true;
+                                s.status_is_success = false;
+                            });
+                        } else {
+                            self.main_win.set_source_text(&text);
+                            self.start_main_translation(false);
+                        }
+                    }
+                    Err(msg) if msg == "__cancelled__" => {
+                        self.main_win.with_state(|s| {
+                            s.translating = false;
+                            s.status_text = "已取消图片识别。".into();
+                            s.status_is_error = false;
+                            s.status_is_success = false;
+                        });
+                    }
+                    Err(msg) => {
+                        self.main_win.with_state(|s| {
+                            s.translating = false;
+                            s.status_text = msg;
+                            s.status_is_error = true;
+                            s.status_is_success = false;
+                        });
                     }
                 }
             }
@@ -1856,25 +2449,40 @@ impl App {
                         return;
                     }
                     self.main_job = None;
-                    self.main_source = source;
+                    if origin != JobOrigin::MainBackTranslate {
+                        self.main_source = source;
+                        self.main_last_target = target_code.clone();
+                    }
                     self.main_result = result.clone();
                     self.main_segments = segments;
                     self.main_record_id = record_id;
                     self.main_favourite = false;
                     self.main_win.set_result_rich(&result);
+                    let result_badge = if let Some(pm) = origin.polish_mode() {
+                        format!("润色 · {}", pm.label())
+                    } else if origin == JobOrigin::MainBackTranslate {
+                        format!("回译校验 · {lang_name}")
+                    } else {
+                        format!("{lang_name} · {badge}")
+                    };
+                    let status_text = if cached {
+                        "已命中本地翻译缓存".into()
+                    } else if let Some(pm) = origin.polish_mode() {
+                        format!("{}完成（{badge}）", pm.label())
+                    } else if origin == JobOrigin::MainBackTranslate {
+                        format!("回译校验完成（{badge}）")
+                    } else if origin.is_word_card() {
+                        format!("词卡生成完成（{badge}）")
+                    } else {
+                        format!("翻译完成（{badge}）")
+                    };
                     self.main_win.with_state(|s| {
                         s.translating = false;
                         s.has_result = !result.text.is_empty();
                         s.has_segments = has_segs;
                         s.is_favourite = false;
-                        s.result_badge = format!("{lang_name} · {badge}");
-                        s.status_text = if cached {
-                            "已命中本地翻译缓存".into()
-                        } else if origin.is_word_card() {
-                            format!("词卡生成完成（{badge}）")
-                        } else {
-                            format!("翻译完成（{badge}）")
-                        };
+                        s.result_badge = result_badge;
+                        s.status_text = status_text;
                         s.status_is_error = false;
                         s.status_is_success = true;
                     });
@@ -1910,7 +2518,11 @@ impl App {
                     self.popup_segments = segments;
                     self.popup_record_id = record_id;
                     self.popup_favourite = false;
-                    let heading = if origin.is_word_card() {
+                    let polish_heading: String;
+                    let heading = if let Some(pm) = origin.polish_mode() {
+                        polish_heading = format!("润色 · {}", pm.label());
+                        Some(polish_heading.as_str())
+                    } else if origin.is_word_card() {
                         Some("词卡释义")
                     } else if origin == JobOrigin::Screenshot {
                         Some("截屏翻译")
@@ -1976,6 +2588,74 @@ impl App {
                     }
                 });
             }
+            AppEvent::CloudModelsFetched { req_id, result } => {
+                if req_id != self.cloud_models_seq {
+                    return;
+                }
+                match result {
+                    Ok(models) if models.is_empty() => {
+                        self.main_win.with_state(|s| {
+                            s.cloud_fetching_models = false;
+                            s.cloud_feedback = "接口未返回可用模型，请手动填写模型名称。".into();
+                            s.cloud_feedback_error = true;
+                        });
+                    }
+                    Ok(models) => {
+                        let count = models.len();
+                        self.main_win.with_state(|s| {
+                            s.cloud_fetching_models = false;
+                            s.cloud_feedback = format!("已获取 {count} 个可用模型，请在弹出菜单中选择。");
+                            s.cloud_feedback_error = false;
+                        });
+                        if let Some(chosen) = self.main_win.pick_cloud_model_popup(&models) {
+                            self.main_win.set_cloud_model_text(&chosen);
+                            self.main_win.with_state(|s| {
+                                s.cloud_feedback = format!("已选择模型：{chosen}，点击「保存配置」生效。");
+                                s.cloud_feedback_error = false;
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        self.main_win.with_state(|s| {
+                            s.cloud_fetching_models = false;
+                            s.cloud_feedback = e;
+                            s.cloud_feedback_error = true;
+                        });
+                    }
+                }
+            }
+            AppEvent::UpdateChecked(result) => {
+                self.checking_update = false;
+                self.main_win.with_state(|s| s.checking_update = false);
+                match result {
+                    Ok(None) => {
+                        show_info(
+                            self.main_win.hwnd(),
+                            "检查更新",
+                            &format!("当前已是最新版本（{PRODUCT_NAME} v{APP_VERSION}）。"),
+                        );
+                    }
+                    Ok(Some(info)) => {
+                        let notes_part = if info.notes.is_empty() {
+                            String::new()
+                        } else {
+                            let brief = shorten_label(&info.notes, 320);
+                            format!("\n\n更新说明：\n{brief}")
+                        };
+                        let msg = format!(
+                            "发现新版本 v{}（当前版本 v{APP_VERSION}）。{notes_part}\n\n是否前往下载新版本？",
+                            info.version
+                        );
+                        if confirm_yes_no(self.main_win.hwnd(), "发现新版本", &msg) {
+                            let target_url = info.installer_url.as_deref().unwrap_or(&info.html_url);
+                            let _ = open_shell_target(target_url);
+                        }
+                    }
+                    Err(err) => {
+                        show_error(self.main_win.hwnd(), "检查更新失败", &err);
+                    }
+                }
+            }
         }
     }
 
@@ -2030,6 +2710,7 @@ impl App {
             MainAction::StopSpeech => {
                 self.speech.stop();
                 self.popup_speaking = false;
+                self.popup.set_speaking_state(false);
                 self.set_main_status("已停止朗读。", false, false);
             }
             MainAction::CopyResult => {
@@ -2069,12 +2750,80 @@ impl App {
                     self.start_main_translation(false);
                 }
             }
+            MainAction::ClearSource => {
+                self.cancel_main_job();
+                self.main_source = RichText::default();
+                self.main_result = RichText::default();
+                self.main_last_target.clear();
+                self.main_segments.clear();
+                self.main_record_id = None;
+                self.main_favourite = false;
+                self.main_win.set_source_text("");
+                self.main_win.set_result_rich(&RichText::default());
+                self.main_win.with_state(|s| {
+                    s.translating = false;
+                    s.has_result = false;
+                    s.has_segments = false;
+                    s.is_favourite = false;
+                    s.result_badge.clear();
+                    s.glossary_hits = 0;
+                    s.status_text.clear();
+                    s.status_is_error = false;
+                    s.status_is_success = false;
+                });
+            }
+            MainAction::SwapSourceResult => {
+                if self.main_result.text.trim().is_empty() {
+                    return;
+                }
+                let next_src = self.main_result.text.clone();
+                self.cancel_main_job();
+                self.main_source = RichText::plain(next_src.clone());
+                self.main_result = RichText::default();
+                self.main_segments.clear();
+                self.main_record_id = None;
+                self.main_favourite = false;
+                self.main_win.set_source_text(&next_src);
+                self.main_win.set_result_rich(&RichText::default());
+                self.main_win.with_state(|s| {
+                    s.translating = false;
+                    s.has_result = false;
+                    s.has_segments = false;
+                    s.is_favourite = false;
+                    s.result_badge.clear();
+                    s.status_text = "已将译文互换至原文框，按 Ctrl+Enter 即可重新翻译或润色。".into();
+                    s.status_is_error = false;
+                    s.status_is_success = true;
+                });
+            }
+            MainAction::BackTranslate => self.start_main_back_translate(),
+            MainAction::PolishText(code) => {
+                let mode = PolishMode::from_code(&code);
+                self.start_main_polish(mode);
+            }
+            MainAction::CompareReview => self.open_compare_review(false),
             MainAction::OpenHistory => {
                 if let Some(rec) =
                     open_history_dialog(self.main_win.hwnd(), &self.history, self.palette)
                 {
                     self.apply_history_record(rec);
                 }
+            }
+            MainAction::OpenVocabReview => {
+                let speech = Rc::clone(&self.speech);
+                open_vocab_review_dialog(
+                    self.main_win.hwnd(),
+                    &self.history,
+                    self.palette,
+                    move |text| speech.speak(text),
+                );
+            }
+            MainAction::OcrClipboardImage {
+                width,
+                height,
+                gray,
+            } => {
+                self.begin_clipboard_image_ocr(width, height, gray);
             }
             MainAction::ModelLoadOrReload => {
                 let p = self.profiles.current();
@@ -2289,16 +3038,50 @@ impl App {
                     s.cloud_feedback_error = false;
                 });
                 let bridge = self.bridge.clone();
+                let pool = Arc::clone(&self.cloud_pool);
                 let _ = thread::Builder::new().name("cloud-test".into()).spawn(move || {
-                    let res = CloudBackend::new(
-                        &validated.base_url,
-                        &validated.model,
-                        &validated.api_key,
-                        25,
-                    )
-                    .and_then(|cb| cb.test_connection(None))
-                    .map_err(|e| e.message().to_string());
+                    let res = pool
+                        .backend(
+                            &validated.base_url,
+                            &validated.model,
+                            &validated.api_key,
+                            25,
+                        )
+                        .and_then(|cb| cb.test_connection(None))
+                        .map_err(|e| e.message().to_string());
                     bridge.send(AppEvent::CloudTestFinished { req_id, result: res });
+                });
+            }
+            MainAction::FetchCloudModels { base_url, api_key } => {
+                let cur_cloud = self.profiles.current().settings.cloud;
+                let eff_key = if !api_key.is_empty() {
+                    api_key
+                } else if !cur_cloud.credential_unavailable {
+                    cur_cloud.api_key
+                } else {
+                    String::new()
+                };
+                if let Err(e) = cloud_models_url(&base_url) {
+                    self.main_win.with_state(|s| {
+                        s.cloud_feedback = e;
+                        s.cloud_feedback_error = true;
+                    });
+                    return;
+                }
+                self.cloud_models_seq += 1;
+                let req_id = self.cloud_models_seq;
+                self.main_win.with_state(|s| {
+                    s.cloud_fetching_models = true;
+                    s.cloud_feedback = "正在拉取云端可用模型列表…".into();
+                    s.cloud_feedback_error = false;
+                });
+                let bridge = self.bridge.clone();
+                let pool = Arc::clone(&self.cloud_pool);
+                let _ = thread::Builder::new().name("cloud-models".into()).spawn(move || {
+                    let res = pool.client().and_then(|client| {
+                        fetch_cloud_models_with_client(&base_url, &eff_key, 20, &client, None)
+                    });
+                    bridge.send(AppEvent::CloudModelsFetched { req_id, result: res });
                 });
             }
             MainAction::EditPrompt => {
@@ -2333,6 +3116,41 @@ impl App {
                 let _ = save_display_settings(&self.display, None);
                 self.popup.set_display(next);
                 self.sync_main_view();
+            }
+            MainAction::SetThemeMode(mode) => {
+                let normalized = match mode.as_str() {
+                    "light" => "light",
+                    "dark" => "dark",
+                    _ => "system",
+                };
+                self.preferences.theme_mode = normalized.to_string();
+                let _ = save_preferences(&self.preferences, None);
+                let dark = resolve_dark_mode(&self.preferences.theme_mode);
+                self.palette = Palette::for_dark(dark);
+                self.popup.set_theme(self.palette);
+                self.sync_main_view();
+            }
+            MainAction::SetSpeechRate(rate) => {
+                let normalized = match rate.as_str() {
+                    "0.8x" | "1.0x" | "1.25x" | "1.5x" => rate,
+                    _ => "1.0x".into(),
+                };
+                self.preferences.speech_rate = normalized.clone();
+                let _ = save_preferences(&self.preferences, None);
+                self.speech.set_rate(&normalized);
+                self.sync_main_view();
+            }
+            MainAction::CheckUpdate => {
+                if self.checking_update {
+                    return;
+                }
+                self.checking_update = true;
+                self.main_win.with_state(|s| s.checking_update = true);
+                let bridge = self.bridge.clone();
+                let _ = thread::Builder::new().name("update-check".into()).spawn(move || {
+                    let res = updater::check_latest_release(DEFAULT_GITHUB_REPO, APP_VERSION);
+                    bridge.send(AppEvent::UpdateChecked(res));
+                });
             }
             MainAction::EditInteraction => {
                 if let Some(next) =
@@ -2455,7 +3273,7 @@ impl App {
                 }
             }
             MainAction::ThemeChanged => {
-                let dark = is_system_dark_mode();
+                let dark = resolve_dark_mode(&self.preferences.theme_mode);
                 if dark != self.palette.dark {
                     self.palette = Palette::for_dark(dark);
                     self.popup.set_theme(self.palette);
@@ -2593,6 +3411,7 @@ impl App {
                 self.cancel_popup_job();
                 self.speech.stop();
                 self.popup_speaking = false;
+                self.popup.set_speaking_state(false);
                 self.popup.dismiss();
             }
             PopupAction::Cancel => {
@@ -2649,12 +3468,33 @@ impl App {
                 if self.popup_speaking {
                     self.speech.stop();
                     self.popup_speaking = false;
+                    self.popup.set_speaking_state(false);
                 } else {
                     let res = self.popup.result();
                     if !res.text.trim().is_empty() {
                         self.speech.speak(&res.text);
                         self.popup_speaking = true;
+                        self.popup.set_speaking_state(true);
                     }
+                }
+            }
+            PopupAction::CompareReview => {
+                self.open_compare_review(true);
+            }
+            PopupAction::Polish(code) => {
+                let sel = self.popup.selection();
+                if !sel.text.trim().is_empty() {
+                    let mode = PolishMode::from_code(&code);
+                    let src_hwnd = self.popup.source_hwnd();
+                    let anchor = self.popup.anchor();
+                    self.start_popup_translation(
+                        sel,
+                        src_hwnd,
+                        anchor,
+                        JobOrigin::PopupPolish(mode),
+                        false,
+                        Some(format!("polish:{}", mode.code())),
+                    );
                 }
             }
         }
@@ -2761,6 +3601,7 @@ impl App {
         self.cancel_main_job();
         self.main_source = rec.source.clone();
         self.main_result = rec.result.clone();
+        self.main_last_target = rec.target.clone();
         self.main_segments = rec.segments.clone();
         self.main_record_id = Some(rec.id);
         self.main_favourite = rec.favourite;
@@ -2881,8 +3722,8 @@ fn shorten_model_filename(name: &str) -> String {
 
 pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let app_dir = app_directory();
-    let palette = Palette::for_dark(is_system_dark_mode());
     let preferences = load_preferences(None);
+    let palette = Palette::for_dark(resolve_dark_mode(&preferences.theme_mode));
     let initial_target = preferences.target.clone();
     let display = load_display_settings(None);
     let interaction = load_interaction_settings(None);
@@ -2892,6 +3733,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let startup = StartupRegistration::current();
     let history = Arc::new(HistoryStore::open(None)?);
     let engine = Arc::new(LocalEngine::new(app_dir.clone()));
+    let cloud_pool = Arc::new(CloudClientPool::new());
 
     let active_profile = profiles.current();
     engine.set_model(active_profile.settings.model_path.clone());
@@ -2927,6 +3769,8 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         cloud_feedback: String::new(),
         cloud_feedback_error: false,
         cloud_testing: false,
+        cloud_fetching_models: false,
+        checking_update: false,
         display: display.clone(),
         interaction: interaction.clone(),
         preferences: preferences.clone(),
@@ -2955,10 +3799,17 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     })?;
     popup.set_target_code(&initial_target);
 
-    let bridge_speech = bridge.clone();
-    let speech = Speech::new(move |msg| {
-        bridge_speech.send(AppEvent::SpeechError(msg));
-    });
+    let bridge_speech_err = bridge.clone();
+    let bridge_speech_done = bridge.clone();
+    let speech = Rc::new(Speech::new_with_callbacks(
+        move |msg| {
+            bridge_speech_err.send(AppEvent::SpeechError(msg));
+        },
+        move || {
+            bridge_speech_done.send(AppEvent::SpeechFinished);
+        },
+    ));
+    speech.set_rate(&preferences.speech_rate);
 
     let icon_path = app_dir.join("assets").join("translator.ico");
     let icon_opt = if icon_path.is_file() {
@@ -2985,7 +3836,12 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     .ok();
 
     let uia = UiaWorker::start(bridge.clone());
-    let worker = TranslationWorker::start(Arc::clone(&engine), Arc::clone(&history), bridge.clone());
+    let worker = TranslationWorker::start(
+        Arc::clone(&engine),
+        Arc::clone(&cloud_pool),
+        Arc::clone(&history),
+        bridge.clone(),
+    );
 
     FG_BRIDGE.with(|c| *c.borrow_mut() = Some(bridge.clone()));
     let fg_hook = unsafe {
@@ -3000,6 +3856,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         )
     };
 
+    let main_hwnd = main_win.hwnd();
     let main_source_hwnd = main_win.source_hwnd();
     let show_maximized = preferences.maximized;
 
@@ -3014,6 +3871,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         uia,
         worker,
         engine,
+        cloud_pool,
         history,
         profiles,
         speech,
@@ -3027,6 +3885,8 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         target_code: initial_target,
         model_state: "idle".into(),
         cloud_test_seq: 0,
+        cloud_models_seq: 0,
+        checking_update: false,
         next_job_id: 0,
         main_job: None,
         popup_job: None,
@@ -3036,6 +3896,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         popup_is_screenshot: false,
         main_source: RichText::default(),
         main_result: RichText::default(),
+        main_last_target: String::new(),
         main_segments: Vec::new(),
         main_record_id: None,
         main_favourite: false,
@@ -3094,6 +3955,23 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
             {
                 bridge.send(AppEvent::Main(MainAction::Translate));
                 continue;
+            }
+            // Intercept Ctrl+V in main translation view when clipboard holds an image -> OCR + translate
+            if msg.message == WM_KEYDOWN
+                && (msg.hwnd == main_source_hwnd || msg.hwnd == main_hwnd)
+                && msg.wParam.0 == (b'V' as usize)
+                && ((unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16) & 0x8000) != 0
+                && ((unsafe { GetKeyState(VK_MENU.0 as i32) } as u16) & 0x8000) == 0
+                && !app.borrow().main_win.is_settings_open()
+            {
+                if let Ok(Some((width, height, gray))) = read_clipboard_image_gray(main_hwnd) {
+                    bridge.send(AppEvent::Main(MainAction::OcrClipboardImage {
+                        width,
+                        height,
+                        gray,
+                    }));
+                    continue;
+                }
             }
             unsafe {
                 let _ = TranslateMessage(&msg);

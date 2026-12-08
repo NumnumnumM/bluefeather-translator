@@ -8,6 +8,7 @@
 use crate::core::config::DisplaySettings;
 use crate::core::document::format_popup_rich;
 use crate::core::languages::{is_word, language_label, TARGET_LANGUAGES};
+use crate::core::prompt::POLISH_CHOICES;
 use crate::core::rich_text::RichText;
 use crate::platform::theme::{
     decorate_window, monitor_at, scale_px, set_window_border_color, MonitorMetrics,
@@ -56,6 +57,8 @@ pub enum PopupAction {
     AlignedReading,
     ToggleFavourite,
     ToggleSpeech,
+    CompareReview,
+    Polish(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +76,8 @@ enum PopupHit {
     Aligned,
     Favourite,
     Speech,
+    Compare,
+    Polish,
     GripBR,
     GripTL,
     DragHeader,
@@ -117,6 +122,7 @@ struct PopupInner {
     is_screenshot: bool,
     has_segments: bool,
     is_favourite: bool,
+    speaking: bool,
     manual_bounds: Option<RECT>,
     drag_kind: Option<(PopupHit, POINT, RECT)>,
     res_scroll_track: Option<D2D_RECT_F>,
@@ -229,6 +235,7 @@ impl SelectionPopup {
             is_screenshot: false,
             has_segments: false,
             is_favourite: false,
+            speaking: false,
             manual_bounds: None,
             drag_kind: None,
             res_scroll_track: None,
@@ -393,6 +400,7 @@ impl SelectionPopup {
             p.is_screenshot = is_screenshot;
             p.has_segments = false;
             p.is_favourite = false;
+            p.speaking = false;
             p.dismiss_on_focus_loss = dismiss_on_focus_loss;
             p.show_original = false;
             p.manual_bounds = None;
@@ -511,6 +519,15 @@ impl SelectionPopup {
         });
     }
 
+    pub fn set_speaking_state(&self, speaking: bool) {
+        POPUP_INST.with(|c| {
+            if let Some(p) = c.borrow_mut().as_mut() {
+                p.speaking = speaking;
+                p.repaint();
+            }
+        });
+    }
+
     pub fn set_theme(&self, palette: Palette) {
         POPUP_INST.with(|c| {
             if let Some(p) = c.borrow_mut().as_mut() {
@@ -579,6 +596,7 @@ impl PopupInner {
         self.pressed = None;
         self.copy_feedback = false;
         self.source_copied_feedback = false;
+        self.speaking = false;
         self.menu_open = false;
         self.status.clear();
         self.latency_badge.clear();
@@ -666,7 +684,7 @@ impl PopupInner {
                 if let Some(mb) = self.manual_bounds {
                     mb
                 } else {
-                    let base_w = if self.is_screenshot { 436 } else { 408 };
+                    let base_w = if self.is_screenshot { 456 } else { 420 };
                     let w = self
                         .px(base_w)
                         .min((work.right - work.left - self.px(32)).max(self.px(280)));
@@ -826,6 +844,7 @@ impl PopupInner {
         let is_word_sel = is_word(&self.selection.text);
         let has_seg = self.has_segments;
         let fav = self.is_favourite;
+        let speaking = self.speaking;
         let copied = self.copy_feedback;
         let src_copied = self.source_copied_feedback;
         let target_pill = short_lang_pill(&self.target_code);
@@ -1173,14 +1192,14 @@ impl PopupInner {
                 let mut cx = 10.0 * sc;
 
                 let mut push_chip = |id: PopupHit, label: &str, ic: IconKind, active: bool| {
-                    let cw = (label.chars().count() as f32 * 12.5 + 36.0) * sc;
+                    let cw = (label.chars().count() as f32 * 11.5 + 32.0) * sc;
                     let cr = D2D_RECT_F {
                         left: cx,
                         top: cy,
                         right: cx + cw,
                         bottom: cy + chip_h,
                     };
-                    if cr.right < w - 58.0 * sc {
+                    if cr.right < w - 54.0 * sc {
                         c.draw_pill_button(
                             cr,
                             label,
@@ -1201,7 +1220,7 @@ impl PopupInner {
                             rect: cr,
                             enabled: true,
                         });
-                        cx = cr.right + 5.0 * sc;
+                        cx = cr.right + 4.0 * sc;
                     }
                 };
 
@@ -1228,7 +1247,16 @@ impl PopupInner {
                     if fav { IconKind::StarFilled } else { IconKind::Star },
                     fav,
                 );
-                push_chip(PopupHit::Speech, "朗读", IconKind::Speaker, false);
+                push_chip(
+                    PopupHit::Speech,
+                    if speaking { "停止" } else { "朗读" },
+                    IconKind::Speaker,
+                    speaking,
+                );
+                if has_sel {
+                    push_chip(PopupHit::Compare, "复核", IconKind::Zap, false);
+                    push_chip(PopupHit::Polish, "润色", IconKind::Wand, false);
+                }
 
                 if !latency.is_empty() {
                     c.draw_text(
@@ -1609,6 +1637,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut action: Option<PopupAction> = None;
             let mut pending_lang_menu: Option<(D2D_RECT_F, String)> = None;
+            let mut pending_polish_menu: Option<D2D_RECT_F> = None;
 
             POPUP_INST.with(|c| {
                 let Ok(mut borrow) = c.try_borrow_mut() else {
@@ -1662,6 +1691,13 @@ unsafe extern "system" fn popup_wnd_proc(
                         PopupHit::Aligned => action = Some(PopupAction::AlignedReading),
                         PopupHit::Favourite => action = Some(PopupAction::ToggleFavourite),
                         PopupHit::Speech => action = Some(PopupAction::ToggleSpeech),
+                        PopupHit::Compare => action = Some(PopupAction::CompareReview),
+                        PopupHit::Polish => {
+                            if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::Polish) {
+                                p.menu_open = true;
+                                pending_polish_menu = Some(hb.rect);
+                            }
+                        }
                         _ => {}
                     }
                 } else {
@@ -1684,6 +1720,21 @@ unsafe extern "system" fn popup_wnd_proc(
                 });
                 if let Some(code) = picked {
                     action = Some(PopupAction::ChangeTarget(code));
+                }
+            }
+
+            if let Some(anchor) = pending_polish_menu {
+                let picked = show_polish_menu(hwnd, anchor);
+                POPUP_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(p) = b.as_mut() {
+                            p.menu_open = false;
+                            p.repaint();
+                        }
+                    }
+                });
+                if let Some(code) = picked {
+                    action = Some(PopupAction::Polish(code));
                 }
             }
 
@@ -1742,6 +1793,38 @@ fn show_target_lang_menu(hwnd: HWND, anchor: D2D_RECT_F, current_code: &str) -> 
         let _ = DestroyMenu(menu);
         if cmd.0 > 0 {
             TARGET_LANGUAGES
+                .get((cmd.0 as usize) - 1)
+                .map(|&(code, _)| code.to_string())
+        } else {
+            None
+        }
+    }
+}
+
+fn show_polish_menu(hwnd: HWND, anchor: D2D_RECT_F) -> Option<String> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, &(_code, label)) in POLISH_CHOICES.iter().enumerate() {
+            let wlabel = HSTRING::from(label);
+            let _ = AppendMenuW(menu, MF_STRING, i + 1, &wlabel);
+        }
+        let mut pt = POINT {
+            x: anchor.left as i32,
+            y: anchor.bottom as i32 + 2,
+        };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        if cmd.0 > 0 {
+            POLISH_CHOICES
                 .get((cmd.0 as usize) - 1)
                 .map(|&(code, _)| code.to_string())
         } else {
