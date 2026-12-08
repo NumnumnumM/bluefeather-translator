@@ -19,11 +19,11 @@ use crate::ui::richedit::RichEditBox;
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::time::Instant;
-use windows::core::{w, HSTRING};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, HDC, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, HDC, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -32,18 +32,22 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
-    GetCursorPos, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW, SetCursor,
+    GetCursorPos, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZENWSE, MF_CHECKED, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_TOPALIGN, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, IDC_HAND, IDC_SIZENWSE, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const MA_NOACTIVATE: isize = 3;
 const TIMER_ANIM: usize = 901;
+const TIMER_BADGE_HIDE: usize = 2;
+const TIMER_TOOLTIP: usize = 3;
+const BADGE_IDLE_INITIAL_MS: u32 = 4500;
+const BADGE_IDLE_LEAVE_MS: u32 = 2500;
+const TOOLTIP_DELAY_MS: u32 = 400;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
@@ -79,6 +83,7 @@ enum PopupHit {
     Speech,
     Compare,
     Polish,
+    MoreMenu,
     GripBR,
     GripTL,
     DragHeader,
@@ -117,6 +122,7 @@ struct PopupInner {
     anim_start: Instant,
     latency_badge: String,
     target_code: String,
+    recent_target_languages: Vec<String>,
     copy_feedback: bool,
     source_copied_feedback: bool,
     menu_open: bool,
@@ -128,9 +134,11 @@ struct PopupInner {
     drag_kind: Option<(PopupHit, POINT, RECT)>,
     res_scroll_track: Option<D2D_RECT_F>,
     orig_scroll_track: Option<D2D_RECT_F>,
+    overflow_chips: Vec<PopupHit>,
     hits: Vec<HitBox<PopupHit>>,
     hover: Option<PopupHit>,
     pressed: Option<PopupHit>,
+    tooltip_ready: bool,
     on_action: Option<Box<dyn Fn(PopupAction)>>,
 }
 
@@ -248,6 +256,7 @@ impl SelectionPopup {
             anim_start: Instant::now(),
             latency_badge: String::new(),
             target_code: "auto".into(),
+            recent_target_languages: Vec::new(),
             copy_feedback: false,
             source_copied_feedback: false,
             menu_open: false,
@@ -259,9 +268,11 @@ impl SelectionPopup {
             drag_kind: None,
             res_scroll_track: None,
             orig_scroll_track: None,
+            overflow_chips: Vec::new(),
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            tooltip_ready: false,
             on_action: Some(Box::new(on_action)),
         };
         POPUP_INST.with(|c| *c.borrow_mut() = Some(inner));
@@ -320,6 +331,16 @@ impl SelectionPopup {
                 .map(|p| p.target_code.clone())
                 .unwrap_or_else(|| "auto".into())
         })
+    }
+
+    pub fn set_recent_target_languages(&self, recent: Vec<String>) {
+        POPUP_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(p) = b.as_mut() {
+                    p.recent_target_languages = recent;
+                }
+            }
+        });
     }
 
     pub fn set_source_copied_feedback(&self, active: bool) {
@@ -383,6 +404,7 @@ impl SelectionPopup {
             p.orig_box.set_visible(false);
             p.place_window();
             p.repaint();
+            p.start_badge_hide_timer(BADGE_IDLE_INITIAL_MS);
         });
     }
 
@@ -401,6 +423,10 @@ impl SelectionPopup {
             let mut borrow = c.borrow_mut();
             let Some(p) = borrow.as_mut() else { return };
             p.stop_anim();
+            p.stop_badge_hide_timer();
+            p.stop_tooltip_timer();
+            p.tooltip_ready = false;
+            p.overflow_chips.clear();
             p.selection = selection;
             p.source_hwnd = source_hwnd;
             p.anchor = POINT { x, y };
@@ -586,11 +612,7 @@ impl SelectionPopup {
         POPUP_INST.with(|c| {
             if let Ok(mut b) = c.try_borrow_mut() {
                 if let Some(p) = b.as_mut() {
-                    p.reset_state();
-                    p.surface.discard();
-                    unsafe {
-                        let _ = ShowWindow(p.hwnd, SW_HIDE);
-                    }
+                    p.dismiss_internal();
                 }
             }
         });
@@ -602,8 +624,18 @@ impl PopupInner {
         scale_px(logical, self.dpi)
     }
 
+    fn dismiss_internal(&mut self) {
+        self.reset_state();
+        self.surface.discard();
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
     fn reset_state(&mut self) {
         self.stop_anim();
+        self.stop_badge_hide_timer();
+        self.stop_tooltip_timer();
         self.mode = PopupMode::Hidden;
         self.pinned = false;
         self.show_original = false;
@@ -611,8 +643,10 @@ impl PopupInner {
         self.source_hwnd = 0;
         self.manual_bounds = None;
         self.drag_kind = None;
+        self.overflow_chips.clear();
         self.hover = None;
         self.pressed = None;
+        self.tooltip_ready = false;
         self.copy_feedback = false;
         self.source_copied_feedback = false;
         self.speaking = false;
@@ -653,6 +687,30 @@ impl PopupInner {
     fn stop_anim(&self) {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_ANIM);
+        }
+    }
+
+    fn start_badge_hide_timer(&self, ms: u32) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_BADGE_HIDE, ms, None);
+        }
+    }
+
+    fn stop_badge_hide_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_BADGE_HIDE);
+        }
+    }
+
+    fn start_tooltip_timer(&self) {
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_TOOLTIP, TOOLTIP_DELAY_MS, None);
+        }
+    }
+
+    fn stop_tooltip_timer(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TOOLTIP);
         }
     }
 
@@ -880,6 +938,7 @@ impl PopupInner {
         let target_pill = short_lang_pill(&self.target_code);
         let latency = self.latency_badge.clone();
         let dpi = self.dpi;
+        let tooltip_ready = self.tooltip_ready;
 
         let res_scroll = self.result_box.scroll_state();
         let orig_scroll = if show_original && has_sel {
@@ -899,6 +958,7 @@ impl PopupInner {
         }
         let mut next_res_track: Option<D2D_RECT_F> = None;
         let mut next_orig_track: Option<D2D_RECT_F> = None;
+        let mut next_overflow_chips: Vec<PopupHit> = Vec::new();
         let mut new_hits: Vec<HitBox<PopupHit>> = Vec::new();
 
         self.surface.paint_hdc(hdc, |c: &mut Canvas<'_>| {
@@ -1219,80 +1279,72 @@ impl PopupInner {
                 c.draw_line(0.0, fy, w, fy, pal.border, 1.0, 1.0);
                 let chip_h = 24.0 * sc;
                 let cy = fy + (foot_h - chip_h) * 0.5;
-                let mut cx = 10.0 * sc;
-
-                let mut push_chip = |id: PopupHit, label: &str, ic: IconKind, active: bool| {
-                    let cw = (label.chars().count() as f32 * 11.5 + 32.0) * sc;
-                    let cr = D2D_RECT_F {
-                        left: cx,
-                        top: cy,
-                        right: cx + cw,
-                        bottom: cy + chip_h,
-                    };
-                    if cr.right < w - 54.0 * sc {
-                        c.draw_pill_button(
-                            cr,
-                            label,
-                            Some(ic),
-                            if active {
-                                BtnStyle::SoftAccent
-                            } else {
-                                BtnStyle::Secondary
-                            },
-                            hover == Some(id),
-                            pressed == Some(id),
-                            false,
-                            dpi,
-                            &pal,
-                        );
-                        new_hits.push(HitBox {
-                            id,
-                            rect: cr,
-                            enabled: true,
-                        });
-                        cx = cr.right + 4.0 * sc;
-                    }
-                };
-
-                if is_scr {
-                    push_chip(PopupHit::EditSource, "校正", IconKind::Wand, false);
-                    if has_sel {
-                        push_chip(
-                            PopupHit::CopySource,
-                            if src_copied { "已复原文" } else { "复制原文" },
-                            IconKind::Copy,
-                            src_copied,
-                        );
-                    }
-                }
-                if is_word_sel {
-                    push_chip(PopupHit::WordCard, "词卡", IconKind::Book, false);
-                }
-                if has_seg {
-                    push_chip(PopupHit::Aligned, "对照", IconKind::Columns, false);
-                }
-                push_chip(
-                    PopupHit::Favourite,
-                    if fav { "已藏" } else { "收藏" },
-                    if fav { IconKind::StarFilled } else { IconKind::Star },
+                let eligible = collect_footer_chips(
+                    is_scr,
+                    has_sel,
+                    is_word_sel,
+                    has_seg,
+                    src_copied,
                     fav,
-                );
-                push_chip(
-                    PopupHit::Speech,
-                    if speaking { "停止" } else { "朗读" },
-                    IconKind::Speaker,
                     speaking,
                 );
-                if has_sel {
-                    push_chip(PopupHit::Compare, "复核", IconKind::Zap, false);
-                    push_chip(PopupHit::Polish, "润色", IconKind::Wand, false);
+                let max_right = if latency.is_empty() {
+                    w - 22.0 * sc
+                } else {
+                    w - 54.0 * sc
+                };
+                let chip_layout =
+                    layout_footer_chips(&eligible, 10.0 * sc, cy, chip_h, max_right, sc);
+
+                for placed in &chip_layout.visible {
+                    let spec = placed.spec;
+                    c.draw_pill_button(
+                        placed.rect,
+                        spec.label,
+                        Some(spec.icon),
+                        if spec.active {
+                            BtnStyle::SoftAccent
+                        } else {
+                            BtnStyle::Secondary
+                        },
+                        hover == Some(spec.id),
+                        pressed == Some(spec.id),
+                        false,
+                        dpi,
+                        &pal,
+                    );
+                    new_hits.push(HitBox {
+                        id: spec.id,
+                        rect: placed.rect,
+                        enabled: true,
+                    });
                 }
+
+                if let Some(more_r) = chip_layout.more_button {
+                    c.draw_pill_button(
+                        more_r,
+                        "",
+                        Some(IconKind::MoreHoriz),
+                        BtnStyle::Secondary,
+                        hover == Some(PopupHit::MoreMenu),
+                        pressed == Some(PopupHit::MoreMenu),
+                        false,
+                        dpi,
+                        &pal,
+                    );
+                    new_hits.push(HitBox {
+                        id: PopupHit::MoreMenu,
+                        rect: more_r,
+                        enabled: true,
+                    });
+                }
+                next_overflow_chips = chip_layout.overflow;
 
                 if !latency.is_empty() {
                     c.draw_text(
                         &latency,
                         D2D_RECT_F {
-                            left: cx,
+                            left: chip_layout.end_x,
                             top: fy,
                             right: w - 16.0 * sc,
                             bottom: h,
@@ -1385,22 +1437,35 @@ impl PopupInner {
             }
 
             // Crisp outer 1px border
+            let card_bounds = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: w,
+                bottom: h,
+            };
             c.stroke_round_rect(
-                D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: w,
-                    bottom: h,
-                },
+                card_bounds,
                 8.0 * sc,
                 pal.border_accent,
                 1.0,
                 1.2,
             );
+
+            // Lightweight capsule hover tooltip for icon & compact buttons
+            if tooltip_ready {
+                if let Some(hov) = hover {
+                    if let Some(tip_text) = popup_hit_tooltip(hov, pinned, show_original, copied) {
+                        if let Some(hb) = new_hits.iter().find(|hb| hb.id == hov && hb.enabled) {
+                            c.draw_tooltip_pill(hb.rect, card_bounds, tip_text, sc, &pal);
+                        }
+                    }
+                }
+            }
         });
 
         self.res_scroll_track = next_res_track;
         self.orig_scroll_track = next_orig_track;
+        self.overflow_chips = next_overflow_chips;
         self.hits = new_hits;
     }
 
@@ -1454,6 +1519,99 @@ unsafe extern "system" fn popup_wnd_proc(
                             if p.running {
                                 p.repaint();
                             }
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_BADGE_HIDE {
+                POPUP_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(p) = b.as_mut() {
+                            p.stop_badge_hide_timer();
+                            if p.mode == PopupMode::Badge
+                                && p.hover != Some(PopupHit::Badge)
+                                && p.pressed != Some(PopupHit::Badge)
+                                && !p.menu_open
+                            {
+                                p.dismiss_internal();
+                            }
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_TOOLTIP {
+                POPUP_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(p) = b.as_mut() {
+                            p.stop_tooltip_timer();
+                            if p.mode == PopupMode::Card
+                                && p.drag_kind.is_none()
+                                && !p.menu_open
+                                && p.hover.is_some_and(|h| {
+                                    popup_hit_tooltip(
+                                        h,
+                                        p.pinned,
+                                        p.show_original,
+                                        p.copy_feedback,
+                                    )
+                                    .is_some()
+                                })
+                            {
+                                p.tooltip_ready = true;
+                                p.repaint();
+                            }
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+        }
+        WM_MOUSEWHEEL => {
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let target = POPUP_INST.with(|c| {
+                let Ok(b) = c.try_borrow() else {
+                    return None;
+                };
+                let p = b.as_ref()?;
+                if p.mode != PopupMode::Card {
+                    return None;
+                }
+                let fx = pt.x as f32;
+                let fy = pt.y as f32;
+                let use_orig = if p.show_original && !p.selection.text.is_empty() {
+                    let mut wp = RECT::default();
+                    let mut ob = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wp);
+                    let _ = GetWindowRect(p.orig_box.hwnd, &mut ob);
+                    let sc = p.dpi as f32 / 96.0;
+                    let orig_region = D2D_RECT_F {
+                        left: 0.0,
+                        top: (ob.top - wp.top) as f32 - 18.0 * sc,
+                        right: (wp.right - wp.left) as f32,
+                        bottom: (ob.bottom - wp.top) as f32 + 4.0 * sc,
+                    };
+                    wheel_target_is_orig(fx, fy, Some(orig_region), p.orig_scroll_track)
+                } else {
+                    false
+                };
+                Some(if use_orig {
+                    p.orig_box.hwnd
+                } else {
+                    p.result_box.hwnd
+                })
+            });
+            if let Some(target_hwnd) = target {
+                SendMessageW(target_hwnd, WM_MOUSEWHEEL, wparam, lparam);
+                POPUP_INST.with(|c| {
+                    if let Ok(b) = c.try_borrow() {
+                        if let Some(p) = b.as_ref() {
+                            p.repaint();
                         }
                     }
                 });
@@ -1660,6 +1818,25 @@ unsafe extern "system" fn popup_wnd_proc(
                 let next_hover = p.hit_test(x, y);
                 if next_hover != p.hover {
                     p.hover = next_hover;
+                    p.tooltip_ready = false;
+                    p.stop_tooltip_timer();
+                    if p.mode == PopupMode::Badge && next_hover == Some(PopupHit::Badge) {
+                        p.stop_badge_hide_timer();
+                    }
+                    if p.mode == PopupMode::Card && p.drag_kind.is_none() && !p.menu_open {
+                        if let Some(hit) = next_hover {
+                            if popup_hit_tooltip(
+                                hit,
+                                p.pinned,
+                                p.show_original,
+                                p.copy_feedback,
+                            )
+                            .is_some()
+                            {
+                                p.start_tooltip_timer();
+                            }
+                        }
+                    }
                     p.repaint();
                 }
             });
@@ -1669,8 +1846,14 @@ unsafe extern "system" fn popup_wnd_proc(
             POPUP_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(p) = b.as_mut() {
-                        if p.hover.is_some() {
-                            p.hover = None;
+                        let need_repaint = p.hover.is_some() || p.tooltip_ready;
+                        p.hover = None;
+                        p.tooltip_ready = false;
+                        p.stop_tooltip_timer();
+                        if p.mode == PopupMode::Badge {
+                            p.start_badge_hide_timer(BADGE_IDLE_LEAVE_MS);
+                        }
+                        if need_repaint {
                             p.repaint();
                         }
                     }
@@ -1686,6 +1869,11 @@ unsafe extern "system" fn popup_wnd_proc(
                     return;
                 };
                 let Some(p) = borrow.as_mut() else { return };
+                p.tooltip_ready = false;
+                p.stop_tooltip_timer();
+                if p.mode == PopupMode::Badge {
+                    p.stop_badge_hide_timer();
+                }
                 let hit = p.hit_test(x, y);
                 p.pressed = hit;
                 if matches!(
@@ -1730,7 +1918,8 @@ unsafe extern "system" fn popup_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut action: Option<PopupAction> = None;
-            let mut pending_lang_menu: Option<(D2D_RECT_F, String)> = None;
+            let mut pending_lang_menu: Option<(D2D_RECT_F, String, Vec<String>)> = None;
+            let mut pending_more_menu: Option<(D2D_RECT_F, Vec<PopupHit>, bool, bool, bool)> = None;
             let mut pending_polish_menu: Option<D2D_RECT_F> = None;
 
             POPUP_INST.with(|c| {
@@ -1752,7 +1941,13 @@ unsafe extern "system" fn popup_wnd_proc(
                         PopupHit::TargetLang => {
                             if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::TargetLang) {
                                 p.menu_open = true;
-                                pending_lang_menu = Some((hb.rect, p.target_code.clone()));
+                                p.tooltip_ready = false;
+                                p.stop_tooltip_timer();
+                                pending_lang_menu = Some((
+                                    hb.rect,
+                                    p.target_code.clone(),
+                                    p.recent_target_languages.clone(),
+                                ));
                             }
                         }
                         PopupHit::Pin => {
@@ -1789,7 +1984,26 @@ unsafe extern "system" fn popup_wnd_proc(
                         PopupHit::Polish => {
                             if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::Polish) {
                                 p.menu_open = true;
+                                p.tooltip_ready = false;
+                                p.stop_tooltip_timer();
                                 pending_polish_menu = Some(hb.rect);
+                            }
+                        }
+                        PopupHit::MoreMenu => {
+                            if !p.overflow_chips.is_empty() {
+                                if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::MoreMenu)
+                                {
+                                    p.menu_open = true;
+                                    p.tooltip_ready = false;
+                                    p.stop_tooltip_timer();
+                                    pending_more_menu = Some((
+                                        hb.rect,
+                                        p.overflow_chips.clone(),
+                                        p.source_copied_feedback,
+                                        p.is_favourite,
+                                        p.speaking,
+                                    ));
+                                }
                             }
                         }
                         _ => {}
@@ -1799,8 +2013,8 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
             });
 
-            if let Some((anchor, cur_code)) = pending_lang_menu {
-                let picked = show_target_lang_menu(hwnd, anchor, &cur_code);
+            if let Some((anchor, cur_code, recent)) = pending_lang_menu {
+                let picked = show_target_lang_menu(hwnd, anchor, &cur_code, &recent);
                 POPUP_INST.with(|c| {
                     if let Ok(mut b) = c.try_borrow_mut() {
                         if let Some(p) = b.as_mut() {
@@ -1814,6 +2028,26 @@ unsafe extern "system" fn popup_wnd_proc(
                 });
                 if let Some(code) = picked {
                     action = Some(PopupAction::ChangeTarget(code));
+                }
+            }
+
+            if let Some((anchor, items, src_copied, is_fav, speaking)) = pending_more_menu {
+                let picked =
+                    show_overflow_menu(hwnd, anchor, &items, src_copied, is_fav, speaking);
+                if picked == Some(PopupHit::Polish) {
+                    pending_polish_menu = Some(anchor);
+                } else {
+                    POPUP_INST.with(|c| {
+                        if let Ok(mut b) = c.try_borrow_mut() {
+                            if let Some(p) = b.as_mut() {
+                                p.menu_open = false;
+                                p.repaint();
+                            }
+                        }
+                    });
+                    if let Some(chosen) = picked {
+                        action = overflow_hit_to_action(chosen);
+                    }
                 }
             }
 
@@ -1842,6 +2076,318 @@ unsafe extern "system" fn popup_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FooterChipSpec {
+    id: PopupHit,
+    label: &'static str,
+    icon: IconKind,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlacedFooterChip {
+    spec: FooterChipSpec,
+    rect: D2D_RECT_F,
+}
+
+#[derive(Debug, Clone)]
+struct FooterChipLayout {
+    visible: Vec<PlacedFooterChip>,
+    more_button: Option<D2D_RECT_F>,
+    overflow: Vec<PopupHit>,
+    end_x: f32,
+}
+
+fn chip_width(label: &str, sc: f32) -> f32 {
+    (label.chars().count() as f32 * 11.5 + 32.0) * sc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_footer_chips(
+    is_scr: bool,
+    has_sel: bool,
+    is_word_sel: bool,
+    has_seg: bool,
+    src_copied: bool,
+    fav: bool,
+    speaking: bool,
+) -> Vec<FooterChipSpec> {
+    let mut chips = Vec::with_capacity(8);
+    if is_scr {
+        chips.push(FooterChipSpec {
+            id: PopupHit::EditSource,
+            label: "校正",
+            icon: IconKind::Wand,
+            active: false,
+        });
+        if has_sel {
+            chips.push(FooterChipSpec {
+                id: PopupHit::CopySource,
+                label: if src_copied { "已复原文" } else { "复制原文" },
+                icon: IconKind::Copy,
+                active: src_copied,
+            });
+        }
+    }
+    if is_word_sel {
+        chips.push(FooterChipSpec {
+            id: PopupHit::WordCard,
+            label: "词卡",
+            icon: IconKind::Book,
+            active: false,
+        });
+    }
+    if has_seg {
+        chips.push(FooterChipSpec {
+            id: PopupHit::Aligned,
+            label: "对照",
+            icon: IconKind::Columns,
+            active: false,
+        });
+    }
+    chips.push(FooterChipSpec {
+        id: PopupHit::Favourite,
+        label: if fav { "已藏" } else { "收藏" },
+        icon: if fav {
+            IconKind::StarFilled
+        } else {
+            IconKind::Star
+        },
+        active: fav,
+    });
+    chips.push(FooterChipSpec {
+        id: PopupHit::Speech,
+        label: if speaking { "停止" } else { "朗读" },
+        icon: IconKind::Speaker,
+        active: speaking,
+    });
+    if has_sel {
+        chips.push(FooterChipSpec {
+            id: PopupHit::Compare,
+            label: "复核",
+            icon: IconKind::Zap,
+            active: false,
+        });
+        chips.push(FooterChipSpec {
+            id: PopupHit::Polish,
+            label: "润色",
+            icon: IconKind::Wand,
+            active: false,
+        });
+    }
+    chips
+}
+
+fn layout_footer_chips(
+    chips: &[FooterChipSpec],
+    start_x: f32,
+    top_y: f32,
+    chip_h: f32,
+    max_right: f32,
+    sc: f32,
+) -> FooterChipLayout {
+    let gap = 4.0 * sc;
+    let more_w = 28.0 * sc;
+
+    // Pass 1: if all eligible chips fit before `max_right`, render them all without `···`.
+    let mut cx = start_x;
+    let mut all_fit = true;
+    for (idx, chip) in chips.iter().enumerate() {
+        let cw = chip_width(chip.label, sc);
+        if idx > 0 {
+            cx += gap;
+        }
+        if cx + cw > max_right {
+            all_fit = false;
+            break;
+        }
+        cx += cw;
+    }
+
+    if all_fit {
+        let mut visible = Vec::with_capacity(chips.len());
+        let mut x = start_x;
+        for chip in chips {
+            let cw = chip_width(chip.label, sc);
+            let rect = D2D_RECT_F {
+                left: x,
+                top: top_y,
+                right: x + cw,
+                bottom: top_y + chip_h,
+            };
+            visible.push(PlacedFooterChip { spec: *chip, rect });
+            x = rect.right + gap;
+        }
+        return FooterChipLayout {
+            visible,
+            more_button: None,
+            overflow: Vec::new(),
+            end_x: x,
+        };
+    }
+
+    // Pass 2: reserve room for compact `28 * sc` MoreMenu pill and collect overflow in order.
+    let mut visible = Vec::new();
+    let mut overflow = Vec::new();
+    let mut x = start_x;
+    let mut overflowed = false;
+    for chip in chips {
+        let cw = chip_width(chip.label, sc);
+        if !overflowed && x + cw + gap + more_w <= max_right {
+            let rect = D2D_RECT_F {
+                left: x,
+                top: top_y,
+                right: x + cw,
+                bottom: top_y + chip_h,
+            };
+            visible.push(PlacedFooterChip { spec: *chip, rect });
+            x = rect.right + gap;
+        } else {
+            overflowed = true;
+            overflow.push(chip.id);
+        }
+    }
+
+    let more_left = x.min((max_right - more_w).max(start_x));
+    let more_rect = D2D_RECT_F {
+        left: more_left,
+        top: top_y,
+        right: more_left + more_w,
+        bottom: top_y + chip_h,
+    };
+
+    FooterChipLayout {
+        visible,
+        more_button: if overflow.is_empty() {
+            None
+        } else {
+            Some(more_rect)
+        },
+        overflow,
+        end_x: more_rect.right + gap,
+    }
+}
+
+fn overflow_menu_label(
+    hit: PopupHit,
+    src_copied: bool,
+    is_fav: bool,
+    speaking: bool,
+) -> Option<&'static str> {
+    match hit {
+        PopupHit::EditSource => Some("校正原文"),
+        PopupHit::CopySource => Some(if src_copied { "已复制原文" } else { "复制原文" }),
+        PopupHit::WordCard => Some("词卡"),
+        PopupHit::Aligned => Some("对照阅读"),
+        PopupHit::Favourite => Some(if is_fav { "取消收藏" } else { "收藏" }),
+        PopupHit::Speech => Some(if speaking { "停止朗读" } else { "朗读" }),
+        PopupHit::Compare => Some("多引擎复核"),
+        PopupHit::Polish => Some("润色…"),
+        _ => None,
+    }
+}
+
+fn overflow_hit_to_action(hit: PopupHit) -> Option<PopupAction> {
+    match hit {
+        PopupHit::EditSource => Some(PopupAction::EditSource),
+        PopupHit::CopySource => Some(PopupAction::CopySource),
+        PopupHit::WordCard => Some(PopupAction::WordCard),
+        PopupHit::Aligned => Some(PopupAction::AlignedReading),
+        PopupHit::Favourite => Some(PopupAction::ToggleFavourite),
+        PopupHit::Speech => Some(PopupAction::ToggleSpeech),
+        PopupHit::Compare => Some(PopupAction::CompareReview),
+        _ => None,
+    }
+}
+
+fn wheel_target_is_orig(
+    fx: f32,
+    fy: f32,
+    orig_region: Option<D2D_RECT_F>,
+    orig_scroll_track: Option<D2D_RECT_F>,
+) -> bool {
+    let in_rect = |r: D2D_RECT_F| fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom;
+    if orig_scroll_track.is_some_and(in_rect) {
+        return true;
+    }
+    orig_region.is_some_and(in_rect)
+}
+
+fn popup_hit_tooltip(
+    hit: PopupHit,
+    pinned: bool,
+    show_original: bool,
+    copied: bool,
+) -> Option<&'static str> {
+    match hit {
+        PopupHit::Pin => Some(if pinned { "取消置顶" } else { "置顶浮窗" }),
+        PopupHit::Original => Some(if show_original { "隐藏原文" } else { "查看原文" }),
+        PopupHit::Copy => Some(if copied { "已复制" } else { "复制译文" }),
+        PopupHit::Close => Some("关闭 (Esc)"),
+        PopupHit::MoreMenu => Some("更多操作"),
+        PopupHit::TargetLang => Some("切换目标语言"),
+        PopupHit::Badge => Some("点击翻译选中文本"),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LangMenuEntry {
+    Item {
+        code: &'static str,
+        label: &'static str,
+        cmd_id: usize,
+    },
+    Separator,
+}
+
+fn build_target_lang_menu_entries(recent: &[String]) -> Vec<LangMenuEntry> {
+    let mut entries = Vec::with_capacity(TARGET_LANGUAGES.len() + 6);
+    let mut seen_recent: Vec<&'static str> = Vec::new();
+    let mut next_id: usize = 1;
+
+    for raw in recent {
+        if seen_recent.len() >= 5 {
+            break;
+        }
+        if let Some(label) = language_label(raw.as_str()) {
+            if let Some(&(code, _)) = TARGET_LANGUAGES.iter().find(|&&(c, _)| c == raw.as_str()) {
+                if !seen_recent.contains(&code) {
+                    seen_recent.push(code);
+                    entries.push(LangMenuEntry::Item {
+                        code,
+                        label,
+                        cmd_id: next_id,
+                    });
+                    next_id += 1;
+                }
+            }
+        }
+    }
+
+    if !seen_recent.is_empty() {
+        entries.push(LangMenuEntry::Separator);
+    }
+
+    for &(code, label) in TARGET_LANGUAGES {
+        entries.push(LangMenuEntry::Item {
+            code,
+            label,
+            cmd_id: next_id,
+        });
+        next_id += 1;
+    }
+
+    entries
+}
+
+fn resolve_lang_menu_cmd(entries: &[LangMenuEntry], cmd_id: usize) -> Option<&'static str> {
+    entries.iter().find_map(|entry| match *entry {
+        LangMenuEntry::Item { code, cmd_id: id, .. } if id == cmd_id => Some(code),
+        _ => None,
+    })
+}
+
 fn short_lang_pill(code: &str) -> &'static str {
     match code {
         "auto" => "自动",
@@ -1858,17 +2404,34 @@ fn short_lang_pill(code: &str) -> &'static str {
     }
 }
 
-fn show_target_lang_menu(hwnd: HWND, anchor: D2D_RECT_F, current_code: &str) -> Option<String> {
+fn show_target_lang_menu(
+    hwnd: HWND,
+    anchor: D2D_RECT_F,
+    current_code: &str,
+    recent: &[String],
+) -> Option<String> {
+    let entries = build_target_lang_menu_entries(recent);
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        for (i, &(code, label)) in TARGET_LANGUAGES.iter().enumerate() {
-            let wlabel = HSTRING::from(label);
-            let flags = if code == current_code {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(menu, flags, i + 1, &wlabel);
+        for entry in &entries {
+            match *entry {
+                LangMenuEntry::Item {
+                    code,
+                    label,
+                    cmd_id,
+                } => {
+                    let wlabel = HSTRING::from(label);
+                    let flags = if code == current_code {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    let _ = AppendMenuW(menu, flags, cmd_id, &wlabel);
+                }
+                LangMenuEntry::Separator => {
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+            }
         }
         let mut pt = POINT {
             x: anchor.left as i32,
@@ -1886,9 +2449,52 @@ fn show_target_lang_menu(hwnd: HWND, anchor: D2D_RECT_F, current_code: &str) -> 
         );
         let _ = DestroyMenu(menu);
         if cmd.0 > 0 {
-            TARGET_LANGUAGES
-                .get((cmd.0 as usize) - 1)
-                .map(|&(code, _)| code.to_string())
+            resolve_lang_menu_cmd(&entries, cmd.0 as usize).map(str::to_string)
+        } else {
+            None
+        }
+    }
+}
+
+fn show_overflow_menu(
+    hwnd: HWND,
+    anchor: D2D_RECT_F,
+    items: &[PopupHit],
+    src_copied: bool,
+    is_fav: bool,
+    speaking: bool,
+) -> Option<PopupHit> {
+    let mut mapped: Vec<PopupHit> = Vec::with_capacity(items.len());
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for &hit in items {
+            if let Some(label) = overflow_menu_label(hit, src_copied, is_fav, speaking) {
+                mapped.push(hit);
+                let wlabel = HSTRING::from(label);
+                let _ = AppendMenuW(menu, MF_STRING, mapped.len(), &wlabel);
+            }
+        }
+        if mapped.is_empty() {
+            let _ = DestroyMenu(menu);
+            return None;
+        }
+        let mut pt = POINT {
+            x: anchor.left as i32,
+            y: anchor.bottom as i32 + 2,
+        };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        if cmd.0 > 0 {
+            mapped.get((cmd.0 as usize) - 1).copied()
         } else {
             None
         }
@@ -1944,5 +2550,249 @@ fn dispatch_popup_action(act: PopupAction) {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn footer_chips_360px_zero_chips_lost_and_more_menu_shown() {
+        let sc = 1.0;
+        let w = 360.0;
+        let max_right = w - 54.0 * sc;
+
+        // 8 eligible chips (all flags enabled)
+        let eligible_all = collect_footer_chips(true, true, true, true, false, false, false);
+        assert_eq!(eligible_all.len(), 8);
+        let layout_all = layout_footer_chips(&eligible_all, 10.0, 100.0, 24.0, max_right, sc);
+        assert!(layout_all.more_button.is_some());
+        assert!(!layout_all.overflow.is_empty());
+        assert_eq!(
+            layout_all.visible.len() + layout_all.overflow.len(),
+            eligible_all.len()
+        );
+        let combined: Vec<PopupHit> = layout_all
+            .visible
+            .iter()
+            .map(|p| p.spec.id)
+            .chain(layout_all.overflow.iter().copied())
+            .collect();
+        let expected: Vec<PopupHit> = eligible_all.iter().map(|c| c.id).collect();
+        assert_eq!(combined, expected);
+
+        let more_r = layout_all.more_button.unwrap();
+        assert!((more_r.right - more_r.left - 28.0).abs() < 0.01);
+        assert!(more_r.right <= max_right + 0.01);
+        if let Some(last_vis) = layout_all.visible.last() {
+            assert!(last_vis.rect.right + 4.0 <= more_r.left + 0.01);
+        }
+
+        // 7 eligible chips (is_scr=true, has_sel=true, is_word_sel=true, has_seg=false)
+        let eligible_7 = collect_footer_chips(true, true, true, false, false, true, true);
+        assert_eq!(eligible_7.len(), 7);
+        let layout_7 = layout_footer_chips(&eligible_7, 10.0, 100.0, 24.0, max_right, sc);
+        assert!(layout_7.more_button.is_some());
+        assert_eq!(
+            layout_7.visible.len() + layout_7.overflow.len(),
+            eligible_7.len()
+        );
+
+        // 6 eligible chips (is_scr=true, has_sel=true, is_word_sel=false, has_seg=false)
+        let eligible_6 = collect_footer_chips(true, true, false, false, false, false, false);
+        assert_eq!(eligible_6.len(), 6);
+        let layout_6 = layout_footer_chips(&eligible_6, 10.0, 100.0, 24.0, max_right, sc);
+        assert!(layout_6.more_button.is_some());
+        assert_eq!(
+            layout_6.visible.len() + layout_6.overflow.len(),
+            eligible_6.len()
+        );
+
+        // Every overflow chip has a label and maps to an action or Polish menu
+        for &hit in &layout_all.overflow {
+            assert!(overflow_menu_label(hit, false, false, false).is_some());
+            assert!(hit == PopupHit::Polish || overflow_hit_to_action(hit).is_some());
+        }
+    }
+
+    #[test]
+    fn footer_chips_fit_cleanly_without_more_button_when_wide() {
+        let eligible = collect_footer_chips(false, true, false, false, false, false, false);
+        assert_eq!(eligible.len(), 4);
+        let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 420.0 - 54.0, 1.0);
+        assert!(layout.more_button.is_none());
+        assert!(layout.overflow.is_empty());
+        assert_eq!(layout.visible.len(), 4);
+    }
+
+    #[test]
+    fn footer_chips_extremely_narrow_still_keeps_all_items_in_overflow() {
+        let eligible = collect_footer_chips(true, true, true, true, false, false, false);
+        let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 60.0, 1.0);
+        assert!(layout.more_button.is_some());
+        assert_eq!(layout.visible.len() + layout.overflow.len(), eligible.len());
+    }
+
+    #[test]
+    fn target_lang_menu_pins_recent_deduped_capped_at_5_with_separator() {
+        let empty = build_target_lang_menu_entries(&[]);
+        assert_eq!(empty.len(), TARGET_LANGUAGES.len());
+        assert!(!empty.iter().any(|e| matches!(e, LangMenuEntry::Separator)));
+        assert_eq!(resolve_lang_menu_cmd(&empty, 1), Some(TARGET_LANGUAGES[0].0));
+        assert_eq!(
+            resolve_lang_menu_cmd(&empty, TARGET_LANGUAGES.len()),
+            Some(TARGET_LANGUAGES[TARGET_LANGUAGES.len() - 1].0)
+        );
+
+        let recent: Vec<String> = ["ja", "invalid_xyz", "en", "ja", "fr", "de", "ko", "ru"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let entries = build_target_lang_menu_entries(&recent);
+        assert_eq!(entries.len(), 5 + 1 + TARGET_LANGUAGES.len());
+        assert_eq!(entries[5], LangMenuEntry::Separator);
+
+        let top_codes: Vec<&str> = entries[..5]
+            .iter()
+            .filter_map(|e| match *e {
+                LangMenuEntry::Item { code, .. } => Some(code),
+                LangMenuEntry::Separator => None,
+            })
+            .collect();
+        assert_eq!(top_codes, vec!["ja", "en", "fr", "de", "ko"]);
+
+        // Every Item command ID maps cleanly back to its exact code
+        for entry in &entries {
+            if let LangMenuEntry::Item { code, cmd_id, .. } = *entry {
+                assert_eq!(resolve_lang_menu_cmd(&entries, cmd_id), Some(code));
+            }
+        }
+        assert_eq!(resolve_lang_menu_cmd(&entries, 0), None);
+    }
+
+    #[test]
+    fn wheel_target_distinguishes_orig_region_and_defaults_to_result() {
+        let orig_region = rect(0.0, 140.0, 420.0, 220.0);
+        let orig_track = rect(400.0, 158.0, 408.0, 216.0);
+        assert!(wheel_target_is_orig(200.0, 180.0, Some(orig_region), Some(orig_track)));
+        assert!(wheel_target_is_orig(404.0, 170.0, Some(orig_region), Some(orig_track)));
+        assert!(!wheel_target_is_orig(200.0, 80.0, Some(orig_region), Some(orig_track)));
+        assert!(!wheel_target_is_orig(200.0, 180.0, None, None));
+    }
+
+    #[test]
+    fn popup_tooltips_and_overflow_labels_reflect_active_state() {
+        assert_eq!(popup_hit_tooltip(PopupHit::Pin, false, false, false), Some("置顶浮窗"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Pin, true, false, false), Some("取消置顶"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, false, false), Some("查看原文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, true, false), Some("隐藏原文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, false), Some("复制译文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, true), Some("已复制"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Close, false, false, false), Some("关闭 (Esc)"));
+        assert_eq!(popup_hit_tooltip(PopupHit::MoreMenu, false, false, false), Some("更多操作"));
+        assert_eq!(popup_hit_tooltip(PopupHit::TargetLang, false, false, false), Some("切换目标语言"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Badge, false, false, false), Some("点击翻译选中文本"));
+        assert_eq!(popup_hit_tooltip(PopupHit::DragHeader, false, false, false), None);
+
+        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, false, false), Some("收藏"));
+        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, true, false), Some("取消收藏"));
+        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, false), Some("朗读"));
+        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, true), Some("停止朗读"));
+        assert_eq!(overflow_menu_label(PopupHit::CopySource, false, false, false), Some("复制原文"));
+        assert_eq!(overflow_menu_label(PopupHit::CopySource, true, false, false), Some("已复制原文"));
+    }
+
+    #[test]
+    fn badge_idle_timer_and_hover_guard_live_win32() {
+        use windows::Win32::Graphics::Gdi::UpdateWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        let popup = SelectionPopup::create(Palette::for_dark(false), DisplaySettings::default(), |_| {})
+            .expect("create popup");
+        let hwnd = popup.hwnd();
+
+        popup.set_recent_target_languages(vec!["ja".into(), "en".into()]);
+        POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            assert_eq!(p.recent_target_languages, vec!["ja".to_string(), "en".to_string()]);
+        });
+
+        popup.offer_badge(RichText::plain("hello"), 0, 200, 200);
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+        pump();
+        assert!(popup.is_visible());
+
+        // Hover over badge interior -> must cancel auto-dismiss so TIMER_BADGE_HIDE does not hide it
+        let center_lp = LPARAM((12isize << 16) | 12isize);
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), center_lp);
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_BADGE_HIDE), LPARAM(0));
+        }
+        pump();
+        assert!(popup.is_visible(), "badge must not auto-dismiss while hovered");
+
+        // Badge is 36x36, so tooltip must never activate in Badge mode
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_TOOLTIP), LPARAM(0));
+        }
+        POPUP_INST.with(|c| {
+            assert!(!c.borrow().as_ref().unwrap().tooltip_ready);
+        });
+
+        // Mouse leave clears hover -> TIMER_BADGE_HIDE now auto-dismisses cleanly
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_BADGE_HIDE), LPARAM(0));
+        }
+        pump();
+        assert!(!popup.is_visible(), "badge must auto-dismiss after mouse leave + idle timer");
+
+        // Card mode must ignore TIMER_BADGE_HIDE
+        popup.start_card(
+            RichText::plain("hello"),
+            0,
+            200,
+            200,
+            "译文",
+            "正在翻译…",
+            false,
+            true,
+        );
+        pump();
+        assert!(popup.is_visible());
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_BADGE_HIDE), LPARAM(0));
+        }
+        pump();
+        assert!(popup.is_visible(), "card mode must never be dismissed by TIMER_BADGE_HIDE");
+
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump();
     }
 }

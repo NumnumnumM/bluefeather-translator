@@ -3,6 +3,7 @@
 //! vector icons, and the authentic Bluefeather quill Bézier logo at any Per-Monitor DPI.
 
 use crate::ui::palette::{d2d_color, Palette};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -10,7 +11,7 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
@@ -60,6 +61,9 @@ pub enum IconKind {
     Keyboard,
     Info,
     Zap,
+    Eye,
+    EyeOff,
+    MoreHoriz,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -195,7 +199,7 @@ pub struct D2dSurface {
     mem_bmp: HBITMAP,
     buf_w: i32,
     buf_h: i32,
-    formats: HashMap<TextKey, IDWriteTextFormat>,
+    formats: RefCell<HashMap<TextKey, IDWriteTextFormat>>,
 }
 
 impl Drop for D2dSurface {
@@ -214,7 +218,7 @@ impl D2dSurface {
             mem_bmp: HBITMAP::default(),
             buf_w: 0,
             buf_h: 0,
-            formats: HashMap::new(),
+            formats: RefCell::new(HashMap::new()),
         }
     }
 
@@ -347,7 +351,7 @@ impl D2dSurface {
             let mut canvas = Canvas {
                 rt: &rt,
                 brush: &brush,
-                formats: &mut self.formats,
+                formats: &self.formats,
             };
             draw_fn(&mut canvas);
         }
@@ -365,7 +369,7 @@ impl D2dSurface {
 pub struct Canvas<'a> {
     rt: &'a ID2D1DCRenderTarget,
     brush: &'a ID2D1SolidColorBrush,
-    formats: &'a mut HashMap<TextKey, IDWriteTextFormat>,
+    formats: &'a RefCell<HashMap<TextKey, IDWriteTextFormat>>,
 }
 
 impl<'a> Canvas<'a> {
@@ -482,53 +486,58 @@ impl<'a> Canvas<'a> {
         self.stroke_round_rect(r, radius, border, 1.0, 1.0);
     }
 
-    fn format(&mut self, key: TextKey) -> &IDWriteTextFormat {
-        self.formats.entry(key).or_insert_with(|| unsafe {
-            let weight = match key.weight {
-                2 => DWRITE_FONT_WEIGHT_BOLD,
-                1 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                _ => DWRITE_FONT_WEIGHT_NORMAL,
-            };
-            let fmt = factories()
-                .dwrite
-                .CreateTextFormat(
-                    w!("Microsoft YaHei UI"),
-                    None,
-                    weight,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    (key.size_tenths as f32) / 10.0,
-                    w!("zh-CN"),
-                )
-                .expect("CreateTextFormat");
-            let _ = fmt.SetTextAlignment(match key.align {
-                1 => DWRITE_TEXT_ALIGNMENT_CENTER,
-                2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
-                _ => DWRITE_TEXT_ALIGNMENT_LEADING,
-            });
-            let _ = fmt.SetParagraphAlignment(if key.wrap {
-                DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-            } else {
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-            });
-            let _ = fmt.SetWordWrapping(if key.wrap {
-                DWRITE_WORD_WRAPPING_WRAP
-            } else {
-                DWRITE_WORD_WRAPPING_NO_WRAP
-            });
-            if !key.wrap {
-                let trim = DWRITE_TRIMMING {
-                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                    ..Default::default()
+    fn format(&self, key: TextKey) -> IDWriteTextFormat {
+        let mut formats = self.formats.borrow_mut();
+        formats
+            .entry(key)
+            .or_insert_with(|| unsafe {
+                let weight = match key.weight {
+                    2 => DWRITE_FONT_WEIGHT_BOLD,
+                    1 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    _ => DWRITE_FONT_WEIGHT_NORMAL,
                 };
-                let _ = fmt.SetTrimming(&trim, None);
-            }
-            fmt
-        })
+                let fmt = factories()
+                    .dwrite
+                    .CreateTextFormat(
+                        w!("Microsoft YaHei UI"),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        (key.size_tenths as f32) / 10.0,
+                        w!("zh-CN"),
+                    )
+                    .expect("CreateTextFormat");
+                let _ = fmt.SetTextAlignment(match key.align {
+                    1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+                });
+                let _ = fmt.SetParagraphAlignment(if key.wrap {
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                } else {
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                });
+                let _ = fmt.SetWordWrapping(if key.wrap {
+                    DWRITE_WORD_WRAPPING_WRAP
+                } else {
+                    DWRITE_WORD_WRAPPING_NO_WRAP
+                });
+                if !key.wrap {
+                    let trim = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        ..Default::default()
+                    };
+                    let _ = fmt.SetTrimming(&trim, None);
+                }
+                fmt
+            })
+            .clone()
     }
 
-    pub fn draw_text(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_inner(
+        &self,
         text: &str,
         rect: D2D_RECT_F,
         size_px: f32,
@@ -546,7 +555,7 @@ impl<'a> Canvas<'a> {
             align,
             wrap,
         };
-        let fmt = self.format(key).clone();
+        let fmt = self.format(key);
         self.set_color(rgb, 1.0);
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
@@ -559,6 +568,20 @@ impl<'a> Canvas<'a> {
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        &mut self,
+        text: &str,
+        rect: D2D_RECT_F,
+        size_px: f32,
+        weight: u8,
+        align: u8,
+        rgb: u32,
+        wrap: bool,
+    ) {
+        self.draw_text_inner(text, rect, size_px, weight, align, rgb, wrap);
     }
 
     pub fn draw_brand_logo(&self, r: D2D_RECT_F) {
@@ -847,6 +870,52 @@ impl<'a> Canvas<'a> {
                     (13.5, 2.5),
                 ]);
             }
+            IconKind::Eye | IconKind::EyeOff => {
+                if let Ok(geo) = unsafe { factories().d2d.CreatePathGeometry() } {
+                    if let Ok(sink) = unsafe { geo.Open() } {
+                        unsafe {
+                            let (lx, ly) = p(2.2, 12.0);
+                            let (rx, ry) = p(21.8, 12.0);
+                            let (t1x, t1y) = p(5.8, 5.2);
+                            let (t2x, t2y) = p(18.2, 5.2);
+                            let (b1x, b1y) = p(18.2, 18.8);
+                            let (b2x, b2y) = p(5.8, 18.8);
+                            sink.BeginFigure(pt(lx, ly), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt(t1x, t1y),
+                                point2: pt(t2x, t2y),
+                                point3: pt(rx, ry),
+                            });
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: pt(b1x, b1y),
+                                point2: pt(b2x, b2y),
+                                point3: pt(lx, ly),
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            let _ = sink.Close();
+                            self.set_color(rgb, 1.0);
+                            self.rt.DrawGeometry(
+                                &geo,
+                                self.brush,
+                                sw,
+                                factories().round_stroke.as_ref(),
+                            );
+                        }
+                    }
+                }
+                let (cx, cy) = p(12.0, 12.0);
+                self.stroke_circle(cx, cy, 3.0 * s, rgb, 1.0, sw);
+                if kind == IconKind::EyeOff {
+                    line(3.5, 3.5, 20.5, 20.5);
+                }
+            }
+            IconKind::MoreHoriz => {
+                let dot_r = (1.85 * s).max(1.25);
+                for dx in [5.0, 12.0, 19.0] {
+                    let (cx, cy) = p(dx, 12.0);
+                    self.fill_circle(cx, cy, dot_r, rgb, 1.0);
+                }
+            }
             IconKind::Brand => {}
         }
     }
@@ -1039,6 +1108,74 @@ impl<'a> Canvas<'a> {
         };
         self.fill_round_rect(thumb, thick * 0.5, rgb, alpha);
     }
+
+    /// Lightweight high-contrast Fluent capsule tooltip anchored below (or flipped above) `anchor`.
+    pub fn draw_tooltip_pill(
+        &self,
+        anchor: D2D_RECT_F,
+        bounds: D2D_RECT_F,
+        text: &str,
+        sc: f32,
+        pal: &Palette,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let sc = sc.max(0.5);
+        let r = compute_tooltip_rect(anchor, bounds, text, sc);
+        let radius = 6.0 * sc;
+        let shadow_alpha = if pal.dark { 0.36 } else { 0.14 };
+        let sh = D2D_RECT_F {
+            left: r.left,
+            top: r.top + 2.0 * sc,
+            right: r.right,
+            bottom: r.bottom + 3.0 * sc,
+        };
+        self.fill_round_rect(sh, radius + 1.0 * sc, 0x0F1C38, shadow_alpha);
+        self.fill_round_rect(r, radius, pal.card, 1.0);
+        self.stroke_round_rect(r, radius, pal.border_accent, 1.0, 1.0);
+        self.draw_text_inner(text, r, 11.0 * sc, 0, 1, pal.ink, false);
+    }
+}
+
+/// Compute the clamped screen-space rect of a lightweight Fluent capsule tooltip.
+pub fn compute_tooltip_rect(
+    anchor: D2D_RECT_F,
+    bounds: D2D_RECT_F,
+    text: &str,
+    sc: f32,
+) -> D2D_RECT_F {
+    let sc = sc.max(0.5);
+    let margin = 6.0 * sc;
+    let gap = 6.0 * sc;
+    let text_units: f32 = text
+        .chars()
+        .map(|ch| if ch.is_ascii() { 7.0 } else { 11.4 })
+        .sum();
+    let max_w = ((bounds.right - bounds.left) - margin * 2.0).max(24.0 * sc);
+    let pill_w = ((text_units + 18.0) * sc).min(max_w);
+    let pill_h = 24.0 * sc;
+
+    let min_x = bounds.left + margin;
+    let max_x = (bounds.right - margin - pill_w).max(min_x);
+    let anchor_cx = (anchor.left + anchor.right) * 0.5;
+    let left = (anchor_cx - pill_w * 0.5).clamp(min_x, max_x);
+
+    let min_y = bounds.top + margin;
+    let max_y = (bounds.bottom - margin - pill_h).max(min_y);
+    let below_top = anchor.bottom + gap;
+    let top = if below_top + pill_h <= bounds.bottom - margin {
+        below_top.clamp(min_y, max_y)
+    } else {
+        (anchor.top - gap - pill_h).clamp(min_y, max_y)
+    };
+
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + pill_w,
+        bottom: top + pill_h,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1066,5 +1203,56 @@ impl<Id: Copy> HitBox<Id> {
             && x <= self.rect.right
             && y >= self.rect.top
             && y <= self.rect.bottom
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn tooltip_pill_centers_below_and_clamps_horizontally() {
+        let bounds = rect(0.0, 0.0, 420.0, 200.0);
+        // Centered anchor near top
+        let anchor = rect(180.0, 7.0, 220.0, 31.0);
+        let r = compute_tooltip_rect(anchor, bounds, "复制译文 (Ctrl+C)", 1.0);
+        assert!((r.bottom - r.top - 24.0).abs() < 0.01);
+        assert!((r.top - 37.0).abs() < 0.01);
+        assert!(((r.left + r.right) * 0.5 - 200.0).abs() < 0.01);
+        assert!(r.right - r.left >= 120.0, "CJK + shortcut pill too narrow: {}", r.right - r.left);
+
+        // Right-edge anchor clamps to bounds.right - 6*sc
+        let right_anchor = rect(388.0, 7.0, 412.0, 31.0);
+        let rr = compute_tooltip_rect(right_anchor, bounds, "关闭 (Esc)", 1.0);
+        assert!(rr.right <= bounds.right - 6.0 + 0.01);
+        assert!(rr.left >= bounds.left + 6.0 - 0.01);
+
+        // Left-edge anchor clamps to bounds.left + 6*sc
+        let left_anchor = rect(4.0, 7.0, 28.0, 31.0);
+        let rl = compute_tooltip_rect(left_anchor, bounds, "切换目标语言", 1.0);
+        assert!((rl.left - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn tooltip_pill_flips_above_near_bottom_and_scales_with_dpi() {
+        let sc = 1.5;
+        let bounds = rect(0.0, 0.0, 420.0 * sc, 200.0 * sc);
+        let bottom_anchor = rect(300.0 * sc, 169.0 * sc, 328.0 * sc, 193.0 * sc);
+        let r = compute_tooltip_rect(bottom_anchor, bounds, "更多操作", sc);
+        let expected_h = 24.0 * sc;
+        assert!((r.bottom - r.top - expected_h).abs() < 0.01);
+        // Must flip 6*sc above anchor
+        assert!((r.bottom - (bottom_anchor.top - 6.0 * sc)).abs() < 0.01);
+        assert!(r.top >= bounds.top + 6.0 * sc - 0.01);
+        assert!(r.bottom <= bounds.bottom - 6.0 * sc + 0.01);
     }
 }
