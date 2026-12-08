@@ -2,7 +2,7 @@
 //! drag and double/multi-click selection gesture detection.
 
 use std::cell::RefCell;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -55,7 +55,7 @@ struct HookContext {
     double_dur: Duration,
     press: Option<PressState>,
     prev_click: Option<PressState>,
-    callback: Box<dyn Fn(MouseEvent)>,
+    callback: Arc<dyn Fn(MouseEvent)>,
 }
 
 thread_local! {
@@ -83,8 +83,11 @@ unsafe extern "system" fn low_level_mouse_proc(
         let msg = wparam.0 as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE {
             let pt = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
+            let mut pending_event: Option<(Arc<dyn Fn(MouseEvent)>, MouseEvent)> = None;
             HOOK_CTX.with(|cell| {
-                let mut borrow = cell.borrow_mut();
+                let Ok(mut borrow) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(ctx) = borrow.as_mut() else {
                     return;
                 };
@@ -102,11 +105,14 @@ unsafe extern "system" fn low_level_mouse_proc(
                     WM_LBUTTONDOWN => {
                         ctx.serial += 1;
                         let serial = ctx.serial;
-                        (ctx.callback)(MouseEvent::Press {
-                            serial,
-                            x: pt.x,
-                            y: pt.y,
-                        });
+                        pending_event = Some((
+                            Arc::clone(&ctx.callback),
+                            MouseEvent::Press {
+                                serial,
+                                x: pt.x,
+                                y: pt.y,
+                            },
+                        ));
                         ctx.press = None;
                         let hwnd = WindowFromPoint(POINT { x: pt.x, y: pt.y });
                         let root = root_window(hwnd);
@@ -151,17 +157,23 @@ unsafe extern "system" fn low_level_mouse_proc(
                         }
                         ctx.prev_click = if p.dragged { None } else { Some(p) };
                         if p.dragged || p.multi_click {
-                            (ctx.callback)(MouseEvent::Gesture {
-                                serial: ctx.serial,
-                                hwnd: fg,
-                                x: pt.x,
-                                y: pt.y,
-                            });
+                            pending_event = Some((
+                                Arc::clone(&ctx.callback),
+                                MouseEvent::Gesture {
+                                    serial: ctx.serial,
+                                    hwnd: fg,
+                                    x: pt.x,
+                                    y: pt.y,
+                                },
+                            ));
                         }
                     }
                     _ => {}
                 }
             });
+            if let Some((cb, ev)) = pending_event {
+                cb(ev);
+            }
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -196,16 +208,24 @@ impl MouseHook {
                     double_dur: Duration::from_millis(GetDoubleClickTime().max(200) as u64),
                     press: None,
                     prev_click: None,
-                    callback: Box::new(callback),
+                    callback: Arc::new(callback),
                 };
-                HOOK_CTX.with(|c| *c.borrow_mut() = Some(ctx));
+                HOOK_CTX.with(|c| {
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        *g = Some(ctx);
+                    }
+                });
 
                 let hmod = GetModuleHandleW(None).unwrap_or_default();
                 let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0)
                 {
                     Ok(h) => h,
                     Err(_) => {
-                        HOOK_CTX.with(|c| *c.borrow_mut() = None);
+                        HOOK_CTX.with(|c| {
+                            if let Ok(mut g) = c.try_borrow_mut() {
+                                *g = None;
+                            }
+                        });
                         let _ = ready_tx.send(Err("划词鼠标监听启动失败。".into()));
                         return;
                     }
@@ -215,7 +235,11 @@ impl MouseHook {
                 while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {}
 
                 let _ = UnhookWindowsHookEx(hook);
-                HOOK_CTX.with(|c| *c.borrow_mut() = None);
+                HOOK_CTX.with(|c| {
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        *g = None;
+                    }
+                });
             })
             .map_err(|_| "无法启动划词鼠标监听线程。".to_string())?;
 
@@ -239,5 +263,25 @@ impl Drop for MouseHook {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn low_level_mouse_proc_does_not_panic_on_reentrant_borrow() {
+        HOOK_CTX.with(|cell| {
+            let _guard = cell.borrow_mut();
+            let ms = MSLLHOOKSTRUCT::default();
+            unsafe {
+                let _ = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_MOUSEMOVE as usize),
+                    LPARAM(&ms as *const MSLLHOOKSTRUCT as isize),
+                );
+            }
+        });
     }
 }

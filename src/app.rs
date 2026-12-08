@@ -3512,6 +3512,7 @@ impl App {
             TrayEvent::Open => self.main_win.show(self.preferences.maximized),
             TrayEvent::Screenshot => self.begin_screenshot(false, false),
             TrayEvent::OcrOnly => self.begin_screenshot(false, true),
+            TrayEvent::OpenVocab | TrayEvent::ToggleSelectionEnabled => {}
             TrayEvent::ToggleStartup => self.handle_main_action(MainAction::ToggleStartup),
             TrayEvent::Exit => self.shutdown(),
         }

@@ -3,6 +3,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
@@ -97,6 +98,19 @@ pub fn all_monitors() -> Vec<MonitorMetrics> {
         );
     }
     list
+}
+
+/// Process-wide effective theme override: `0 = System`, `1 = Light`, `2 = Dark`.
+static APP_THEME_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Return the effective dark-mode state, honoring manual Light/Dark overrides
+/// set via [`sync_app_theme_mode`] and falling back to [`is_system_dark_mode`].
+pub fn is_effective_dark_mode() -> bool {
+    match APP_THEME_OVERRIDE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => is_system_dark_mode(),
+    }
 }
 
 /// Read HKCU `AppsUseLightTheme` (called on startup and on `WM_SETTINGCHANGE` only).
@@ -210,10 +224,13 @@ pub fn set_window_border_color(hwnd: HWND, border_rgb: Option<u32>) {
 }
 
 type FnSetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+type FnFlushMenuThemes = unsafe extern "system" fn();
 type FnAllowDarkModeForWindow = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
 type FnSetWindowTheme = unsafe extern "system" fn(HWND, PCWSTR, PCWSTR) -> i32;
 
 struct UxThemeApi {
+    set_preferred: Option<FnSetPreferredAppMode>,
+    flush_menu: Option<FnFlushMenuThemes>,
     allow_dark: Option<FnAllowDarkModeForWindow>,
     set_theme: Option<FnSetWindowTheme>,
 }
@@ -224,25 +241,59 @@ fn uxtheme() -> &'static UxThemeApi {
     UXTHEME.get_or_init(|| unsafe {
         let Ok(hmod) = LoadLibraryW(w!("uxtheme.dll")) else {
             return UxThemeApi {
+                set_preferred: None,
+                flush_menu: None,
                 allow_dark: None,
                 set_theme: None,
             };
         };
-        // Ordinal 135: SetPreferredAppMode(AllowDark = 1)
-        if let Some(p) = GetProcAddress(hmod, windows::core::PCSTR(135usize as *const u8)) {
-            let set_pref: FnSetPreferredAppMode = std::mem::transmute(p);
-            set_pref(1);
+        // Ordinal 135: SetPreferredAppMode(AllowDark = 1, ForceDark = 2, ForceLight = 3)
+        let set_preferred = GetProcAddress(hmod, windows::core::PCSTR(135usize as *const u8))
+            .map(|p| std::mem::transmute::<_, FnSetPreferredAppMode>(p));
+        if let Some(set_pref) = set_preferred {
+            let initial_mode = match APP_THEME_OVERRIDE.load(Ordering::Relaxed) {
+                1 => 3, // ForceLight
+                2 => 2, // ForceDark
+                _ => 1, // AllowDark
+            };
+            let _ = set_pref(initial_mode);
         }
+        // Ordinal 136: FlushMenuThemes()
+        let flush_menu = GetProcAddress(hmod, windows::core::PCSTR(136usize as *const u8))
+            .map(|p| std::mem::transmute::<_, FnFlushMenuThemes>(p));
         // Ordinal 133: AllowDarkModeForWindow
         let allow_dark = GetProcAddress(hmod, windows::core::PCSTR(133usize as *const u8))
             .map(|p| std::mem::transmute::<_, FnAllowDarkModeForWindow>(p));
         let set_theme = GetProcAddress(hmod, windows::core::s!("SetWindowTheme"))
             .map(|p| std::mem::transmute::<_, FnSetWindowTheme>(p));
         UxThemeApi {
+            set_preferred,
+            flush_menu,
             allow_dark,
             set_theme,
         }
     })
+}
+
+/// Synchronize the effective app theme mode (`"light"`, `"dark"`, or `"system"`)
+/// and immediately flush Win32 native popup menu themes via `uxtheme.dll`
+/// ordinals `#135` (`SetPreferredAppMode`) and `#136` (`FlushMenuThemes`).
+pub fn sync_app_theme_mode(mode: &str) {
+    let (override_val, pref_mode) = match mode {
+        "light" => (1u8, 3i32), // ForceLight
+        "dark" => (2u8, 2i32),  // ForceDark
+        _ => (0u8, 1i32),       // AllowDark
+    };
+    APP_THEME_OVERRIDE.store(override_val, Ordering::Relaxed);
+    let api = uxtheme();
+    unsafe {
+        if let Some(set_pref) = api.set_preferred {
+            let _ = set_pref(pref_mode);
+        }
+        if let Some(flush) = api.flush_menu {
+            flush();
+        }
+    }
 }
 
 /// Enable native Windows 11 dark-mode scrollbars & controls (`DarkMode_Explorer`) on a child HWND.
@@ -312,4 +363,25 @@ pub fn open_shell_target(target: &str) -> bool {
         )
     };
     (res.0 as isize) > 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_app_theme_mode_controls_effective_dark_mode() {
+        sync_app_theme_mode("dark");
+        assert!(is_effective_dark_mode());
+
+        sync_app_theme_mode("light");
+        assert!(!is_effective_dark_mode());
+
+        sync_app_theme_mode("system");
+        assert_eq!(is_effective_dark_mode(), is_system_dark_mode());
+
+        // Unknown values fall back to following the system theme.
+        sync_app_theme_mode("invalid-mode");
+        assert_eq!(is_effective_dark_mode(), is_system_dark_mode());
+    }
 }

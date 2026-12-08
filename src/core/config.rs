@@ -4,6 +4,7 @@
 
 use crate::core::crypto::{base64_decode, base64_encode};
 use crate::core::glossary::Glossary;
+use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::core::prompt::validate_prompt_template;
 use crate::platform::credentials::{protect_dpapi, unprotect_dpapi};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,7 @@ pub const MAX_SPACING: i32 = 24;
 pub const DEFAULT_FONT_LABEL: &str = "默认（随应用）";
 pub const MAX_PROFILES: usize = 50;
 pub const MAX_PROFILE_NAME: usize = 40;
+pub const MAX_RECENT_TARGET_LANGUAGES: usize = 5;
 const MAX_PROFILES_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROTECTED_KEY: usize = 64 * 1024;
 const CHAT_PATH: &str = "/chat/completions";
@@ -151,6 +153,8 @@ pub struct Preferences {
     pub speech_rate: String, // "0.8x" | "1.0x" | "1.25x" | "1.5x"
     #[serde(default = "default_review_profile")]
     pub review_profile: String, // "" = auto-pick first other profile
+    #[serde(default)]
+    pub recent_target_languages: Vec<String>,
 }
 
 impl Default for Preferences {
@@ -172,8 +176,43 @@ impl Default for Preferences {
             theme_mode: default_theme_mode(),
             speech_rate: default_speech_rate(),
             review_profile: default_review_profile(),
+            recent_target_languages: Vec::new(),
         }
     }
+}
+
+impl Preferences {
+    /// Record `code` as the most recently used target language (index 0,
+    /// deduplicated, capped at [`MAX_RECENT_TARGET_LANGUAGES`]). Codes not in
+    /// `TARGET_LANGUAGES` are ignored.
+    pub fn record_recent_target_language(&mut self, code: &str) {
+        if language_label(code).is_none() {
+            return;
+        }
+        self.recent_target_languages.retain(|c| c != code);
+        self.recent_target_languages.insert(0, code.to_string());
+        self.recent_target_languages = recent_target_language_items(&self.recent_target_languages)
+            .into_iter()
+            .map(|(c, _)| c.to_string())
+            .collect();
+    }
+}
+
+/// Filter `recent` to valid `TARGET_LANGUAGES` codes (max 5), preserving MRU
+/// order and removing duplicates.
+pub fn recent_target_language_items(recent: &[String]) -> Vec<(&'static str, &'static str)> {
+    let mut out = Vec::with_capacity(MAX_RECENT_TARGET_LANGUAGES);
+    for code in recent {
+        if let Some(&(c, label)) = TARGET_LANGUAGES.iter().find(|(c, _)| *c == code.as_str()) {
+            if !out.iter().any(|(existing, _)| *existing == c) {
+                out.push((c, label));
+                if out.len() >= MAX_RECENT_TARGET_LANGUAGES {
+                    break;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn load_preferences(path: Option<&Path>) -> Preferences {
@@ -260,6 +299,16 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
         if !trimmed.contains('\0') && trimmed.chars().count() <= MAX_PROFILE_NAME {
             pref.review_profile = trimmed.to_string();
         }
+    }
+    if let Some(arr) = obj.get("recent_target_languages").and_then(|v| v.as_array()) {
+        let raw_codes: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        pref.recent_target_languages = recent_target_language_items(&raw_codes)
+            .into_iter()
+            .map(|(code, _)| code.to_string())
+            .collect();
     }
     pref
 }
@@ -1389,5 +1438,101 @@ impl ModelProfilesStore {
             .collect();
         let active = g.active_name.clone();
         self.write_locked(&mut g, next, active)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_legacy_json_without_recent_target_languages_deserializes() {
+        let legacy_json = r#"{
+            "target": "zh",
+            "popup_enabled": true,
+            "window_width": 920,
+            "window_height": 540,
+            "window_x": null,
+            "window_y": null,
+            "maximized": false,
+            "history_enabled": true,
+            "cache_enabled": true,
+            "idle_minutes": 10,
+            "ocr_layout": "auto",
+            "ocr_engine": "auto",
+            "tone": "standard"
+        }"#;
+        let parsed: Preferences =
+            serde_json::from_str(legacy_json).expect("legacy preferences serde");
+        assert!(parsed.recent_target_languages.is_empty());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bf-pref-mru-{}.json",
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut pref = Preferences::default();
+        pref.record_recent_target_language("ja");
+        pref.record_recent_target_language("en");
+        save_preferences(&pref, Some(&tmp)).expect("save preferences");
+        let loaded = load_preferences(Some(&tmp));
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(loaded.recent_target_languages, vec!["en", "ja"]);
+    }
+
+    #[test]
+    fn record_recent_target_language_dedups_reorders_caps_and_ignores_invalid() {
+        let mut pref = Preferences::default();
+        for code in ["ja", "fr", "de", "ko", "es", "ru"] {
+            pref.record_recent_target_language(code);
+        }
+        assert_eq!(
+            pref.recent_target_languages,
+            vec!["ru", "es", "ko", "de", "fr"]
+        );
+
+        // Re-selecting an existing language moves it to front without duplicates.
+        pref.record_recent_target_language("de");
+        assert_eq!(
+            pref.recent_target_languages,
+            vec!["de", "ru", "es", "ko", "fr"]
+        );
+
+        // Invalid language codes are ignored.
+        pref.record_recent_target_language("xx-invalid");
+        pref.record_recent_target_language("");
+        assert_eq!(
+            pref.recent_target_languages,
+            vec!["de", "ru", "es", "ko", "fr"]
+        );
+    }
+
+    #[test]
+    fn recent_target_language_items_filters_dedups_and_caps_at_five() {
+        let input: Vec<String> = [
+            "not-a-lang",
+            "ja",
+            "zh",
+            "ja",
+            "en",
+            "bogus",
+            "ko",
+            "fr",
+            "de",
+            "es",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let items = recent_target_language_items(&input);
+        assert_eq!(
+            items,
+            vec![
+                ("ja", "日语"),
+                ("zh", "简体中文"),
+                ("en", "英语"),
+                ("ko", "韩语"),
+                ("fr", "法语"),
+            ]
+        );
     }
 }

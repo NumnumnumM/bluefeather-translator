@@ -3,7 +3,7 @@
 
 use crate::core::PRODUCT_NAME;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -25,23 +25,43 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_TRAY: u32 = WM_APP + 65;
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 66;
+const WM_TRAY_UPDATE_TIP: u32 = WM_APP + 67;
 const NIN_SELECT: u32 = 0x0400;
 const NIN_KEYSELECT: u32 = 0x0401;
 const ICON_ID: u32 = 1;
 
 const MENU_OPEN: usize = 1;
 const MENU_SCREENSHOT: usize = 2;
-const MENU_OCR_ONLY: usize = 5;
 const MENU_STARTUP: usize = 3;
 const MENU_EXIT: usize = 4;
+const MENU_OCR_ONLY: usize = 5;
+const MENU_VOCAB: usize = 6;
+const MENU_SELECTION: usize = 7;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
     Screenshot,
     OcrOnly,
+    OpenVocab,
+    ToggleSelectionEnabled,
     ToggleStartup,
     Exit,
+}
+
+fn encode_tray_tip(tip: &str) -> [u16; 128] {
+    let mut out = [0u16; 128];
+    let mut idx = 0usize;
+    let mut buf = [0u16; 2];
+    for ch in tip.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if idx + encoded.len() > out.len() - 1 {
+            break;
+        }
+        out[idx..idx + encoded.len()].copy_from_slice(encoded);
+        idx += encoded.len();
+    }
+    out
 }
 
 struct TrayState {
@@ -49,7 +69,9 @@ struct TrayState {
     nid: NOTIFYICONDATAW,
     taskbar_created: u32,
     startup_enabled: Arc<AtomicBool>,
-    callback: Box<dyn Fn(TrayEvent)>,
+    selection_enabled: Arc<AtomicBool>,
+    pending_tooltip: Arc<Mutex<String>>,
+    callback: Arc<dyn Fn(TrayEvent)>,
 }
 
 thread_local! {
@@ -67,12 +89,34 @@ unsafe extern "system" fn tray_wnd_proc(
         return LRESULT(0);
     }
 
+    if msg == WM_TRAY_UPDATE_TIP {
+        let nid_copy = TRAY_STATE.with(|cell| {
+            let Ok(mut borrow) = cell.try_borrow_mut() else {
+                return None;
+            };
+            let state = borrow.as_mut()?;
+            let next_tip = state
+                .pending_tooltip
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            state.nid.szTip = encode_tray_tip(&next_tip);
+            Some(state.nid)
+        });
+        if let Some(nid) = nid_copy {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+        }
+        return LRESULT(0);
+    }
+
     let mut action: Option<TrayEvent> = None;
     let mut show_menu = false;
     let mut restore_icon = false;
 
     TRAY_STATE.with(|cell| {
-        let borrow = cell.borrow();
+        let Ok(borrow) = cell.try_borrow() else {
+            return;
+        };
         let Some(state) = borrow.as_ref() else {
             return;
         };
@@ -95,36 +139,51 @@ unsafe extern "system" fn tray_wnd_proc(
     });
 
     if restore_icon {
-        TRAY_STATE.with(|cell| {
-            if let Some(state) = cell.borrow().as_ref() {
-                if !Shell_NotifyIconW(NIM_ADD, &state.nid).as_bool() {
-                    let _ = Shell_NotifyIconW(NIM_MODIFY, &state.nid);
-                }
-                let _ = Shell_NotifyIconW(NIM_SETVERSION, &state.nid);
-            }
+        let nid_copy = TRAY_STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|state| state.nid))
         });
+        if let Some(nid) = nid_copy {
+            if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
+                let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+            }
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        }
         return LRESULT(0);
     }
 
     if show_menu {
-        let startup = TRAY_STATE
+        let (startup, selection) = TRAY_STATE
             .with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .map(|s| s.startup_enabled.load(Ordering::Relaxed))
+                c.try_borrow().ok().and_then(|b| {
+                    b.as_ref().map(|s| {
+                        (
+                            s.startup_enabled.load(Ordering::Relaxed),
+                            s.selection_enabled.load(Ordering::Relaxed),
+                        )
+                    })
+                })
             })
-            .unwrap_or(false);
+            .unwrap_or((false, true));
         if let Ok(menu) = CreatePopupMenu() {
             let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("打开蓝羽翻译"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SCREENSHOT, w!("截屏翻译"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_OCR_ONLY, w!("截屏识字（仅复制）"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_VOCAB, w!("生词本复习"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let flags = if startup {
+            let sel_flags = if selection {
                 MF_STRING | MF_CHECKED
             } else {
                 MF_STRING
             };
-            let _ = AppendMenuW(menu, flags, MENU_STARTUP, w!("开机自动启动"));
+            let _ = AppendMenuW(menu, sel_flags, MENU_SELECTION, w!("划词浮窗翻译"));
+            let startup_flags = if startup {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, startup_flags, MENU_STARTUP, w!("开机自动启动"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, w!("退出应用"));
             let _ = SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
@@ -147,6 +206,8 @@ unsafe extern "system" fn tray_wnd_proc(
                 MENU_OPEN => Some(TrayEvent::Open),
                 MENU_SCREENSHOT => Some(TrayEvent::Screenshot),
                 MENU_OCR_ONLY => Some(TrayEvent::OcrOnly),
+                MENU_VOCAB => Some(TrayEvent::OpenVocab),
+                MENU_SELECTION => Some(TrayEvent::ToggleSelectionEnabled),
                 MENU_STARTUP => Some(TrayEvent::ToggleStartup),
                 MENU_EXIT => Some(TrayEvent::Exit),
                 _ => None,
@@ -155,11 +216,14 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     if let Some(ev) = action {
-        TRAY_STATE.with(|c| {
-            if let Some(state) = c.borrow().as_ref() {
-                (state.callback)(ev);
-            }
+        let cb = TRAY_STATE.with(|c| {
+            c.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|s| Arc::clone(&s.callback)))
         });
+        if let Some(cb) = cb {
+            cb(ev);
+        }
         return LRESULT(0);
     }
 
@@ -169,6 +233,8 @@ unsafe extern "system" fn tray_wnd_proc(
 pub struct TrayIcon {
     hwnd: isize,
     startup_enabled: Arc<AtomicBool>,
+    selection_enabled: Arc<AtomicBool>,
+    pending_tooltip: Arc<Mutex<String>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -183,6 +249,10 @@ impl TrayIcon {
     {
         let startup_flag = Arc::new(AtomicBool::new(startup_enabled));
         let startup_bg = Arc::clone(&startup_flag);
+        let selection_flag = Arc::new(AtomicBool::new(true));
+        let selection_bg = Arc::clone(&selection_flag);
+        let tooltip_cell = Arc::new(Mutex::new(PRODUCT_NAME.to_string()));
+        let tooltip_bg = Arc::clone(&tooltip_cell);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
 
         let worker = thread::Builder::new()
@@ -254,9 +324,7 @@ impl TrayIcon {
                     ..Default::default()
                 };
                 nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-                let tip_u16: Vec<u16> = PRODUCT_NAME.encode_utf16().collect();
-                let copy_len = tip_u16.len().min(nid.szTip.len() - 1);
-                nid.szTip[..copy_len].copy_from_slice(&tip_u16[..copy_len]);
+                nid.szTip = encode_tray_tip(PRODUCT_NAME);
 
                 let mut added = false;
                 for _ in 0..8 {
@@ -278,13 +346,17 @@ impl TrayIcon {
                 }
 
                 TRAY_STATE.with(|c| {
-                    *c.borrow_mut() = Some(TrayState {
-                        _hwnd: hwnd,
-                        nid,
-                        taskbar_created,
-                        startup_enabled: startup_bg,
-                        callback: Box::new(callback),
-                    });
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        *g = Some(TrayState {
+                            _hwnd: hwnd,
+                            nid,
+                            taskbar_created,
+                            startup_enabled: startup_bg,
+                            selection_enabled: selection_bg,
+                            pending_tooltip: tooltip_bg,
+                            callback: Arc::new(callback),
+                        });
+                    }
                 });
                 let _ = ready_tx.send(Ok(hwnd.0 as isize));
 
@@ -294,8 +366,10 @@ impl TrayIcon {
                 }
 
                 TRAY_STATE.with(|c| {
-                    if let Some(state) = c.borrow_mut().take() {
-                        let _ = Shell_NotifyIconW(NIM_DELETE, &state.nid);
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        if let Some(state) = g.take() {
+                            let _ = Shell_NotifyIconW(NIM_DELETE, &state.nid);
+                        }
                     }
                 });
                 let _ = DestroyWindow(hwnd);
@@ -312,12 +386,39 @@ impl TrayIcon {
         Ok(Self {
             hwnd,
             startup_enabled: startup_flag,
+            selection_enabled: selection_flag,
+            pending_tooltip: tooltip_cell,
             worker: Some(worker),
         })
     }
 
     pub fn set_startup_enabled(&self, enabled: bool) {
         self.startup_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_selection_enabled(&self, enabled: bool) {
+        self.selection_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_tooltip(&self, tip: &str) {
+        let effective = if tip.trim().is_empty() {
+            PRODUCT_NAME
+        } else {
+            tip
+        };
+        if let Ok(mut guard) = self.pending_tooltip.lock() {
+            *guard = effective.to_string();
+        }
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(self.hwnd as _),
+                    WM_TRAY_UPDATE_TIP,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
     }
 }
 
@@ -336,5 +437,43 @@ impl Drop for TrayIcon {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_tray_tip_truncates_safely_within_127_utf16_units() {
+        let short = encode_tray_tip("蓝羽翻译 · 云端");
+        let end = short.iter().position(|&u| u == 0).unwrap();
+        assert_eq!(String::from_utf16(&short[..end]).unwrap(), "蓝羽翻译 · 云端");
+
+        // 126 ASCII chars + 1 emoji (2 UTF-16 code units): emoji must not be split across index 126..128.
+        let boundary = format!("{}🚀", "a".repeat(126));
+        let enc = encode_tray_tip(&boundary);
+        assert_eq!(enc[126], 0);
+        assert_eq!(enc[127], 0);
+        let decoded = String::from_utf16(&enc[..126]).unwrap();
+        assert_eq!(decoded, "a".repeat(126));
+
+        // 200 CJK chars truncate cleanly at 127 + null terminator.
+        let long = "译".repeat(200);
+        let enc_long = encode_tray_tip(&long);
+        assert_eq!(enc_long[127], 0);
+        let decoded_long = String::from_utf16(&enc_long[..127]).unwrap();
+        assert_eq!(decoded_long.chars().count(), 127);
+    }
+
+    #[test]
+    fn tray_wnd_proc_does_not_panic_on_reentrant_borrow() {
+        TRAY_STATE.with(|cell| {
+            let _guard = cell.borrow_mut();
+            unsafe {
+                let res = tray_wnd_proc(HWND::default(), WM_TRAY_UPDATE_TIP, WPARAM(0), LPARAM(0));
+                assert_eq!(res, LRESULT(0));
+            }
+        });
     }
 }

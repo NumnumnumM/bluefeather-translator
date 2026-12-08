@@ -2,7 +2,7 @@
 //! replacing classic Win32 `MessageBoxW` so alerts stay seamlessly themed in Dark & Light mode.
 
 use super::host::{run_fluent_dialog, FluentDialogModel};
-use crate::platform::theme::is_system_dark_mode;
+use crate::platform::theme::is_effective_dark_mode;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::{DARK_PALETTE, LIGHT_PALETTE, Palette};
 use std::cell::RefCell;
@@ -199,7 +199,7 @@ impl FluentDialogModel for MessageDialogModel {
 }
 
 fn open_fluent_message(owner: HWND, kind: MsgKind, title: &str, msg: &str) -> bool {
-    let palette = if is_system_dark_mode() {
+    let palette = if is_effective_dark_mode() {
         DARK_PALETTE
     } else {
         LIGHT_PALETTE
