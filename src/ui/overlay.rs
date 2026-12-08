@@ -14,14 +14,15 @@ use std::sync::OnceLock;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GdiAlphaBlend, GetDC, GetPixel, GetStockObject, InvalidateRect, LineTo, MoveToEx, Rectangle,
-    ReleaseDC, RoundRect, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
-    StretchBlt, UpdateWindow, AC_SRC_OVER, BLENDFUNCTION, CAPTUREBLT, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, HRGN,
-    NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, STRETCH_BLT_MODE, TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GdiAlphaBlend, GetDC, GetPixel, GetStockObject, InvalidateRect, LineTo, MoveToEx,
+    Rectangle, ReleaseDC, RoundRect, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode,
+    SetTextColor, StretchBlt, UpdateWindow, AC_SRC_OVER, BLENDFUNCTION, CAPTUREBLT,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
+    HGDIOBJ, HRGN, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    STRETCH_BLT_MODE, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -32,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
     IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
     IDC_SIZEWE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const MIN_REGION: i32 = 8;
@@ -1836,6 +1837,16 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
     }
 }
 
+#[inline]
+unsafe fn mouse_screen_point(hwnd: HWND, lparam: LPARAM) -> POINT {
+    let mut pt = POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    };
+    let _ = ClientToScreen(hwnd, &mut pt);
+    pt
+}
+
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1916,8 +1927,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
+            let pt = mouse_screen_point(hwnd, lparam);
             let _ = SetFocus(hwnd);
 
             enum DownOutcome {
@@ -2001,8 +2011,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
+            let pt = mouse_screen_point(hwnd, lparam);
             let need_repaint = OVERLAY.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(ref mut s) = *b {
@@ -2086,8 +2095,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let mut cur = POINT::default();
-            let _ = GetCursorPos(&mut cur);
+            let cur = mouse_screen_point(hwnd, lparam);
             let mut should_repaint = false;
             let mut was_captured = false;
             let mut post_cursor: Option<PCWSTR> = None;
@@ -2160,6 +2168,19 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
             if should_repaint {
                 repaint_all();
+            }
+            return LRESULT(0);
+        }
+        WM_PRINTCLIENT => {
+            let hdc = HDC(wparam.0 as _);
+            if !hdc.0.is_null() {
+                OVERLAY.with(|c| {
+                    if let Ok(borrow) = c.try_borrow() {
+                        if let Some(ref session) = *borrow {
+                            paint_overlay_window(hwnd, hdc, session);
+                        }
+                    }
+                });
             }
             return LRESULT(0);
         }

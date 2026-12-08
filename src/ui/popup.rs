@@ -13,7 +13,7 @@ use crate::core::rich_text::RichText;
 use crate::platform::theme::{
     decorate_window, monitor_at, scale_px, set_window_border_color, MonitorMetrics,
 };
-use crate::ui::d2d::{BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
+use crate::ui::d2d::{compute_tooltip_rect, BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::{Cell, RefCell};
@@ -23,7 +23,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, HDC, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, UpdateWindow, HDC,
+    PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -31,14 +32,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
-    GetCursorPos, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZENWSE, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetClientRect, GetCursorPos, GetWindowRect, IsWindow, KillTimer, LoadCursorW,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
+    ShowWindow, TrackPopupMenuEx, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENWSE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const MA_NOACTIVATE: isize = 3;
@@ -100,6 +102,7 @@ enum PopupMode {
 
 struct PopupInner {
     hwnd: HWND,
+    tooltip_hwnd: HWND,
     surface: D2dSurface,
     result_box: RichEditBox,
     orig_box: RichEditBox,
@@ -142,8 +145,59 @@ struct PopupInner {
     on_action: Option<Box<dyn Fn(PopupAction)>>,
 }
 
+struct PopupTooltipState {
+    hwnd: HWND,
+    surface: D2dSurface,
+    text: String,
+    palette: Palette,
+    dpi: u32,
+    visible: bool,
+}
+
+impl PopupTooltipState {
+    fn paint(&mut self, hdc: HDC) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left) as f32;
+        let h = (rc.bottom - rc.top) as f32;
+        if w <= 0.0 || h <= 0.0 || self.text.is_empty() {
+            return;
+        }
+        let sc = (self.dpi as f32 / 96.0).max(0.5);
+        let pal = self.palette;
+        let text = self.text.clone();
+        self.surface.paint_hdc(hdc, |c: &mut Canvas<'_>| {
+            c.clear(pal.card);
+            let inner = D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: (w - 0.5).max(1.0),
+                bottom: (h - 0.5).max(1.0),
+            };
+            c.stroke_round_rect(inner, 4.0 * sc, pal.border_accent, 0.9, 1.0);
+            c.draw_text(
+                &text,
+                D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w,
+                    bottom: h,
+                },
+                11.0 * sc,
+                0,
+                1,
+                pal.ink,
+                false,
+            );
+        });
+    }
+}
+
 thread_local! {
     static POPUP_INST: RefCell<Option<PopupInner>> = const { RefCell::new(None) };
+    static POPUP_TOOLTIP: RefCell<Option<PopupTooltipState>> = const { RefCell::new(None) };
     static PLACING_POPUP: Cell<bool> = const { Cell::new(false) };
     static PENDING_DPI_DISCARD: Cell<bool> = const { Cell::new(false) };
 }
@@ -164,6 +218,157 @@ impl Drop for PlacingGuard {
 }
 
 static POPUP_CLASS: OnceLock<()> = OnceLock::new();
+static POPUP_TOOLTIP_CLASS: OnceLock<()> = OnceLock::new();
+
+fn create_popup_tooltip_window(owner: HWND, palette: Palette, dpi: u32) -> HWND {
+    POPUP_TOOLTIP_CLASS.get_or_init(|| unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(popup_tooltip_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: w!("BluefeatherPopupTooltip"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+    });
+
+    // Clean up any stale tooltip window from an un-destroyed previous instance.
+    let stale_hwnd = POPUP_TOOLTIP.with(|c| {
+        c.try_borrow_mut()
+            .ok()
+            .and_then(|mut b| b.take())
+            .map(|mut old| {
+                old.surface.discard();
+                old.hwnd
+            })
+    });
+    if let Some(old_h) = stale_hwnd {
+        unsafe {
+            if !old_h.0.is_null() && IsWindow(old_h).as_bool() {
+                let _ = DestroyWindow(old_h);
+            }
+        }
+    }
+
+    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+            w!("BluefeatherPopupTooltip"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            owner,
+            None,
+            hinst,
+            None,
+        )
+        .unwrap_or_default()
+    };
+    if !hwnd.0.is_null() {
+        POPUP_TOOLTIP.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                *b = Some(PopupTooltipState {
+                    hwnd,
+                    surface: D2dSurface::new(hwnd),
+                    text: String::new(),
+                    palette,
+                    dpi,
+                    visible: false,
+                });
+            }
+        });
+    }
+    hwnd
+}
+
+unsafe extern "system" fn popup_tooltip_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
+        WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_DPICHANGED => {
+            POPUP_TOOLTIP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(t) = b.as_mut() {
+                        if t.hwnd == hwnd {
+                            t.surface.discard();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_SIZE => {
+            let w = (lparam.0 & 0xFFFF) as u32;
+            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            POPUP_TOOLTIP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(t) = b.as_mut() {
+                        if t.hwnd == hwnd {
+                            t.surface.resize(w, h);
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_PRINTCLIENT => {
+            let hdc = HDC(wparam.0 as _);
+            if !hdc.0.is_null() {
+                POPUP_TOOLTIP.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(t) = b.as_mut() {
+                            if t.hwnd == hwnd {
+                                t.paint(hdc);
+                            }
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            POPUP_TOOLTIP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(t) = b.as_mut() {
+                        if t.hwnd == hwnd {
+                            t.paint(hdc);
+                        }
+                    }
+                }
+            });
+            let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            POPUP_TOOLTIP.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if b.as_ref().is_some_and(|t| t.hwnd == hwnd) {
+                        if let Some(mut old) = b.take() {
+                            old.surface.discard();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
 
 pub struct SelectionPopup {
     hwnd: HWND,
@@ -231,9 +436,11 @@ impl SelectionPopup {
         )?;
         result_box.set_visible(false);
         orig_box.set_visible(false);
+        let tooltip_hwnd = create_popup_tooltip_window(hwnd, palette, mon.dpi);
 
         let inner = PopupInner {
             hwnd,
+            tooltip_hwnd,
             surface: D2dSurface::new(hwnd),
             result_box,
             orig_box,
@@ -281,6 +488,15 @@ impl SelectionPopup {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    pub fn tooltip_hwnd(&self) -> HWND {
+        POPUP_INST.with(|c| {
+            c.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|p| p.tooltip_hwnd))
+                .unwrap_or_default()
+        })
     }
 
     pub fn is_visible(&self) -> bool {
@@ -424,8 +640,7 @@ impl SelectionPopup {
             let Some(p) = borrow.as_mut() else { return };
             p.stop_anim();
             p.stop_badge_hide_timer();
-            p.stop_tooltip_timer();
-            p.tooltip_ready = false;
+            p.hide_tooltip();
             p.overflow_chips.clear();
             p.selection = selection;
             p.source_hwnd = source_hwnd;
@@ -576,6 +791,7 @@ impl SelectionPopup {
     pub fn set_theme(&self, palette: Palette) {
         POPUP_INST.with(|c| {
             if let Some(p) = c.borrow_mut().as_mut() {
+                p.hide_tooltip();
                 p.palette = palette;
                 p.sync_editors();
                 if p.mode != PopupMode::Hidden {
@@ -598,6 +814,7 @@ impl SelectionPopup {
     pub fn set_display(&self, display: DisplaySettings) {
         POPUP_INST.with(|c| {
             if let Some(p) = c.borrow_mut().as_mut() {
+                p.hide_tooltip();
                 p.display = display;
                 p.sync_editors();
                 if p.mode != PopupMode::Hidden {
@@ -635,7 +852,7 @@ impl PopupInner {
     fn reset_state(&mut self) {
         self.stop_anim();
         self.stop_badge_hide_timer();
-        self.stop_tooltip_timer();
+        self.hide_tooltip();
         self.mode = PopupMode::Hidden;
         self.pinned = false;
         self.show_original = false;
@@ -646,7 +863,6 @@ impl PopupInner {
         self.overflow_chips.clear();
         self.hover = None;
         self.pressed = None;
-        self.tooltip_ready = false;
         self.copy_feedback = false;
         self.source_copied_feedback = false;
         self.speaking = false;
@@ -711,6 +927,111 @@ impl PopupInner {
     fn stop_tooltip_timer(&self) {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_TOOLTIP);
+        }
+    }
+
+    fn hide_tooltip(&mut self) {
+        self.stop_tooltip_timer();
+        self.tooltip_ready = false;
+        let tip_hwnd = self.tooltip_hwnd;
+        if !tip_hwnd.0.is_null() {
+            let was_visible = POPUP_TOOLTIP.with(|c| {
+                c.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut b| {
+                        b.as_mut().map(|t| {
+                            let v = t.visible;
+                            t.visible = false;
+                            v
+                        })
+                    })
+                    .unwrap_or(false)
+            });
+            if was_visible {
+                unsafe {
+                    if IsWindow(tip_hwnd).as_bool() {
+                        let _ = ShowWindow(tip_hwnd, SW_HIDE);
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_tooltip_for_hover(&mut self) {
+        if self.mode != PopupMode::Card || self.drag_kind.is_some() || self.menu_open {
+            self.hide_tooltip();
+            return;
+        }
+        let Some(hov) = self.hover else {
+            self.hide_tooltip();
+            return;
+        };
+        let Some(tip_text) = popup_hit_tooltip(hov, self.pinned, self.show_original, self.copy_feedback) else {
+            self.hide_tooltip();
+            return;
+        };
+        let Some(hb) = self.hits.iter().find(|hb| hb.id == hov && hb.enabled).copied() else {
+            self.hide_tooltip();
+            return;
+        };
+        let tip_hwnd = self.tooltip_hwnd;
+        if tip_hwnd.0.is_null() || !unsafe { IsWindow(tip_hwnd).as_bool() } {
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut origin);
+        }
+        let anchor_cx = origin.x + ((hb.rect.left + hb.rect.right) * 0.5).round() as i32;
+        let anchor_cy = origin.y + ((hb.rect.top + hb.rect.bottom) * 0.5).round() as i32;
+        let mon = monitor_at(anchor_cx, anchor_cy);
+        let screen_r = compute_popup_tooltip_screen_rect(
+            hb.rect,
+            origin,
+            mon.work,
+            tip_text,
+            self.dpi,
+        );
+        let w = (screen_r.right - screen_r.left).max(1);
+        let h = (screen_r.bottom - screen_r.top).max(1);
+
+        self.tooltip_ready = true;
+        POPUP_TOOLTIP.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(t) = b.as_mut() {
+                    if t.dpi != self.dpi {
+                        t.surface.discard();
+                    }
+                    t.dpi = self.dpi;
+                    t.palette = self.palette;
+                    t.text = tip_text.to_string();
+                    t.visible = true;
+                }
+            }
+        });
+        decorate_window(tip_hwnd, self.palette.dark, None, None, true, false);
+        set_window_border_color(tip_hwnd, Some(self.palette.border_accent));
+        unsafe {
+            let _ = SetWindowPos(
+                tip_hwnd,
+                HWND_TOPMOST,
+                screen_r.left,
+                screen_r.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        POPUP_TOOLTIP.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(t) = b.as_mut() {
+                    t.surface.resize(w as u32, h as u32);
+                }
+            }
+        });
+        unsafe {
+            let _ = InvalidateRect(tip_hwnd, None, false);
+            let _ = UpdateWindow(tip_hwnd);
         }
     }
 
@@ -938,7 +1259,6 @@ impl PopupInner {
         let target_pill = short_lang_pill(&self.target_code);
         let latency = self.latency_badge.clone();
         let dpi = self.dpi;
-        let tooltip_ready = self.tooltip_ready;
 
         let res_scroll = self.result_box.scroll_state();
         let orig_scroll = if show_original && has_sel {
@@ -1450,17 +1770,6 @@ impl PopupInner {
                 1.0,
                 1.2,
             );
-
-            // Lightweight capsule hover tooltip for icon & compact buttons
-            if tooltip_ready {
-                if let Some(hov) = hover {
-                    if let Some(tip_text) = popup_hit_tooltip(hov, pinned, show_original, copied) {
-                        if let Some(hb) = new_hits.iter().find(|hb| hb.id == hov && hb.enabled) {
-                            c.draw_tooltip_pill(hb.rect, card_bounds, tip_text, sc, &pal);
-                        }
-                    }
-                }
-            }
         });
 
         self.res_scroll_track = next_res_track;
@@ -1546,22 +1855,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     if let Ok(mut b) = c.try_borrow_mut() {
                         if let Some(p) = b.as_mut() {
                             p.stop_tooltip_timer();
-                            if p.mode == PopupMode::Card
-                                && p.drag_kind.is_none()
-                                && !p.menu_open
-                                && p.hover.is_some_and(|h| {
-                                    popup_hit_tooltip(
-                                        h,
-                                        p.pinned,
-                                        p.show_original,
-                                        p.copy_feedback,
-                                    )
-                                    .is_some()
-                                })
-                            {
-                                p.tooltip_ready = true;
-                                p.repaint();
-                            }
+                            p.show_tooltip_for_hover();
                         }
                     }
                 });
@@ -1607,6 +1901,13 @@ unsafe extern "system" fn popup_wnd_proc(
                 })
             });
             if let Some(target_hwnd) = target {
+                POPUP_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(p) = b.as_mut() {
+                            p.hide_tooltip();
+                        }
+                    }
+                });
                 SendMessageW(target_hwnd, WM_MOUSEWHEEL, wparam, lparam);
                 POPUP_INST.with(|c| {
                     if let Ok(b) = c.try_borrow() {
@@ -1631,6 +1932,7 @@ unsafe extern "system" fn popup_wnd_proc(
             POPUP_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(p) = b.as_mut() {
+                        p.hide_tooltip();
                         p.dpi = new_dpi;
                         p.surface.discard();
                         match p.mode {
@@ -1731,6 +2033,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 };
                 let Some(p) = borrow.as_mut() else { return };
                 if let Some((kind, start_pt, orig_rc)) = p.drag_kind {
+                    p.hide_tooltip();
                     if matches!(kind, PopupHit::ResultScroll | PopupHit::OrigScroll) {
                         let track_opt = if kind == PopupHit::ResultScroll {
                             p.res_scroll_track
@@ -1818,8 +2121,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 let next_hover = p.hit_test(x, y);
                 if next_hover != p.hover {
                     p.hover = next_hover;
-                    p.tooltip_ready = false;
-                    p.stop_tooltip_timer();
+                    p.hide_tooltip();
                     if p.mode == PopupMode::Badge && next_hover == Some(PopupHit::Badge) {
                         p.stop_badge_hide_timer();
                     }
@@ -1846,10 +2148,9 @@ unsafe extern "system" fn popup_wnd_proc(
             POPUP_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(p) = b.as_mut() {
-                        let need_repaint = p.hover.is_some() || p.tooltip_ready;
+                        let need_repaint = p.hover.is_some();
                         p.hover = None;
-                        p.tooltip_ready = false;
-                        p.stop_tooltip_timer();
+                        p.hide_tooltip();
                         if p.mode == PopupMode::Badge {
                             p.start_badge_hide_timer(BADGE_IDLE_LEAVE_MS);
                         }
@@ -1869,8 +2170,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     return;
                 };
                 let Some(p) = borrow.as_mut() else { return };
-                p.tooltip_ready = false;
-                p.stop_tooltip_timer();
+                p.hide_tooltip();
                 if p.mode == PopupMode::Badge {
                     p.stop_badge_hide_timer();
                 }
@@ -1939,10 +2239,9 @@ unsafe extern "system" fn popup_wnd_proc(
                     match hit.unwrap() {
                         PopupHit::Badge => action = Some(PopupAction::TriggerTranslate),
                         PopupHit::TargetLang => {
-                            if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::TargetLang) {
+                            if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::TargetLang).copied() {
                                 p.menu_open = true;
-                                p.tooltip_ready = false;
-                                p.stop_tooltip_timer();
+                                p.hide_tooltip();
                                 pending_lang_menu = Some((
                                     hb.rect,
                                     p.target_code.clone(),
@@ -1982,20 +2281,18 @@ unsafe extern "system" fn popup_wnd_proc(
                         PopupHit::Speech => action = Some(PopupAction::ToggleSpeech),
                         PopupHit::Compare => action = Some(PopupAction::CompareReview),
                         PopupHit::Polish => {
-                            if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::Polish) {
+                            if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::Polish).copied() {
                                 p.menu_open = true;
-                                p.tooltip_ready = false;
-                                p.stop_tooltip_timer();
+                                p.hide_tooltip();
                                 pending_polish_menu = Some(hb.rect);
                             }
                         }
                         PopupHit::MoreMenu => {
                             if !p.overflow_chips.is_empty() {
-                                if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::MoreMenu)
+                                if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::MoreMenu).copied()
                                 {
                                     p.menu_open = true;
-                                    p.tooltip_ready = false;
-                                    p.stop_tooltip_timer();
+                                    p.hide_tooltip();
                                     pending_more_menu = Some((
                                         hb.rect,
                                         p.overflow_chips.clone(),
@@ -2068,6 +2365,29 @@ unsafe extern "system" fn popup_wnd_proc(
 
             if let Some(act) = action {
                 dispatch_popup_action(act);
+            }
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            let tip_hwnd = POPUP_INST.with(|c| {
+                c.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut b| {
+                        b.as_mut().and_then(|p| {
+                            if p.hwnd == hwnd {
+                                p.hide_tooltip();
+                                let h = p.tooltip_hwnd;
+                                p.tooltip_hwnd = HWND::default();
+                                Some(h)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .unwrap_or_default()
+            });
+            if !tip_hwnd.0.is_null() && IsWindow(tip_hwnd).as_bool() {
+                let _ = DestroyWindow(tip_hwnd);
             }
             return LRESULT(0);
         }
@@ -2328,6 +2648,39 @@ fn popup_hit_tooltip(
         PopupHit::TargetLang => Some("切换目标语言"),
         PopupHit::Badge => Some("点击翻译选中文本"),
         _ => None,
+    }
+}
+
+fn compute_popup_tooltip_screen_rect(
+    anchor_client: D2D_RECT_F,
+    popup_origin_screen: POINT,
+    work_rect: RECT,
+    text: &str,
+    dpi: u32,
+) -> RECT {
+    let sc = (dpi as f32 / 96.0).max(0.5);
+    let anchor_screen = D2D_RECT_F {
+        left: popup_origin_screen.x as f32 + anchor_client.left,
+        top: popup_origin_screen.y as f32 + anchor_client.top,
+        right: popup_origin_screen.x as f32 + anchor_client.right,
+        bottom: popup_origin_screen.y as f32 + anchor_client.bottom,
+    };
+    let work_bounds = D2D_RECT_F {
+        left: work_rect.left as f32,
+        top: work_rect.top as f32,
+        right: work_rect.right as f32,
+        bottom: work_rect.bottom as f32,
+    };
+    let r = compute_tooltip_rect(anchor_screen, work_bounds, text, sc);
+    let left = r.left.round() as i32;
+    let top = r.top.round() as i32;
+    let w = (r.right - r.left).round().max(24.0) as i32;
+    let h = (r.bottom - r.top).round().max(18.0) as i32;
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
     }
 }
 
@@ -2794,5 +3147,131 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         pump();
+    }
+
+    #[test]
+    fn floating_popup_tooltip_hwnd_shows_unoccluded_click_through_and_cleans_up() {
+        use windows::Win32::Graphics::Gdi::UpdateWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, IsWindowVisible, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        // Pure screen-space positioning + monitor work clamping check
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let r_below = compute_popup_tooltip_screen_rect(
+            rect(300.0, 7.0, 324.0, 31.0),
+            POINT { x: 400, y: 200 },
+            work,
+            "复制译文",
+            96,
+        );
+        assert_eq!(r_below.top, 237);
+        assert_eq!(r_below.bottom - r_below.top, 24);
+        assert!(r_below.left >= work.left + 6 && r_below.right <= work.right - 6);
+
+        // Near bottom of monitor work area -> flips cleanly above anchor
+        let r_flip = compute_popup_tooltip_screen_rect(
+            rect(260.0, 170.0, 288.0, 194.0),
+            POINT { x: 400, y: 840 },
+            work,
+            "更多操作",
+            96,
+        );
+        assert!(r_flip.bottom <= 840 + 170 - 5);
+        assert!(r_flip.top >= work.top + 6);
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        let popup = SelectionPopup::create(Palette::for_dark(true), DisplaySettings::default(), |_| {})
+            .expect("create popup");
+        let hwnd = popup.hwnd();
+        let tip_hwnd = popup.tooltip_hwnd();
+        assert!(!tip_hwnd.0.is_null(), "expected floating tooltip HWND");
+
+        // Click-through check: WM_NCHITTEST must return HTTRANSPARENT
+        let ht = unsafe { SendMessageW(tip_hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(0)).0 };
+        assert_eq!(ht, HTTRANSPARENT as isize);
+
+        popup.start_card(
+            RichText::plain("serendipity"),
+            0,
+            240,
+            240,
+            "截屏翻译",
+            "正在翻译…",
+            true,
+            false,
+        );
+        popup.complete(
+            &RichText::plain("意外发现珍奇事物的运气；机缘巧合。"),
+            false,
+            "0.4 s",
+            true,
+            None,
+        );
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+        pump();
+
+        // Find the rendered Copy button HitBox and hover it -> fire TIMER_TOOLTIP
+        let copy_pt = POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            let hb = p.hits.iter().find(|h| h.id == PopupHit::Copy && h.enabled).unwrap();
+            (
+                ((hb.rect.left + hb.rect.right) * 0.5) as i32,
+                ((hb.rect.top + hb.rect.bottom) * 0.5) as i32,
+            )
+        });
+        let lp = LPARAM(((copy_pt.1 as isize) << 16) | (copy_pt.0 as isize & 0xFFFF));
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_TOOLTIP), LPARAM(0));
+        }
+        // Assert before pumping the queue (TrackMouseEvent posts WM_MOUSELEAVE when the physical
+        // cursor isn't over the synthetic window).
+        assert!(
+            unsafe { IsWindowVisible(tip_hwnd).as_bool() },
+            "floating tooltip HWND should become visible after TIMER_TOOLTIP"
+        );
+        let mut tip_rc = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(tip_hwnd, &mut tip_rc);
+        }
+        assert!(tip_rc.right - tip_rc.left >= 60, "tooltip width too small: {tip_rc:?}");
+        assert!(tip_rc.bottom - tip_rc.top >= 20, "tooltip height too small: {tip_rc:?}");
+
+        // WM_MOUSELEAVE hides floating tooltip cleanly
+        unsafe {
+            SendMessageW(hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        }
+        pump();
+        assert!(
+            !unsafe { IsWindowVisible(tip_hwnd).as_bool() },
+            "floating tooltip HWND must hide on WM_MOUSELEAVE"
+        );
+
+        // Destroying popup must destroy its tooltip HWND cleanly
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump();
+        assert!(
+            !unsafe { IsWindow(tip_hwnd).as_bool() },
+            "tooltip HWND must be destroyed on popup WM_DESTROY"
+        );
     }
 }

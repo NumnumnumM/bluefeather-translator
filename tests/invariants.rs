@@ -287,6 +287,7 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
     let wndprocs = [
         ("src/ui/main_window.rs", "unsafe extern \"system\" fn main_wnd_proc("),
         ("src/ui/popup.rs", "unsafe extern \"system\" fn popup_wnd_proc("),
+        ("src/ui/popup.rs", "unsafe extern \"system\" fn popup_tooltip_wnd_proc("),
         ("src/ui/dialogs/host.rs", "unsafe extern \"system\" fn fluent_modal_wnd_proc("),
         ("src/ui/overlay.rs", "unsafe extern \"system\" fn overlay_wnd_proc("),
         ("src/ui/richedit.rs", "unsafe extern \"system\" fn richedit_subclass_proc("),
