@@ -325,13 +325,15 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
     );
 
     // 5. MainWindow supports vertical scrolling (WM_MOUSEWHEEL + SettingsScroll + push_clip)
-    //    when window height shrinks below content height.
+    //    and repositions stacked Cloud EDITs atomically with SWP_NOCOPYBITS (no BitBlt ghosting).
     let main_win = read_repo_file("src/ui/main_window.rs");
     assert!(
         main_win.contains("WM_MOUSEWHEEL")
             && main_win.contains("MainHit::SettingsScroll")
-            && main_win.contains("push_clip("),
-        "src/ui/main_window.rs must support WM_MOUSEWHEEL, SettingsScroll, and push_clip when shrunk vertically"
+            && main_win.contains("push_clip(")
+            && main_win.contains("SWP_NOCOPYBITS")
+            && main_win.contains("BeginDeferWindowPos"),
+        "src/ui/main_window.rs must support WM_MOUSEWHEEL, SettingsScroll, push_clip, and SWP_NOCOPYBITS atomic EDIT moves"
     );
 }
 

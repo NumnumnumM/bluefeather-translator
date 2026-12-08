@@ -22,7 +22,8 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect,
-    ScreenToClient, SetBkColor, SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    RedrawWindow, ScreenToClient, SetBkColor, SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
+    PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -32,17 +33,18 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
-    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW,
-    LoadImageW, MoveWindow, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, ES_AUTOHSCROLL, ES_PASSWORD,
-    HICON, HMENU, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MINMAXINFO, SWP_FRAMECHANGED, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-    SW_MAXIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
-    WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DeferWindowPos, DestroyMenu, EndDeferWindowPos, GetClientRect, GetWindowPlacement,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, LoadCursorW, LoadImageW, RegisterClassExW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow,
+    TrackPopupMenuEx, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, IDC_ARROW, IDC_HAND, IMAGE_ICON,
+    LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_FRAMECHANGED,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_TOPALIGN, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR,
+    WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
@@ -732,30 +734,67 @@ impl MainInner {
                 && self.state.model_settings.backend == "cloud";
             if show_cloud {
                 let sc = self.dpi as f32 / 96.0;
-                let scroll_px = (self.settings_scroll_y * sc).round() as i32;
                 let rail_w = self.px(192);
                 let content_x = rail_w + self.px(26);
                 let content_w = (w - content_x - self.px(26)).min(self.px(740)).max(self.px(320));
-                let card2_top = self.px(164) - scroll_px;
                 let field_x = content_x + self.px(124);
                 let field_w = (content_w - self.px(150)).max(self.px(120));
                 let field_h = self.px(20);
-                let y0 = card2_top + self.px(94);
-                let step = self.px(38);
-                let clip_top = self.px(77);
+                let clip_top = self.px(76);
                 let clip_bot = h - self.px(4);
-                for (i, ed) in [self.cloud_url_edit, self.cloud_model_edit, self.cloud_key_edit]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let ey = y0 + (i as i32) * step;
-                    unsafe {
-                        if ey >= clip_top && ey + field_h <= clip_bot {
-                            let _ = MoveWindow(ed, field_x, ey, field_w, field_h, true);
-                            let _ = ShowWindow(ed, SW_SHOW);
+                let edits = [self.cloud_url_edit, self.cloud_model_edit, self.cloud_key_edit];
+                unsafe {
+                    // Atomically reposition all 3 sibling EDITs with SWP_NOCOPYBITS so moving one
+                    // over a sibling's previous rect can never BitBlt-smear stale text onto it.
+                    let mut hdwp = BeginDeferWindowPos(edits.len() as i32).ok();
+                    let mut visible_edits = Vec::with_capacity(edits.len());
+                    for (i, ed) in edits.into_iter().enumerate() {
+                        let shell_top =
+                            ((164.0 + 89.0 + (i as f32) * 38.0 - self.settings_scroll_y) * sc)
+                                .round() as i32;
+                        let shell_bot = shell_top + self.px(30);
+                        let ey = shell_top + self.px(5);
+                        let visible = shell_top >= clip_top && shell_bot <= clip_bot;
+                        let flags = if visible {
+                            visible_edits.push(ed);
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_SHOWWINDOW
                         } else {
-                            let _ = ShowWindow(ed, SW_HIDE);
+                            SWP_NOZORDER
+                                | SWP_NOACTIVATE
+                                | SWP_NOCOPYBITS
+                                | SWP_NOSIZE
+                                | SWP_NOMOVE
+                                | SWP_HIDEWINDOW
+                        };
+                        if let Some(dwp) = hdwp {
+                            hdwp = DeferWindowPos(
+                                dwp,
+                                ed,
+                                HWND::default(),
+                                field_x,
+                                ey,
+                                field_w,
+                                field_h,
+                                flags,
+                            )
+                            .ok();
+                        } else {
+                            let _ = SetWindowPos(
+                                ed,
+                                HWND::default(),
+                                field_x,
+                                ey,
+                                field_w,
+                                field_h,
+                                flags,
+                            );
                         }
+                    }
+                    if let Some(dwp) = hdwp {
+                        let _ = EndDeferWindowPos(dwp);
+                    }
+                    for ed in visible_edits {
+                        let _ = InvalidateRect(ed, None, true);
                     }
                 }
             } else {
@@ -2438,15 +2477,25 @@ unsafe extern "system" fn main_wnd_proc(
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 {
+                let mut in_settings = false;
                 MAIN_INST.with(|c| {
                     if let Ok(mut b) = c.try_borrow_mut() {
                         if let Some(m) = b.as_mut() {
                             m.surface.resize(w, h);
                             m.layout();
                             m.repaint();
+                            in_settings = m.state.settings_open;
                         }
                     }
                 });
+                if in_settings {
+                    let _ = RedrawWindow(
+                        hwnd,
+                        None,
+                        None,
+                        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                    );
+                }
                 notify_window_geometry(hwnd);
             }
             return LRESULT(0);
@@ -2553,6 +2602,7 @@ unsafe extern "system" fn main_wnd_proc(
                 dwHoverTime: 0,
             };
             let _ = TrackMouseEvent(&mut tme);
+            let mut settings_scrolled = false;
             MAIN_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
@@ -2567,6 +2617,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 m.settings_scroll_y = (frac * m.settings_max_scroll)
                                     .clamp(0.0, m.settings_max_scroll);
                                 m.layout();
+                                settings_scrolled = true;
                             }
                             m.repaint();
                             return;
@@ -2579,6 +2630,14 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
             });
+            if settings_scrolled {
+                let _ = RedrawWindow(
+                    hwnd,
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -2600,6 +2659,7 @@ unsafe extern "system" fn main_wnd_proc(
             let sy_scr = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut pt = POINT { x: sx, y: sy_scr };
             let _ = ScreenToClient(hwnd, &mut pt);
+            let mut settings_scrolled = false;
             MAIN_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
@@ -2612,6 +2672,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     m.settings_scroll_y = next;
                                     m.layout();
                                     m.repaint();
+                                    settings_scrolled = true;
                                 }
                             }
                         } else {
@@ -2630,11 +2691,20 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
             });
+            if settings_scrolled {
+                let _ = RedrawWindow(
+                    hwnd,
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut settings_scrolled = false;
             MAIN_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
@@ -2666,6 +2736,7 @@ unsafe extern "system" fn main_wnd_proc(
                                     m.settings_scroll_y = (frac * m.settings_max_scroll)
                                         .clamp(0.0, m.settings_max_scroll);
                                     m.layout();
+                                    settings_scrolled = true;
                                 }
                                 m.scroll_drag = Some((kind, tr));
                                 SetCapture(hwnd);
@@ -2675,6 +2746,14 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
             });
+            if settings_scrolled {
+                let _ = RedrawWindow(
+                    hwnd,
+                    None,
+                    None,
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
