@@ -20,14 +20,15 @@ use windows::Win32::UI::Controls::RichEdit::{
     ST_DEFAULT,
 };
 use windows::Win32::UI::Controls::{
-    EM_POSFROMCHAR, EM_REPLACESEL, EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL,
+    EM_GETLINECOUNT, EM_POSFROMCHAR, EM_REPLACESEL, EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, GetClientRect, GetParent, MoveWindow, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
     ES_WANTRETURN, GWLP_WNDPROC, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYUP, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_SIZE, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 static MSFTEDIT: OnceLock<()> = OnceLock::new();
@@ -95,7 +96,15 @@ fn query_scroll_metrics(hwnd: HWND, font_pt: i32, spacing_px: i32) -> Option<Scr
         let dpi = window_dpi(hwnd) as f32;
         let line_h =
             ((font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.65).ceil() as i32 + spacing_px + 8;
-        let total_h = (p1.y - p0.y + line_h).max(client_h);
+        let line_count = SendMessageW(hwnd, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32;
+        let pos_span = if p1.y >= p0.y {
+            p1.y - p0.y + line_h
+        } else {
+            line_count.max(1) * line_h
+        };
+        let min_line_h = ((font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.25).ceil() as i32;
+        let line_est = line_count.max(1) * min_line_h;
+        let total_h = pos_span.max(line_est).max(client_h);
         let max_scroll = (total_h - client_h).max(0);
         if max_scroll <= 2 {
             return None;
@@ -161,7 +170,7 @@ unsafe extern "system" fn richedit_subclass_proc(
             }
             return LRESULT(0);
         }
-        WM_KEYUP | WM_LBUTTONUP | WM_VSCROLL => {
+        WM_KEYUP | WM_LBUTTONUP | WM_VSCROLL | WM_SIZE => {
             let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
             if let Ok(parent) = GetParent(hwnd) {
                 if !parent.0.is_null() {
@@ -321,6 +330,34 @@ impl RichEditBox {
                     LPARAM(&pt as *const POINT as isize),
                 );
             }
+        }
+    }
+
+    pub fn scroll_by_wheel(&self, delta: i32) -> bool {
+        let Some(st) = self.scroll_state() else {
+            return false;
+        };
+        unsafe {
+            let mut pt = POINT::default();
+            SendMessageW(
+                self.hwnd,
+                EM_GETSCROLLPOS,
+                WPARAM(0),
+                LPARAM(&mut pt as *mut POINT as isize),
+            );
+            let step = (delta * 54) / 120;
+            let next_y = (pt.y - step).clamp(0, st.max_scroll);
+            if next_y == pt.y {
+                return false;
+            }
+            pt.y = next_y;
+            SendMessageW(
+                self.hwnd,
+                EM_SETSCROLLPOS,
+                WPARAM(0),
+                LPARAM(&pt as *const POINT as isize),
+            );
+            true
         }
     }
 

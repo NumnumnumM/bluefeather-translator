@@ -21,8 +21,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect, SetBkColor,
-    SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect,
+    ScreenToClient, SetBkColor, SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -41,8 +41,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_MAXIMIZE, SW_RESTORE, SW_SHOW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN,
     WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
 pub const WM_APP_EVENT: u32 = WM_APP + 1;
@@ -211,6 +212,7 @@ enum MainHit {
     OpenOcrLicensesBtn,
     SourceScroll,
     ResultScroll,
+    SettingsScroll,
 }
 
 pub struct MainViewState {
@@ -268,6 +270,9 @@ struct MainInner {
     scroll_drag: Option<(MainHit, D2D_RECT_F)>,
     src_scroll_track: Option<D2D_RECT_F>,
     res_scroll_track: Option<D2D_RECT_F>,
+    settings_scroll_y: f32,
+    settings_max_scroll: f32,
+    settings_scroll_track: Option<D2D_RECT_F>,
     on_action: Option<Box<dyn Fn(MainAction)>>,
 }
 
@@ -437,6 +442,9 @@ impl MainWindow {
             scroll_drag: None,
             src_scroll_track: None,
             res_scroll_track: None,
+            settings_scroll_y: 0.0,
+            settings_max_scroll: 0.0,
+            settings_scroll_track: None,
             on_action: Some(Box::new(on_action)),
         };
         inner.sync_cloud_edits();
@@ -551,6 +559,7 @@ impl MainWindow {
                 let prev_sec = m.state.section;
                 let prev_backend = m.state.model_settings.backend.clone();
                 let prev_cloud = m.state.model_settings.cloud.clone();
+                let prev_status_empty = m.state.status_text.is_empty();
                 f(&mut m.state);
 
                 if m.state.palette.dark != prev_dark {
@@ -580,6 +589,9 @@ impl MainWindow {
                     || m.state.section != prev_sec
                     || m.state.model_settings.backend != prev_backend
                 {
+                    m.settings_scroll_y = 0.0;
+                    m.layout();
+                } else if m.state.status_text.is_empty() != prev_status_empty {
                     m.layout();
                 }
                 m.repaint();
@@ -661,6 +673,14 @@ impl MainInner {
         }
     }
 
+    fn clamp_settings_scroll(&mut self, h_px: i32) {
+        let sc = (self.dpi as f32 / 96.0).max(0.5);
+        let h_log = (h_px as f32) / sc;
+        let content_bottom = settings_content_bottom_logical(&self.state);
+        self.settings_max_scroll = (content_bottom - h_log).max(0.0);
+        self.settings_scroll_y = self.settings_scroll_y.clamp(0.0, self.settings_max_scroll);
+    }
+
     fn layout(&mut self) {
         let mut rc = RECT::default();
         unsafe {
@@ -687,7 +707,7 @@ impl MainInner {
             let pad_y = self.px(14);
             let gap = self.px(14);
             let card_top = topbar_h + pad_y;
-            let card_bot = (h - footer_h - status_h - pad_y).max(card_top + self.px(140));
+            let card_bot = (h - footer_h - status_h - pad_y).max(card_top + self.px(96));
             let card_w = ((w - pad_x * 2 - gap) / 2).max(self.px(200));
 
             let card_head = self.px(42);
@@ -697,7 +717,7 @@ impl MainInner {
             let left_x = pad_x + inner_pad;
             let right_x = pad_x + card_w + gap + inner_pad;
             let ed_top = card_top + card_head;
-            let ed_h = (card_bot - card_foot - ed_top).max(self.px(48));
+            let ed_h = (card_bot - card_foot - ed_top).max(self.px(28));
             let ed_w = (card_w - inner_pad * 2).max(self.px(80));
 
             self.source_box.set_bounds(left_x, ed_top, ed_w, ed_h);
@@ -707,25 +727,35 @@ impl MainInner {
         } else {
             self.source_box.set_visible(false);
             self.result_box.set_visible(false);
+            self.clamp_settings_scroll(h);
             let show_cloud = self.state.section == SettingsSection::Model
                 && self.state.model_settings.backend == "cloud";
             if show_cloud {
+                let sc = self.dpi as f32 / 96.0;
+                let scroll_px = (self.settings_scroll_y * sc).round() as i32;
                 let rail_w = self.px(192);
                 let content_x = rail_w + self.px(26);
                 let content_w = (w - content_x - self.px(26)).min(self.px(740)).max(self.px(320));
-                let card2_top = self.px(164);
+                let card2_top = self.px(164) - scroll_px;
                 let field_x = content_x + self.px(124);
                 let field_w = (content_w - self.px(150)).max(self.px(120));
                 let field_h = self.px(20);
                 let y0 = card2_top + self.px(94);
                 let step = self.px(38);
+                let clip_top = self.px(77);
+                let clip_bot = h - self.px(4);
                 for (i, ed) in [self.cloud_url_edit, self.cloud_model_edit, self.cloud_key_edit]
                     .into_iter()
                     .enumerate()
                 {
+                    let ey = y0 + (i as i32) * step;
                     unsafe {
-                        let _ = MoveWindow(ed, field_x, y0 + (i as i32) * step, field_w, field_h, true);
-                        let _ = ShowWindow(ed, SW_SHOW);
+                        if ey >= clip_top && ey + field_h <= clip_bot {
+                            let _ = MoveWindow(ed, field_x, ey, field_w, field_h, true);
+                            let _ = ShowWindow(ed, SW_SHOW);
+                        } else {
+                            let _ = ShowWindow(ed, SW_HIDE);
+                        }
                     }
                 }
             } else {
@@ -749,8 +779,6 @@ impl MainInner {
         let dpi = self.dpi;
         let hover = self.hover;
         let pressed = self.pressed;
-        let st = &self.state;
-        let pal = st.palette;
 
         let src_scroll = if !self.state.settings_open {
             self.source_box.scroll_state()
@@ -764,7 +792,15 @@ impl MainInner {
         };
         let mut next_src_tr: Option<D2D_RECT_F> = None;
         let mut next_res_tr: Option<D2D_RECT_F> = None;
+        let mut next_set_tr: Option<D2D_RECT_F> = None;
         let mut new_hits: Vec<HitBox<MainHit>> = Vec::new();
+        if self.state.settings_open {
+            self.clamp_settings_scroll(rc.bottom - rc.top);
+        }
+        let set_scroll_y = self.settings_scroll_y;
+        let set_max_scroll = self.settings_max_scroll;
+        let st = &self.state;
+        let pal = st.palette;
 
         self.surface.paint_hdc(hdc, |c: &mut Canvas<'_>| {
             c.clear(pal.canvas);
@@ -777,7 +813,7 @@ impl MainInner {
                 let pad_y = 14.0 * sc;
                 let gap = 14.0 * sc;
                 let card_top = topbar_h + pad_y;
-                let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 140.0 * sc);
+                let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 96.0 * sc);
                 let card_w = ((w - pad_x * 2.0 - gap) * 0.5).max(200.0 * sc);
                 let ed_top = card_top + 42.0 * sc;
                 let ed_bot = (card_bot - 32.0 * sc).max(ed_top + 24.0 * sc);
@@ -828,12 +864,51 @@ impl MainInner {
                     });
                 }
             } else {
-                paint_settings_view(c, w, h, sc, dpi, st, hover, pressed, &mut new_hits);
+                paint_settings_view(
+                    c,
+                    w,
+                    h,
+                    sc,
+                    dpi,
+                    st,
+                    hover,
+                    pressed,
+                    set_scroll_y,
+                    &mut new_hits,
+                );
+                if set_max_scroll > 1.0 {
+                    let tr = D2D_RECT_F {
+                        left: w - 12.0 * sc,
+                        top: 82.0 * sc,
+                        right: w - 2.0 * sc,
+                        bottom: (h - 10.0 * sc).max(106.0 * sc),
+                    };
+                    let view_h = ((h / sc) - 75.0).max(60.0);
+                    let content_h = (settings_content_bottom_logical(st) - 75.0).max(view_h);
+                    let ratio_size = (view_h / content_h).clamp(0.14, 0.92);
+                    let ratio_top = (set_scroll_y / set_max_scroll).clamp(0.0, 1.0);
+                    c.draw_fluent_scrollbar(
+                        tr,
+                        ratio_top,
+                        ratio_size,
+                        hover == Some(MainHit::SettingsScroll),
+                        pressed == Some(MainHit::SettingsScroll),
+                        sc,
+                        &pal,
+                    );
+                    next_set_tr = Some(tr);
+                    new_hits.push(HitBox {
+                        id: MainHit::SettingsScroll,
+                        rect: tr,
+                        enabled: true,
+                    });
+                }
             }
         });
 
         self.src_scroll_track = next_src_tr;
         self.res_scroll_track = next_res_tr;
+        self.settings_scroll_track = next_set_tr;
         self.hits = new_hits;
     }
 
@@ -1162,7 +1237,7 @@ fn paint_translation_view(
     let pad_y = 14.0 * sc;
     let gap = 14.0 * sc;
     let card_top = topbar_h + pad_y;
-    let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 140.0 * sc);
+    let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 96.0 * sc);
     let card_w = ((w - pad_x * 2.0 - gap) * 0.5).max(200.0 * sc);
     let card_rad = 12.0 * sc;
     let head_h = 38.0 * sc;
@@ -1618,6 +1693,22 @@ fn paint_translation_view(
 // 方案 A · 晴空流体 — Embedded 5-Section Fluent Settings View
 // ---------------------------------------------------------------------------
 
+fn settings_content_bottom_logical(st: &MainViewState) -> f32 {
+    match st.section {
+        SettingsSection::Model => {
+            if st.model_settings.backend == "cloud" {
+                516.0
+            } else {
+                472.0
+            }
+        }
+        SettingsSection::Display => 372.0,
+        SettingsSection::Interaction => 382.0,
+        SettingsSection::Data => 468.0,
+        SettingsSection::About => 176.0 + (COMPONENTS.len() as f32) * 48.0 + 12.0 + 12.0 + 28.0 + 22.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_settings_view(
     c: &mut Canvas<'_>,
@@ -1628,6 +1719,7 @@ fn paint_settings_view(
     st: &MainViewState,
     hover: Option<MainHit>,
     pressed: Option<MainHit>,
+    scroll_y: f32,
     hits: &mut Vec<HitBox<MainHit>>,
 ) {
     let pal = st.palette;
@@ -1788,14 +1880,24 @@ fn paint_settings_view(
     );
     c.draw_line(cx, 74.0 * sc, cx + cw, 74.0 * sc, pal.border, 1.0, 1.0);
 
+    let scroll_top = 75.0 * sc;
+    let sy = -scroll_y * sc;
+    let hits_before = hits.len();
+    c.push_clip(D2D_RECT_F {
+        left: rail_w,
+        top: scroll_top,
+        right: w,
+        bottom: h,
+    });
+
     match st.section {
         SettingsSection::Model => {
             // Card 1: Translation Profile
             let c1 = D2D_RECT_F {
                 left: cx,
-                top: 86.0 * sc,
+                top: 86.0 * sc + sy,
                 right: cx + cw,
-                bottom: 154.0 * sc,
+                bottom: 154.0 * sc + sy,
             };
             c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
             c.draw_text(
@@ -1832,9 +1934,9 @@ fn paint_settings_view(
             let is_cloud = st.model_settings.backend == "cloud";
             let c2 = D2D_RECT_F {
                 left: cx,
-                top: 164.0 * sc,
+                top: 164.0 * sc + sy,
                 right: cx + cw,
-                bottom: if is_cloud { 422.0 * sc } else { 378.0 * sc },
+                bottom: (if is_cloud { 422.0 } else { 378.0 }) * sc + sy,
             };
             c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
             c.draw_text(
@@ -1976,7 +2078,7 @@ fn paint_settings_view(
 
         SettingsSection::Display => {
             let split = (cw * 0.56).max(260.0 * sc);
-            let left = D2D_RECT_F { left: cx, top: 88.0 * sc, right: cx + split, bottom: 350.0 * sc };
+            let left = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + split, bottom: 350.0 * sc + sy };
             c.draw_card(left, 12.0 * sc, pal.card, pal.border, pal.dark);
 
             // Row 1: Font Family
@@ -2033,7 +2135,7 @@ fn paint_settings_view(
             }
 
             // Right Live Preview Card
-            let prev = D2D_RECT_F { left: left.right + 16.0 * sc, top: 88.0 * sc, right: cx + cw, bottom: 350.0 * sc };
+            let prev = D2D_RECT_F { left: left.right + 16.0 * sc, top: 88.0 * sc + sy, right: cx + cw, bottom: 350.0 * sc + sy };
             c.draw_card(prev, 12.0 * sc, pal.card, pal.border_accent, pal.dark);
             c.draw_text("实时预览", D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.top + 12.0 * sc, right: prev.right - 16.0 * sc, bottom: prev.top + 34.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
             let sample_box = D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.top + 44.0 * sc, right: prev.right - 16.0 * sc, bottom: prev.bottom - 78.0 * sc };
@@ -2061,7 +2163,7 @@ fn paint_settings_view(
         }
 
         SettingsSection::Interaction => {
-            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc, right: cx + cw, bottom: 184.0 * sc };
+            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 184.0 * sc + sy };
             c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
             c.draw_text("快捷键与应用规则", D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 12.0 * sc, right: c1.right - 120.0 * sc, bottom: c1.top + 34.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
             let sum1 = format!("划词  {}    ·    截屏  {}", st.interaction.selection.label(), st.interaction.screenshot.label());
@@ -2072,16 +2174,16 @@ fn paint_settings_view(
             c.draw_pill_button(eb, "编辑规则", None, BtnStyle::Secondary, hover == Some(MainHit::EditRulesBtn), pressed == Some(MainHit::EditRulesBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::EditRulesBtn, rect: eb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 198.0 * sc, right: cx + cw, bottom: 328.0 * sc };
+            let c2 = D2D_RECT_F { left: cx, top: 198.0 * sc + sy, right: cx + cw, bottom: 328.0 * sc + sy };
             c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
             draw_toggle_row(c, c2.left, c2.right, c2.top + 14.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", st.preferences.popup_enabled, MainHit::TogglePopup, sc, &pal, hits);
             c.draw_line(c2.left + 16.0 * sc, c2.top + 66.0 * sc, c2.right - 16.0 * sc, c2.top + 66.0 * sc, pal.border, 0.7, 1.0);
             draw_toggle_row(c, c2.left, c2.right, c2.top + 78.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", st.startup_enabled, MainHit::ToggleStartup, sc, &pal, hits);
-            c.draw_text("关闭主窗口后，蓝羽翻译会继续在系统通知区域常驻运行。", D2D_RECT_F { left: cx, top: 340.0 * sc, right: cx + cw, bottom: 362.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
+            c.draw_text("关闭主窗口后，蓝羽翻译会继续在系统通知区域常驻运行。", D2D_RECT_F { left: cx, top: c2.bottom + 12.0 * sc, right: cx + cw, bottom: c2.bottom + 34.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
         }
 
         SettingsSection::Data => {
-            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc, right: cx + cw, bottom: 254.0 * sc };
+            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 254.0 * sc + sy };
             c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
             draw_toggle_row(c, c1.left, c1.right, c1.top + 12.0 * sc, "自动保存历史", "在本机 SQLite 保存原文与译文，可搜索、收藏和导出。", st.preferences.history_enabled, MainHit::ToggleHistory, sc, &pal, hits);
             c.draw_line(c1.left + 16.0 * sc, c1.top + 62.0 * sc, c1.right - 16.0 * sc, c1.top + 62.0 * sc, pal.border, 0.7, 1.0);
@@ -2093,7 +2195,7 @@ fn paint_settings_view(
             hits.push(HitBox { id: MainHit::OpenHistoryBtn, rect: hb, enabled: true });
             hits.push(HitBox { id: MainHit::ClearCacheBtn, rect: cb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 266.0 * sc, right: cx + cw, bottom: 446.0 * sc };
+            let c2 = D2D_RECT_F { left: cx, top: 266.0 * sc + sy, right: cx + cw, bottom: 446.0 * sc + sy };
             c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
             let y1 = c2.top + 12.0 * sc;
             c.draw_text("空闲释放本地模型", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y1, right: c2.right - 160.0 * sc, bottom: y1 + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
@@ -2141,7 +2243,7 @@ fn paint_settings_view(
         }
 
         SettingsSection::About => {
-            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc, right: cx + cw, bottom: 164.0 * sc };
+            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 164.0 * sc + sy };
             c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
             c.draw_brand_logo(D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 18.0 * sc, right: c1.left + 56.0 * sc, bottom: c1.top + 58.0 * sc });
             c.draw_text(&format!("{PRODUCT_NAME}  v{APP_VERSION}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 14.0 * sc, right: c1.right - 110.0 * sc, bottom: c1.top + 38.0 * sc }, 15.0 * sc, 2, 0, pal.ink, false);
@@ -2150,7 +2252,7 @@ fn paint_settings_view(
             c.draw_pill_button(em_r, "复制邮箱", None, BtnStyle::Secondary, hover == Some(MainHit::CopyEmailBtn), pressed == Some(MainHit::CopyEmailBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::CopyEmailBtn, rect: em_r, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 176.0 * sc, right: cx + cw, bottom: 176.0 * sc + (COMPONENTS.len() as f32) * 48.0 * sc + 12.0 * sc };
+            let c2 = D2D_RECT_F { left: cx, top: 176.0 * sc + sy, right: cx + cw, bottom: 176.0 * sc + sy + (COMPONENTS.len() as f32) * 48.0 * sc + 12.0 * sc };
             c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
             for (i, &(role, name, lic, _url)) in COMPONENTS.iter().enumerate() {
                 let ry = c2.top + 6.0 * sc + (i as f32) * 48.0 * sc;
@@ -2172,6 +2274,25 @@ fn paint_settings_view(
             hits.push(HitBox { id: MainHit::OpenLicensesBtn, rect: l1, enabled: true });
             hits.push(HitBox { id: MainHit::OpenOcrLicensesBtn, rect: l2, enabled: true });
         }
+    }
+
+    c.pop_clip();
+
+    // Clip hit-boxes inside the scrolled viewport so controls hidden behind the sticky header cannot be clicked
+    let mut i = hits_before;
+    while i < hits.len() {
+        let r = &mut hits[i].rect;
+        if r.bottom <= scroll_top || r.top >= h {
+            hits.remove(i);
+            continue;
+        }
+        if r.top < scroll_top {
+            r.top = scroll_top;
+        }
+        if r.bottom > h {
+            r.bottom = h;
+        }
+        i += 1;
     }
 }
 
@@ -2440,8 +2561,12 @@ unsafe extern "system" fn main_wnd_proc(
                             let frac = ((y - tr.top) / h_tr).clamp(0.0, 1.0);
                             if kind == MainHit::SourceScroll {
                                 m.source_box.scroll_to_fraction(frac);
-                            } else {
+                            } else if kind == MainHit::ResultScroll {
                                 m.result_box.scroll_to_fraction(frac);
+                            } else if kind == MainHit::SettingsScroll {
+                                m.settings_scroll_y = (frac * m.settings_max_scroll)
+                                    .clamp(0.0, m.settings_max_scroll);
+                                m.layout();
                             }
                             m.repaint();
                             return;
@@ -2469,6 +2594,44 @@ unsafe extern "system" fn main_wnd_proc(
             });
             return LRESULT(0);
         }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy_scr = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy_scr };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        if m.state.settings_open {
+                            if m.settings_max_scroll > 0.5 {
+                                let step = (delta as f32 / 120.0) * 44.0;
+                                let next = (m.settings_scroll_y - step)
+                                    .clamp(0.0, m.settings_max_scroll);
+                                if (next - m.settings_scroll_y).abs() > 0.1 {
+                                    m.settings_scroll_y = next;
+                                    m.layout();
+                                    m.repaint();
+                                }
+                            }
+                        } else {
+                            let mut rc = RECT::default();
+                            let _ = GetClientRect(hwnd, &mut rc);
+                            let mid_x = (rc.right - rc.left) / 2;
+                            let changed = if pt.x <= mid_x {
+                                m.source_box.scroll_by_wheel(delta)
+                            } else {
+                                m.result_box.scroll_by_wheel(delta)
+                            };
+                            if changed {
+                                m.repaint();
+                            }
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -2477,20 +2640,32 @@ unsafe extern "system" fn main_wnd_proc(
                     if let Some(m) = b.as_mut() {
                         let hit = m.hit_test(x, y);
                         m.pressed = hit;
-                        if matches!(hit, Some(MainHit::SourceScroll | MainHit::ResultScroll)) {
+                        if matches!(
+                            hit,
+                            Some(
+                                MainHit::SourceScroll
+                                    | MainHit::ResultScroll
+                                    | MainHit::SettingsScroll
+                            )
+                        ) {
                             let kind = hit.unwrap();
-                            let tr_opt = if kind == MainHit::SourceScroll {
-                                m.src_scroll_track
-                            } else {
-                                m.res_scroll_track
+                            let tr_opt = match kind {
+                                MainHit::SourceScroll => m.src_scroll_track,
+                                MainHit::ResultScroll => m.res_scroll_track,
+                                MainHit::SettingsScroll => m.settings_scroll_track,
+                                _ => None,
                             };
                             if let Some(tr) = tr_opt {
                                 let h_tr = (tr.bottom - tr.top).max(1.0);
                                 let frac = ((y - tr.top) / h_tr).clamp(0.0, 1.0);
                                 if kind == MainHit::SourceScroll {
                                     m.source_box.scroll_to_fraction(frac);
-                                } else {
+                                } else if kind == MainHit::ResultScroll {
                                     m.result_box.scroll_to_fraction(frac);
+                                } else if kind == MainHit::SettingsScroll {
+                                    m.settings_scroll_y = (frac * m.settings_max_scroll)
+                                        .clamp(0.0, m.settings_max_scroll);
+                                    m.layout();
                                 }
                                 m.scroll_drag = Some((kind, tr));
                                 SetCapture(hwnd);
@@ -2589,30 +2764,37 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::HistoryBtn | MainHit::OpenHistoryBtn => act = Some(MainAction::OpenHistory),
             MainHit::SettingsBtn => {
                 m.state.settings_open = true;
+                m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::BackBtn => {
                 m.state.settings_open = false;
+                m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavModel => {
                 m.state.section = SettingsSection::Model;
+                m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavDisplay => {
                 m.state.section = SettingsSection::Display;
+                m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavInteraction => {
                 m.state.section = SettingsSection::Interaction;
+                m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavData => {
                 m.state.section = SettingsSection::Data;
+                m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::NavAbout => {
                 m.state.section = SettingsSection::About;
+                m.settings_scroll_y = 0.0;
                 m.layout();
             }
             MainHit::ExitBtn => act = Some(MainAction::ExitApp),
@@ -2735,7 +2917,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             }
             MainHit::OpenLicensesBtn => act = Some(MainAction::OpenLicenses(false)),
             MainHit::OpenOcrLicensesBtn => act = Some(MainAction::OpenLicenses(true)),
-            MainHit::SourceScroll | MainHit::ResultScroll => {}
+            MainHit::SourceScroll | MainHit::ResultScroll | MainHit::SettingsScroll => {}
         }
         m.repaint();
     });
@@ -2765,6 +2947,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                             if is_cloud {
                                 m.state.settings_open = true;
                                 m.state.section = SettingsSection::Model;
+                                m.settings_scroll_y = 0.0;
                                 m.layout();
                             } else {
                                 act = Some(MainAction::ModelLoadOrReload);
@@ -2776,6 +2959,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                         } else if idx == items.len() - 1 {
                             m.state.settings_open = true;
                             m.state.section = SettingsSection::Model;
+                            m.settings_scroll_y = 0.0;
                             m.layout();
                         }
                     }

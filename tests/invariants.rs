@@ -323,6 +323,16 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
         popup.contains("set_window_border_color(") && popup.contains(", None)"),
         "src/ui/popup.rs must suppress Win11 DWM border ring on badge mode"
     );
+
+    // 5. MainWindow supports vertical scrolling (WM_MOUSEWHEEL + SettingsScroll + push_clip)
+    //    when window height shrinks below content height.
+    let main_win = read_repo_file("src/ui/main_window.rs");
+    assert!(
+        main_win.contains("WM_MOUSEWHEEL")
+            && main_win.contains("MainHit::SettingsScroll")
+            && main_win.contains("push_clip("),
+        "src/ui/main_window.rs must support WM_MOUSEWHEEL, SettingsScroll, and push_clip when shrunk vertically"
+    );
 }
 
 #[test]

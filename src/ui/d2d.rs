@@ -368,6 +368,19 @@ pub struct Canvas<'a> {
 }
 
 impl<'a> Canvas<'a> {
+    pub fn push_clip(&self, r: D2D_RECT_F) {
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
     pub fn clear(&self, rgb: u32) {
         unsafe {
             self.rt.Clear(Some(&d2d_color(rgb, 1.0)));
