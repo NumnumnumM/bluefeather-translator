@@ -307,6 +307,140 @@ pub fn run_tesseract_ocr(
     }
 }
 
+/// Check whether Windows 10/11 native WinRT `Windows.Media.Ocr` is available on this system.
+pub fn winrt_ocr_available() -> bool {
+    use windows::Media::Ocr::OcrEngine;
+    if OcrEngine::TryCreateFromUserProfileLanguages().is_ok() {
+        return true;
+    }
+    OcrEngine::AvailableRecognizerLanguages()
+        .map(|langs| langs.Size().unwrap_or(0) > 0)
+        .unwrap_or(false)
+}
+
+/// Run Windows 10/11 native WinRT `Windows.Media.Ocr` directly on an 8-bit grayscale buffer
+/// (zero temp files, zero subprocess spawn, native multilingual pack support).
+pub fn run_winrt_ocr(
+    width: i32,
+    height: i32,
+    gray: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+    use windows::Media::Ocr::OcrEngine;
+    use windows::Storage::Streams::DataWriter;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    if width <= 0 || height <= 0 || gray.len() < (width as usize) * (height as usize) {
+        return Err("无效的截图区域。".into());
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err("已取消截图识别。".into());
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = hr.is_ok();
+    let res = (|| -> Result<String, String> {
+        let engine = OcrEngine::TryCreateFromUserProfileLanguages()
+            .or_else(|_| {
+                let langs = OcrEngine::AvailableRecognizerLanguages()
+                    .map_err(|e| format!("无法枚举系统 OCR 语言：{e}"))?;
+                let count = langs.Size().unwrap_or(0);
+                if count == 0 {
+                    return Err("系统未安装 Windows OCR 语言包。".into());
+                }
+                let first = langs
+                    .GetAt(0)
+                    .map_err(|e| format!("无法获取系统 OCR 语言：{e}"))?;
+                OcrEngine::TryCreateFromLanguage(&first)
+                    .map_err(|e| format!("无法初始化系统 OCR 引擎：{e}"))
+            })
+            .map_err(|e| format!("Windows 原生 OCR 不可用：{e}"))?;
+
+        let writer = DataWriter::new().map_err(|e| format!("无法创建图像缓冲：{e}"))?;
+        writer
+            .WriteBytes(&gray[..(width as usize) * (height as usize)])
+            .map_err(|e| format!("写入图像像素失败：{e}"))?;
+        let ibuf = writer
+            .DetachBuffer()
+            .map_err(|e| format!("构建图像缓冲失败：{e}"))?;
+        let bitmap =
+            SoftwareBitmap::CreateCopyFromBuffer(&ibuf, BitmapPixelFormat::Gray8, width, height)
+                .map_err(|e| format!("创建 WinRT 位图失败：{e}"))?;
+
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("已取消截图识别。".into());
+        }
+        let op = engine
+            .RecognizeAsync(&bitmap)
+            .map_err(|e| format!("启动系统 OCR 失败：{e}"))?;
+        let ocr_res = op.get().map_err(|e| format!("系统 OCR 识别失败：{e}"))?;
+        let lines = ocr_res
+            .Lines()
+            .map_err(|e| format!("读取 OCR 文本行失败：{e}"))?;
+        let n = lines.Size().unwrap_or(0);
+        let mut out_lines = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            if let Ok(line) = lines.GetAt(i) {
+                if let Ok(t) = line.Text() {
+                    let s = t.to_string();
+                    if !s.trim().is_empty() {
+                        out_lines.push(s);
+                    }
+                }
+            }
+        }
+        let joined = out_lines.join("\n").trim().to_string();
+        if joined.is_empty() {
+            return Err("未识别到文字，请重新框选清晰的文字区域。".into());
+        }
+        Ok(strip_cjk_ocr_spaces(&joined))
+    })();
+
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    res
+}
+
+/// Unified dual-engine OCR dispatcher:
+/// - `"winrt"`: Windows 10/11 native `Windows.Media.Ocr`
+/// - `"tesseract"`: bundled Tesseract 5.5.4 (`eng+chi_sim`)
+/// - `"auto"` (default): WinRT OCR first, automatic fallback to bundled Tesseract.
+pub fn run_ocr_with_engine(
+    app_dir: &Path,
+    width: i32,
+    height: i32,
+    gray: &[u8],
+    engine_pref: &str,
+    layout: &str,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    match engine_pref {
+        "winrt" => run_winrt_ocr(width, height, gray, cancel),
+        "tesseract" => {
+            let bmp = encode_grayscale_bmp(width, height, gray);
+            run_tesseract_ocr(app_dir, &bmp, layout, cancel)
+        }
+        _ => match run_winrt_ocr(width, height, gray, cancel) {
+            Ok(text) => Ok(text),
+            Err(winrt_err) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err("已取消截图识别。".into());
+                }
+                if check_tesseract_available(app_dir).is_ok() {
+                    let bmp = encode_grayscale_bmp(width, height, gray);
+                    run_tesseract_ocr(app_dir, &bmp, layout, cancel)
+                } else {
+                    Err(winrt_err)
+                }
+            }
+        },
+    }
+}
+
 fn is_cjk_or_punct(c: char) -> bool {
     is_han(c) || "，。！？；：、（）《》‘’“”【】".contains(c)
 }

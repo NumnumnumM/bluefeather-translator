@@ -2,16 +2,18 @@ pub mod backend;
 pub mod cloud;
 pub mod config;
 pub mod crypto;
+pub mod doc_file;
 pub mod document;
 pub mod glossary;
 pub mod history;
 pub mod languages;
 pub mod local_engine;
+pub mod model_manager;
 pub mod prompt;
 pub mod rich_text;
 
 pub const PRODUCT_NAME: &str = "蓝羽翻译";
-pub const APP_VERSION: &str = "2.0.0";
+pub const APP_VERSION: &str = "2.1.0";
 pub const CONTACT_EMAIL: &str = "shuaishek@gmail.com";
 
 pub const COMPONENTS: &[(&str, &str, &str, &str)] = &[

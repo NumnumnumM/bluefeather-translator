@@ -131,6 +131,8 @@ pub struct Preferences {
     pub cache_enabled: bool,
     pub idle_minutes: i32,
     pub ocr_layout: String,
+    pub ocr_engine: String, // "auto" | "winrt" | "tesseract"
+    pub tone: String,       // "standard" | "academic" | "technical" | "concise"
 }
 
 impl Default for Preferences {
@@ -147,6 +149,8 @@ impl Default for Preferences {
             cache_enabled: true,
             idle_minutes: 10,
             ocr_layout: "auto".into(),
+            ocr_engine: "auto".into(),
+            tone: "standard".into(),
         }
     }
 }
@@ -208,6 +212,16 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
     if let Some(s) = obj.get("ocr_layout").and_then(|v| v.as_str()) {
         if matches!(s, "auto" | "block" | "sparse") {
             pref.ocr_layout = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("ocr_engine").and_then(|v| v.as_str()) {
+        if matches!(s, "auto" | "winrt" | "tesseract") {
+            pref.ocr_engine = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("tone").and_then(|v| v.as_str()) {
+        if matches!(s, "standard" | "academic" | "technical" | "concise") {
+            pref.tone = s.to_string();
         }
     }
     pref
@@ -413,12 +427,43 @@ impl Hotkey {
             0x6F + self.key[1..].parse::<u32>().unwrap_or(1)
         }
     }
+
+    /// Construct a validated `Hotkey` directly from live Win32 keyboard state
+    /// (`ctrl`, `alt`, `shift`, `win` booleans + virtual-key code) for interactive recording.
+    pub fn from_live_key(ctrl: bool, alt: bool, shift: bool, win: bool, vk: u32) -> Option<Self> {
+        if !ctrl && !alt && !win {
+            return None;
+        }
+        let key = if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+            (vk as u8 as char).to_string()
+        } else if (0x70..=0x7B).contains(&vk) {
+            format!("F{}", vk - 0x6F)
+        } else {
+            return None;
+        };
+        let mut modifiers = Vec::new();
+        if ctrl {
+            modifiers.push("Ctrl".into());
+        }
+        if alt {
+            modifiers.push("Alt".into());
+        }
+        if shift {
+            modifiers.push("Shift".into());
+        }
+        if win {
+            modifiers.push("Win".into());
+        }
+        Some(Self { modifiers, key })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InteractionSettings {
     pub selection: Hotkey,
     pub screenshot: Hotkey,
+    pub replace_selection: Hotkey,
+    pub ocr_only: Hotkey,
     pub shortcut_only: BTreeSet<String>,
 }
 
@@ -433,8 +478,36 @@ impl Default for InteractionSettings {
                 modifiers: vec!["Ctrl".into(), "Alt".into()],
                 key: "O".into(),
             },
+            replace_selection: Hotkey {
+                modifiers: vec!["Ctrl".into(), "Alt".into()],
+                key: "R".into(),
+            },
+            ocr_only: Hotkey {
+                modifiers: vec!["Ctrl".into(), "Alt".into()],
+                key: "S".into(),
+            },
             shortcut_only: BTreeSet::new(),
         }
+    }
+}
+
+impl InteractionSettings {
+    /// Validate that all 4 global hotkeys are mutually distinct.
+    pub fn has_duplicate_hotkeys(&self) -> bool {
+        let all = [
+            &self.selection,
+            &self.screenshot,
+            &self.replace_selection,
+            &self.ocr_only,
+        ];
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                if all[i] == all[j] {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -477,6 +550,37 @@ pub fn load_interaction_settings(path: Option<&Path>) -> InteractionSettings {
     if sel == scr {
         return InteractionSettings::default();
     }
+    let def = InteractionSettings::default();
+    let rep = obj
+        .get("replace_selection")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Hotkey::parse(s).ok())
+        .filter(|h| h != &sel && h != &scr)
+        .unwrap_or_else(|| {
+            if def.replace_selection != sel && def.replace_selection != scr {
+                def.replace_selection.clone()
+            } else {
+                Hotkey {
+                    modifiers: vec!["Ctrl".into(), "Alt".into(), "Shift".into()],
+                    key: "R".into(),
+                }
+            }
+        });
+    let ocr = obj
+        .get("ocr_only")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Hotkey::parse(s).ok())
+        .filter(|h| h != &sel && h != &scr && h != &rep)
+        .unwrap_or_else(|| {
+            if def.ocr_only != sel && def.ocr_only != scr && def.ocr_only != rep {
+                def.ocr_only.clone()
+            } else {
+                Hotkey {
+                    modifiers: vec!["Ctrl".into(), "Alt".into(), "Shift".into()],
+                    key: "S".into(),
+                }
+            }
+        });
     let mut names = BTreeSet::new();
     if let Some(arr) = obj.get("shortcut_only").and_then(|v| v.as_array()) {
         for v in arr {
@@ -490,6 +594,8 @@ pub fn load_interaction_settings(path: Option<&Path>) -> InteractionSettings {
     InteractionSettings {
         selection: sel,
         screenshot: scr,
+        replace_selection: rep,
+        ocr_only: ocr,
         shortcut_only: names,
     }
 }
@@ -504,6 +610,8 @@ pub fn save_interaction_settings(
     let data = serde_json::json!({
         "selection": settings.selection.label(),
         "screenshot": settings.screenshot.label(),
+        "replace_selection": settings.replace_selection.label(),
+        "ocr_only": settings.ocr_only.label(),
         "shortcut_only": settings.shortcut_only.iter().cloned().collect::<Vec<_>>(),
     });
     let json = serde_json::to_string_pretty(&data)

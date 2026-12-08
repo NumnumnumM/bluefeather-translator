@@ -4,6 +4,75 @@ pub const DEFAULT_PROMPT_TEMPLATE: &str =
     "将以下文本翻译为{target_language}，只输出译文，无需额外解释。\n\n{text}";
 pub const MAX_PROMPT_TEMPLATE_CHARS: usize = 3000;
 
+/// Built-in translation style / tone presets that compose cleanly with both
+/// default and custom prompt templates (and automatically invalidate caches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationTone {
+    Standard,
+    Academic,
+    Technical,
+    Concise,
+}
+
+pub const TONE_CHOICES: &[(&str, &str)] = &[
+    ("standard", "标准直译"),
+    ("academic", "学术论文"),
+    ("technical", "技术文档"),
+    ("concise", "简洁口语"),
+];
+
+impl TranslationTone {
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "academic" => Self::Academic,
+            "technical" => Self::Technical,
+            "concise" => Self::Concise,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Academic => "academic",
+            Self::Technical => "technical",
+            Self::Concise => "concise",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准直译",
+            Self::Academic => "学术论文",
+            Self::Technical => "技术文档",
+            Self::Concise => "简洁口语",
+        }
+    }
+
+    pub fn guidance(self) -> Option<&'static str> {
+        match self {
+            Self::Standard => None,
+            Self::Academic => Some("请采用严谨、正式、符合学术论文规范的措辞与专业术语，保持客观准确。"),
+            Self::Technical => Some("请采用清晰准确的技术文档风格，保留关键 API、命令与英文专有名词，避免冗余修饰。"),
+            Self::Concise => Some("请采用自然流畅、简洁易懂的日常书面或口语表达，去除生硬的翻译腔。"),
+        }
+    }
+}
+
+/// Compose an effective prompt template combining an optional custom template and
+/// the selected tone preset. Returns `custom` unchanged when `tone == "standard"`
+/// so existing v2.0.0 translation caches stay 100% warm.
+pub fn compose_effective_prompt(custom_template: Option<&str>, tone: &str) -> Option<String> {
+    let parsed = TranslationTone::from_code(tone);
+    match parsed.guidance() {
+        None => custom_template.map(str::to_string),
+        Some(guide) => {
+            let base = custom_template.unwrap_or(DEFAULT_PROMPT_TEMPLATE);
+            Some(format!("{guide}\n{base}"))
+        }
+    }
+}
+
 pub const WORD_PROMPT: &str = "请用{target_language}解释下面这个词。分项给出词性、常见释义、两个简短例句及对应翻译。\
 如有多种常见含义请区分。无法确定的内容请注明。仅输出词卡正文。\n\n{text}";
 

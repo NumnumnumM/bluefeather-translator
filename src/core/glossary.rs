@@ -919,3 +919,413 @@ pub fn protect_literals(
         prefix,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Glossary JSON / CSV Import & Export
+// ---------------------------------------------------------------------------
+
+pub const MAX_GLOSSARY_IMPORT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlossaryImportReport {
+    pub glossary: Glossary,
+    pub added: usize,
+    pub updated: usize,
+    pub skipped: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlossaryFileFormat {
+    Json,
+    Csv,
+}
+
+impl GlossaryFileFormat {
+    fn from_path(path: &std::path::Path) -> Result<Self, String> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("json") => Ok(Self::Json),
+            Some("csv") => Ok(Self::Csv),
+            _ => Err("仅支持 .json 或 .csv 格式的术语表文件。".into()),
+        }
+    }
+}
+
+fn read_bounded_utf8_file(path: &std::path::Path, limit: usize) -> Result<String, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("无法打开术语表文件：{e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("无法读取文件信息：{e}"))?;
+    if !meta.is_file() {
+        return Err("请选择普通文件而非目录。".into());
+    }
+    if meta.len() > limit as u64 {
+        return Err(format!("术语表文件超过大小上限（{} MB）。", limit / (1024 * 1024)));
+    }
+    let mut buf = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取术语表文件失败：{e}"))?;
+    if buf.len() > limit {
+        return Err(format!("术语表文件超过大小上限（{} MB）。", limit / (1024 * 1024)));
+    }
+    let text = String::from_utf8(buf).map_err(|_| "术语表文件不是有效的 UTF-8 编码。".to_string())?;
+    Ok(text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_string())
+}
+
+fn canonicalize_glossary_target(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t == "全部目标语言" || t == "全部语言" {
+        return Some(String::new());
+    }
+    if t.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    for &(code, label) in crate::core::languages::TARGET_LANGUAGES {
+        if code == "auto" {
+            continue;
+        }
+        if t.eq_ignore_ascii_case(code) || t == label {
+            return Some(code.to_string());
+        }
+    }
+    None
+}
+
+fn csv_unescape_formula_guard(field: &str) -> &str {
+    if let Some(rest) = field.strip_prefix('\'') {
+        let trimmed = rest.trim_start();
+        if rest.starts_with(['\t', '\r']) || trimmed.starts_with(['=', '+', '-', '@']) {
+            return rest;
+        }
+    }
+    field
+}
+
+fn parse_rfc4180_csv(raw: &str) -> Result<Vec<Vec<String>>, String> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+
+    while i < len {
+        // Skip empty blank lines between records
+        if bytes[i] == b'\r' {
+            i += 1;
+            if i < len && bytes[i] == b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'\n' {
+            i += 1;
+            continue;
+        }
+
+        let mut row: Vec<String> = Vec::new();
+        loop {
+            let mut field = String::new();
+            if i < len && bytes[i] == b'"' {
+                i += 1; // opening quote
+                let mut closed = false;
+                while i < len {
+                    if bytes[i] == b'"' {
+                        if i + 1 < len && bytes[i + 1] == b'"' {
+                            field.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                    } else if let Some(ch) = raw[i..].chars().next() {
+                        field.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err("CSV 格式错误：存在未闭合的双引号字段。".into());
+                }
+                if i < len && bytes[i] != b',' && bytes[i] != b'\r' && bytes[i] != b'\n' {
+                    return Err("CSV 格式错误：闭合引号后出现意外字符。".into());
+                }
+            } else {
+                let start = i;
+                while i < len && bytes[i] != b',' && bytes[i] != b'\r' && bytes[i] != b'\n' {
+                    if bytes[i] == b'"' {
+                        return Err("CSV 格式错误：未加引号的字段中包含双引号。".into());
+                    }
+                    i += 1;
+                }
+                field.push_str(&raw[start..i]);
+            }
+            row.push(field);
+
+            if i < len && bytes[i] == b',' {
+                i += 1;
+                continue;
+            }
+            if i < len && bytes[i] == b'\r' {
+                i += 1;
+                if i < len && bytes[i] == b'\n' {
+                    i += 1;
+                }
+            } else if i < len && bytes[i] == b'\n' {
+                i += 1;
+            }
+            break;
+        }
+        if row.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+struct ParsedImport {
+    raw_entries: Vec<(String, String, String)>,
+    protect_override: Option<bool>,
+}
+
+fn parse_json_import(raw: &str) -> Result<ParsedImport, String> {
+    let val: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("JSON 格式无效：{e}"))?;
+
+    let (items, protect_override) = match val {
+        serde_json::Value::Array(arr) => (arr, None),
+        serde_json::Value::Object(map) => {
+            let entries_val = map
+                .get("entries")
+                .ok_or_else(|| "JSON 对象缺少 entries 字段。".to_string())?;
+            let arr = entries_val
+                .as_array()
+                .ok_or_else(|| "JSON entries 字段必须为数组。".to_string())?
+                .clone();
+            let protect = match map.get("protect_literals") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::Bool(b)) => Some(*b),
+                Some(_) => return Err("JSON protect_literals 字段必须为布尔值。".into()),
+            };
+            (arr, protect)
+        }
+        _ => return Err("术语表 JSON 必须为对象或条目数组。".into()),
+    };
+
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.into_iter().enumerate() {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| format!("JSON 第 {} 条不是有效对象。", idx + 1))?;
+        let source = obj
+            .get("source")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| format!("JSON 第 {} 条缺少有效的 source 字符串。", idx + 1))?
+            .to_string();
+        let translation = match obj.get("translation") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => return Err(format!("JSON 第 {} 条 translation 必须为字符串。", idx + 1)),
+        };
+        let target = match obj.get("target") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => return Err(format!("JSON 第 {} 条 target 必须为字符串。", idx + 1)),
+        };
+        out.push((source, translation, target));
+    }
+    Ok(ParsedImport {
+        raw_entries: out,
+        protect_override,
+    })
+}
+
+fn parse_csv_import(raw: &str) -> Result<ParsedImport, String> {
+    let rows = parse_rfc4180_csv(raw)?;
+    let Some(header) = rows.first() else {
+        return Ok(ParsedImport {
+            raw_entries: Vec::new(),
+            protect_override: None,
+        });
+    };
+    let mut src_idx: Option<usize> = None;
+    let mut tr_idx: Option<usize> = None;
+    let mut tgt_idx: Option<usize> = None;
+    for (idx, col) in header.iter().enumerate() {
+        match col.trim().to_ascii_lowercase().as_str() {
+            "source" | "原文" | "原文词语" => src_idx = Some(idx),
+            "translation" | "译法" | "固定译法" => tr_idx = Some(idx),
+            "target" | "目标语言" => tgt_idx = Some(idx),
+            _ => {}
+        }
+    }
+    let src_col = src_idx.ok_or_else(|| "CSV 表头必须包含 source 列。".to_string())?;
+    let tr_col = tr_idx.ok_or_else(|| "CSV 表头必须包含 translation 列。".to_string())?;
+    let expected_cols = header.len();
+
+    let mut entries = Vec::with_capacity(rows.len().saturating_sub(1));
+    for (row_num, row) in rows.iter().skip(1).enumerate() {
+        if row.len() != expected_cols {
+            return Err(format!(
+                "CSV 第 {} 行列数不匹配（期望 {} 列，实际 {} 列）。",
+                row_num + 2,
+                expected_cols,
+                row.len()
+            ));
+        }
+        let s = csv_unescape_formula_guard(&row[src_col]).to_string();
+        let t = csv_unescape_formula_guard(&row[tr_col]).to_string();
+        let g = match tgt_idx {
+            Some(i) => csv_unescape_formula_guard(&row[i]).to_string(),
+            None => String::new(),
+        };
+        entries.push((s, t, g));
+    }
+    Ok(ParsedImport {
+        raw_entries: entries,
+        protect_override: None,
+    })
+}
+
+impl Glossary {
+    /// Export glossary to `.json` (pretty JSON) or `.csv` (UTF-8 BOM + CRLF + formula-safe)
+    /// via atomic file writes. Returns the number of exported entries.
+    pub fn export_file(&self, path: &std::path::Path) -> Result<usize, String> {
+        let fmt = GlossaryFileFormat::from_path(path)?;
+        let bytes = match fmt {
+            GlossaryFileFormat::Json => {
+                let mut json = serde_json::to_string_pretty(self)
+                    .map_err(|e| format!("序列化术语表失败：{e}"))?;
+                json.push('\n');
+                json.into_bytes()
+            }
+            GlossaryFileFormat::Csv => {
+                let mut out = Vec::with_capacity(self.entries.len() * 48 + 64);
+                out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+                out.extend_from_slice(b"source,translation,target\r\n");
+                for e in &self.entries {
+                    let line = format!(
+                        "{},{},{}\r\n",
+                        crate::core::history::csv_escape(&e.source),
+                        crate::core::history::csv_escape(&e.translation),
+                        crate::core::history::csv_escape(&e.target),
+                    );
+                    out.extend_from_slice(line.as_bytes());
+                }
+                out
+            }
+        };
+        crate::core::config::atomic_write_bytes(path, &bytes)
+            .map_err(|e| format!("写入术语表文件失败：{e}"))?;
+        Ok(self.entries.len())
+    }
+
+    /// Import glossary entries from `.json` or `.csv` and merge cleanly into `existing`.
+    pub fn import_file(
+        path: &std::path::Path,
+        existing: &Glossary,
+    ) -> Result<GlossaryImportReport, String> {
+        let fmt = GlossaryFileFormat::from_path(path)?;
+        let raw = read_bounded_utf8_file(path, MAX_GLOSSARY_IMPORT_BYTES)?;
+        let parsed = match fmt {
+            GlossaryFileFormat::Json => parse_json_import(&raw)?,
+            GlossaryFileFormat::Csv => parse_csv_import(&raw)?,
+        };
+
+        // Start from canonicalized existing entries so target-case variations match cleanly.
+        let mut merged: Vec<GlossaryEntry> = Vec::with_capacity(existing.entries.len().min(MAX_ENTRIES));
+        let mut index_map: HashMap<(String, String), usize> = HashMap::new();
+        for e in &existing.entries {
+            let Some(src) = validate_term_field(&e.source, MAX_TERM_LENGTH) else {
+                continue;
+            };
+            if src.is_empty() {
+                continue;
+            }
+            let Some(tr) = validate_term_field(&e.translation, MAX_TERM_LENGTH) else {
+                continue;
+            };
+            let Some(tgt) = canonicalize_glossary_target(&e.target) else {
+                continue;
+            };
+            let key = (src.to_lowercase(), tgt.clone());
+            if index_map.contains_key(&key) || merged.len() >= MAX_ENTRIES {
+                continue;
+            }
+            index_map.insert(key, merged.len());
+            merged.push(GlossaryEntry {
+                source: src,
+                translation: tr,
+                target: tgt,
+            });
+        }
+
+        let mut seen_in_import: HashSet<(String, String)> = HashSet::new();
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut skipped = 0usize;
+
+        for (raw_src, raw_tr, raw_tgt) in parsed.raw_entries {
+            let Some(src) = validate_term_field(&raw_src, MAX_TERM_LENGTH) else {
+                skipped += 1;
+                continue;
+            };
+            if src.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            let Some(tr) = validate_term_field(&raw_tr, MAX_TERM_LENGTH) else {
+                skipped += 1;
+                continue;
+            };
+            let Some(tgt) = canonicalize_glossary_target(&raw_tgt) else {
+                skipped += 1;
+                continue;
+            };
+            let key = (src.to_lowercase(), tgt.clone());
+            if !seen_in_import.insert(key.clone()) {
+                skipped += 1;
+                continue;
+            }
+            if let Some(&pos) = index_map.get(&key) {
+                let prev = &merged[pos];
+                if prev.source != src || prev.translation != tr || prev.target != tgt {
+                    merged[pos] = GlossaryEntry {
+                        source: src,
+                        translation: tr,
+                        target: tgt,
+                    };
+                    updated += 1;
+                } else {
+                    skipped += 1;
+                }
+            } else if merged.len() < MAX_ENTRIES {
+                index_map.insert(key, merged.len());
+                merged.push(GlossaryEntry {
+                    source: src,
+                    translation: tr,
+                    target: tgt,
+                });
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+
+        Ok(GlossaryImportReport {
+            glossary: Glossary {
+                entries: merged,
+                protect_literals: parsed.protect_override.unwrap_or(existing.protect_literals),
+            },
+            added,
+            updated,
+            skipped,
+        })
+    }
+}

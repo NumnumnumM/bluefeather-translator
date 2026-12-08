@@ -7,7 +7,7 @@
 
 use crate::core::config::DisplaySettings;
 use crate::core::document::format_popup_rich;
-use crate::core::languages::is_word;
+use crate::core::languages::{is_word, language_label, TARGET_LANGUAGES};
 use crate::core::rich_text::RichText;
 use crate::platform::theme::{
     decorate_window, monitor_at, scale_px, set_window_border_color, MonitorMetrics,
@@ -18,31 +18,37 @@ use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::time::Instant;
-use windows::core::w;
+use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, HDC, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, HDC, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, GetCursorPos, GetWindowRect, KillTimer,
-    LoadCursorW, RegisterClassExW, SetCursor, SetTimer, SetWindowPos, ShowWindow, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZENWSE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
+    GetCursorPos, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST,
+    IDC_ARROW, IDC_HAND, IDC_SIZENWSE, MF_CHECKED, MF_STRING, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_TOPALIGN, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const MA_NOACTIVATE: isize = 3;
 const TIMER_ANIM: usize = 901;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
     TriggerTranslate,
+    ChangeTarget(String),
     Copy,
+    CopySource,
     Close,
     Cancel,
     EditSource,
@@ -55,9 +61,11 @@ pub enum PopupAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PopupHit {
     Badge,
+    TargetLang,
     Pin,
     Original,
     Copy,
+    CopySource,
     Close,
     Cancel,
     EditSource,
@@ -102,7 +110,10 @@ struct PopupInner {
     running: bool,
     anim_start: Instant,
     latency_badge: String,
+    target_code: String,
     copy_feedback: bool,
+    source_copied_feedback: bool,
+    menu_open: bool,
     is_screenshot: bool,
     has_segments: bool,
     is_favourite: bool,
@@ -211,7 +222,10 @@ impl SelectionPopup {
             running: false,
             anim_start: Instant::now(),
             latency_badge: String::new(),
+            target_code: "auto".into(),
             copy_feedback: false,
+            source_copied_feedback: false,
+            menu_open: false,
             is_screenshot: false,
             has_segments: false,
             is_favourite: false,
@@ -257,7 +271,38 @@ impl SelectionPopup {
     }
 
     pub fn is_dragging(&self) -> bool {
-        POPUP_INST.with(|c| c.borrow().as_ref().is_some_and(|p| p.drag_kind.is_some()))
+        POPUP_INST.with(|c| {
+            c.borrow()
+                .as_ref()
+                .is_some_and(|p| p.drag_kind.is_some() || p.menu_open)
+        })
+    }
+
+    pub fn set_target_code(&self, code: &str) {
+        POPUP_INST.with(|c| {
+            if let Some(p) = c.borrow_mut().as_mut() {
+                p.target_code = code.to_string();
+                p.repaint();
+            }
+        });
+    }
+
+    pub fn target_code(&self) -> String {
+        POPUP_INST.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|p| p.target_code.clone())
+                .unwrap_or_else(|| "auto".into())
+        })
+    }
+
+    pub fn set_source_copied_feedback(&self, active: bool) {
+        POPUP_INST.with(|c| {
+            if let Some(p) = c.borrow_mut().as_mut() {
+                p.source_copied_feedback = active;
+                p.repaint();
+            }
+        });
     }
 
     pub fn contains_point(&self, x: i32, y: i32) -> bool {
@@ -344,6 +389,7 @@ impl SelectionPopup {
             p.result = RichText::default();
             p.latency_badge.clear();
             p.copy_feedback = false;
+            p.source_copied_feedback = false;
             p.is_screenshot = is_screenshot;
             p.has_segments = false;
             p.is_favourite = false;
@@ -532,6 +578,8 @@ impl PopupInner {
         self.hover = None;
         self.pressed = None;
         self.copy_feedback = false;
+        self.source_copied_feedback = false;
+        self.menu_open = false;
         self.status.clear();
         self.latency_badge.clear();
         self.result_box.set_visible(false);
@@ -618,9 +666,10 @@ impl PopupInner {
                 if let Some(mb) = self.manual_bounds {
                     mb
                 } else {
+                    let base_w = if self.is_screenshot { 436 } else { 408 };
                     let w = self
-                        .px(372)
-                        .min((work.right - work.left - self.px(32)).max(self.px(260)));
+                        .px(base_w)
+                        .min((work.right - work.left - self.px(32)).max(self.px(280)));
                     let head_h = self.px(38);
                     let foot_h = if !self.running && !self.result.text.is_empty() {
                         self.px(38)
@@ -778,6 +827,8 @@ impl PopupInner {
         let has_seg = self.has_segments;
         let fav = self.is_favourite;
         let copied = self.copy_feedback;
+        let src_copied = self.source_copied_feedback;
+        let target_pill = short_lang_pill(&self.target_code);
         let latency = self.latency_badge.clone();
         let dpi = self.dpi;
 
@@ -954,7 +1005,7 @@ impl PopupInner {
             });
             rx = orig_r.left - 4.0 * sc;
 
-            let pin_w = 60.0 * sc;
+            let pin_w = 56.0 * sc;
             let pin_r = D2D_RECT_F {
                 left: rx - pin_w,
                 top: btn_y,
@@ -981,12 +1032,39 @@ impl PopupInner {
                 rect: pin_r,
                 enabled: true,
             });
+            rx = pin_r.left - 4.0 * sc;
+
+            // In-place target language switcher pill (`自动 ▾` / `简中 ▾` / `英语 ▾`)
+            let lang_label = format!("{target_pill} ▾");
+            let lang_w = ((target_pill.chars().count() as f32) * 11.5 + 24.0).clamp(52.0, 82.0) * sc;
+            let lang_r = D2D_RECT_F {
+                left: rx - lang_w,
+                top: btn_y,
+                right: rx,
+                bottom: btn_y + btn_h,
+            };
+            c.draw_pill_button(
+                lang_r,
+                &lang_label,
+                None,
+                BtnStyle::Secondary,
+                hover == Some(PopupHit::TargetLang),
+                pressed == Some(PopupHit::TargetLang),
+                false,
+                dpi,
+                &pal,
+            );
+            new_hits.push(HitBox {
+                id: PopupHit::TargetLang,
+                rect: lang_r,
+                enabled: true,
+            });
 
             // Heading text + draggable header region
             let title_r = D2D_RECT_F {
                 left: logo_r.right + 7.0 * sc,
                 top: 0.0,
-                right: (pin_r.left - 6.0 * sc).max(logo_r.right + 20.0 * sc),
+                right: (lang_r.left - 6.0 * sc).max(logo_r.right + 20.0 * sc),
                 bottom: head_h,
             };
             c.draw_text(&heading, title_r, 12.5 * sc, 2, 0, pal.ink, false);
@@ -995,7 +1073,7 @@ impl PopupInner {
                 rect: D2D_RECT_F {
                     left: 12.0 * sc,
                     top: 0.0,
-                    right: pin_r.left,
+                    right: lang_r.left,
                     bottom: head_h,
                 },
                 enabled: true,
@@ -1129,6 +1207,14 @@ impl PopupInner {
 
                 if is_scr {
                     push_chip(PopupHit::EditSource, "校正", IconKind::Wand, false);
+                    if has_sel {
+                        push_chip(
+                            PopupHit::CopySource,
+                            if src_copied { "已复原文" } else { "复制原文" },
+                            IconKind::Copy,
+                            src_copied,
+                        );
+                    }
                 }
                 if is_word_sel {
                     push_chip(PopupHit::WordCard, "词卡", IconKind::Book, false);
@@ -1316,6 +1402,28 @@ unsafe extern "system" fn popup_wnd_proc(
                 return LRESULT(0);
             }
         }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = *(lparam.0 as *const RECT);
+            POPUP_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(p) = b.as_mut() {
+                        p.dpi = new_dpi.max(72);
+                        p.surface.discard();
+                    }
+                }
+            });
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+            return LRESULT(0);
+        }
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
@@ -1500,6 +1608,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let mut action: Option<PopupAction> = None;
+            let mut pending_lang_menu: Option<(D2D_RECT_F, String)> = None;
 
             POPUP_INST.with(|c| {
                 let Ok(mut borrow) = c.try_borrow_mut() else {
@@ -1517,6 +1626,12 @@ unsafe extern "system" fn popup_wnd_proc(
                 if prev.is_some() && prev == hit {
                     match hit.unwrap() {
                         PopupHit::Badge => action = Some(PopupAction::TriggerTranslate),
+                        PopupHit::TargetLang => {
+                            if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::TargetLang) {
+                                p.menu_open = true;
+                                pending_lang_menu = Some((hb.rect, p.target_code.clone()));
+                            }
+                        }
                         PopupHit::Pin => {
                             p.pinned = !p.pinned;
                             if !p.pinned {
@@ -1539,6 +1654,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             }
                         }
                         PopupHit::Copy => action = Some(PopupAction::Copy),
+                        PopupHit::CopySource => action = Some(PopupAction::CopySource),
                         PopupHit::Close => action = Some(PopupAction::Close),
                         PopupHit::Cancel => action = Some(PopupAction::Cancel),
                         PopupHit::EditSource => action = Some(PopupAction::EditSource),
@@ -1553,6 +1669,24 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
             });
 
+            if let Some((anchor, cur_code)) = pending_lang_menu {
+                let picked = show_target_lang_menu(hwnd, anchor, &cur_code);
+                POPUP_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(p) = b.as_mut() {
+                            p.menu_open = false;
+                            if let Some(ref code) = picked {
+                                p.target_code = code.clone();
+                            }
+                            p.repaint();
+                        }
+                    }
+                });
+                if let Some(code) = picked {
+                    action = Some(PopupAction::ChangeTarget(code));
+                }
+            }
+
             if let Some(act) = action {
                 dispatch_popup_action(act);
             }
@@ -1561,6 +1695,59 @@ unsafe extern "system" fn popup_wnd_proc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+fn short_lang_pill(code: &str) -> &'static str {
+    match code {
+        "auto" => "自动",
+        "zh" => "简中",
+        "zh-Hant" => "繁中",
+        "en" => "英语",
+        "ja" => "日语",
+        "ko" => "韩语",
+        "fr" => "法语",
+        "de" => "德语",
+        "es" => "西语",
+        "ru" => "俄语",
+        _ => language_label(code).unwrap_or("简中"),
+    }
+}
+
+fn show_target_lang_menu(hwnd: HWND, anchor: D2D_RECT_F, current_code: &str) -> Option<String> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, &(code, label)) in TARGET_LANGUAGES.iter().enumerate() {
+            let wlabel = HSTRING::from(label);
+            let flags = if code == current_code {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, flags, i + 1, &wlabel);
+        }
+        let mut pt = POINT {
+            x: anchor.left as i32,
+            y: anchor.bottom as i32 + 2,
+        };
+        let _ = ClientToScreen(hwnd, &mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0,
+            pt.x,
+            pt.y,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        if cmd.0 > 0 {
+            TARGET_LANGUAGES
+                .get((cmd.0 as usize) - 1)
+                .map(|&(code, _)| code.to_string())
+        } else {
+            None
+        }
+    }
 }
 
 fn dispatch_popup_action(act: PopupAction) {

@@ -1,0 +1,692 @@
+//! History & Favourites Dialog (`历史与收藏`) with scrollbar drag & live `WM_DPICHANGED`.
+
+use super::host::{
+    create_fluent_edit, draw_dropdown_pill, draw_input_shell, get_win_text, pick_export_file,
+    rect_contains, run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
+};
+use super::message::confirm_yes_no;
+use crate::core::history::{export_records, HistoryRecord, HistoryStore, MAX_HISTORY};
+use crate::core::languages::language_label;
+use crate::platform::theme::scale_px;
+use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
+use crate::ui::palette::Palette;
+use crate::ui::richedit::RichEditBox;
+use std::cell::RefCell;
+use std::sync::Arc;
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, MoveWindow, SendMessageW, WM_SETFONT};
+
+#[derive(Clone, Copy)]
+enum HistoryDrag {
+    List,
+    Orig,
+    Trans,
+}
+
+struct HistoryModel {
+    store: Arc<HistoryStore>,
+    records: Vec<HistoryRecord>,
+    selected: Option<usize>,
+    scroll_px: f32,
+    max_scroll: f32,
+    list_rect: D2D_RECT_F,
+    list_track: Option<D2D_RECT_F>,
+    orig_track: Option<D2D_RECT_F>,
+    tr_track: Option<D2D_RECT_F>,
+    active_drag: Option<HistoryDrag>,
+    kind_word_only: bool,
+    fav_only: bool,
+    ed_query: HWND,
+    orig_box: RichEditBox,
+    tr_box: RichEditBox,
+    status: String,
+    out: Arc<RefCell<Option<HistoryRecord>>>,
+}
+
+impl HistoryModel {
+    fn layout_children(&self, hwnd: HWND, dpi: u32, font: HFONT) {
+        let px = |v| scale_px(v, dpi);
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        let q_right = (cw - px(342)).max(px(200));
+        unsafe {
+            SendMessageW(self.ed_query, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+            let _ = MoveWindow(
+                self.ed_query,
+                px(26),
+                px(48),
+                (q_right - px(34)).max(120),
+                px(20),
+                true,
+            );
+        }
+        let gap = px(12);
+        let pw = (cw - px(36) - gap) / 2;
+        let p_top = px(318);
+        let p_bot = ch - px(76);
+        let ph = (p_bot - p_top - px(42)).max(64);
+        self.orig_box
+            .set_bounds(px(30), p_top + px(34), (pw - px(26)).max(100), ph);
+        self.tr_box.set_bounds(
+            px(18) + pw + gap + px(12),
+            p_top + px(34),
+            (cw - (px(18) + pw + gap) - px(44)).max(100),
+            ph,
+        );
+    }
+
+    fn refresh(&mut self) {
+        let q = get_win_text(self.ed_query);
+        let kind = if self.kind_word_only { Some("word") } else { None };
+        match self.store.search(&q, self.fav_only, kind, 200) {
+            Ok(list) => {
+                self.records = list;
+                self.scroll_px = 0.0;
+                if !self.records.is_empty() {
+                    self.selected = Some(0);
+                    self.orig_box.set_rich_text(&self.records[0].source);
+                    self.tr_box.set_rich_text(&self.records[0].result);
+                    self.status = format!("显示最近 {} 条匹配记录（双击打开）。", self.records.len());
+                } else {
+                    self.selected = None;
+                    self.orig_box.set_plain("");
+                    self.tr_box.set_plain("");
+                    self.status = "暂无匹配记录。".into();
+                }
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn select_row(&mut self, idx: usize) {
+        if let Some(r) = self.records.get(idx) {
+            self.selected = Some(idx);
+            self.orig_box.set_rich_text(&r.source);
+            self.tr_box.set_rich_text(&r.result);
+        }
+    }
+
+    fn apply_drag(&mut self, which: HistoryDrag, y: f32) -> bool {
+        match which {
+            HistoryDrag::List => {
+                if let Some(tr) = self.list_track {
+                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
+                    self.scroll_px = frac * self.max_scroll;
+                    return true;
+                }
+            }
+            HistoryDrag::Orig => {
+                if let Some(tr) = self.orig_track {
+                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
+                    self.orig_box.scroll_to_fraction(frac);
+                    return true;
+                }
+            }
+            HistoryDrag::Trans => {
+                if let Some(tr) = self.tr_track {
+                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
+                    self.tr_box.scroll_to_fraction(frac);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl FluentDialogModel for HistoryModel {
+    fn paint(
+        &mut self,
+        c: &mut Canvas<'_>,
+        w: f32,
+        h: f32,
+        sc: f32,
+        dpi: u32,
+        pal: Palette,
+        hover: Option<u32>,
+        pressed: Option<u32>,
+        hits: &mut Vec<HitBox<u32>>,
+    ) {
+        c.draw_text(
+            &format!("历史与收藏（最多保留 {MAX_HISTORY} 条，收藏优先）"),
+            D2D_RECT_F {
+                left: 18.0 * sc,
+                top: 12.0 * sc,
+                right: w - 18.0 * sc,
+                bottom: 34.0 * sc,
+            },
+            14.5 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+
+        let bar_y = 42.0 * sc;
+        let bar_h = 32.0 * sc;
+        let q_right = (w - 342.0 * sc).max(200.0 * sc);
+        draw_input_shell(
+            c,
+            D2D_RECT_F {
+                left: 18.0 * sc,
+                top: bar_y,
+                right: q_right,
+                bottom: bar_y + bar_h,
+            },
+            sc,
+            &pal,
+        );
+        let search_r = D2D_RECT_F {
+            left: q_right + 8.0 * sc,
+            top: bar_y,
+            right: q_right + 72.0 * sc,
+            bottom: bar_y + bar_h,
+        };
+        let kind_r = D2D_RECT_F {
+            left: search_r.right + 8.0 * sc,
+            top: bar_y,
+            right: search_r.right + 114.0 * sc,
+            bottom: bar_y + bar_h,
+        };
+        let fav_r = D2D_RECT_F {
+            left: kind_r.right + 8.0 * sc,
+            top: bar_y,
+            right: w - 18.0 * sc,
+            bottom: bar_y + bar_h,
+        };
+        c.draw_pill_button(search_r, "搜索", None, BtnStyle::Secondary, hover == Some(22), pressed == Some(22), false, dpi, &pal);
+        draw_dropdown_pill(
+            c,
+            kind_r,
+            if self.kind_word_only { "生词卡" } else { "全部类型" },
+            hover == Some(23),
+            pressed == Some(23),
+            sc,
+            &pal,
+        );
+        c.draw_pill_button(
+            fav_r,
+            "只看收藏",
+            Some(if self.fav_only { IconKind::StarFilled } else { IconKind::Star }),
+            if self.fav_only { BtnStyle::SoftAccent } else { BtnStyle::Secondary },
+            hover == Some(24),
+            pressed == Some(24),
+            false,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox { id: 22, rect: search_r, enabled: true });
+        hits.push(HitBox { id: 23, rect: kind_r, enabled: true });
+        hits.push(HitBox { id: 24, rect: fav_r, enabled: true });
+
+        let list_card = D2D_RECT_F {
+            left: 18.0 * sc,
+            top: 84.0 * sc,
+            right: w - 18.0 * sc,
+            bottom: 306.0 * sc,
+        };
+        c.draw_card(list_card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        let body = D2D_RECT_F {
+            left: list_card.left + 8.0 * sc,
+            top: list_card.top + 8.0 * sc,
+            right: list_card.right - 14.0 * sc,
+            bottom: list_card.bottom - 8.0 * sc,
+        };
+        self.list_rect = body;
+
+        if self.records.is_empty() {
+            self.max_scroll = 0.0;
+            self.list_track = None;
+            c.draw_text("暂无匹配的历史记录", body, 12.0 * sc, 0, 1, pal.muted, false);
+        } else {
+            let row_h = 34.0 * sc;
+            let total_h = (self.records.len() as f32) * row_h;
+            let vis_h = (body.bottom - body.top).max(1.0);
+            let max_scroll = (total_h - vis_h).max(0.0);
+            self.max_scroll = max_scroll;
+            self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
+
+            for (i, r) in self.records.iter().enumerate() {
+                let ry = body.top + (i as f32) * row_h - self.scroll_px;
+                if ry + row_h < body.top || ry > body.bottom {
+                    continue;
+                }
+                let row = D2D_RECT_F {
+                    left: body.left,
+                    top: ry.max(body.top) + 1.5 * sc,
+                    right: body.right,
+                    bottom: (ry + row_h).min(body.bottom) - 1.5 * sc,
+                };
+                if row.bottom - row.top < 14.0 * sc {
+                    continue;
+                }
+                let id = 300 + i as u32;
+                let is_sel = self.selected == Some(i);
+                if is_sel {
+                    c.fill_round_rect(row, 7.0 * sc, pal.accent_soft, 1.0);
+                    c.stroke_round_rect(row, 7.0 * sc, pal.border_accent, 0.85, 1.0);
+                } else if hover == Some(id) {
+                    c.fill_round_rect(row, 7.0 * sc, pal.hover, 1.0);
+                }
+
+                let star_x = row.left + 10.0 * sc;
+                if r.favourite {
+                    c.draw_icon(
+                        IconKind::StarFilled,
+                        D2D_RECT_F {
+                            left: star_x,
+                            top: row.top + (row.bottom - row.top - 12.0 * sc) * 0.5,
+                            right: star_x + 12.0 * sc,
+                            bottom: row.bottom - (row.bottom - row.top - 12.0 * sc) * 0.5,
+                        },
+                        pal.accent,
+                    );
+                }
+                let time_s = r.created_at.get(5..16).unwrap_or(&r.created_at);
+                c.draw_text(
+                    time_s,
+                    D2D_RECT_F { left: star_x + 18.0 * sc, top: row.top, right: star_x + 108.0 * sc, bottom: row.bottom },
+                    11.0 * sc,
+                    0,
+                    0,
+                    pal.muted,
+                    false,
+                );
+                let lang = language_label(&r.target).unwrap_or(&r.target);
+                let lang_pill = D2D_RECT_F {
+                    left: star_x + 112.0 * sc,
+                    top: row.top + (row.bottom - row.top - 20.0 * sc) * 0.5,
+                    right: star_x + 184.0 * sc,
+                    bottom: row.bottom - (row.bottom - row.top - 20.0 * sc) * 0.5,
+                };
+                c.fill_round_rect(lang_pill, 10.0 * sc, pal.subtle, 1.0);
+                c.draw_text(lang, lang_pill, 10.5 * sc, 0, 1, pal.muted, false);
+
+                let flat = r.source.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let short = if flat.chars().count() > 68 {
+                    format!("{}…", flat.chars().take(67).collect::<String>())
+                } else {
+                    flat
+                };
+                let right_tag_w = 112.0 * sc;
+                c.draw_text(
+                    &short,
+                    D2D_RECT_F {
+                        left: lang_pill.right + 12.0 * sc,
+                        top: row.top,
+                        right: (row.right - right_tag_w - 8.0 * sc).max(lang_pill.right + 60.0 * sc),
+                        bottom: row.bottom,
+                    },
+                    12.0 * sc,
+                    if is_sel { 1 } else { 0 },
+                    0,
+                    if is_sel { pal.accent_text } else { pal.ink },
+                    false,
+                );
+                if r.kind == "word_card" || r.kind == "word" {
+                    let badge = D2D_RECT_F {
+                        left: row.right - 64.0 * sc,
+                        top: row.top + (row.bottom - row.top - 20.0 * sc) * 0.5,
+                        right: row.right - 10.0 * sc,
+                        bottom: row.bottom - (row.bottom - row.top - 20.0 * sc) * 0.5,
+                    };
+                    c.fill_round_rect(badge, 10.0 * sc, pal.accent_soft, 1.0);
+                    c.draw_text("生词卡", badge, 10.0 * sc, 1, 1, pal.accent_text, false);
+                } else if !r.model_label.is_empty() {
+                    c.draw_text(
+                        &r.model_label,
+                        D2D_RECT_F {
+                            left: row.right - right_tag_w,
+                            top: row.top,
+                            right: row.right - 10.0 * sc,
+                            bottom: row.bottom,
+                        },
+                        10.5 * sc,
+                        0,
+                        2,
+                        pal.muted,
+                        false,
+                    );
+                }
+                hits.push(HitBox { id, rect: row, enabled: true });
+            }
+
+            if max_scroll > 1.0 {
+                let tr = D2D_RECT_F {
+                    left: list_card.right - 11.0 * sc,
+                    top: body.top,
+                    right: list_card.right - 3.0 * sc,
+                    bottom: body.bottom,
+                };
+                self.list_track = Some(tr);
+                c.draw_fluent_scrollbar(
+                    tr,
+                    self.scroll_px / max_scroll,
+                    (vis_h / total_h).clamp(0.14, 0.92),
+                    false,
+                    matches!(self.active_drag, Some(HistoryDrag::List)),
+                    sc,
+                    &pal,
+                );
+            } else {
+                self.list_track = None;
+            }
+        }
+
+        let gap = 12.0 * sc;
+        let pw = (w - 36.0 * sc - gap) * 0.5;
+        let p_top = 318.0 * sc;
+        let p_bot = h - 76.0 * sc;
+        let left_p = D2D_RECT_F { left: 18.0 * sc, top: p_top, right: 18.0 * sc + pw, bottom: p_bot };
+        let right_p = D2D_RECT_F { left: left_p.right + gap, top: p_top, right: w - 18.0 * sc, bottom: p_bot };
+
+        c.draw_card(left_p, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_text("原文预览", D2D_RECT_F { left: left_p.left + 12.0 * sc, top: left_p.top + 6.0 * sc, right: left_p.right - 12.0 * sc, bottom: left_p.top + 26.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
+        c.draw_line(left_p.left + 10.0 * sc, left_p.top + 28.0 * sc, left_p.right - 10.0 * sc, left_p.top + 28.0 * sc, pal.border, 0.5, 1.0);
+        if let Some(ss) = self.orig_box.scroll_state() {
+            let tr = D2D_RECT_F {
+                left: left_p.right - 10.0 * sc,
+                top: left_p.top + 32.0 * sc,
+                right: left_p.right - 2.0 * sc,
+                bottom: left_p.bottom - 8.0 * sc,
+            };
+            self.orig_track = Some(tr);
+            c.draw_fluent_scrollbar(
+                tr,
+                ss.ratio_top,
+                ss.ratio_size,
+                false,
+                matches!(self.active_drag, Some(HistoryDrag::Orig)),
+                sc,
+                &pal,
+            );
+        } else {
+            self.orig_track = None;
+        }
+
+        c.draw_card(right_p, 11.0 * sc, pal.card_result, pal.border_accent, pal.dark);
+        c.draw_text("译文预览", D2D_RECT_F { left: right_p.left + 12.0 * sc, top: right_p.top + 6.0 * sc, right: right_p.right - 12.0 * sc, bottom: right_p.top + 26.0 * sc }, 11.5 * sc, 1, 0, pal.accent_text, false);
+        c.draw_line(right_p.left + 10.0 * sc, right_p.top + 28.0 * sc, right_p.right - 10.0 * sc, right_p.top + 28.0 * sc, pal.border, 0.5, 1.0);
+        if let Some(ss) = self.tr_box.scroll_state() {
+            let tr = D2D_RECT_F {
+                left: right_p.right - 10.0 * sc,
+                top: right_p.top + 32.0 * sc,
+                right: right_p.right - 2.0 * sc,
+                bottom: right_p.bottom - 8.0 * sc,
+            };
+            self.tr_track = Some(tr);
+            c.draw_fluent_scrollbar(
+                tr,
+                ss.ratio_top,
+                ss.ratio_size,
+                false,
+                matches!(self.active_drag, Some(HistoryDrag::Trans)),
+                sc,
+                &pal,
+            );
+        } else {
+            self.tr_track = None;
+        }
+
+        c.draw_text(
+            &self.status,
+            D2D_RECT_F { left: 18.0 * sc, top: p_bot + 5.0 * sc, right: w - 18.0 * sc, bottom: p_bot + 23.0 * sc },
+            11.0 * sc,
+            0,
+            0,
+            pal.muted,
+            false,
+        );
+
+        let by = h - 46.0 * sc;
+        let bh = 32.0 * sc;
+        let has_sel = self.selected.is_some();
+        let b_fav = D2D_RECT_F { left: 18.0 * sc, top: by, right: 18.0 * sc + 106.0 * sc, bottom: by + bh };
+        let b_del = D2D_RECT_F { left: b_fav.right + 8.0 * sc, top: by, right: b_fav.right + 8.0 * sc + 68.0 * sc, bottom: by + bh };
+        let b_clr = D2D_RECT_F { left: b_del.right + 8.0 * sc, top: by, right: b_del.right + 8.0 * sc + 86.0 * sc, bottom: by + bh };
+        let b_open = D2D_RECT_F { left: w - 18.0 * sc - 96.0 * sc, top: by, right: w - 18.0 * sc, bottom: by + bh };
+        let b_exp = D2D_RECT_F { left: b_open.left - 8.0 * sc - 80.0 * sc, top: by, right: b_open.left - 8.0 * sc, bottom: by + bh };
+
+        c.draw_pill_button(b_fav, "收藏 / 取消", Some(IconKind::Star), BtnStyle::Secondary, hover == Some(30), pressed == Some(30), !has_sel, dpi, &pal);
+        c.draw_pill_button(b_del, "删除", None, BtnStyle::Secondary, hover == Some(31), pressed == Some(31), !has_sel, dpi, &pal);
+        c.draw_pill_button(b_clr, "清空全部", None, BtnStyle::Secondary, hover == Some(32), pressed == Some(32), self.records.is_empty(), dpi, &pal);
+        c.draw_pill_button(b_exp, "导出…", None, BtnStyle::Secondary, hover == Some(33), pressed == Some(33), self.records.is_empty(), dpi, &pal);
+        c.draw_pill_button(b_open, "打开记录", None, BtnStyle::Primary, hover == Some(1), pressed == Some(1), !has_sel, dpi, &pal);
+
+        hits.push(HitBox { id: 30, rect: b_fav, enabled: has_sel });
+        hits.push(HitBox { id: 31, rect: b_del, enabled: has_sel });
+        hits.push(HitBox { id: 32, rect: b_clr, enabled: !self.records.is_empty() });
+        hits.push(HitBox { id: 33, rect: b_exp, enabled: !self.records.is_empty() });
+        hits.push(HitBox { id: 1, rect: b_open, enabled: has_sel });
+    }
+
+    fn on_click(&mut self, hwnd: HWND, id: u32, anchor: D2D_RECT_F, _y: f32) -> bool {
+        if id >= 300 {
+            self.select_row((id - 300) as usize);
+            return false;
+        }
+        match id {
+            22 => {
+                self.refresh();
+                false
+            }
+            23 => {
+                let items = vec![
+                    ("全部类型".to_string(), !self.kind_word_only),
+                    ("生词卡".to_string(), self.kind_word_only),
+                ];
+                if let Some(idx) = show_dropdown_menu(hwnd, anchor, &items) {
+                    self.kind_word_only = idx == 1;
+                    self.refresh();
+                }
+                false
+            }
+            24 => {
+                self.fav_only = !self.fav_only;
+                self.refresh();
+                false
+            }
+            30 => {
+                if let Some(idx) = self.selected {
+                    if let Some(r) = self.records.get(idx).cloned() {
+                        let _ = self.store.set_favourite(r.id, !r.favourite);
+                        self.refresh();
+                    }
+                }
+                false
+            }
+            31 => {
+                if let Some(idx) = self.selected {
+                    if let Some(r) = self.records.get(idx).cloned() {
+                        let _ = self.store.delete(r.id);
+                        self.refresh();
+                    }
+                }
+                false
+            }
+            32 => {
+                if confirm_yes_no(hwnd, "清空记录", "确定清空全部历史记录和收藏？") {
+                    let _ = self.store.clear();
+                    self.refresh();
+                }
+                false
+            }
+            33 => {
+                let q = get_win_text(self.ed_query);
+                let kind = if self.kind_word_only { Some("word") } else { None };
+                if let Ok(all) = self.store.search(&q, self.fav_only, kind, MAX_HISTORY) {
+                    if all.is_empty() {
+                        self.status = "暂无可导出的记录。".into();
+                    } else if let Some(dest) = pick_export_file(hwnd) {
+                        match export_records(&dest, &all) {
+                            Ok(()) => self.status = format!("已导出 {} 条记录。", all.len()),
+                            Err(_) => self.status = "无法导出记录，请检查保存位置。".into(),
+                        }
+                    }
+                }
+                false
+            }
+            1 => {
+                if let Some(idx) = self.selected {
+                    if let Some(r) = self.records.get(idx).cloned() {
+                        *self.out.borrow_mut() = Some(r);
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn on_double_click(&mut self, _hwnd: HWND, id: u32) -> bool {
+        if id >= 300 {
+            let idx = (id - 300) as usize;
+            if let Some(r) = self.records.get(idx).cloned() {
+                *self.out.borrow_mut() = Some(r);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
+        if x >= self.list_rect.left
+            && x <= self.list_rect.right + 16.0
+            && y >= self.list_rect.top
+            && y <= self.list_rect.bottom
+        {
+            self.scroll_px = (self.scroll_px - (delta as f32) * 0.45).max(0.0);
+            return true;
+        }
+        false
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32) -> bool {
+        for (which, track) in [
+            (HistoryDrag::List, self.list_track),
+            (HistoryDrag::Orig, self.orig_track),
+            (HistoryDrag::Trans, self.tr_track),
+        ] {
+            if let Some(tr) = track {
+                if rect_contains(tr, x, y) {
+                    self.active_drag = Some(which);
+                    let _ = self.apply_drag(which, y);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn on_drag(&mut self, _x: f32, y: f32) -> bool {
+        if let Some(which) = self.active_drag {
+            return self.apply_drag(which, y);
+        }
+        false
+    }
+
+    fn on_drag_end(&mut self) {
+        self.active_drag = None;
+    }
+
+    fn on_enter_key(&mut self, _hwnd: HWND) -> bool {
+        self.refresh();
+        false
+    }
+
+    fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32, font: HFONT) {
+        self.layout_children(hwnd, dpi, font);
+    }
+}
+
+pub fn open_history_dialog(
+    owner: HWND,
+    store: &Arc<HistoryStore>,
+    palette: Palette,
+) -> Option<HistoryRecord> {
+    let reuse = Arc::new(RefCell::new(None));
+    let out = Arc::clone(&reuse);
+    let store_bg = Arc::clone(store);
+
+    run_fluent_dialog(owner, "历史与收藏", 860, 610, palette, move |hwnd, dpi, font| {
+        let px = |v| scale_px(v, dpi);
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let cw = rc.right - rc.left;
+        let q_right = (cw - px(342)).max(px(200));
+        let ed_query = create_fluent_edit(
+            hwnd,
+            "",
+            px(26),
+            px(48),
+            (q_right - px(34)).max(120),
+            px(20),
+            21,
+            font,
+        );
+        let cue = HSTRING::from("搜索原文、译文或目标语言…");
+        unsafe {
+            SendMessageW(ed_query, 0x1501, WPARAM(1), LPARAM(cue.as_ptr() as isize));
+        }
+
+        let orig_box = RichEditBox::create_with_scrollbar(
+            hwnd,
+            26,
+            true,
+            palette.card,
+            palette.ink,
+            "",
+            10,
+            4,
+            false,
+        )
+        .unwrap();
+        let tr_box = RichEditBox::create_with_scrollbar(
+            hwnd,
+            27,
+            true,
+            palette.card_result,
+            palette.ink,
+            "",
+            10,
+            5,
+            false,
+        )
+        .unwrap();
+
+        let mut model = HistoryModel {
+            store: store_bg,
+            records: Vec::new(),
+            selected: None,
+            scroll_px: 0.0,
+            max_scroll: 0.0,
+            list_rect: D2D_RECT_F::default(),
+            list_track: None,
+            orig_track: None,
+            tr_track: None,
+            active_drag: None,
+            kind_word_only: false,
+            fav_only: false,
+            ed_query,
+            orig_box,
+            tr_box,
+            status: String::new(),
+            out,
+        };
+        model.layout_children(hwnd, dpi, font);
+        model.refresh();
+        Box::new(model)
+    });
+    let val = reuse.borrow().clone();
+    val
+}

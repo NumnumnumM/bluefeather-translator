@@ -186,11 +186,16 @@ fn documented_behavioral_limits_match_executable_constants() {
     assert_eq!(prefs.idle_minutes, 10);
     assert!(prefs.history_enabled);
     assert!(prefs.cache_enabled);
+    assert_eq!(prefs.ocr_engine, "auto");
     assert_eq!(prefs.ocr_layout, "auto");
+    assert_eq!(prefs.tone, "standard");
 
     let inter = InteractionSettings::default();
     assert_eq!(inter.selection.label(), "Ctrl + Alt + T");
     assert_eq!(inter.screenshot.label(), "Ctrl + Alt + O");
+    assert_eq!(inter.replace_selection.label(), "Ctrl + Alt + R");
+    assert_eq!(inter.ocr_only.label(), "Ctrl + Alt + S");
+    assert!(!inter.has_duplicate_hotkeys());
 
     assert!(validate_prompt_template(DEFAULT_PROMPT_TEMPLATE).is_ok());
     assert!(validate_prompt_template("Translate to {target_language}: {{literal}} {text}").is_ok());
@@ -256,7 +261,7 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
     let wndprocs = [
         ("src/ui/main_window.rs", "unsafe extern \"system\" fn main_wnd_proc("),
         ("src/ui/popup.rs", "unsafe extern \"system\" fn popup_wnd_proc("),
-        ("src/ui/dialogs.rs", "unsafe extern \"system\" fn fluent_modal_wnd_proc("),
+        ("src/ui/dialogs/host.rs", "unsafe extern \"system\" fn fluent_modal_wnd_proc("),
         ("src/ui/overlay.rs", "unsafe extern \"system\" fn overlay_wnd_proc("),
         ("src/ui/richedit.rs", "unsafe extern \"system\" fn richedit_subclass_proc("),
     ];
@@ -269,13 +274,34 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
         );
     }
 
-    // 2. Single-line EDIT controls must not use classic Win32 WS_BORDER (Direct2D draws rounded frames).
-    for file in ["src/ui/main_window.rs", "src/ui/dialogs.rs", "src/ui/popup.rs"] {
-        let src = read_repo_file(file);
+    // 2. Single-line EDIT controls must not use classic Win32 WS_BORDER (Direct2D draws rounded frames),
+    //    and classic MessageBoxW must not be called in UI modules (use Fluent message dialogs).
+    let mut ui_files = Vec::new();
+    collect_rs_files(&repo_root().join("src/ui"), &mut ui_files);
+    assert!(
+        ui_files.len() >= 12,
+        "expected modularized src/ui/ and src/ui/dialogs/ modules"
+    );
+    for path in &ui_files {
+        let src = fs::read_to_string(path).unwrap();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         assert!(
             !src.contains("WS_BORDER"),
-            "{file} must not use classic Win32 WS_BORDER; render Direct2D rounded input shells instead"
+            "{} must not use classic Win32 WS_BORDER; render Direct2D rounded input shells instead",
+            path.display()
         );
+        assert!(
+            !src.contains("MessageBoxW("),
+            "{} must use Fluent Direct2D dialogs instead of classic Win32 MessageBoxW",
+            path.display()
+        );
+        if name != "richedit.rs" {
+            assert!(
+                !src.contains("RichEditBox::create("),
+                "{} should use RichEditBox::create_with_scrollbar(..., false) with Direct2D Fluent scrollbars",
+                path.display()
+            );
+        }
     }
 
     // 3. Direct2D surface uses software DC render target (avoids 40MB D3D11/DXGI driver overhead
@@ -297,16 +323,6 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
         popup.contains("set_window_border_color(") && popup.contains(", None)"),
         "src/ui/popup.rs must suppress Win11 DWM border ring on badge mode"
     );
-
-    // 5. All RichEdit boxes in main_window, popup, and dialogs disable native white WS_VSCROLL
-    //    in favor of Direct2D Fluent pill overlay scrollbars.
-    for file in ["src/ui/main_window.rs", "src/ui/popup.rs", "src/ui/dialogs.rs"] {
-        let src = read_repo_file(file);
-        assert!(
-            !src.contains("RichEditBox::create("),
-            "{file} should use RichEditBox::create_with_scrollbar(..., false) with Direct2D Fluent scrollbars"
-        );
-    }
 }
 
 #[test]

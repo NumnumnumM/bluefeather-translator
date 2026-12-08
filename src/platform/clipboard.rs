@@ -668,6 +668,12 @@ fn window_pid(hwnd: HWND) -> u32 {
 /// Capture the foreground application's selection via Ctrl+C while faithfully
 /// preserving and restoring the user's previous clipboard contents.
 pub fn capture_foreground_selection(owner_hwnd: HWND) -> Result<RichText, String> {
+    capture_foreground_selection_with_hwnd(owner_hwnd).map(|(rt, _)| rt)
+}
+
+/// Same as `capture_foreground_selection`, also returning the foreground `HWND`
+/// so callers like in-place input replacement can verify the target window.
+pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichText, HWND), String> {
     wait_modifiers_released();
     let target = unsafe { GetForegroundWindow() };
     let target_pid = window_pid(target);
@@ -743,5 +749,81 @@ pub fn capture_foreground_selection(owner_hwnd: HWND) -> Result<RichText, String
         }
     }
 
-    copied.ok_or_else(|| "未读取到选中的文字，请先选中文字后重试。".into())
+    copied
+        .map(|rt| (rt, target))
+        .ok_or_else(|| "未读取到选中的文字，请先选中文字后重试。".into())
+}
+
+/// Replace the active selection in `expected_hwnd` by temporarily placing `replacement`
+/// onto the clipboard, sending Ctrl+V via `SendInput`, and restoring the prior clipboard.
+pub fn paste_replacement_to_foreground(
+    owner_hwnd: HWND,
+    expected_hwnd: HWND,
+    replacement: &str,
+) -> Result<(), String> {
+    if replacement.is_empty() {
+        return Err("译文为空，未执行替换。".into());
+    }
+    wait_modifiers_released();
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() || (!expected_hwnd.0.is_null() && fg != expected_hwnd) {
+        let _ = copy_formatted_text(owner_hwnd, &RichText::plain(replacement));
+        return Err("焦点窗口已切换，已将译文写入剪贴板供手动粘贴。".into());
+    }
+
+    open_clipboard_retry(owner_hwnd)?;
+    let backup = backup_clipboard();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    let duplicates = backup?;
+
+    if let Err(e) = copy_formatted_text(owner_hwnd, &RichText::plain(replacement)) {
+        for (f, h) in duplicates {
+            free_duplicate(f, h);
+        }
+        return Err(e);
+    }
+    let seq_after_copy = unsafe { GetClipboardSequenceNumber() };
+
+    let events = [
+        key_input(VK_CONTROL, false),
+        key_input(VIRTUAL_KEY(b'V' as u16), false),
+        key_input(VIRTUAL_KEY(b'V' as u16), true),
+        key_input(VK_CONTROL, true),
+    ];
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent != events.len() as u32 {
+        if sent > 0 {
+            let rel = [events[2], events[3]];
+            unsafe {
+                SendInput(&rel, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+        for (f, h) in duplicates {
+            free_duplicate(f, h);
+        }
+        return Err("无法向当前窗口发送粘贴快捷键，译文已保存在剪贴板。".into());
+    }
+
+    // Give target app time to read CF_UNICODETEXT before restoring prior clipboard
+    std::thread::sleep(Duration::from_millis(160));
+
+    if unsafe { GetClipboardSequenceNumber() } == seq_after_copy {
+        if open_clipboard_retry(owner_hwnd).is_ok() {
+            restore_clipboard(duplicates);
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        } else {
+            for (f, h) in duplicates {
+                free_duplicate(f, h);
+            }
+        }
+    } else {
+        for (f, h) in duplicates {
+            free_duplicate(f, h);
+        }
+    }
+    Ok(())
 }

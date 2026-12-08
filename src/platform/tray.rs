@@ -31,6 +31,7 @@ const ICON_ID: u32 = 1;
 
 const MENU_OPEN: usize = 1;
 const MENU_SCREENSHOT: usize = 2;
+const MENU_OCR_ONLY: usize = 5;
 const MENU_STARTUP: usize = 3;
 const MENU_EXIT: usize = 4;
 
@@ -38,6 +39,7 @@ const MENU_EXIT: usize = 4;
 pub enum TrayEvent {
     Open,
     Screenshot,
+    OcrOnly,
     ToggleStartup,
     Exit,
 }
@@ -115,6 +117,7 @@ unsafe extern "system" fn tray_wnd_proc(
         if let Ok(menu) = CreatePopupMenu() {
             let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("打开蓝羽翻译"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SCREENSHOT, w!("截屏翻译"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_OCR_ONLY, w!("截屏识字（仅复制）"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let flags = if startup {
                 MF_STRING | MF_CHECKED
@@ -143,6 +146,7 @@ unsafe extern "system" fn tray_wnd_proc(
             action = match cmd.0 as usize {
                 MENU_OPEN => Some(TrayEvent::Open),
                 MENU_SCREENSHOT => Some(TrayEvent::Screenshot),
+                MENU_OCR_ONLY => Some(TrayEvent::OcrOnly),
                 MENU_STARTUP => Some(TrayEvent::ToggleStartup),
                 MENU_EXIT => Some(TrayEvent::Exit),
                 _ => None,

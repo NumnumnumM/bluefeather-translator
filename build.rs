@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.0.0.0" processorArchitecture="amd64" name="Bluefeather.Translator" type="win32"/>
+  <assemblyIdentity version="2.1.0.0" processorArchitecture="amd64" name="Bluefeather.Translator" type="win32"/>
   <description>蓝羽翻译</description>
   <dependency>
     <dependentAssembly>
@@ -74,9 +74,9 @@ fn build_version_info() -> Vec<u8> {
     let mut fixed = Vec::new();
     push_u32(&mut fixed, 0xFEEF04BD);
     push_u32(&mut fixed, 0x00010000);
-    push_u32(&mut fixed, 2 << 16); // 2.0
-    push_u32(&mut fixed, 0);       // .0.0
-    push_u32(&mut fixed, 2 << 16);
+    push_u32(&mut fixed, (2 << 16) | 1); // 2.1
+    push_u32(&mut fixed, 0);             // .0.0
+    push_u32(&mut fixed, (2 << 16) | 1);
     push_u32(&mut fixed, 0);
     push_u32(&mut fixed, 0x3F);
     push_u32(&mut fixed, 0);
@@ -89,11 +89,11 @@ fn build_version_info() -> Vec<u8> {
     let pairs = [
         ("CompanyName", "Bluefeather Translator"),
         ("FileDescription", "蓝羽翻译"),
-        ("FileVersion", "2.0.0.0"),
+        ("FileVersion", "2.1.0.0"),
         ("InternalName", "Bluefeather-Translator"),
         ("OriginalFilename", "Bluefeather-Translator.exe"),
         ("ProductName", "蓝羽翻译"),
-        ("ProductVersion", "2.0.0"),
+        ("ProductVersion", "2.1.0"),
     ];
     let strings: Vec<Vec<u8>> = pairs
         .iter()

@@ -2,7 +2,9 @@
 
 use crate::core::config::InteractionSettings;
 use crate::core::rich_text::RichText;
-use crate::platform::clipboard::capture_foreground_selection;
+use crate::platform::clipboard::{
+    capture_foreground_selection, capture_foreground_selection_with_hwnd,
+};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::core::w;
@@ -20,12 +22,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const ID_SELECTION: i32 = 1;
 const ID_SCREENSHOT: i32 = 2;
+const ID_REPLACE: i32 = 3;
+const ID_OCR_ONLY: i32 = 4;
 const WM_RECONFIGURE: u32 = WM_APP + 10;
 
 pub enum HotkeyEvent {
     Selection { text: RichText, x: i32, y: i32 },
     SelectionError { message: String, x: i32, y: i32 },
     Screenshot,
+    OcrOnly,
+    ReplaceSelection { text: RichText, target_hwnd: isize, x: i32, y: i32 },
+    ReplaceError { message: String, x: i32, y: i32 },
 }
 
 pub struct HotkeyManager {
@@ -69,7 +76,7 @@ impl HotkeyManager {
                 .unwrap_or_default();
 
                 let mut active = settings;
-                if let Err(e) = register_pair(hwnd, &active) {
+                if let Err(e) = register_all(hwnd, &active) {
                     let _ = DestroyWindow(hwnd);
                     let _ = ready_tx.send(Err(e));
                     return;
@@ -98,19 +105,40 @@ impl HotkeyManager {
                             ID_SCREENSHOT => {
                                 on_event(HotkeyEvent::Screenshot);
                             }
+                            ID_OCR_ONLY => {
+                                on_event(HotkeyEvent::OcrOnly);
+                            }
+                            ID_REPLACE => {
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                match capture_foreground_selection_with_hwnd(hwnd) {
+                                    Ok((text, target_hwnd)) => {
+                                        on_event(HotkeyEvent::ReplaceSelection {
+                                            text,
+                                            target_hwnd: target_hwnd.0 as isize,
+                                            x: pt.x,
+                                            y: pt.y,
+                                        })
+                                    }
+                                    Err(message) => on_event(HotkeyEvent::ReplaceError {
+                                        message,
+                                        x: pt.x,
+                                        y: pt.y,
+                                    }),
+                                }
+                            }
                             _ => {}
                         }
                     } else if msg.message == WM_RECONFIGURE {
                         if let Some((next, reply)) = pending_bg.lock().unwrap().take() {
-                            let _ = UnregisterHotKey(hwnd, ID_SELECTION);
-                            let _ = UnregisterHotKey(hwnd, ID_SCREENSHOT);
-                            match register_pair(hwnd, &next) {
+                            unregister_all(hwnd);
+                            match register_all(hwnd, &next) {
                                 Ok(()) => {
                                     active = next;
                                     let _ = reply.send(Ok(()));
                                 }
                                 Err(e) => {
-                                    let _ = register_pair(hwnd, &active);
+                                    let _ = register_all(hwnd, &active);
                                     let _ = reply.send(Err(e));
                                 }
                             }
@@ -120,8 +148,7 @@ impl HotkeyManager {
                     }
                 }
 
-                let _ = UnregisterHotKey(hwnd, ID_SELECTION);
-                let _ = UnregisterHotKey(hwnd, ID_SCREENSHOT);
+                unregister_all(hwnd);
                 if !hwnd.0.is_null() {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -149,33 +176,31 @@ impl HotkeyManager {
     }
 }
 
-unsafe fn register_pair(hwnd: HWND, s: &InteractionSettings) -> Result<(), String> {
-    if RegisterHotKey(
-        hwnd,
-        ID_SELECTION,
-        HOT_KEY_MODIFIERS(s.selection.win32_modifiers()),
-        s.selection.vk(),
-    )
-    .is_err()
-    {
-        return Err(format!(
-            "全局快捷键 {} 已被其他程序占用，请在设置中修改。",
-            s.selection.label()
-        ));
+unsafe fn unregister_all(hwnd: HWND) {
+    for id in [ID_SELECTION, ID_SCREENSHOT, ID_REPLACE, ID_OCR_ONLY] {
+        let _ = UnregisterHotKey(hwnd, id);
     }
-    if RegisterHotKey(
-        hwnd,
-        ID_SCREENSHOT,
-        HOT_KEY_MODIFIERS(s.screenshot.win32_modifiers()),
-        s.screenshot.vk(),
-    )
-    .is_err()
-    {
-        let _ = UnregisterHotKey(hwnd, ID_SELECTION);
-        return Err(format!(
-            "全局快捷键 {} 已被其他程序占用，请在设置中修改。",
-            s.screenshot.label()
-        ));
+}
+
+unsafe fn register_all(hwnd: HWND, s: &InteractionSettings) -> Result<(), String> {
+    let entries = [
+        (ID_SELECTION, &s.selection),
+        (ID_SCREENSHOT, &s.screenshot),
+        (ID_REPLACE, &s.replace_selection),
+        (ID_OCR_ONLY, &s.ocr_only),
+    ];
+    let mut registered = Vec::with_capacity(entries.len());
+    for (id, hk) in entries {
+        if RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(hk.win32_modifiers()), hk.vk()).is_err() {
+            for prev_id in registered {
+                let _ = UnregisterHotKey(hwnd, prev_id);
+            }
+            return Err(format!(
+                "全局快捷键 {} 已被其他程序占用，请在设置中修改。",
+                hk.label()
+            ));
+        }
+        registered.push(id);
     }
     Ok(())
 }

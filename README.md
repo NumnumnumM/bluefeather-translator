@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.0.0** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.1.0** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -37,7 +37,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/popup-dark.png" alt="划词浮窗深色模式" width="380" /><br/>
-      <sub><b>深色划词浮窗</b> · 长文平滑滚动 + 固定 / 原文 / 对照 / 收藏 / 朗读</sub>
+      <sub><b>深色划词浮窗</b> · 目标语言快切 + 复制原文 + 词卡 / 对照 / 收藏 / 朗读与 Fluent 胶囊滚动条</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/popup-light.png" alt="划词浮窗浅色模式" width="380" /><br/>
@@ -52,7 +52,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-model.png" alt="模型与提示词设置" width="100%" /><br/>
-      <sub><b>模型与提示词</b> · 多套翻译配置、本地 Vulkan GPU / CPU 与云端 API 一键切换</sub>
+      <sub><b>模型与提示词</b> · 多套翻译配置、内置本地模型管理、Vulkan GPU / CPU 与云端 API 一键切换</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-display.png" alt="显示与排版设置" width="100%" /><br/>
@@ -71,7 +71,22 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/dialog-glossary.png" alt="术语表与代码保护" width="100%" /><br/>
-      <sub><b>术语表与代码保护</b> · 最多 300 条术语对齐 + 行内代码 / 命令 / 路径自动保护</sub>
+      <sub><b>术语表与代码保护</b> · 支持 JSON / CSV 导入导出 + 最多 300 条术语对齐 + 代码/命令自动保护</sub>
+    </td>
+  </tr>
+</table>
+
+### 本地模型管理与交互式快捷键录制
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/dialog-model-manager.png" alt="本地模型管理" width="100%" /><br/>
+      <sub><b>本地模型管理</b> · Hy-MT2 1.8B / 7B 一键切换与 HTTP 断点续传 + SHA-256 校验下载</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/dialog-interaction.png" alt="快捷键与应用规则" width="100%" /><br/>
+      <sub><b>交互式快捷键录制</b> · 4 组全局快捷键点击即录、实时冲突检测与恢复默认</sub>
     </td>
   </tr>
 </table>
@@ -80,6 +95,17 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <img src="docs/screenshots/dialog-history.png" alt="历史与收藏" width="760" /><br/>
   <sub><b>历史与收藏</b> · SQLite 全文检索、生词卡筛选、双栏实时预览与 JSON / CSV 导出</sub>
 </p>
+
+## 2.1.0 新功能与全面体验升级
+
+- **全量 Fluent Direct2D 交互与模块化架构**：所有 `MessageBoxW` 全面替换为深/浅色同步的 Fluent Direct2D 弹窗；所有弹窗内置自定义胶囊滚动条鼠标拖拽与多显示器实时 `WM_DPICHANGED` 缩放；`src/ui/dialogs/` 完成 9 个子模块拆分。
+- **划词浮窗升级**：卡片顶栏内置「目标语言快切」胶囊，切换即重译；单英文词自动提供「词卡」入口；截屏译文新增一键「复制原文」。
+- **交互式快捷键录制 + 4 组全局快捷键**：点击组合键胶囊直接录制并实时检测重复冲突，支持「恢复默认」；新增 **原地翻译替换**（`Ctrl + Alt + R`，直接替换当前输入框选区并无损恢复剪贴板）与 **截屏识字（仅复制）**（`Ctrl + Alt + S` / 托盘菜单）。
+- **双引擎截屏 OCR**：新增 Windows 10/11 原生 WinRT `Windows.Media.Ocr` 引擎（默认自动优先，毫秒级免外部进程），不可用时无缝回退 Tesseract 5.5.4，可在「设置 → 记录与资源」自由切换。
+- **场景与语气预设**：主窗口顶栏一键切换「标准直译 / 学术论文 / 技术文档 / 简洁口语」，自动组合提示词并与翻译缓存隔离。
+- **术语表导入 / 导出**：支持 JSON 与防公式注入 RFC-4180 CSV 一键导入导出，方便跨设备同步与团队共享。
+- **应用内本地模型管理**：自动扫描本机 GGUF 模型与占用空间，一键切换/删除，并支持 HTTP `Range` 断点续传 + 流式 SHA-256 校验下载 `Hy-MT2-1.8B` 与 `Hy-MT2-7B`。
+- **拖拽文档与字幕翻译**：直接将 `.txt` / `.md` / `.srt` 拖入主窗口（或点击底部「文档翻译」），支持纯译文与双语对照输出，完整保留 Markdown 代码块与 SRT 时间轴。
 
 ## 2.0.0 架构与界面全面重构
 
@@ -91,7 +117,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 ## 安装
 
-下载 `Bluefeather-Translator-Setup-2.0.0.exe` 在 Windows 10/11 x64 上安装：
+下载 `Bluefeather-Translator-Setup-2.1.0.exe` 在 Windows 10/11 x64 上安装：
 
 - 安装时可选下载 Hy-MT2 1.8B Q4_K_M 模型（约 1.13 GB），或选择已有兼容 GGUF 文件。
 - 使用云端 API 时可跳过模型下载，在「设置 → 模型与提示词」填写 Base URL、模型 ID 和 API Key（Windows DPAPI 加密保存）。

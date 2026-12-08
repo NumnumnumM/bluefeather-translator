@@ -11,20 +11,23 @@ use crate::core::config::{
     save_interaction_settings, save_preferences, validate_cloud_settings, DisplaySettings,
     InteractionSettings, ModelProfile, ModelProfilesStore, ModelSettings, Preferences,
 };
+use crate::core::doc_file::{
+    default_output_path, translate_document_file, DocFileFormat, DocOutputMode,
+};
 use crate::core::glossary::Glossary;
 use crate::core::history::{cache_key, HistoryRecord, HistoryStore};
 use crate::core::languages::{is_word, language_label, resolve_document_target, resolve_target};
 use crate::core::local_engine::{app_directory, LocalEngine, MODEL_FILE};
-use crate::core::prompt::WORD_PROMPT;
+use crate::core::prompt::{compose_effective_prompt, TranslationTone, WORD_PROMPT};
 use crate::core::rich_text::RichText;
 use crate::core::{CONTACT_EMAIL, PRODUCT_NAME};
-use crate::platform::clipboard::copy_formatted_text;
+use crate::platform::clipboard::{copy_formatted_text, paste_replacement_to_foreground};
 use crate::platform::hotkeys::{HotkeyEvent, HotkeyManager};
 use crate::platform::lifecycle::{SingleInstance, StartupRegistration};
 use crate::platform::mouse_hook::{MouseEvent, MouseHook};
 use crate::platform::screenshot::{
-    capture_region_gray, check_tesseract_available, crop_snapshots_gray, encode_grayscale_bmp,
-    run_tesseract_ocr, snapshot_all_monitors,
+    capture_region_gray, check_tesseract_available, crop_snapshots_gray, run_ocr_with_engine,
+    snapshot_all_monitors, winrt_ocr_available,
 };
 use crate::platform::speech::Speech;
 use crate::platform::theme::{application_name, is_system_dark_mode, open_shell_target};
@@ -32,8 +35,8 @@ use crate::platform::tray::{TrayEvent, TrayIcon};
 use crate::platform::uia::UiaReader;
 use crate::ui::dialogs::{
     confirm_yes_no, open_aligned_reading, open_glossary_dialog, open_history_dialog,
-    open_interaction_dialog, open_profile_name_dialog, open_prompt_dialog, open_source_editor,
-    pick_gguf_file, show_error, show_info,
+    open_interaction_dialog, open_model_manager_dialog, open_profile_name_dialog,
+    open_prompt_dialog, open_source_editor, pick_doc_file, pick_gguf_file, show_error, show_info,
 };
 use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection, WM_APP_EVENT};
 use crate::ui::overlay::{close_screen_overlay, show_screen_overlay, OverlayResult};
@@ -61,6 +64,7 @@ const TIMER_IDLE_UNLOAD: usize = 1001;
 const TIMER_MAIN_COPY_FEEDBACK: usize = 1002;
 const TIMER_POPUP_COPY_FEEDBACK: usize = 1003;
 const TIMER_GEOM_SAVE: usize = 1004;
+const TIMER_POPUP_SRC_COPY_FEEDBACK: usize = 1005;
 
 // ---------------------------------------------------------------------------
 // Cross-thread Event Bus (strictly push-based, zero polling)
@@ -73,6 +77,7 @@ enum JobOrigin {
     Popup,
     PopupWordCard,
     Screenshot,
+    Replace,
 }
 
 impl JobOrigin {
@@ -90,6 +95,7 @@ impl JobOrigin {
             Self::MainWordCard | Self::PopupWordCard => "word",
             Self::Popup => "selection",
             Self::Screenshot => "screenshot",
+            Self::Replace => "replace",
         }
     }
 }
@@ -116,7 +122,25 @@ enum AppEvent {
     OcrFinished {
         ocr_id: u64,
         cursor: POINT,
+        ocr_only: bool,
         result: Result<String, String>,
+    },
+    ReplacePasteFinished {
+        anchor: POINT,
+        source: RichText,
+        translated: RichText,
+        result: Result<(), String>,
+    },
+    DocProgress {
+        id: u64,
+        done: usize,
+        total: usize,
+    },
+    DocFinished {
+        id: u64,
+        output_path: PathBuf,
+        result: Result<usize, String>,
+        cancelled: bool,
     },
     ModelStatus {
         state: String,
@@ -375,6 +399,19 @@ struct TranslateJob {
     cancel: Arc<AtomicBool>,
 }
 
+struct DocJob {
+    id: u64,
+    input_path: PathBuf,
+    output_path: PathBuf,
+    mode: DocOutputMode,
+    target_code: String,
+    glossary: Glossary,
+    prompt_template: Option<String>,
+    model_settings: ModelSettings,
+    inference_device: String,
+    cancel: Arc<AtomicBool>,
+}
+
 enum WorkerCmd {
     LoadLocal {
         model_path: Option<PathBuf>,
@@ -384,6 +421,7 @@ enum WorkerCmd {
     UnloadLocal,
     IdleUnload,
     Translate(TranslateJob),
+    TranslateDoc(DocJob),
     Shutdown,
 }
 
@@ -463,6 +501,9 @@ impl TranslationWorker {
                         }
                         WorkerCmd::Translate(job) => {
                             run_translation_job(&engine, &history, &bridge, job);
+                        }
+                        WorkerCmd::TranslateDoc(job) => {
+                            run_doc_job(&engine, &bridge, job);
                         }
                     }
                 }
@@ -817,6 +858,129 @@ fn run_translation_job(
     }
 }
 
+fn run_doc_job(engine: &LocalEngine, bridge: &EventBridge, job: DocJob) {
+    if job.cancel.load(Ordering::Relaxed) {
+        bridge.send(AppEvent::DocFinished {
+            id: job.id,
+            output_path: job.output_path,
+            result: Ok(0),
+            cancelled: true,
+        });
+        return;
+    }
+
+    let cloud_backend: Option<CloudBackend>;
+    let local_backend: Option<Arc<crate::core::local_engine::LlamaCppBackend>>;
+
+    if job.model_settings.backend == "cloud" {
+        let validated = match validate_cloud_settings(&job.model_settings.cloud) {
+            Ok(v) => v,
+            Err(e) => {
+                bridge.send(AppEvent::DocFinished {
+                    id: job.id,
+                    output_path: job.output_path,
+                    result: Err(e),
+                    cancelled: false,
+                });
+                return;
+            }
+        };
+        match CloudBackend::new(&validated.base_url, &validated.model, &validated.api_key, 120) {
+            Ok(cb) => {
+                cloud_backend = Some(cb);
+                local_backend = None;
+            }
+            Err(e) => {
+                bridge.send(AppEvent::DocFinished {
+                    id: job.id,
+                    output_path: job.output_path,
+                    result: Err(e.message().to_string()),
+                    cancelled: false,
+                });
+                return;
+            }
+        }
+    } else {
+        engine.set_model(job.model_settings.model_path.clone());
+        engine.set_preference(&job.inference_device);
+        if engine.needs_load() {
+            bridge.send(AppEvent::ModelStatus {
+                state: "loading".into(),
+                message: Some("正在加载本地模型以翻译文档…".into()),
+                is_error: false,
+            });
+        }
+        match engine.warm_up(false) {
+            Ok(lb) => {
+                bridge.send(AppEvent::ModelStatus {
+                    state: "ready".into(),
+                    message: None,
+                    is_error: false,
+                });
+                local_backend = Some(lb);
+                cloud_backend = None;
+            }
+            Err(e) => {
+                bridge.send(AppEvent::ModelStatus {
+                    state: "failed".into(),
+                    message: Some(e.message().to_string()),
+                    is_error: true,
+                });
+                bridge.send(AppEvent::DocFinished {
+                    id: job.id,
+                    output_path: job.output_path,
+                    result: Err(e.message().to_string()),
+                    cancelled: false,
+                });
+                return;
+            }
+        }
+    }
+
+    let engine_ref: &dyn TranslationEngine = if let Some(ref cb) = cloud_backend {
+        cb
+    } else {
+        local_backend.as_deref().unwrap()
+    };
+    let glossary_opt = if job.glossary.entries.is_empty() && !job.glossary.protect_literals {
+        None
+    } else {
+        Some(&job.glossary)
+    };
+    let mut on_progress = |done: usize, total: usize| {
+        bridge.send(AppEvent::DocProgress {
+            id: job.id,
+            done,
+            total,
+        });
+    };
+
+    match translate_document_file(
+        &job.input_path,
+        &job.output_path,
+        job.mode,
+        engine_ref,
+        &job.target_code,
+        glossary_opt,
+        job.prompt_template.as_deref(),
+        Some(&job.cancel),
+        &mut on_progress,
+    ) {
+        Ok(count) => bridge.send(AppEvent::DocFinished {
+            id: job.id,
+            output_path: job.output_path,
+            result: Ok(count),
+            cancelled: false,
+        }),
+        Err(e) => bridge.send(AppEvent::DocFinished {
+            id: job.id,
+            output_path: job.output_path,
+            result: Err(e.message().to_string()),
+            cancelled: e.is_cancelled() || job.cancel.load(Ordering::Relaxed),
+        }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Main Application Controller State
 // ---------------------------------------------------------------------------
@@ -867,6 +1031,8 @@ struct App {
     popup_job: Option<ActiveJob>,
     ocr_job: Option<ActiveJob>,
     pending_rich_trigger: Option<PendingPopupTrigger>,
+    pending_replace: Option<(u64, isize, POINT)>,
+    popup_is_screenshot: bool,
 
     // Current results (for Copy / Favourite / Aligned / Speech)
     main_source: RichText,
@@ -902,12 +1068,17 @@ impl App {
 
     fn cancel_popup_job(&mut self) {
         self.pending_rich_trigger = None;
+        self.pending_replace = None;
         if let Some(j) = self.popup_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
         }
         if let Some(j) = self.ocr_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn effective_prompt(&self, custom: Option<&str>) -> Option<String> {
+        compose_effective_prompt(custom, &self.preferences.tone)
     }
 
     fn arm_idle_timer(&self) {
@@ -1114,6 +1285,7 @@ impl App {
         });
         self.main_win.set_result_rich(&RichText::default());
 
+        let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
         self.worker.send(WorkerCmd::Translate(TranslateJob {
             id,
             origin: if word_card {
@@ -1124,7 +1296,7 @@ impl App {
             source,
             target_code: self.target_code.clone(),
             glossary: self.glossary.clone(),
-            prompt_template: profile.settings.prompt_template.clone(),
+            prompt_template: effective_tpl,
             model_settings: profile.settings,
             inference_device: profile.inference_device,
             use_cache: self.preferences.cache_enabled,
@@ -1140,6 +1312,7 @@ impl App {
         anchor: POINT,
         origin: JobOrigin,
         dismiss_on_focus_loss: bool,
+        target_override: Option<String>,
     ) {
         self.cancel_popup_job();
         let (id, cancel) = self.alloc_job();
@@ -1151,14 +1324,21 @@ impl App {
         self.popup_record_id = None;
         self.popup_favourite = false;
         self.popup_speaking = false;
+        self.popup_is_screenshot = origin == JobOrigin::Screenshot;
+
+        let effective_target = target_override.unwrap_or_else(|| self.target_code.clone());
+        self.popup.set_target_code(&effective_target);
 
         let heading = match origin {
             JobOrigin::Screenshot => "截屏翻译",
             JobOrigin::PopupWordCard => "词卡释义",
+            JobOrigin::Replace => "原地替换",
             _ => "译文",
         };
         let status = if origin.is_word_card() {
             "正在生成词卡…"
+        } else if origin == JobOrigin::Replace {
+            "正在翻译并原地替换…"
         } else {
             "正在翻译…"
         };
@@ -1172,15 +1352,19 @@ impl App {
             origin == JobOrigin::Screenshot,
             dismiss_on_focus_loss,
         );
+        if origin == JobOrigin::Replace {
+            self.pending_replace = Some((id, source_hwnd, anchor));
+        }
 
         let profile = self.profiles.current();
+        let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
         self.worker.send(WorkerCmd::Translate(TranslateJob {
             id,
             origin,
             source,
-            target_code: self.target_code.clone(),
+            target_code: effective_target,
             glossary: self.glossary.clone(),
-            prompt_template: profile.settings.prompt_template.clone(),
+            prompt_template: effective_tpl,
             model_settings: profile.settings,
             inference_device: profile.inference_device,
             use_cache: self.preferences.cache_enabled,
@@ -1189,8 +1373,26 @@ impl App {
         }));
     }
 
-    fn begin_screenshot(&mut self, from_main_window: bool) {
-        if let Err(e) = check_tesseract_available(&self.app_dir) {
+    fn begin_screenshot(&mut self, from_main_window: bool, ocr_only: bool) {
+        let engine_pref = self.preferences.ocr_engine.clone();
+        let avail_err: Option<String> = match engine_pref.as_str() {
+            "tesseract" => check_tesseract_available(&self.app_dir).err(),
+            "winrt" => {
+                if winrt_ocr_available() {
+                    None
+                } else {
+                    Some("当前系统未检测到可用的 Windows OCR 语言包，请在设置中切换为「自动」或「Tesseract」。".into())
+                }
+            }
+            _ => {
+                if winrt_ocr_available() {
+                    None
+                } else {
+                    check_tesseract_available(&self.app_dir).err()
+                }
+            }
+        };
+        if let Some(e) = avail_err {
             if from_main_window {
                 show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
             } else {
@@ -1222,26 +1424,29 @@ impl App {
                 bridge.send(AppEvent::OcrFinished {
                     ocr_id,
                     cursor: POINT::default(),
+                    ocr_only,
                     result: Err("__cancelled__".into()),
                 });
             }
             OverlayResult::Selected { bounds, cursor } => {
-                // Immediately notify UI to open the "正在识别文字…" popup card
+                let tag = if ocr_only { "ocr_copy" } else { "ocr_tr" };
                 bridge.send(AppEvent::TranslateWaiting {
                     id: ocr_id,
                     origin: JobOrigin::Screenshot,
-                    status: format!("__ocr_start__:{}:{}", cursor.x, cursor.y),
+                    status: format!("__ocr_start__:{}:{}:{}", tag, cursor.x, cursor.y),
                 });
                 let snaps = Arc::clone(&snapshots);
                 let cancel = Arc::clone(&ocr_cancel);
                 let b2 = bridge.clone();
                 let dir = app_dir.clone();
                 let layout = ocr_layout.clone();
+                let eng = engine_pref.clone();
                 let _ = thread::Builder::new().name("ocr-worker".into()).spawn(move || {
-                    let result = run_ocr_pipeline(&dir, &snaps, bounds, &layout, &cancel);
+                    let result = run_ocr_pipeline(&dir, &snaps, bounds, &eng, &layout, &cancel);
                     b2.send(AppEvent::OcrFinished {
                         ocr_id,
                         cursor,
+                        ocr_only,
                         result,
                     });
                 });
@@ -1252,6 +1457,66 @@ impl App {
             self.ocr_job = None;
             show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
         }
+    }
+
+    fn begin_doc_translation(&mut self, opt_path: Option<PathBuf>) {
+        let Some(input_path) = opt_path.or_else(|| pick_doc_file(self.main_win.hwnd())) else {
+            return;
+        };
+        if let Err(e) = DocFileFormat::from_path(&input_path) {
+            show_error(self.main_win.hwnd(), "文档翻译", &e);
+            return;
+        }
+        let file_name = input_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| input_path.to_string_lossy().into_owned());
+        let bilingual = confirm_yes_no(
+            self.main_win.hwnd(),
+            "文档翻译模式",
+            &format!(
+                "即将翻译：{file_name}\n\n是否生成「原文 + 译文」双语对照文件？\n• 点击「确定」：生成双语对照版本\n• 点击「取消」：仅输出纯译文版本"
+            ),
+        );
+        let mode = if bilingual {
+            DocOutputMode::Bilingual
+        } else {
+            DocOutputMode::TranslatedOnly
+        };
+        let target_tag = if self.target_code == "auto" {
+            "translated"
+        } else {
+            self.target_code.as_str()
+        };
+        let output_path = default_output_path(&input_path, target_tag, mode);
+
+        self.cancel_main_job();
+        let (id, cancel) = self.alloc_job();
+        self.main_job = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+        let profile = self.profiles.current();
+        let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
+        self.main_win.with_state(|s| {
+            s.translating = true;
+            s.status_text = format!("正在准备翻译文档：{file_name}…");
+            s.status_is_error = false;
+            s.status_is_success = false;
+        });
+
+        self.worker.send(WorkerCmd::TranslateDoc(DocJob {
+            id,
+            input_path,
+            output_path,
+            mode,
+            target_code: self.target_code.clone(),
+            glossary: self.glossary.clone(),
+            prompt_template: effective_tpl,
+            model_settings: profile.settings,
+            inference_device: profile.inference_device,
+            cancel,
+        }));
     }
 
     fn apply_profile_change(&mut self, profile: ModelProfile, reload_if_local: bool) {
@@ -1331,11 +1596,13 @@ impl App {
                     pending.anchor,
                     JobOrigin::Popup,
                     true,
+                    None,
                 );
             }
             AppEvent::OcrFinished {
                 ocr_id,
                 cursor,
+                ocr_only,
                 result,
             } => {
                 let is_active = self.ocr_job.as_ref().is_some_and(|j| j.id == ocr_id);
@@ -1345,18 +1612,147 @@ impl App {
                 self.ocr_job = None;
                 match result {
                     Ok(text) => {
-                        self.start_popup_translation(
-                            RichText::plain(text),
-                            0,
-                            cursor,
-                            JobOrigin::Screenshot,
-                            false,
-                        );
+                        if ocr_only {
+                            let rt = RichText::plain(text);
+                            let copied_ok = copy_formatted_text(self.main_win.hwnd(), &rt).is_ok();
+                            let chars = rt.text.chars().count();
+                            let heading = if copied_ok {
+                                "截屏识字（已复制）"
+                            } else {
+                                "截屏识字"
+                            };
+                            self.popup_is_screenshot = false;
+                            self.popup.start_card(
+                                rt.clone(),
+                                0,
+                                cursor.x,
+                                cursor.y,
+                                heading,
+                                "",
+                                false,
+                                false,
+                            );
+                            self.popup.complete(
+                                &rt,
+                                false,
+                                &format!("{chars} 字"),
+                                false,
+                                Some(heading),
+                            );
+                            if copied_ok {
+                                self.popup.set_copied_feedback(true);
+                                unsafe {
+                                    let _ = SetTimer(
+                                        self.main_win.hwnd(),
+                                        TIMER_POPUP_COPY_FEEDBACK,
+                                        1800,
+                                        None,
+                                    );
+                                }
+                            }
+                        } else {
+                            self.start_popup_translation(
+                                RichText::plain(text),
+                                0,
+                                cursor,
+                                JobOrigin::Screenshot,
+                                false,
+                                None,
+                            );
+                        }
                     }
                     Err(msg) if msg == "__cancelled__" => {}
                     Err(msg) => {
                         self.popup
                             .complete(&RichText::plain(msg), true, "", false, None);
+                    }
+                }
+            }
+            AppEvent::ReplacePasteFinished {
+                anchor,
+                source,
+                translated,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.set_main_status("已完成原地翻译并替换。", false, true);
+                }
+                Err(msg) => {
+                    self.popup.start_card(
+                        source,
+                        0,
+                        anchor.x,
+                        anchor.y,
+                        "原地替换（已复制）",
+                        "",
+                        false,
+                        false,
+                    );
+                    self.popup
+                        .complete(&translated, false, "已复制", false, Some("原地替换（已复制）"));
+                    self.popup.update_waiting(&msg);
+                }
+            },
+            AppEvent::DocProgress { id, done, total } => {
+                if self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                    self.set_main_status(
+                        &format!("文档翻译中：第 {done}/{total} 段…"),
+                        false,
+                        false,
+                    );
+                }
+            }
+            AppEvent::DocFinished {
+                id,
+                output_path,
+                result,
+                cancelled,
+            } => {
+                if !self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                    return;
+                }
+                self.main_job = None;
+                self.arm_idle_timer();
+                if cancelled {
+                    self.main_win.with_state(|s| {
+                        s.translating = false;
+                        s.status_text = "已取消文档翻译。".into();
+                        s.status_is_error = false;
+                        s.status_is_success = false;
+                    });
+                    return;
+                }
+                match result {
+                    Ok(count) => {
+                        let out_name = output_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| output_path.to_string_lossy().into_owned());
+                        self.main_win.with_state(|s| {
+                            s.translating = false;
+                            s.status_text = format!("文档翻译完成（共 {count} 段）：{out_name}");
+                            s.status_is_error = false;
+                            s.status_is_success = true;
+                        });
+                        if confirm_yes_no(
+                            self.main_win.hwnd(),
+                            "文档翻译完成",
+                            &format!(
+                                "已完成共 {count} 段翻译并保存至：\n{}\n\n是否立即打开译文文件？",
+                                output_path.display()
+                            ),
+                        ) {
+                            let _ = open_shell_target(&output_path.to_string_lossy());
+                        }
+                    }
+                    Err(msg) => {
+                        self.main_win.with_state(|s| {
+                            s.translating = false;
+                            s.status_text = msg.clone();
+                            s.status_is_error = true;
+                            s.status_is_success = false;
+                        });
+                        show_error(self.main_win.hwnd(), "文档翻译失败", &msg);
                     }
                 }
             }
@@ -1377,16 +1773,17 @@ impl App {
                     let is_active = self.ocr_job.as_ref().is_some_and(|j| j.id == id);
                     if is_active {
                         let parts: Vec<&str> = status.split(':').collect();
-                        let x = parts.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
-                        let y = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                        let is_ocr_only = parts.get(1).copied() == Some("ocr_copy");
+                        let x = parts.get(2).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                        let y = parts.get(3).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                         self.popup.start_card(
                             RichText::default(),
                             0,
                             x,
                             y,
-                            "截屏翻译",
+                            if is_ocr_only { "截屏识字" } else { "截屏翻译" },
                             "正在识别文字…",
-                            true,
+                            !is_ocr_only,
                             false,
                         );
                     }
@@ -1481,6 +1878,30 @@ impl App {
                         s.status_is_error = false;
                         s.status_is_success = true;
                     });
+                } else if origin == JobOrigin::Replace {
+                    if !self.popup_job.as_ref().is_some_and(|j| j.id == id) {
+                        return;
+                    }
+                    self.popup_job = None;
+                    let target_info = self.pending_replace.take();
+                    self.popup.dismiss();
+                    if let Some((_rid, target_hwnd, anchor)) = target_info {
+                        let owner_raw = self.main_win.hwnd().0 as isize;
+                        let bridge = self.bridge.clone();
+                        let _ = thread::Builder::new().name("replace-paste".into()).spawn(move || {
+                            let res = paste_replacement_to_foreground(
+                                HWND(owner_raw as _),
+                                HWND(target_hwnd as _),
+                                &result.text,
+                            );
+                            bridge.send(AppEvent::ReplacePasteFinished {
+                                anchor,
+                                source,
+                                translated: result,
+                                result: res,
+                            });
+                        });
+                    }
                 } else {
                     if !self.popup_job.as_ref().is_some_and(|j| j.id == id) {
                         return;
@@ -1576,9 +1997,18 @@ impl App {
                 self.target_code = code.clone();
                 self.preferences.target = code.clone();
                 let _ = save_preferences(&self.preferences, None);
+                self.popup.set_target_code(&code);
                 self.main_win.with_state(|s| s.target_code = code);
             }
-            MainAction::Screenshot => self.begin_screenshot(true),
+            MainAction::SelectTone(code) => {
+                let parsed = TranslationTone::from_code(&code);
+                self.preferences.tone = parsed.code().to_string();
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+                self.set_main_status(&format!("已切换译文风格：{}", parsed.label()), false, true);
+            }
+            MainAction::Screenshot => self.begin_screenshot(true, false),
+            MainAction::TranslateDocument(opt_path) => self.begin_doc_translation(opt_path),
             MainAction::AlignedReading => {
                 if !self.main_segments.is_empty() {
                     open_aligned_reading(self.main_win.hwnd(), &self.main_segments, self.palette);
@@ -1738,6 +2168,26 @@ impl App {
                         Ok(saved) => self.apply_profile_change(saved, true),
                         Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
                     }
+                }
+            }
+            MainAction::OpenModelManager => {
+                let cur = self.profiles.current();
+                let active_path = self.resolved_local_model_path(&cur.settings);
+                if let Some(chosen) = open_model_manager_dialog(
+                    self.main_win.hwnd(),
+                    &self.app_dir,
+                    Some(&active_path),
+                    self.palette,
+                ) {
+                    let mut next = cur.settings;
+                    next.model_path = Some(chosen);
+                    next.backend = "local".into();
+                    match self.profiles.commit(next, &cur.inference_device, None) {
+                        Ok(saved) => self.apply_profile_change(saved, true),
+                        Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
+                    }
+                } else {
+                    self.sync_main_view();
                 }
             }
             MainAction::SelectBackend(backend) => {
@@ -1950,6 +2400,11 @@ impl App {
                 self.arm_idle_timer();
                 self.sync_main_view();
             }
+            MainAction::SetOcrEngine(engine) => {
+                self.preferences.ocr_engine = engine;
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+            }
             MainAction::SetOcrLayout(layout) => {
                 self.preferences.ocr_layout = layout;
                 let _ = save_preferences(&self.preferences, None);
@@ -2036,6 +2491,12 @@ impl App {
                     }
                     self.popup.set_copied_feedback(false);
                 }
+                TIMER_POPUP_SRC_COPY_FEEDBACK => {
+                    unsafe {
+                        let _ = KillTimer(self.main_win.hwnd(), TIMER_POPUP_SRC_COPY_FEEDBACK);
+                    }
+                    self.popup.set_source_copied_feedback(false);
+                }
                 TIMER_GEOM_SAVE => {
                     unsafe {
                         let _ = KillTimer(self.main_win.hwnd(), TIMER_GEOM_SAVE);
@@ -2079,7 +2540,37 @@ impl App {
                         .upgrade_rich(job_id, src_hwnd, anchor.x, anchor.y, sel);
                 } else {
                     self.pending_rich_trigger = None;
-                    self.start_popup_translation(sel, src_hwnd, anchor, JobOrigin::Popup, true);
+                    self.start_popup_translation(sel, src_hwnd, anchor, JobOrigin::Popup, true, None);
+                }
+            }
+            PopupAction::ChangeTarget(code) => {
+                self.popup.set_target_code(&code);
+                let sel = self.popup.selection();
+                if !sel.text.trim().is_empty() {
+                    let src_hwnd = self.popup.source_hwnd();
+                    let anchor = self.popup.anchor();
+                    let origin = if self.popup_is_screenshot {
+                        JobOrigin::Screenshot
+                    } else {
+                        JobOrigin::Popup
+                    };
+                    self.start_popup_translation(sel, src_hwnd, anchor, origin, false, Some(code));
+                }
+            }
+            PopupAction::CopySource => {
+                let sel = self.popup.selection();
+                if !sel.text.is_empty() {
+                    if copy_formatted_text(self.popup.hwnd(), &sel).is_ok() {
+                        self.popup.set_source_copied_feedback(true);
+                        unsafe {
+                            let _ = SetTimer(
+                                self.main_win.hwnd(),
+                                TIMER_POPUP_SRC_COPY_FEEDBACK,
+                                1600,
+                                None,
+                            );
+                        }
+                    }
                 }
             }
             PopupAction::Copy => {
@@ -2121,6 +2612,7 @@ impl App {
                         anchor,
                         JobOrigin::Popup,
                         false,
+                        Some(self.popup.target_code()),
                     );
                 }
             }
@@ -2135,6 +2627,7 @@ impl App {
                         anchor,
                         JobOrigin::PopupWordCard,
                         false,
+                        Some(self.popup.target_code()),
                     );
                 }
             }
@@ -2170,7 +2663,8 @@ impl App {
     fn handle_tray_event(&mut self, ev: TrayEvent) {
         match ev {
             TrayEvent::Open => self.main_win.show(self.preferences.maximized),
-            TrayEvent::Screenshot => self.begin_screenshot(false),
+            TrayEvent::Screenshot => self.begin_screenshot(false, false),
+            TrayEvent::OcrOnly => self.begin_screenshot(false, true),
             TrayEvent::ToggleStartup => self.handle_main_action(MainAction::ToggleStartup),
             TrayEvent::Exit => self.shutdown(),
         }
@@ -2178,7 +2672,8 @@ impl App {
 
     fn handle_hotkey_event(&mut self, ev: HotkeyEvent) {
         match ev {
-            HotkeyEvent::Screenshot => self.begin_screenshot(false),
+            HotkeyEvent::Screenshot => self.begin_screenshot(false, false),
+            HotkeyEvent::OcrOnly => self.begin_screenshot(false, true),
             HotkeyEvent::Selection { text, x, y } => {
                 self.start_popup_translation(
                     text,
@@ -2186,6 +2681,7 @@ impl App {
                     POINT { x, y },
                     JobOrigin::Popup,
                     false,
+                    None,
                 );
             }
             HotkeyEvent::SelectionError { message, x, y } => {
@@ -2195,6 +2691,35 @@ impl App {
                     x,
                     y,
                     "划词翻译",
+                    "",
+                    false,
+                    false,
+                );
+                self.popup
+                    .complete(&RichText::plain(message), true, "", false, None);
+            }
+            HotkeyEvent::ReplaceSelection {
+                text,
+                target_hwnd,
+                x,
+                y,
+            } => {
+                self.start_popup_translation(
+                    text,
+                    target_hwnd,
+                    POINT { x, y },
+                    JobOrigin::Replace,
+                    false,
+                    None,
+                );
+            }
+            HotkeyEvent::ReplaceError { message, x, y } => {
+                self.popup.start_card(
+                    RichText::default(),
+                    0,
+                    x,
+                    y,
+                    "原地翻译替换",
                     "",
                     false,
                     false,
@@ -2283,6 +2808,7 @@ impl App {
             let _ = KillTimer(hwnd, TIMER_IDLE_UNLOAD);
             let _ = KillTimer(hwnd, TIMER_MAIN_COPY_FEEDBACK);
             let _ = KillTimer(hwnd, TIMER_POPUP_COPY_FEEDBACK);
+            let _ = KillTimer(hwnd, TIMER_POPUP_SRC_COPY_FEEDBACK);
             let _ = KillTimer(hwnd, TIMER_GEOM_SAVE);
             if !self.fg_hook.0.is_null() {
                 let _ = UnhookWinEvent(self.fg_hook);
@@ -2312,6 +2838,7 @@ fn run_ocr_pipeline(
     app_dir: &std::path::Path,
     snapshots: &[crate::platform::screenshot::MonitorSnapshot],
     bounds: RECT,
+    engine_pref: &str,
     layout: &str,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
@@ -2325,8 +2852,7 @@ fn run_ocr_pipeline(
     if cancel.load(Ordering::Relaxed) {
         return Err("__cancelled__".into());
     }
-    let bmp = encode_grayscale_bmp(w, h, &gray);
-    run_tesseract_ocr(app_dir, &bmp, layout, Some(cancel))
+    run_ocr_with_engine(app_dir, w, h, &gray, engine_pref, layout, Some(cancel))
 }
 
 fn shorten_label(s: &str, max_chars: usize) -> String {
@@ -2427,6 +2953,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let popup = SelectionPopup::create(palette, display.clone(), move |act| {
         bridge_popup.send(AppEvent::Popup(act));
     })?;
+    popup.set_target_code(&initial_target);
 
     let bridge_speech = bridge.clone();
     let speech = Speech::new(move |msg| {
@@ -2505,6 +3032,8 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         popup_job: None,
         ocr_job: None,
         pending_rich_trigger: None,
+        pending_replace: None,
+        popup_is_screenshot: false,
         main_source: RichText::default(),
         main_result: RichText::default(),
         main_segments: Vec::new(),

@@ -1,0 +1,550 @@
+//! Interactive Shortcut Recorder & Shortcut-Only Application Rules dialog
+//! (`快捷键与应用规则`) supporting all 4 global hotkeys with live key-combo recording.
+
+use super::host::{draw_input_shell, pick_exe_files, rect_contains, run_fluent_dialog, FluentDialogModel};
+use crate::core::config::{is_valid_exe_name, Hotkey, InteractionSettings};
+use crate::platform::theme::scale_px;
+use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
+use crate::ui::palette::Palette;
+use crate::ui::richedit::RichEditBox;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+struct InteractionModel {
+    hotkeys: [Hotkey; 4],
+    recording: Option<usize>,
+    apps_box: RichEditBox,
+    apps_track: Option<D2D_RECT_F>,
+    error: String,
+    out: Arc<RefCell<Option<InteractionSettings>>>,
+}
+
+const HOTKEY_LABELS: [&str; 4] = [
+    "划词翻译",
+    "截屏翻译",
+    "原地替换翻译",
+    "截屏识字（仅复制）",
+];
+
+impl InteractionModel {
+    fn layout_children(&self, hwnd: HWND, dpi: u32) {
+        let px = |v| scale_px(v, dpi);
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        let card2_top = px(236);
+        let box_top = card2_top + px(60);
+        let box_bot = ch - px(92);
+        let box_h = (box_bot - box_top).max(px(48));
+        self.apps_box
+            .set_bounds(px(40), box_top, (cw - px(92)).max(120), box_h);
+    }
+
+    fn validate_duplicates(&mut self) -> bool {
+        let candidate = InteractionSettings {
+            selection: self.hotkeys[0].clone(),
+            screenshot: self.hotkeys[1].clone(),
+            replace_selection: self.hotkeys[2].clone(),
+            ocr_only: self.hotkeys[3].clone(),
+            shortcut_only: BTreeSet::new(),
+        };
+        if candidate.has_duplicate_hotkeys() {
+            self.error = "4 组全局快捷键不能重复，请为冲突项录制其他按键。".into();
+            false
+        } else {
+            self.error.clear();
+            true
+        }
+    }
+
+    fn submit(&mut self) -> bool {
+        if !self.validate_duplicates() {
+            return false;
+        }
+        let mut set = BTreeSet::new();
+        for line in self.apps_box.get_text().lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if !is_valid_exe_name(t) {
+                self.error = "应用规则中请填写 .exe 文件名，例如 msedge.exe。".into();
+                return false;
+            }
+            set.insert(t.to_lowercase());
+        }
+        *self.out.borrow_mut() = Some(InteractionSettings {
+            selection: self.hotkeys[0].clone(),
+            screenshot: self.hotkeys[1].clone(),
+            replace_selection: self.hotkeys[2].clone(),
+            ocr_only: self.hotkeys[3].clone(),
+            shortcut_only: set,
+        });
+        true
+    }
+}
+
+impl FluentDialogModel for InteractionModel {
+    fn paint(
+        &mut self,
+        c: &mut Canvas<'_>,
+        w: f32,
+        h: f32,
+        sc: f32,
+        dpi: u32,
+        pal: Palette,
+        hover: Option<u32>,
+        pressed: Option<u32>,
+        hits: &mut Vec<HitBox<u32>>,
+    ) {
+        // Card 1: Interactive Shortcut Recorder (4 global hotkeys)
+        let c1 = D2D_RECT_F {
+            left: 20.0 * sc,
+            top: 14.0 * sc,
+            right: w - 20.0 * sc,
+            bottom: 224.0 * sc,
+        };
+        c.draw_card(c1, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_text(
+            "全局快捷键（点击录制组合键）",
+            D2D_RECT_F {
+                left: c1.left + 16.0 * sc,
+                top: c1.top + 10.0 * sc,
+                right: c1.right - 104.0 * sc,
+                bottom: c1.top + 32.0 * sc,
+            },
+            13.0 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+        let reset_r = D2D_RECT_F {
+            left: c1.right - 16.0 * sc - 84.0 * sc,
+            top: c1.top + 8.0 * sc,
+            right: c1.right - 16.0 * sc,
+            bottom: c1.top + 34.0 * sc,
+        };
+        c.draw_pill_button(
+            reset_r,
+            "恢复默认",
+            None,
+            BtnStyle::Ghost,
+            hover == Some(4),
+            pressed == Some(4),
+            false,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: 4,
+            rect: reset_r,
+            enabled: true,
+        });
+
+        for i in 0..4 {
+            let y = c1.top + 42.0 * sc + (i as f32) * 38.0 * sc;
+            c.draw_text(
+                HOTKEY_LABELS[i],
+                D2D_RECT_F {
+                    left: c1.left + 16.0 * sc,
+                    top: y,
+                    right: c1.left + 164.0 * sc,
+                    bottom: y + 30.0 * sc,
+                },
+                12.0 * sc,
+                0,
+                0,
+                pal.muted,
+                false,
+            );
+            let pill = D2D_RECT_F {
+                left: c1.left + 170.0 * sc,
+                top: y,
+                right: c1.right - 16.0 * sc,
+                bottom: y + 30.0 * sc,
+            };
+            let id = 10 + i as u32;
+            let is_rec = self.recording == Some(i);
+            let is_dup = (0..4).any(|j| j != i && self.hotkeys[j] == self.hotkeys[i]);
+            let bg = if is_rec {
+                pal.accent_soft
+            } else if hover == Some(id) {
+                pal.hover
+            } else {
+                pal.subtle
+            };
+            let border = if is_rec {
+                pal.accent
+            } else if is_dup {
+                pal.error
+            } else {
+                pal.border
+            };
+            c.fill_round_rect(pill, 7.0 * sc, bg, 1.0);
+            c.stroke_round_rect(pill, 7.0 * sc, border, if is_rec { 1.6 } else { 1.0 }, 1.0);
+            c.draw_icon(
+                IconKind::Keyboard,
+                D2D_RECT_F {
+                    left: pill.left + 10.0 * sc,
+                    top: pill.top + 8.0 * sc,
+                    right: pill.left + 24.0 * sc,
+                    bottom: pill.bottom - 8.0 * sc,
+                },
+                if is_rec { pal.accent } else { pal.muted },
+            );
+            let text = if is_rec {
+                "请直接按下组合键…（Esc 取消）".to_string()
+            } else {
+                self.hotkeys[i].label()
+            };
+            c.draw_text(
+                &text,
+                D2D_RECT_F {
+                    left: pill.left + 32.0 * sc,
+                    top: pill.top,
+                    right: pill.right - 74.0 * sc,
+                    bottom: pill.bottom,
+                },
+                12.0 * sc,
+                if is_rec { 1 } else { 2 },
+                0,
+                if is_rec {
+                    pal.accent_text
+                } else if is_dup {
+                    pal.error
+                } else {
+                    pal.ink
+                },
+                false,
+            );
+            if !is_rec {
+                c.draw_text(
+                    "点击修改",
+                    D2D_RECT_F {
+                        left: pill.right - 72.0 * sc,
+                        top: pill.top,
+                        right: pill.right - 10.0 * sc,
+                        bottom: pill.bottom,
+                    },
+                    10.5 * sc,
+                    0,
+                    2,
+                    pal.muted,
+                    false,
+                );
+            }
+            hits.push(HitBox {
+                id,
+                rect: pill,
+                enabled: true,
+            });
+        }
+
+        // Card 2: Shortcut-only apps
+        let c2 = D2D_RECT_F {
+            left: 20.0 * sc,
+            top: 236.0 * sc,
+            right: w - 20.0 * sc,
+            bottom: h - 74.0 * sc,
+        };
+        c.draw_card(c2, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_text(
+            "仅使用快捷键的应用",
+            D2D_RECT_F {
+                left: c2.left + 16.0 * sc,
+                top: c2.top + 10.0 * sc,
+                right: c2.right - 120.0 * sc,
+                bottom: c2.top + 30.0 * sc,
+            },
+            13.0 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+        c.draw_text(
+            "每行填写一个 .exe 文件名（在这些应用中不弹悬停图标）",
+            D2D_RECT_F {
+                left: c2.left + 16.0 * sc,
+                top: c2.top + 31.0 * sc,
+                right: c2.right - 120.0 * sc,
+                bottom: c2.top + 48.0 * sc,
+            },
+            11.0 * sc,
+            0,
+            0,
+            pal.muted,
+            false,
+        );
+        let browse_r = D2D_RECT_F {
+            left: c2.right - 16.0 * sc - 96.0 * sc,
+            top: c2.top + 14.0 * sc,
+            right: c2.right - 16.0 * sc,
+            bottom: c2.top + 42.0 * sc,
+        };
+        c.draw_pill_button(
+            browse_r,
+            "浏览应用…",
+            None,
+            BtnStyle::Secondary,
+            hover == Some(3),
+            pressed == Some(3),
+            false,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: 3,
+            rect: browse_r,
+            enabled: true,
+        });
+
+        let inner_box = D2D_RECT_F {
+            left: c2.left + 14.0 * sc,
+            top: c2.top + 54.0 * sc,
+            right: c2.right - 14.0 * sc,
+            bottom: c2.bottom - 12.0 * sc,
+        };
+        draw_input_shell(c, inner_box, sc, &pal);
+        if let Some(ss) = self.apps_box.scroll_state() {
+            let tr = D2D_RECT_F {
+                left: inner_box.right - 10.0 * sc,
+                top: inner_box.top + 6.0 * sc,
+                right: inner_box.right - 2.0 * sc,
+                bottom: inner_box.bottom - 6.0 * sc,
+            };
+            self.apps_track = Some(tr);
+            c.draw_fluent_scrollbar(tr, ss.ratio_top, ss.ratio_size, false, false, sc, &pal);
+        } else {
+            self.apps_track = None;
+        }
+
+        if !self.error.is_empty() {
+            c.draw_text(
+                &self.error,
+                D2D_RECT_F {
+                    left: 20.0 * sc,
+                    top: c2.bottom + 6.0 * sc,
+                    right: w - 20.0 * sc,
+                    bottom: c2.bottom + 24.0 * sc,
+                },
+                11.5 * sc,
+                0,
+                0,
+                pal.error,
+                false,
+            );
+        }
+
+        let by = h - 46.0 * sc;
+        let bh = 32.0 * sc;
+        let save_r = D2D_RECT_F {
+            left: w - 20.0 * sc - 96.0 * sc,
+            top: by,
+            right: w - 20.0 * sc,
+            bottom: by + bh,
+        };
+        let cancel_r = D2D_RECT_F {
+            left: save_r.left - 8.0 * sc - 78.0 * sc,
+            top: by,
+            right: save_r.left - 8.0 * sc,
+            bottom: by + bh,
+        };
+        c.draw_pill_button(
+            cancel_r,
+            "取消",
+            None,
+            BtnStyle::Secondary,
+            hover == Some(2),
+            pressed == Some(2),
+            false,
+            dpi,
+            &pal,
+        );
+        c.draw_pill_button(
+            save_r,
+            "保存规则",
+            None,
+            BtnStyle::Primary,
+            hover == Some(1),
+            pressed == Some(1),
+            false,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: 2,
+            rect: cancel_r,
+            enabled: true,
+        });
+        hits.push(HitBox {
+            id: 1,
+            rect: save_r,
+            enabled: true,
+        });
+    }
+
+    fn on_click(&mut self, hwnd: HWND, id: u32, _anchor: D2D_RECT_F, _y: f32) -> bool {
+        match id {
+            10..=13 => {
+                let idx = (id - 10) as usize;
+                self.recording = if self.recording == Some(idx) {
+                    None
+                } else {
+                    unsafe {
+                        let _ = SetFocus(hwnd);
+                    }
+                    Some(idx)
+                };
+                false
+            }
+            4 => {
+                let def = InteractionSettings::default();
+                self.hotkeys = [def.selection, def.screenshot, def.replace_selection, def.ocr_only];
+                self.recording = None;
+                self.error.clear();
+                false
+            }
+            3 => {
+                self.recording = None;
+                let picked = pick_exe_files(hwnd);
+                if !picked.is_empty() {
+                    let mut lines = self.apps_box.get_text().trim().to_string();
+                    for name in picked {
+                        if !lines.is_empty() {
+                            lines.push('\n');
+                        }
+                        lines.push_str(&name);
+                    }
+                    self.apps_box.set_plain(&lines);
+                }
+                false
+            }
+            1 => self.submit(),
+            2 => true,
+            _ => false,
+        }
+    }
+
+    fn on_key_down(&mut self, _hwnd: HWND, vk: u32) -> (bool, bool) {
+        let Some(idx) = self.recording else {
+            return (false, false);
+        };
+        if vk == VK_ESCAPE.0 as u32 {
+            self.recording = None;
+            return (true, false);
+        }
+        // Ignore pure modifier presses while recording
+        if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+            return (true, false);
+        }
+        let down = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
+            (GetKeyState(k.0 as i32) as u16) & 0x8000 != 0
+        };
+        let ctrl = down(VK_CONTROL);
+        let alt = down(VK_MENU);
+        let shift = down(VK_SHIFT);
+        let win = down(VK_LWIN) || down(VK_RWIN);
+        if let Some(hk) = Hotkey::from_live_key(ctrl, alt, shift, win, vk) {
+            self.hotkeys[idx] = hk;
+            self.recording = None;
+            let _ = self.validate_duplicates();
+        } else {
+            self.error = "请按 Ctrl / Alt / Win 搭配字母、数字或 F1–F12。".into();
+        }
+        (true, false)
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32) -> bool {
+        if let Some(tr) = self.apps_track {
+            if rect_contains(tr, x, y) {
+                let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
+                self.apps_box.scroll_to_fraction(frac);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_drag(&mut self, _x: f32, y: f32) -> bool {
+        if let Some(tr) = self.apps_track {
+            let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
+            self.apps_box.scroll_to_fraction(frac);
+            return true;
+        }
+        false
+    }
+
+    fn on_enter_key(&mut self, _hwnd: HWND) -> bool {
+        if self.recording.is_some() {
+            return false;
+        }
+        self.submit()
+    }
+
+    fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32, _font: HFONT) {
+        self.layout_children(hwnd, dpi);
+    }
+}
+
+pub fn open_interaction_dialog(
+    owner: HWND,
+    current: &InteractionSettings,
+    palette: Palette,
+) -> Option<InteractionSettings> {
+    let result = Arc::new(RefCell::new(None));
+    let out = Arc::clone(&result);
+    let init_hotkeys = [
+        current.selection.clone(),
+        current.screenshot.clone(),
+        current.replace_selection.clone(),
+        current.ocr_only.clone(),
+    ];
+    let apps_init = current
+        .shortcut_only
+        .iter()
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    run_fluent_dialog(owner, "快捷键与应用规则", 580, 520, palette, move |hwnd, dpi, _font| {
+        let mut apps_box = RichEditBox::create_with_scrollbar(
+            hwnd,
+            23,
+            false,
+            palette.card,
+            palette.ink,
+            "",
+            10,
+            3,
+            false,
+        )
+        .unwrap();
+        apps_box.set_plain(&apps_init);
+
+        let model = InteractionModel {
+            hotkeys: init_hotkeys,
+            recording: None,
+            apps_box,
+            apps_track: None,
+            error: String::new(),
+            out,
+        };
+        model.layout_children(hwnd, dpi);
+        Box::new(model)
+    });
+    let val = result.borrow().clone();
+    val
+}

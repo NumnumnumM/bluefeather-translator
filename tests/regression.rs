@@ -8,15 +8,29 @@ use bluefeather_translator::core::backend::{
 use bluefeather_translator::core::cloud::{
     read_chat_stream, CloudBackend, MAX_CUMULATIVE_STREAM_BYTES,
 };
-use bluefeather_translator::core::config::{CloudSettings, Hotkey, ModelProfilesStore, ModelSettings};
-use bluefeather_translator::core::crypto::sha256_hex;
+use bluefeather_translator::core::config::{
+    load_interaction_settings, save_interaction_settings, CloudSettings, Hotkey,
+    InteractionSettings, ModelProfilesStore, ModelSettings,
+};
+use bluefeather_translator::core::crypto::{sha256_hex, Sha256Hasher};
+use bluefeather_translator::core::doc_file::{
+    default_output_path, parse_srt, translate_document_file, DocFileFormat, DocOutputMode,
+};
 use bluefeather_translator::core::document::merge_soft_lines;
-use bluefeather_translator::core::glossary::{Glossary, GlossaryEntry};
+use bluefeather_translator::core::glossary::{
+    Glossary, GlossaryEntry, MAX_ENTRIES, MAX_GLOSSARY_IMPORT_BYTES,
+};
 use bluefeather_translator::core::history::{cache_key, export_records, HistoryStore};
 use bluefeather_translator::core::local_engine::LlamaCppBackend;
+use bluefeather_translator::core::model_manager::{
+    download_model_resumable, format_size_human, scan_local_models,
+};
+use bluefeather_translator::core::prompt::{compose_effective_prompt, TranslationTone};
 use bluefeather_translator::core::rich_text::{InlineStyle, RichText, StyleSpan};
 use bluefeather_translator::platform::clipboard::{decode_cf_html, encode_cf_html};
-use bluefeather_translator::platform::screenshot::{encode_grayscale_bmp, strip_cjk_ocr_spaces};
+use bluefeather_translator::platform::screenshot::{
+    encode_grayscale_bmp, strip_cjk_ocr_spaces, winrt_ocr_available,
+};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
@@ -1075,4 +1089,387 @@ fn platform_cf_html_ocr_bmp_hotkey_and_soft_lines() {
     let hk = Hotkey::parse("Ctrl+Alt+T").unwrap();
     assert_eq!(hk.label(), "Ctrl + Alt + T");
     assert!(Hotkey::parse("A").is_err()); // requires modifier
+}
+
+// ---------------------------------------------------------------------------
+// 6. v2.1.0 Features: Glossary I/O, Tones, 4-Hotkey Recorder, Doc/SRT, Model Manager
+// ---------------------------------------------------------------------------
+
+#[test]
+fn glossary_json_and_csv_import_export_roundtrip_and_edge_cases() {
+    let tmp = TempDir::new("glossary-io");
+    let mut g = Glossary::default();
+    g.protect_literals = false;
+    g.entries.push(GlossaryEntry {
+        source: "OpenAI, Inc.".into(),
+        translation: "开放人工智能".into(),
+        target: "zh".into(),
+    });
+    g.entries.push(GlossaryEntry {
+        source: "=FORMULA".into(),
+        translation: "+PLUS".into(),
+        target: String::new(),
+    });
+
+    // CSV export: UTF-8 BOM + formula-injection neutralization + quoting
+    let csv_path = tmp.0.join("terms.csv");
+    g.export_file(&csv_path).unwrap();
+    let raw_csv = fs::read_to_string(&csv_path).unwrap();
+    assert!(raw_csv.starts_with('\u{FEFF}'));
+    assert!(raw_csv.contains("'=FORMULA"));
+    assert!(raw_csv.contains("'+PLUS"));
+
+    // CSV round-trip un-guards formula prefix transparently
+    let rep_csv_rt = Glossary::import_file(&csv_path, &Glossary::default()).unwrap();
+    assert_eq!(rep_csv_rt.added, 2);
+    assert_eq!(rep_csv_rt.glossary.entries[1].source, "=FORMULA");
+    assert_eq!(rep_csv_rt.glossary.entries[1].translation, "+PLUS");
+
+    // JSON export & round-trip import
+    let json_path = tmp.0.join("terms.json");
+    g.export_file(&json_path).unwrap();
+    let base = Glossary::default();
+    assert!(base.protect_literals);
+    let rep = Glossary::import_file(&json_path, &base).unwrap();
+    assert_eq!(rep.added, 2);
+    assert_eq!(rep.updated, 0);
+    assert!(!rep.glossary.protect_literals);
+    assert_eq!(rep.glossary.entries.len(), 2);
+
+    // Re-importing bare JSON array preserves existing protect_literals, updates existing,
+    // and skips intra-file duplicates & invalid empty sources
+    let bare_path = tmp.0.join("bare.json");
+    fs::write(
+        &bare_path,
+        r#"[
+            {"source":"OpenAI, Inc.","translation":"OpenAI 公司","target":"zh"},
+            {"source":"OpenAI, Inc.","translation":"重复条目应跳过","target":"zh"},
+            {"source":"Rust","translation":"Rust 语言","target":"EN"},
+            {"source":"","translation":"invalid","target":""}
+        ]"#,
+    )
+    .unwrap();
+    let rep2 = Glossary::import_file(&bare_path, &rep.glossary).unwrap();
+    assert!(!rep2.glossary.protect_literals);
+    assert_eq!(rep2.added, 1);
+    assert_eq!(rep2.updated, 1);
+    assert_eq!(rep2.skipped, 2);
+    let updated = rep2
+        .glossary
+        .entries
+        .iter()
+        .find(|e| e.source == "OpenAI, Inc.")
+        .unwrap();
+    assert_eq!(updated.translation, "OpenAI 公司");
+    let rust_entry = rep2
+        .glossary
+        .entries
+        .iter()
+        .find(|e| e.source == "Rust")
+        .unwrap();
+    assert_eq!(rust_entry.target, "en");
+
+    // CSV import handles RFC-4180 quotes and canonical target codes
+    let csv_in = tmp.0.join("in.csv");
+    fs::write(
+        &csv_in,
+        "\u{FEFF}source,translation,target\r\n\"A, \"\"B\"\"\",\"甲, 乙\",ZH-HANT\r\n",
+    )
+    .unwrap();
+    let rep3 = Glossary::import_file(&csv_in, &Glossary::default()).unwrap();
+    assert_eq!(rep3.added, 1);
+    assert_eq!(rep3.glossary.entries[0].source, "A, \"B\"");
+    assert_eq!(rep3.glossary.entries[0].translation, "甲, 乙");
+    assert_eq!(rep3.glossary.entries[0].target, "zh-Hant");
+
+    // Cap enforcement at MAX_ENTRIES and >2MB rejection
+    let mut rows = String::from("source,translation\n");
+    for i in 0..(MAX_ENTRIES + 15) {
+        rows.push_str(&format!("term_{i},译_{i}\n"));
+    }
+    let big_csv = tmp.0.join("many.csv");
+    fs::write(&big_csv, rows).unwrap();
+    let rep_cap = Glossary::import_file(&big_csv, &Glossary::default()).unwrap();
+    assert_eq!(rep_cap.glossary.entries.len(), MAX_ENTRIES);
+    assert_eq!(rep_cap.added, MAX_ENTRIES);
+    assert_eq!(rep_cap.skipped, 15);
+
+    let huge = tmp.0.join("huge.json");
+    fs::write(&huge, vec![b' '; MAX_GLOSSARY_IMPORT_BYTES + 16]).unwrap();
+    assert!(Glossary::import_file(&huge, &Glossary::default()).is_err());
+}
+
+#[test]
+fn tone_presets_compose_prompts_and_preserve_v2_cache_compatibility() {
+    assert_eq!(compose_effective_prompt(None, "standard"), None);
+    assert_eq!(compose_effective_prompt(None, "unknown-tone"), None);
+    assert_eq!(
+        compose_effective_prompt(Some("Custom {target_language}: {text}"), "standard").as_deref(),
+        Some("Custom {target_language}: {text}")
+    );
+
+    let acad = compose_effective_prompt(None, "academic").unwrap();
+    let tech = compose_effective_prompt(None, "technical").unwrap();
+    let conc = compose_effective_prompt(None, "concise").unwrap();
+    assert!(acad.contains("{text}") && acad.contains("学术"));
+    assert!(tech.contains("{text}") && tech.contains("技术"));
+    assert!(conc.contains("{text}") && conc.contains("简洁"));
+    assert_eq!(TranslationTone::from_code("ACADEMIC"), TranslationTone::Academic);
+
+    let id = serde_json::json!({"backend": "local", "path": "m.gguf"});
+    let rt = RichText::plain("Hello world");
+    let k_std = cache_key(&rt, "zh", &id, None, None);
+    let k_acad = cache_key(&rt, "zh", &id, Some(&acad), None);
+    let k_tech = cache_key(&rt, "zh", &id, Some(&tech), None);
+    assert_ne!(k_std, k_acad);
+    assert_ne!(k_acad, k_tech);
+}
+
+#[test]
+fn four_hotkeys_live_capture_and_legacy_config_compat() {
+    // Live key capture validation
+    assert!(Hotkey::from_live_key(true, true, false, false, 0x11).is_none()); // Ctrl alone
+    assert!(Hotkey::from_live_key(false, false, false, false, b'R' as u32).is_none()); // no mod
+    let live = Hotkey::from_live_key(true, true, false, false, b'R' as u32).unwrap();
+    assert_eq!(live.label(), "Ctrl + Alt + R");
+    let f5 = Hotkey::from_live_key(true, false, true, false, 0x74).unwrap();
+    assert_eq!(f5.label(), "Ctrl + Shift + F5");
+
+    // Duplicate detection across 4 hotkeys
+    let mut inter = InteractionSettings::default();
+    assert!(!inter.has_duplicate_hotkeys());
+    inter.ocr_only = inter.replace_selection.clone();
+    assert!(inter.has_duplicate_hotkeys());
+
+    // Legacy 2-hotkey JSON loads cleanly with defaults for new hotkeys
+    let tmp = TempDir::new("legacy-inter");
+    let cfg = tmp.0.join("interaction.json");
+    fs::write(
+        &cfg,
+        r#"{"selection":"Ctrl+Shift+T","screenshot":"Ctrl+Shift+O","shortcut_only":["Code.exe"]}"#,
+    )
+    .unwrap();
+    let loaded = load_interaction_settings(Some(&cfg));
+    assert_eq!(loaded.selection.label(), "Ctrl + Shift + T");
+    assert_eq!(loaded.screenshot.label(), "Ctrl + Shift + O");
+    assert_eq!(loaded.replace_selection.label(), "Ctrl + Alt + R");
+    assert_eq!(loaded.ocr_only.label(), "Ctrl + Alt + S");
+    assert!(loaded.shortcut_only.contains("code.exe"));
+
+    save_interaction_settings(&loaded, Some(&cfg)).unwrap();
+    let reloaded = load_interaction_settings(Some(&cfg));
+    assert_eq!(reloaded.replace_selection.label(), "Ctrl + Alt + R");
+    assert_eq!(reloaded.ocr_only.label(), "Ctrl + Alt + S");
+}
+
+struct MockDocEngine;
+impl TranslationEngine for MockDocEngine {
+    fn complete_instruction(
+        &self,
+        instruction: &str,
+        _temperature: f32,
+        _cancel: Option<&AtomicBool>,
+        _on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        Ok(instruction.to_string())
+    }
+
+    fn translate_plain(
+        &self,
+        text: &str,
+        target: &str,
+        _prompt_template: Option<&str>,
+        _glossary_block: &str,
+        _cancel: Option<&AtomicBool>,
+        _on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        Ok(format!("[{target}] {}", text.trim()))
+    }
+}
+
+#[test]
+fn document_and_subtitle_translation_pure_and_bilingual() {
+    let tmp = TempDir::new("doc-translate");
+    assert_eq!(DocFileFormat::from_path(&tmp.0.join("a.srt")).unwrap(), DocFileFormat::Srt);
+    assert_eq!(DocFileFormat::from_path(&tmp.0.join("a.md")).unwrap(), DocFileFormat::Md);
+    assert!(DocFileFormat::from_path(&tmp.0.join("a.pdf")).is_err());
+
+    // SRT bilingual translation preserves indices & timestamps identically
+    let srt_in = tmp.0.join("movie.srt");
+    fs::write(
+        &srt_in,
+        "1\n00:00:01,000 --> 00:00:03,500\nHello world.\n\n2\n00:00:04,000 --> 00:00:06,000\nGood night!\n",
+    )
+    .unwrap();
+    let srt_out = default_output_path(&srt_in, "zh", DocOutputMode::Bilingual);
+    let mut progress_hits = Vec::new();
+    let count = translate_document_file(
+        &srt_in,
+        &srt_out,
+        DocOutputMode::Bilingual,
+        &MockDocEngine,
+        "zh",
+        None,
+        None,
+        None,
+        &mut |d, t| progress_hits.push((d, t)),
+    )
+    .unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(progress_hits, vec![(1, 2), (2, 2)]);
+    let cues = parse_srt(&fs::read_to_string(&srt_out).unwrap()).unwrap();
+    assert_eq!(cues.len(), 2);
+    assert_eq!(cues[0].timing, "00:00:01,000 --> 00:00:03,500");
+    assert_eq!(cues[0].text, "Hello world.\n[zh] Hello world.");
+    assert_eq!(cues[1].text, "Good night!\n[zh] Good night!");
+
+    // Markdown pure translation preserves fenced code blocks untouched
+    let md_in = tmp.0.join("guide.md");
+    fs::write(
+        &md_in,
+        "# Welcome\n\n```rust\nlet x = 42;\n```\n\nEnd paragraph.\n",
+    )
+    .unwrap();
+    let md_out = default_output_path(&md_in, "zh", DocOutputMode::TranslatedOnly);
+    translate_document_file(
+        &md_in,
+        &md_out,
+        DocOutputMode::TranslatedOnly,
+        &MockDocEngine,
+        "zh",
+        None,
+        None,
+        None,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let md_res = fs::read_to_string(&md_out).unwrap();
+    assert!(md_res.contains("let x = 42;"));
+    assert!(md_res.contains("[zh]"));
+}
+
+#[test]
+fn streaming_sha256_and_resumable_model_download_with_range_and_verification() {
+    // 1. Streaming SHA-256 matches one-shot sha256_hex across arbitrary chunk sizes
+    let payload: Vec<u8> = (0..12_345usize).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+    let expected_hash = sha256_hex(&payload);
+    let mut hasher = Sha256Hasher::new();
+    for chunk in payload.chunks(777) {
+        hasher.update(chunk);
+    }
+    assert_eq!(hasher.finalize_hex(), expected_hash);
+
+    // 2. Local HTTP server supporting Range: bytes=N- (206 Partial Content)
+    let payload_arc = Arc::new(payload.clone());
+    let saw_range = Arc::new(AtomicBool::new(false));
+    let saw_range_bg = Arc::clone(&saw_range);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut conn, _)) => {
+                    let _ = conn.set_nonblocking(false);
+                    let mut reader = BufReader::new(conn.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    let _ = reader.read_line(&mut req_line);
+                    let mut range_start: Option<usize> = None;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let t = line.trim();
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            if k.eq_ignore_ascii_case("range") {
+                                if let Some(rest) = v.trim().strip_prefix("bytes=") {
+                                    if let Some(s) = rest.split('-').next() {
+                                        range_start = s.parse().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(start) = range_start {
+                        saw_range_bg.store(true, Ordering::Relaxed);
+                        let slice = &payload_arc[start.min(payload_arc.len())..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(slice);
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_arc.len()
+                        );
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(&payload_arc);
+                    }
+                    let _ = conn.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = TempDir::new("model-dl");
+    let url = format!("http://127.0.0.1:{port}/test.gguf");
+    let cancel = AtomicBool::new(false);
+
+    // Pre-seed partial .part file to verify HTTP Range resume
+    let part = tmp.0.join("test-model.gguf.part");
+    fs::write(&part, &payload[..4096]).unwrap();
+
+    let mut last_bytes = 0u64;
+    let final_path = download_model_resumable(
+        &url,
+        "test-model.gguf",
+        &tmp.0,
+        Some(&expected_hash),
+        &cancel,
+        &mut |d, _t| {
+            assert!(d >= last_bytes);
+            last_bytes = d;
+        },
+    )
+    .unwrap();
+    assert!(saw_range.load(Ordering::Relaxed), "expected HTTP Range resume request");
+    assert_eq!(fs::read(&final_path).unwrap(), payload);
+    assert!(!part.exists());
+
+    // SHA-256 mismatch must fail and remove bad file
+    let bad_dir = tmp.0.join("bad");
+    assert!(download_model_resumable(
+        &url,
+        "test-model.gguf",
+        &bad_dir,
+        Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        &cancel,
+        &mut |_, _| {},
+    )
+    .is_err());
+    assert!(!bad_dir.join("test-model.gguf").exists());
+
+    // Formatting & scanner smoke
+    assert_eq!(format_size_human(1536 * 1024 * 1024), "1.50 GB");
+    let scanned = scan_local_models(&tmp.0);
+    assert!(scanned.iter().all(|m| m.file_name.to_lowercase().ends_with(".gguf")));
+
+    // WinRT OCR probe must execute cleanly without panicking
+    let _ = winrt_ocr_available();
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = server.join();
 }

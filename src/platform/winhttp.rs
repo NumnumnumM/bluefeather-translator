@@ -12,7 +12,8 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY,
     WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_REDIRECTS,
     WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE,
 };
 
 #[derive(Debug, Clone)]
@@ -113,7 +114,19 @@ impl HttpClient {
         headers: &[(&str, String)],
         timeout_ms: u32,
     ) -> Result<HttpResponseStream<'_>, HttpError> {
-        self.send_request("GET", url, headers, None, timeout_ms, None)
+        self.send_request("GET", url, headers, None, timeout_ms, None, false)
+    }
+
+    /// Public unauthenticated download GET that follows HTTPS redirects (e.g. HuggingFace CDN)
+    /// and supports `Range` resume + cancellation.
+    pub fn get_download_stream<'c>(
+        &self,
+        url: &ParsedUrl,
+        headers: &[(&str, String)],
+        timeout_ms: u32,
+        cancel: Option<&'c AtomicBool>,
+    ) -> Result<HttpResponseStream<'c>, HttpError> {
+        self.send_request("GET", url, headers, None, timeout_ms, cancel, true)
     }
 
     pub fn post_stream<'c>(
@@ -124,9 +137,10 @@ impl HttpClient {
         timeout_ms: u32,
         cancel: Option<&'c AtomicBool>,
     ) -> Result<HttpResponseStream<'c>, HttpError> {
-        self.send_request("POST", url, headers, Some(body), timeout_ms, cancel)
+        self.send_request("POST", url, headers, Some(body), timeout_ms, cancel, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_request<'c>(
         &self,
         verb: &str,
@@ -135,6 +149,7 @@ impl HttpClient {
         body: Option<&[u8]>,
         timeout_ms: u32,
         cancel: Option<&'c AtomicBool>,
+        allow_redirects: bool,
     ) -> Result<HttpResponseStream<'c>, HttpError> {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(HttpError::Cancelled);
@@ -174,16 +189,18 @@ impl HttpClient {
         let rw_ms = timeout_ms as i32;
         unsafe {
             let _ = WinHttpSetTimeouts(req.0, connect_ms, connect_ms, rw_ms, rw_ms);
-            // Disable redirects to avoid leaking Bearer credentials across origins.
-            let opt = WINHTTP_DISABLE_REDIRECTS;
-            let _ = WinHttpSetOption(
-                Some(req.0),
-                WINHTTP_OPTION_DISABLE_FEATURE,
-                Some(std::slice::from_raw_parts(
-                    &opt as *const u32 as *const u8,
-                    std::mem::size_of::<u32>(),
-                )),
-            );
+            if !allow_redirects {
+                // Disable redirects to avoid leaking Bearer credentials across origins.
+                let opt = WINHTTP_DISABLE_REDIRECTS;
+                let _ = WinHttpSetOption(
+                    Some(req.0),
+                    WINHTTP_OPTION_DISABLE_FEATURE,
+                    Some(std::slice::from_raw_parts(
+                        &opt as *const u32 as *const u8,
+                        std::mem::size_of::<u32>(),
+                    )),
+                );
+            }
         }
 
         let mut header_block = String::new();
@@ -253,11 +270,34 @@ impl HttpClient {
             String::new()
         };
 
+        let mut cl_buf = [0u16; 64];
+        let mut cl_bytes = (cl_buf.len() * 2) as u32;
+        let content_length = if unsafe {
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                PCWSTR::null(),
+                Some(cl_buf.as_mut_ptr() as *mut c_void),
+                &mut cl_bytes,
+                std::ptr::null_mut(),
+            )
+        }
+        .is_ok()
+        {
+            String::from_utf16_lossy(&cl_buf[..(cl_bytes as usize / 2)])
+                .trim()
+                .parse::<u64>()
+                .ok()
+        } else {
+            None
+        };
+
         Ok(HttpResponseStream {
             _conn: conn,
             req,
             status: status as u16,
             content_type,
+            content_length,
             cancel,
             buf: [0u8; 4096],
             pos: 0,
@@ -271,6 +311,7 @@ pub struct HttpResponseStream<'c> {
     req: WinHttpHandle,
     pub status: u16,
     pub content_type: String,
+    pub content_length: Option<u64>,
     cancel: Option<&'c AtomicBool>,
     buf: [u8; 4096],
     pos: usize,
