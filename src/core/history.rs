@@ -301,6 +301,23 @@ pub struct HistoryRecord {
     pub segments: Vec<(RichText, RichText)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VocabFilter {
+    All,
+    Unmastered,
+    Mastered,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VocabCard {
+    pub id: i64,
+    pub word: String,
+    pub definition: String,
+    pub target: String,
+    pub mastered: bool,
+    pub created_at: String,
+}
+
 /// Build deterministic JSON with sorted keys and no spaces (matching Python's
 /// `json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))`).
 fn canonical_json(val: &serde_json::Value) -> String {
@@ -478,7 +495,8 @@ impl HistoryStore {
                 model_label TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 favourite INTEGER NOT NULL DEFAULT 0,
-                segments TEXT NOT NULL DEFAULT '[]'
+                segments TEXT NOT NULL DEFAULT '[]',
+                mastered INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS cache (
                 key TEXT PRIMARY KEY,
@@ -490,18 +508,25 @@ impl HistoryStore {
             CREATE INDEX IF NOT EXISTS cache_accessed ON cache(accessed);",
         )?;
         for table in ["history", "cache"] {
-            let stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
             let mut has_segments = false;
-            while stmt.step()? {
-                if stmt.col_str(1) == "segments" {
-                    has_segments = true;
-                    break;
+            let mut has_mastered = false;
+            {
+                let stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                while stmt.step()? {
+                    match stmt.col_str(1).as_str() {
+                        "segments" => has_segments = true,
+                        "mastered" => has_mastered = true,
+                        _ => {}
+                    }
                 }
             }
             if !has_segments {
                 conn.exec(&format!(
                     "ALTER TABLE {table} ADD COLUMN segments TEXT NOT NULL DEFAULT '[]'"
                 ))?;
+            }
+            if table == "history" && !has_mastered {
+                conn.exec("ALTER TABLE history ADD COLUMN mastered INTEGER NOT NULL DEFAULT 0")?;
             }
         }
         Ok(Self {
@@ -653,6 +678,69 @@ impl HistoryStore {
     pub fn clear(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.exec("DELETE FROM history")
+    }
+
+    pub fn list_vocab_cards(&self, filter: VocabFilter) -> Result<Vec<VocabCard>, String> {
+        let conn = self.conn.lock().unwrap();
+        let sql = match filter {
+            VocabFilter::All => {
+                "SELECT id, source, result, target, mastered, created_at
+                 FROM history
+                 WHERE kind IN ('word', 'word_card')
+                 ORDER BY id DESC"
+            }
+            VocabFilter::Unmastered => {
+                "SELECT id, source, result, target, mastered, created_at
+                 FROM history
+                 WHERE kind IN ('word', 'word_card') AND mastered = 0
+                 ORDER BY id DESC"
+            }
+            VocabFilter::Mastered => {
+                "SELECT id, source, result, target, mastered, created_at
+                 FROM history
+                 WHERE kind IN ('word', 'word_card') AND mastered != 0
+                 ORDER BY id DESC"
+            }
+        };
+        let stmt = conn.prepare(sql)?;
+        let mut cards = Vec::new();
+        while stmt.step()? {
+            cards.push(VocabCard {
+                id: stmt.col_i64(0),
+                word: stmt.col_str(1),
+                definition: stmt.col_str(2),
+                target: stmt.col_str(3),
+                mastered: stmt.col_i64(4) != 0,
+                created_at: stmt.col_str(5),
+            });
+        }
+        Ok(cards)
+    }
+
+    pub fn set_mastered(&self, id: i64, mastered: bool) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let stmt = conn.prepare("UPDATE history SET mastered = ? WHERE id = ?")?;
+        stmt.bind_i64(1, if mastered { 1 } else { 0 })?;
+        stmt.bind_i64(2, id)?;
+        stmt.step()?;
+        Ok(())
+    }
+
+    /// Return `(total, mastered)` counts for vocabulary word cards.
+    pub fn vocab_stats(&self) -> Result<(usize, usize), String> {
+        let conn = self.conn.lock().unwrap();
+        let stmt = conn.prepare(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN mastered != 0 THEN 1 ELSE 0 END), 0)
+             FROM history
+             WHERE kind IN ('word', 'word_card')",
+        )?;
+        if stmt.step()? {
+            let total = stmt.col_i64(0).max(0) as usize;
+            let mastered = stmt.col_i64(1).max(0) as usize;
+            Ok((total, mastered))
+        } else {
+            Ok((0, 0))
+        }
     }
 
     /// Fetch both cached rich result and aligned segments in ONE single lock/query!
@@ -843,6 +931,63 @@ pub fn export_records(path: &Path, records: &[HistoryRecord]) -> std::io::Result
         json.push('\n');
         atomic_write_bytes(path, json.as_bytes())
     }
+}
+
+fn sanitize_anki_field(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        match ch {
+            '\t' => out.push(' '),
+            '\n' => out.push_str("\\n"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    let trimmed = out.trim_start();
+    if trimmed.starts_with(['=', '+', '-', '@']) {
+        format!("'{out}")
+    } else {
+        out
+    }
+}
+
+fn sanitize_anki_tag(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if !ch.is_control() && !ch.is_whitespace() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Export vocabulary cards as an Anki-compatible UTF-8 TSV file (no BOM) with
+/// `#separator:tab` and `#html:false` headers, sanitized fields, and atomic writes.
+pub fn export_anki_tsv(path: &Path, cards: &[VocabCard]) -> Result<usize, String> {
+    let mut out = String::with_capacity(cards.len() * 96 + 64);
+    out.push_str("#separator:tab\n#html:false\n#tags column:3\n");
+    for card in cards {
+        let front = sanitize_anki_field(&card.word);
+        let back = sanitize_anki_field(&card.definition);
+        let mut tags = vec!["bluefeather".to_string()];
+        let tgt = sanitize_anki_tag(&card.target);
+        if !tgt.is_empty() {
+            tags.push(format!("lang:{tgt}"));
+        }
+        if card.mastered {
+            tags.push("mastered".to_string());
+        }
+        out.push_str(&front);
+        out.push('\t');
+        out.push_str(&back);
+        out.push('\t');
+        out.push_str(&tags.join(" "));
+        out.push('\n');
+    }
+    atomic_write_bytes(path, out.as_bytes())
+        .map_err(|e| format!("无法写入 Anki 导出文件：{e}"))?;
+    Ok(cards.len())
 }
 
 #[cfg(test)]

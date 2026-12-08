@@ -2,21 +2,25 @@
 
 mod aligned;
 mod basic;
+mod compare;
 mod glossary;
 mod history;
 mod host;
 mod interaction;
 mod message;
 mod model_manager;
+mod vocab;
 
 pub use aligned::open_aligned_reading;
 pub use basic::{open_profile_name_dialog, open_prompt_dialog, open_source_editor};
+pub use compare::{open_compare_dialog, CompareUpdate};
 pub use glossary::open_glossary_dialog;
 pub use history::open_history_dialog;
 pub use host::{
-    pick_doc_file, pick_exe_files, pick_export_file, pick_gguf_file, pick_glossary_export_file,
-    pick_glossary_import_file,
+    pick_anki_export_file, pick_doc_file, pick_exe_files, pick_export_file, pick_gguf_file,
+    pick_glossary_export_file, pick_glossary_import_file, pick_image_or_doc_file,
 };
 pub use interaction::open_interaction_dialog;
 pub use message::{confirm_yes_no, show_error, show_info};
 pub use model_manager::open_model_manager_dialog;
+pub use vocab::open_vocab_review_dialog;
