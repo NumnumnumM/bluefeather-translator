@@ -522,11 +522,8 @@ impl MainWindow {
         });
     }
 
-    pub fn pick_cloud_model_popup(&self, models: &[String]) -> Option<String> {
-        if models.is_empty() {
-            return None;
-        }
-        let anchor_opt = MAIN_INST.with(|c| {
+    pub fn active_cloud_model_text(&self) -> Option<String> {
+        MAIN_INST.with(|c| {
             c.try_borrow().ok().and_then(|b| {
                 b.as_ref().and_then(|m| {
                     if !m.state.settings_open
@@ -535,30 +532,10 @@ impl MainWindow {
                     {
                         return None;
                     }
-                    let rect = m
-                        .hits
-                        .iter()
-                        .find(|hb| hb.id == MainHit::CloudFetchModelsBtn)
-                        .map(|hb| hb.rect)
-                        .unwrap_or(D2D_RECT_F {
-                            left: 360.0,
-                            top: 260.0,
-                            right: 460.0,
-                            bottom: 290.0,
-                        });
-                    let cur_model = get_edit_text(m.cloud_model_edit);
-                    Some((m.hwnd, rect, cur_model))
+                    Some(get_edit_text(m.cloud_model_edit))
                 })
             })
-        });
-        let (hwnd, anchor, cur_model) = anchor_opt?;
-        let capped: Vec<&String> = models.iter().take(60).collect();
-        let items: Vec<(String, bool)> = capped
-            .iter()
-            .map(|id| ((*id).clone(), id.as_str() == cur_model.trim()))
-            .collect();
-        let idx = show_popup_menu_hwnd(hwnd, anchor, &items)?;
-        capped.get(idx).map(|s| (*s).clone())
+        })
     }
 
     pub fn open_settings(&self, section: SettingsSection) {

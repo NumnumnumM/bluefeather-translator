@@ -9,6 +9,7 @@ mod host;
 mod interaction;
 mod message;
 mod model_manager;
+mod model_picker;
 mod vocab;
 
 pub use aligned::open_aligned_reading;
@@ -23,4 +24,5 @@ pub use host::{
 pub use interaction::open_interaction_dialog;
 pub use message::{confirm_yes_no, show_error, show_info};
 pub use model_manager::open_model_manager_dialog;
+pub use model_picker::open_cloud_model_picker_dialog;
 pub use vocab::open_vocab_review_dialog;

@@ -33,10 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW,
     IDC_HAND, MF_CHECKED, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SYSKEYDOWN,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 // ---------------------------------------------------------------------------
@@ -315,6 +315,10 @@ pub(super) trait FluentDialogModel {
     fn on_enter_key(&mut self, _hwnd: HWND) -> bool {
         false
     }
+    /// Handle `WM_COMMAND` notifications from child controls (returns `true` to repaint).
+    fn on_command(&mut self, _hwnd: HWND, _ctrl_id: u16, _notify_code: u16) -> bool {
+        false
+    }
     /// Optional periodic timer tick (returns `true` to repaint).
     fn on_timer(&mut self, _hwnd: HWND) -> bool {
         false
@@ -591,6 +595,32 @@ unsafe extern "system" fn fluent_modal_wnd_proc(
                 repaint_hwnd(hwnd);
             }
             return LRESULT(0);
+        }
+        WM_COMMAND => {
+            let ctrl_id = (wparam.0 & 0xFFFF) as u16;
+            let notify_code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+            let mut extracted: Option<Box<dyn FluentDialogModel>> = None;
+            FLUENT_MODALS.with(|s| {
+                if let Ok(mut v) = s.try_borrow_mut() {
+                    if let Some(m) = v.iter_mut().rev().find(|m| m.hwnd == hwnd) {
+                        extracted = m.model.take();
+                    }
+                }
+            });
+            if let Some(mut model) = extracted {
+                let changed = model.on_command(hwnd, ctrl_id, notify_code);
+                FLUENT_MODALS.with(|s| {
+                    if let Ok(mut v) = s.try_borrow_mut() {
+                        if let Some(m) = v.iter_mut().rev().find(|m| m.hwnd == hwnd) {
+                            m.model = Some(model);
+                        }
+                    }
+                });
+                if changed {
+                    repaint_hwnd(hwnd);
+                    return LRESULT(0);
+                }
+            }
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as _);
@@ -931,6 +961,15 @@ pub(super) fn run_fluent_dialog<F>(
         repaint_hwnd(hwnd);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            if msg.message == WM_MOUSEWHEEL && msg.hwnd != hwnd {
+                let mut cls = [0u16; 32];
+                let n = GetClassNameW(msg.hwnd, &mut cls);
+                let cname = String::from_utf16_lossy(&cls[..n as usize]);
+                if cname.eq_ignore_ascii_case("EDIT") {
+                    let _ = SendMessageW(hwnd, WM_MOUSEWHEEL, msg.wParam, msg.lParam);
+                    continue;
+                }
+            }
             if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
                 let vk = msg.wParam.0 as u32;
                 let mut extracted: Option<Box<dyn FluentDialogModel>> = None;

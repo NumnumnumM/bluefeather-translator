@@ -44,8 +44,8 @@ use crate::platform::theme::{application_name, is_system_dark_mode, open_shell_t
 use crate::platform::tray::{TrayEvent, TrayIcon};
 use crate::platform::uia::UiaReader;
 use crate::ui::dialogs::{
-    confirm_yes_no, open_aligned_reading, open_compare_dialog, open_glossary_dialog,
-    open_history_dialog, open_interaction_dialog, open_model_manager_dialog,
+    confirm_yes_no, open_aligned_reading, open_cloud_model_picker_dialog, open_compare_dialog,
+    open_glossary_dialog, open_history_dialog, open_interaction_dialog, open_model_manager_dialog,
     open_profile_name_dialog, open_prompt_dialog, open_source_editor, open_vocab_review_dialog,
     pick_gguf_file, pick_image_or_doc_file, show_error, show_info, CompareUpdate,
 };
@@ -2604,15 +2604,22 @@ impl App {
                         let count = models.len();
                         self.main_win.with_state(|s| {
                             s.cloud_fetching_models = false;
-                            s.cloud_feedback = format!("已获取 {count} 个可用模型，请在弹出菜单中选择。");
+                            s.cloud_feedback = format!("已获取 {count} 个可用模型，请在列表中选择。");
                             s.cloud_feedback_error = false;
                         });
-                        if let Some(chosen) = self.main_win.pick_cloud_model_popup(&models) {
-                            self.main_win.set_cloud_model_text(&chosen);
-                            self.main_win.with_state(|s| {
-                                s.cloud_feedback = format!("已选择模型：{chosen}，点击「保存配置」生效。");
-                                s.cloud_feedback_error = false;
-                            });
+                        if let Some(current_model) = self.main_win.active_cloud_model_text() {
+                            if let Some(chosen) = open_cloud_model_picker_dialog(
+                                self.main_win.hwnd(),
+                                &models,
+                                &current_model,
+                                self.palette,
+                            ) {
+                                self.main_win.set_cloud_model_text(&chosen);
+                                self.main_win.with_state(|s| {
+                                    s.cloud_feedback = format!("已选择模型：{chosen}，点击「保存配置」生效。");
+                                    s.cloud_feedback_error = false;
+                                });
+                            }
                         }
                     }
                     Err(e) => {
