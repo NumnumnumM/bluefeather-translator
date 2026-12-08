@@ -16,7 +16,7 @@ use crate::platform::theme::{
 use crate::ui::d2d::{BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::{w, HSTRING};
@@ -34,10 +34,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetClientRect,
     GetCursorPos, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, HWND_TOPMOST,
-    IDC_ARROW, IDC_HAND, IDC_SIZENWSE, MF_CHECKED, MF_STRING, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    IDC_ARROW, IDC_HAND, IDC_SIZENWSE, MF_CHECKED, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_TOPALIGN, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -135,6 +136,23 @@ struct PopupInner {
 
 thread_local! {
     static POPUP_INST: RefCell<Option<PopupInner>> = const { RefCell::new(None) };
+    static PLACING_POPUP: Cell<bool> = const { Cell::new(false) };
+    static PENDING_DPI_DISCARD: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PlacingGuard(bool);
+
+impl PlacingGuard {
+    fn enter() -> Self {
+        let prev = PLACING_POPUP.with(|f| f.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for PlacingGuard {
+    fn drop(&mut self) {
+        PLACING_POPUP.with(|f| f.set(self.0));
+    }
 }
 
 static POPUP_CLASS: OnceLock<()> = OnceLock::new();
@@ -161,6 +179,8 @@ impl SelectionPopup {
             let _ = RegisterClassExW(&wc);
         });
 
+        let mon = monitor_at(0, 0);
+        let init_sz = scale_px(display.button_px(), mon.dpi).max(1);
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let hwnd = unsafe {
             CreateWindowExW(
@@ -168,10 +188,10 @@ impl SelectionPopup {
                 w!("BluefeatherSelectionPopup"),
                 w!("划词翻译浮窗"),
                 WS_POPUP,
-                0,
-                0,
-                40,
-                40,
+                mon.work.left,
+                mon.work.top,
+                init_sz,
+                init_sz,
                 HWND::default(),
                 None,
                 hinst,
@@ -179,7 +199,6 @@ impl SelectionPopup {
             )
             .map_err(|_| "无法创建划词浮窗。".to_string())?
         };
-        let mon = monitor_at(0, 0);
         let result_box = RichEditBox::create_with_scrollbar(
             hwnd,
             201,
@@ -745,27 +764,38 @@ impl PopupInner {
 
         let w = (bounds.right - bounds.left).max(1);
         let h = (bounds.bottom - bounds.top).max(1);
-        unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                bounds.left,
-                bounds.top,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
         let is_badge = self.mode == PopupMode::Badge;
-        decorate_window(self.hwnd, self.palette.dark, None, None, !is_badge, false);
-        set_window_border_color(
-            self.hwnd,
-            if is_badge {
-                None
-            } else {
-                Some(self.palette.border_accent)
-            },
-        );
+        let apply_chrome = || {
+            decorate_window(self.hwnd, self.palette.dark, None, None, !is_badge, false);
+            set_window_border_color(
+                self.hwnd,
+                if is_badge {
+                    None
+                } else {
+                    Some(self.palette.border_accent)
+                },
+            );
+        };
+        apply_chrome();
+        PENDING_DPI_DISCARD.with(|f| f.set(false));
+        {
+            let _placing = PlacingGuard::enter();
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    bounds.left,
+                    bounds.top,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+        }
+        if PENDING_DPI_DISCARD.with(|f| f.replace(false)) {
+            self.surface.discard();
+            apply_chrome();
+        }
         self.surface.resize(w as u32, h as u32);
         self.layout_children(w, h);
     }
@@ -1431,25 +1461,43 @@ unsafe extern "system" fn popup_wnd_proc(
             }
         }
         WM_DPICHANGED => {
-            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(72);
             let suggested = *(lparam.0 as *const RECT);
+            if PLACING_POPUP.with(|f| f.get()) {
+                // Programmatic `place_window()` already computed exact physical bounds
+                // for the destination monitor's DPI; never let Windows' stale `suggested`
+                // rect overwrite it synchronously inside `SetWindowPos`.
+                PENDING_DPI_DISCARD.with(|f| f.set(true));
+                return LRESULT(0);
+            }
             POPUP_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(p) = b.as_mut() {
-                        p.dpi = new_dpi.max(72);
+                        p.dpi = new_dpi;
                         p.surface.discard();
+                        match p.mode {
+                            PopupMode::Hidden => {}
+                            PopupMode::Badge => {
+                                p.monitor = monitor_at(p.anchor.x, p.anchor.y);
+                                p.dpi = new_dpi;
+                                p.place_window();
+                                p.repaint();
+                            }
+                            PopupMode::Card => {
+                                let cx = (suggested.left + suggested.right) / 2;
+                                let cy = (suggested.top + suggested.bottom) / 2;
+                                p.monitor = monitor_at(cx, cy);
+                                p.dpi = new_dpi;
+                                if p.manual_bounds.is_some() {
+                                    p.manual_bounds = Some(suggested);
+                                }
+                                p.place_window();
+                                p.repaint();
+                            }
+                        }
                     }
                 }
             });
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
-            );
             return LRESULT(0);
         }
         WM_SIZE => {
@@ -1466,6 +1514,19 @@ unsafe extern "system" fn popup_wnd_proc(
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
+        WM_PRINTCLIENT => {
+            let hdc = HDC(wparam.0 as _);
+            if !hdc.0.is_null() {
+                POPUP_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(p) = b.as_mut() {
+                            p.paint(hdc);
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
@@ -1558,7 +1619,40 @@ unsafe extern "system" fn popup_wnd_proc(
                         },
                         _ => orig_rc,
                     };
-                    p.manual_bounds = Some(next);
+                    if kind == PopupHit::DragHeader {
+                        let cx = (next.left + next.right) / 2;
+                        let cy = (next.top + next.bottom) / 2;
+                        let next_mon = monitor_at(cx, cy);
+                        if next_mon.dpi != p.dpi {
+                            let old_dpi = p.dpi.max(72) as f64;
+                            let new_dpi = next_mon.dpi.max(72) as f64;
+                            let ratio = new_dpi / old_dpi;
+                            let new_w = (((next.right - next.left).max(1) as f64) * ratio)
+                                .round() as i32;
+                            let new_h = (((next.bottom - next.top).max(1) as f64) * ratio)
+                                .round() as i32;
+                            let rel_x = ((cur.x - next.left) as f64) * ratio;
+                            let rel_y = ((cur.y - next.top) as f64) * ratio;
+                            let left = ((cur.x as f64) - rel_x).round() as i32;
+                            let top = ((cur.y as f64) - rel_y).round() as i32;
+                            let scaled = RECT {
+                                left,
+                                top,
+                                right: left + new_w.max(scale_px(284, next_mon.dpi)),
+                                bottom: top + new_h.max(scale_px(110, next_mon.dpi)),
+                            };
+                            p.monitor = next_mon;
+                            p.dpi = next_mon.dpi;
+                            p.surface.discard();
+                            p.drag_kind = Some((kind, cur, scaled));
+                            p.manual_bounds = Some(scaled);
+                        } else {
+                            p.monitor = next_mon;
+                            p.manual_bounds = Some(next);
+                        }
+                    } else {
+                        p.manual_bounds = Some(next);
+                    }
                     p.place_window();
                     p.repaint();
                     return;

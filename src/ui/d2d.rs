@@ -341,6 +341,7 @@ impl D2dSurface {
         }
         unsafe {
             rt.BeginDraw();
+            rt.SetTransform(&Matrix3x2::identity());
         }
         {
             let mut canvas = Canvas {

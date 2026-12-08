@@ -1473,3 +1473,284 @@ fn streaming_sha256_and_resumable_model_download_with_range_and_verification() {
     stop.store(true, Ordering::Relaxed);
     let _ = server.join();
 }
+
+#[test]
+fn selection_popup_first_show_and_cross_dpi_badge_size_stays_exact() {
+    use bluefeather_translator::core::config::DisplaySettings;
+    use bluefeather_translator::platform::theme::{all_monitors, monitor_at, scale_px, window_dpi};
+    use bluefeather_translator::ui::palette::Palette;
+    use bluefeather_translator::ui::popup::SelectionPopup;
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
+    };
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, DispatchMessageW, GetClientRect, GetWindowRect, PeekMessageW, SendMessageW,
+        TranslateMessage, MSG, PM_REMOVE, WM_DPICHANGED,
+    };
+
+    extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+    }
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let pump_messages = || unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    };
+
+    let measure = |hwnd: HWND| -> (i32, i32, i32, i32, u32) {
+        let mut wr = RECT::default();
+        let mut cr = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let _ = GetClientRect(hwnd, &mut cr);
+        }
+        (
+            wr.right - wr.left,
+            wr.bottom - wr.top,
+            cr.right - cr.left,
+            cr.bottom - cr.top,
+            window_dpi(hwnd),
+        )
+    };
+
+    // Capture rendered badge via PrintWindow (invoking WM_PRINTCLIENT -> p.paint) and assert
+    // the white Bluefeather quill glyph spans >50% of both width and height (verifies D2D 96-DPI
+    // pixel alignment and guards against any 0.5x DPI-shrink inside the client buffer).
+    let capture_feather_bbox = |hwnd: HWND, expected: i32, label: &str| -> (i32, i32, i32, i32) {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(HDC::default());
+            assert!(!mem_dc.0.is_null(), "{label}: CreateCompatibleDC failed");
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: expected,
+                    biHeight: -expected,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection");
+            let old = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+            let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+            let ok = PrintWindow(hwnd, mem_dc, 0) != 0;
+            assert!(ok, "{label}: PrintWindow failed");
+
+            let px =
+                std::slice::from_raw_parts(bits as *const u8, (expected * expected * 4) as usize);
+            let mut min_x = expected;
+            let mut max_x = -1i32;
+            let mut min_y = expected;
+            let mut max_y = -1i32;
+            for y in 0..expected {
+                for x in 0..expected {
+                    let off = ((y * expected + x) * 4) as usize;
+                    let b = px[off];
+                    let g = px[off + 1];
+                    let r = px[off + 2];
+                    // Feather glyph pixels are bright off-white (#F7FAFF) vs cobalt background (#2157CF)
+                    if r > 200 && g > 200 && b > 200 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                        min_y = min_y.min(y);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem_dc);
+
+            assert!(
+                max_x > min_x && max_y > min_y,
+                "{label}: no rendered feather glyph pixels found in {expected}x{expected} badge"
+            );
+            let span_x = max_x - min_x + 1;
+            let span_y = max_y - min_y + 1;
+            assert!(
+                span_x * 2 >= expected && span_y * 2 >= expected,
+                "{label}: feather glyph undersized ({span_x}x{span_y} inside {expected}x{expected}, bbox=({min_x},{min_y})..=({max_x},{max_y}))"
+            );
+            (min_x, min_y, max_x, max_y)
+        }
+    };
+
+    let monitors = all_monitors();
+    assert!(!monitors.is_empty(), "expected at least one display monitor");
+    let display = DisplaySettings::default(); // medium -> 36 logical px
+    let palette = Palette::for_dark(false);
+
+    // 1. Fresh SelectionPopup::create -> immediate 1st offer_badge vs 2nd offer_badge after dismiss
+    //    on EVERY connected monitor (catches Primary 200% -> Secondary 100% WM_DPICHANGED shrink).
+    for (idx, mon) in monitors.iter().enumerate() {
+        let ax = (mon.work.left + mon.work.right) / 2;
+        let ay = (mon.work.top + mon.work.bottom) / 2;
+        let resolved = monitor_at(ax, ay);
+        let expected = scale_px(display.button_px(), resolved.dpi);
+
+        let popup = SelectionPopup::create(palette, display.clone(), |_| {}).expect("create popup");
+        let hwnd = popup.hwnd();
+
+        // VERY FIRST offer_badge immediately after create
+        popup.offer_badge(RichText::plain("Hello"), 0, ax, ay);
+        pump_messages();
+        let first_m = measure(hwnd);
+        assert_eq!(
+            (first_m.0, first_m.1, first_m.2, first_m.3),
+            (expected, expected, expected, expected),
+            "1st badge size on monitor[{idx}] (dpi={}) mismatch: got {first_m:?}, expected {expected}x{expected}",
+            resolved.dpi
+        );
+        let bbox_1st = capture_feather_bbox(hwnd, expected, &format!("mon[{idx}]-1st"));
+
+        popup.dismiss();
+        pump_messages();
+
+        // SECOND offer_badge on the same monitor after dismiss
+        popup.offer_badge(RichText::plain("World"), 0, ax, ay);
+        pump_messages();
+        let second_m = measure(hwnd);
+        assert_eq!(
+            (second_m.0, second_m.1, second_m.2, second_m.3),
+            (expected, expected, expected, expected),
+            "2nd badge size on monitor[{idx}] (dpi={}) mismatch: got {second_m:?}, expected {expected}x{expected}",
+            resolved.dpi
+        );
+        let bbox_2nd = capture_feather_bbox(hwnd, expected, &format!("mon[{idx}]-2nd"));
+        assert_eq!(
+            bbox_1st, bbox_2nd,
+            "1st vs 2nd rendered feather glyph bounding box diverged on monitor[{idx}] (dpi={})",
+            resolved.dpi
+        );
+
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump_messages();
+    }
+
+    // 2. Cross-monitor transitions back & forth on one persistent popup (both with and without
+    //    dismiss, across badge sizes AND card mode).
+    if monitors.len() >= 2 {
+        let popup = SelectionPopup::create(palette, display.clone(), |_| {}).expect("create popup");
+        let hwnd = popup.hwnd();
+        for (size_name, with_dismiss) in [("small", true), ("medium", false), ("large", true)] {
+            let mut d = display.clone();
+            d.button_size = size_name.into();
+            popup.set_display(d.clone());
+            for mon in monitors.iter().rev().chain(monitors.iter()) {
+                let ax = (mon.work.left + mon.work.right) / 2;
+                let ay = (mon.work.top + mon.work.bottom) / 2;
+                let expected = scale_px(d.button_px(), mon.dpi);
+                popup.offer_badge(RichText::plain("Cross"), 0, ax, ay);
+                pump_messages();
+                let m = measure(hwnd);
+                assert_eq!(
+                    (m.0, m.1, m.2, m.3),
+                    (expected, expected, expected, expected),
+                    "cross-monitor badge ({size_name}, dismiss={with_dismiss}) mismatch on dpi={}: got {m:?}",
+                    mon.dpi
+                );
+                if with_dismiss {
+                    popup.dismiss();
+                    pump_messages();
+                }
+            }
+        }
+        // Card mode cross-monitor transitions must also preserve exact DPI-scaled width
+        for mon in monitors.iter().rev().chain(monitors.iter()) {
+            let ax = (mon.work.left + mon.work.right) / 2;
+            let ay = (mon.work.top + mon.work.bottom) / 2;
+            let expected_w = scale_px(420, mon.dpi)
+                .min((mon.work.right - mon.work.left - scale_px(32, mon.dpi)).max(scale_px(280, mon.dpi)));
+            popup.start_card(
+                RichText::plain("Cross card"),
+                0,
+                ax,
+                ay,
+                "译文",
+                "正在翻译…",
+                false,
+                true,
+            );
+            pump_messages();
+            let m = measure(hwnd);
+            assert_eq!(
+                m.0, expected_w,
+                "cross-monitor card width mismatch on dpi={}: got {}, expected {expected_w}",
+                mon.dpi, m.0
+            );
+            popup.dismiss();
+            pump_messages();
+        }
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump_messages();
+    }
+
+    // 3. Synthetic WM_DPICHANGED test (covers single-monitor CI environments too):
+    //    even if Windows sends WM_DPICHANGED with a half-sized stale suggested rect in Badge mode,
+    //    the badge must recompute its exact scale_px(button_px(), new_dpi) size, never shrink to suggested!
+    {
+        let popup = SelectionPopup::create(palette, display.clone(), |_| {}).expect("create popup");
+        let hwnd = popup.hwnd();
+        let mon = monitors[0];
+        let ax = (mon.work.left + mon.work.right) / 2;
+        let ay = (mon.work.top + mon.work.bottom) / 2;
+        popup.offer_badge(RichText::plain("Synth"), 0, ax, ay);
+        pump_messages();
+
+        let target_dpi: u32 = 96;
+        let bogus_half_suggested = RECT {
+            left: ax,
+            top: ay,
+            right: ax + 18,
+            bottom: ay + 18,
+        };
+        let wp = WPARAM(((target_dpi as usize) << 16) | (target_dpi as usize));
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                wp,
+                LPARAM(&bogus_half_suggested as *const RECT as isize),
+            );
+        }
+        pump_messages();
+        let m = measure(hwnd);
+        let expected_96 = scale_px(display.button_px(), target_dpi);
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump_messages();
+        assert_eq!(
+            (m.0, m.1),
+            (expected_96, expected_96),
+            "synthetic WM_DPICHANGED with half-sized suggested rect shrunk badge to {}x{} instead of {}x{}",
+            m.0,
+            m.1,
+            expected_96,
+            expected_96
+        );
+    }
+}
