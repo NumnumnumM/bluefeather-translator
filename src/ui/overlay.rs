@@ -1457,7 +1457,7 @@ unsafe fn draw_guide_banner(
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_magnifier_loupe(
     hdc: HDC,
-    frozen_dc: HDC,
+    frozen_dc: Option<HDC>,
     loupe: RECT,
     metrics: LoupeMetrics,
     sample_local: POINT,
@@ -1516,28 +1516,30 @@ unsafe fn draw_magnifier_loupe(
     let clamped_x1 = src_x1.min(cw);
     let clamped_y1 = src_y1.min(ch);
 
-    if clamped_x0 < clamped_x1 && clamped_y0 < clamped_y1 {
-        let dst_x = view.left + (clamped_x0 - src_x0) * LOUPE_ZOOM;
-        let dst_y = view.top + (clamped_y0 - src_y0) * LOUPE_ZOOM;
-        let dst_w = (clamped_x1 - clamped_x0) * LOUPE_ZOOM;
-        let dst_h = (clamped_y1 - clamped_y0) * LOUPE_ZOOM;
+    if let Some(fdc) = frozen_dc {
+        if clamped_x0 < clamped_x1 && clamped_y0 < clamped_y1 {
+            let dst_x = view.left + (clamped_x0 - src_x0) * LOUPE_ZOOM;
+            let dst_y = view.top + (clamped_y0 - src_y0) * LOUPE_ZOOM;
+            let dst_w = (clamped_x1 - clamped_x0) * LOUPE_ZOOM;
+            let dst_h = (clamped_y1 - clamped_y0) * LOUPE_ZOOM;
 
-        let prev_mode = SetStretchBltMode(hdc, COLORONCOLOR);
-        let _ = StretchBlt(
-            hdc,
-            dst_x,
-            dst_y,
-            dst_w,
-            dst_h,
-            frozen_dc,
-            clamped_x0,
-            clamped_y0,
-            clamped_x1 - clamped_x0,
-            clamped_y1 - clamped_y0,
-            SRCCOPY,
-        );
-        if prev_mode != 0 {
-            let _ = SetStretchBltMode(hdc, STRETCH_BLT_MODE(prev_mode));
+            let prev_mode = SetStretchBltMode(hdc, COLORONCOLOR);
+            let _ = StretchBlt(
+                hdc,
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                fdc,
+                clamped_x0,
+                clamped_y0,
+                clamped_x1 - clamped_x0,
+                clamped_y1 - clamped_y0,
+                SRCCOPY,
+            );
+            if prev_mode != 0 {
+                let _ = SetStretchBltMode(hdc, STRETCH_BLT_MODE(prev_mode));
+            }
         }
     }
 
@@ -1609,12 +1611,10 @@ unsafe fn draw_magnifier_loupe(
     let footer_bottom = (loupe.bottom - (metrics.pad / 2).max(2)).max(footer_top + 2);
     let footer_mid = (footer_top + footer_bottom) / 2;
 
-    let sample_px = GetPixel(frozen_dc, sample_local.x, sample_local.y);
-    let swatch_color = if sample_px.0 == 0xFFFF_FFFF {
-        rgb(59, 130, 246)
-    } else {
-        sample_px
-    };
+    let swatch_color = frozen_dc
+        .map(|fdc| GetPixel(fdc, sample_local.x, sample_local.y))
+        .filter(|px| px.0 != 0xFFFF_FFFF)
+        .unwrap_or_else(|| rgb(59, 130, 246));
 
     let old_f = if !font_loupe.0.is_null() {
         Some(SelectObject(hdc, HGDIOBJ(font_loupe.0)))
@@ -1783,10 +1783,7 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
 
     // 3. Paint 4x pixel-accurate crosshair magnifier loupe during active selection drag or handle resize
     if let Some(target) = loupe_target_for_phase(&session.phase) {
-        if pick_loupe_monitor(&session.windows, target.focus_global) == Some(hwnd)
-            && !src_dc.0.is_null()
-            && !win.frozen_bmp.0.is_null()
-        {
+        if pick_loupe_monitor(&session.windows, target.focus_global) == Some(hwnd) {
             let focus_local_raw = POINT {
                 x: target.focus_global.x - win.mon.bounds.left,
                 y: target.focus_global.y - win.mon.bounds.top,
@@ -1804,10 +1801,15 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
                 ch,
                 &win.mon,
             );
-            let old_src = SelectObject(src_dc, HGDIOBJ(win.frozen_bmp.0));
+            let has_frozen = !src_dc.0.is_null() && !win.frozen_bmp.0.is_null();
+            let old_src = if has_frozen {
+                Some(SelectObject(src_dc, HGDIOBJ(win.frozen_bmp.0)))
+            } else {
+                None
+            };
             draw_magnifier_loupe(
                 target_dc,
-                src_dc,
+                if has_frozen { Some(src_dc) } else { None },
                 loupe_rect,
                 metrics,
                 sample_local,
@@ -1819,7 +1821,9 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
                 &win.mon,
                 win.font_loupe,
             );
-            let _ = SelectObject(src_dc, old_src);
+            if let Some(prev) = old_src {
+                let _ = SelectObject(src_dc, prev);
+            }
         }
     }
 

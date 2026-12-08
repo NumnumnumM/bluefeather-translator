@@ -8,7 +8,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/main-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/main-light.png">
-    <img alt="蓝羽翻译 v2.0 晴空流体主界面" src="docs/screenshots/main-light.png" width="880">
+    <img alt="蓝羽翻译 v2.2 晴空流体主界面" src="docs/screenshots/main-light.png" width="880">
   </picture>
 </p>
 
@@ -22,11 +22,11 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/main-light.png" alt="主窗口浅色模式" width="100%" /><br/>
-      <sub><b>浅色模式（晴空流体）</b> · 52px 顶栏 + 双悬浮译文卡片</sub>
+      <sub><b>浅色模式（晴空流体）</b> · 52px 顶栏 + 双悬浮译文卡片，内置润色、清空、互换与回译核对</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/main-dark.png" alt="主窗口深色模式" width="100%" /><br/>
-      <sub><b>深色模式</b> · 自动跟随系统主题，支持富文本保留与术语命中提示</sub>
+      <sub><b>深色模式</b> · 跟随系统或手动切换明暗主题，支持贴图识字、精翻复核与生词本入口</sub>
     </td>
   </tr>
 </table>
@@ -37,11 +37,11 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/popup-dark.png" alt="划词浮窗深色模式" width="380" /><br/>
-      <sub><b>深色划词浮窗</b> · 目标语言快切 + 复制原文 + 词卡 / 对照 / 收藏 / 朗读与 Fluent 胶囊滚动条</sub>
+      <sub><b>深色划词浮窗</b> · 最近目标语言置顶快切 + 自适应 <code>···</code> 溢出菜单与 Fluent 胶囊滚动条</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/popup-light.png" alt="划词浮窗浅色模式" width="380" /><br/>
-      <sub><b>浅色划词浮窗</b> · 实时流式上屏与耗时徽标</sub>
+      <sub><b>浅色划词浮窗</b> · 实时流式上屏、无遮挡悬停提示与耗时徽标</sub>
     </td>
   </tr>
 </table>
@@ -52,11 +52,11 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <tr>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-model.png" alt="模型与提示词设置" width="100%" /><br/>
-      <sub><b>模型与提示词</b> · 多套翻译配置、内置本地模型管理、Vulkan GPU / CPU 与云端 API 一键切换</sub>
+      <sub><b>模型与提示词</b> · 服务商快捷预设、一键拉取 <code>/models</code>、API 密钥明暗切换与焦点高亮</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-display.png" alt="显示与排版设置" width="100%" /><br/>
-      <sub><b>显示与排版</b> · 字体、字号、行距实时预览与无框蓝羽浮标大小调节</sub>
+      <sub><b>显示与排版</b> · 字体、字号、行距实时预览、浮标大小与跟随系统 / 浅色 / 深色主题切换</sub>
     </td>
   </tr>
 </table>
@@ -94,6 +94,26 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 <p align="center">
   <img src="docs/screenshots/dialog-history.png" alt="历史与收藏" width="760" /><br/>
   <sub><b>历史与收藏</b> · SQLite 全文检索、生词卡筛选、双栏实时预览与 JSON / CSV 导出</sub>
+</p>
+
+### 生词本闪卡复习、多引擎精翻复核与云端模型选择
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/dialog-vocab.png" alt="生词本闪卡复习" width="100%" /><br/>
+      <sub><b>生词本闪卡复习</b> · 掌握度筛选、键盘快捷翻卡、语音朗读与 Anki <code>.tsv</code> 导出</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/dialog-compare.png" alt="多引擎精翻复核对照" width="100%" /><br/>
+      <sub><b>多引擎精翻复核</b> · 并行调用第二套本地/云端配置流式重译并一键采用</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/dialog-model-picker.png" alt="云端模型选择器" width="460" /><br/>
+  <sub><b>云端模型选择器</b> · 实时关键词检索、键盘上下导航与 Fluent 胶囊滚动条</sub>
 </p>
 
 ## 2.2.0 新功能与全场景升级
