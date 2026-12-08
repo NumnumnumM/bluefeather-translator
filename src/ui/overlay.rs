@@ -3,22 +3,25 @@
 //! Captures crisp full-color monitor bitmaps before displaying the overlay so
 //! pop-up menus and videos freeze immediately. Renders a darkened translucent
 //! veil outside the selection, 100% original crisp brightness inside, a Fluent
-//! cobalt border with corner handles, a live pixel dimension pill (`420 × 128`),
-//! and a floating post-selection action bar (`翻译`, `仅识字`, `取消`).
+//! cobalt border with 8 interactive resize handles + interior move, a live
+//! pixel dimension pill (`420 × 128`), a `4×` pixel-accurate crosshair
+//! magnifier loupe during selection/resize, and a floating post-selection
+//! action bar (`翻译`, `仅识字`, `取消`).
 
 use crate::platform::theme::{all_monitors, MonitorMetrics};
 use std::cell::RefCell;
 use std::sync::OnceLock;
-use windows::core::{w, HSTRING};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GdiAlphaBlend, GetDC,
-    GetStockObject, InvalidateRect, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    UpdateWindow, AC_SRC_OVER, BLENDFUNCTION, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
-    FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GdiAlphaBlend, GetDC, GetPixel, GetStockObject, InvalidateRect, LineTo, MoveToEx, Rectangle,
+    ReleaseDC, RoundRect, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
+    StretchBlt, UpdateWindow, AC_SRC_OVER, BLENDFUNCTION, CAPTUREBLT, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_SINGLELINE,
+    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, HRGN,
+    NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, STRETCH_BLT_MODE, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -27,12 +30,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, LoadCursorW,
     RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
-    IDC_CROSS, IDC_HAND, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
+    IDC_SIZEWE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const MIN_REGION: i32 = 8;
+const LOUPE_ZOOM: i32 = 4;
 
 #[inline]
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -83,6 +88,344 @@ impl ActionBarLayout {
 
 fn pt_in_rect(r: RECT, pt: POINT) -> bool {
     pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+#[inline]
+fn safe_clamp(val: i32, min: i32, max: i32) -> i32 {
+    if min <= max {
+        val.clamp(min, max)
+    } else {
+        min
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResizeHandle {
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmHit {
+    ActionButton(ActionBarButton),
+    ActionBarFrame,
+    Handle(ResizeHandle),
+    Interior,
+}
+
+/// Hit-test the 8 resize handles (4 corners + 4 edges) around `bounds` with a comfortable
+/// outward `hit_radius` and an inward margin capped at a quarter of each dimension so even
+/// compact single-line selections retain a draggable interior for moving.
+pub fn hit_test_resize_handle(bounds: RECT, pt: POINT, hit_radius: i32) -> Option<ResizeHandle> {
+    let w = bounds.right - bounds.left;
+    let h = bounds.bottom - bounds.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+
+    let r = hit_radius.max(1);
+    let in_x = r.min((w / 4).max(1));
+    let in_y = r.min((h / 4).max(1));
+
+    // 1. Prioritize the 4 corner handles (breaking ties on tiny rects by nearest Euclidean distance).
+    let corners = [
+        (
+            ResizeHandle::NorthWest,
+            bounds.left,
+            bounds.top,
+            bounds.left - r,
+            bounds.left + in_x,
+            bounds.top - r,
+            bounds.top + in_y,
+        ),
+        (
+            ResizeHandle::NorthEast,
+            bounds.right,
+            bounds.top,
+            bounds.right - in_x,
+            bounds.right + r,
+            bounds.top - r,
+            bounds.top + in_y,
+        ),
+        (
+            ResizeHandle::SouthWest,
+            bounds.left,
+            bounds.bottom,
+            bounds.left - r,
+            bounds.left + in_x,
+            bounds.bottom - in_y,
+            bounds.bottom + r,
+        ),
+        (
+            ResizeHandle::SouthEast,
+            bounds.right,
+            bounds.bottom,
+            bounds.right - in_x,
+            bounds.right + r,
+            bounds.bottom - in_y,
+            bounds.bottom + r,
+        ),
+    ];
+
+    let mut best_corner: Option<(ResizeHandle, i64)> = None;
+    for (handle, cx, cy, x0, x1, y0, y1) in corners {
+        if pt.x >= x0 && pt.x <= x1 && pt.y >= y0 && pt.y <= y1 {
+            let dx = (pt.x - cx) as i64;
+            let dy = (pt.y - cy) as i64;
+            let dist_sq = dx * dx + dy * dy;
+            if best_corner.map_or(true, |(_, best)| dist_sq < best) {
+                best_corner = Some((handle, dist_sq));
+            }
+        }
+    }
+    if let Some((handle, _)) = best_corner {
+        return Some(handle);
+    }
+
+    // 2. Check the 4 edge segments (including their visual midpoint dots) between corners.
+    let mut best_edge: Option<(ResizeHandle, i32)> = None;
+    if pt.x > bounds.left + in_x && pt.x < bounds.right - in_x {
+        if pt.y >= bounds.top - r && pt.y <= bounds.top + in_y {
+            let d = (pt.y - bounds.top).abs();
+            best_edge = Some((ResizeHandle::North, d));
+        }
+        if pt.y >= bounds.bottom - in_y && pt.y <= bounds.bottom + r {
+            let d = (pt.y - bounds.bottom).abs();
+            if best_edge.map_or(true, |(_, best)| d < best) {
+                best_edge = Some((ResizeHandle::South, d));
+            }
+        }
+    }
+    if pt.y > bounds.top + in_y && pt.y < bounds.bottom - in_y {
+        if pt.x >= bounds.left - r && pt.x <= bounds.left + in_x {
+            let d = (pt.x - bounds.left).abs();
+            if best_edge.map_or(true, |(_, best)| d < best) {
+                best_edge = Some((ResizeHandle::West, d));
+            }
+        }
+        if pt.x >= bounds.right - in_x && pt.x <= bounds.right + r {
+            let d = (pt.x - bounds.right).abs();
+            if best_edge.map_or(true, |(_, best)| d < best) {
+                best_edge = Some((ResizeHandle::East, d));
+            }
+        }
+    }
+
+    best_edge.map(|(handle, _)| handle)
+}
+
+fn confirm_hit_test(
+    bounds: RECT,
+    action_bar: &ActionBarLayout,
+    pt: POINT,
+    hit_radius: i32,
+) -> Option<ConfirmHit> {
+    if let Some(btn) = action_bar.hit_test(pt) {
+        return Some(ConfirmHit::ActionButton(btn));
+    }
+    if pt_in_rect(action_bar.bar, pt) {
+        return Some(ConfirmHit::ActionBarFrame);
+    }
+    if let Some(handle) = hit_test_resize_handle(bounds, pt, hit_radius) {
+        return Some(ConfirmHit::Handle(handle));
+    }
+    if pt_in_rect(bounds, pt) {
+        return Some(ConfirmHit::Interior);
+    }
+    None
+}
+
+/// Compute the virtual desktop bounding rectangle across all active monitors.
+pub fn virtual_desktop_bounds(monitors: &[MonitorMetrics]) -> RECT {
+    let Some(first) = monitors.first() else {
+        return RECT::default();
+    };
+    let mut union = first.bounds;
+    for mon in &monitors[1..] {
+        union.left = union.left.min(mon.bounds.left);
+        union.top = union.top.min(mon.bounds.top);
+        union.right = union.right.max(mon.bounds.right);
+        union.bottom = union.bottom.max(mon.bounds.bottom);
+    }
+    union
+}
+
+/// Apply an interactive handle resize from `initial` toward `cursor`, clamping to at least
+/// `MIN_REGION × MIN_REGION` and staying strictly within `desktop`.
+pub fn apply_resize(initial: RECT, handle: ResizeHandle, cursor: POINT, desktop: RECT) -> RECT {
+    let mut r = initial;
+    let move_west = matches!(
+        handle,
+        ResizeHandle::NorthWest | ResizeHandle::West | ResizeHandle::SouthWest
+    );
+    let move_east = matches!(
+        handle,
+        ResizeHandle::NorthEast | ResizeHandle::East | ResizeHandle::SouthEast
+    );
+    let move_north = matches!(
+        handle,
+        ResizeHandle::NorthWest | ResizeHandle::North | ResizeHandle::NorthEast
+    );
+    let move_south = matches!(
+        handle,
+        ResizeHandle::SouthWest | ResizeHandle::South | ResizeHandle::SouthEast
+    );
+
+    if move_west {
+        let max_left = (initial.right - MIN_REGION).min(desktop.right);
+        r.left = safe_clamp(cursor.x, desktop.left, max_left);
+    }
+    if move_east {
+        let min_right = (initial.left + MIN_REGION).max(desktop.left);
+        r.right = safe_clamp(cursor.x, min_right, desktop.right);
+    }
+    if move_north {
+        let max_top = (initial.bottom - MIN_REGION).min(desktop.bottom);
+        r.top = safe_clamp(cursor.y, desktop.top, max_top);
+    }
+    if move_south {
+        let min_bottom = (initial.top + MIN_REGION).max(desktop.top);
+        r.bottom = safe_clamp(cursor.y, min_bottom, desktop.bottom);
+    }
+    r
+}
+
+/// Translate `initial` by `(cursor - drag_start)`, preserving its exact width & height and
+/// clamping smoothly inside `desktop`.
+pub fn apply_move(initial: RECT, drag_start: POINT, cursor: POINT, desktop: RECT) -> RECT {
+    let w = (initial.right - initial.left).max(0);
+    let h = (initial.bottom - initial.top).max(0);
+    let dx = cursor.x - drag_start.x;
+    let dy = cursor.y - drag_start.y;
+    let max_left = (desktop.right - w).max(desktop.left);
+    let max_top = (desktop.bottom - h).max(desktop.top);
+    let left = safe_clamp(initial.left + dx, desktop.left, max_left);
+    let top = safe_clamp(initial.top + dy, desktop.top, max_top);
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoupeMetrics {
+    width: i32,
+    height: i32,
+    pad: i32,
+    src_w: i32,
+    src_h: i32,
+    view_w: i32,
+    view_h: i32,
+}
+
+fn compute_loupe_metrics(mon: &MonitorMetrics) -> LoupeMetrics {
+    let target_w = mon.px(124).max(88);
+    let target_h = mon.px(148).max(112);
+    let pad = mon.px(4).max(2);
+    let footer_h = mon.px(44).max(34);
+    let divider_h = 1;
+
+    let avail_w = (target_w - pad * 2).max(LOUPE_ZOOM * 9);
+    let mut src_w = (avail_w / LOUPE_ZOOM).max(9);
+    if src_w % 2 == 0 {
+        src_w = (src_w - 1).max(9);
+    }
+    let view_w = src_w * LOUPE_ZOOM;
+    let width = view_w + pad * 2;
+
+    let avail_h = (target_h - pad * 2 - divider_h - footer_h).max(LOUPE_ZOOM * 9);
+    let mut src_h = (avail_h / LOUPE_ZOOM).max(9);
+    if src_h % 2 == 0 {
+        src_h = (src_h - 1).max(9);
+    }
+    let view_h = src_h * LOUPE_ZOOM;
+    let height = view_h + pad * 2 + divider_h + footer_h;
+
+    LoupeMetrics {
+        width,
+        height,
+        pad,
+        src_w,
+        src_h,
+        view_w,
+        view_h,
+    }
+}
+
+/// Compute the magnifier loupe rectangle in local monitor client coordinates, preferring
+/// the quadrant indicated by `(prefer_right, prefer_down)` (opposite the selection interior)
+/// and automatically flipping + clamping cleanly inside `0..client_w × 0..client_h`.
+pub fn compute_loupe_rect(
+    focus_local: POINT,
+    prefer_right: bool,
+    prefer_down: bool,
+    client_w: i32,
+    client_h: i32,
+    mon: &MonitorMetrics,
+) -> RECT {
+    let metrics = compute_loupe_metrics(mon);
+    let offset = mon.px(20).max(12);
+    let margin = mon.px(10).max(6);
+
+    let min_x = if client_w >= metrics.width + margin * 2 {
+        margin
+    } else {
+        0
+    };
+    let max_x = (client_w - min_x - metrics.width).max(0);
+
+    let min_y = if client_h >= metrics.height + margin * 2 {
+        margin
+    } else {
+        0
+    };
+    let max_y = (client_h - min_y - metrics.height).max(0);
+
+    let right_x = focus_local.x + offset;
+    let left_x = focus_local.x - offset - metrics.width;
+    let raw_x = if prefer_right {
+        if right_x <= max_x {
+            right_x
+        } else {
+            left_x
+        }
+    } else if left_x >= min_x {
+        left_x
+    } else {
+        right_x
+    };
+
+    let down_y = focus_local.y + offset;
+    let up_y = focus_local.y - offset - metrics.height;
+    let raw_y = if prefer_down {
+        if down_y <= max_y {
+            down_y
+        } else {
+            up_y
+        }
+    } else if up_y >= min_y {
+        up_y
+    } else {
+        down_y
+    };
+
+    let left = safe_clamp(raw_x, min_x, max_x);
+    let top = safe_clamp(raw_y, min_y, max_y);
+
+    RECT {
+        left,
+        top,
+        right: left + metrics.width,
+        bottom: top + metrics.height,
+    }
 }
 
 /// Compute the floating action bar and button rectangles in global screen coordinates,
@@ -167,6 +510,7 @@ struct OverlayWindow {
     back_bmp: HBITMAP,
     font_ui: HFONT,
     font_pill: HFONT,
+    font_loupe: HFONT,
 }
 
 impl OverlayWindow {
@@ -191,6 +535,10 @@ impl OverlayWindow {
             let _ = DeleteObject(HGDIOBJ(self.font_pill.0));
             self.font_pill = HFONT::default();
         }
+        if !self.font_loupe.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(self.font_loupe.0));
+            self.font_loupe = HFONT::default();
+        }
     }
 }
 
@@ -208,17 +556,33 @@ enum OverlayPhase {
         origin: POINT,
         current: POINT,
     },
+    Resizing {
+        initial: RECT,
+        bounds: RECT,
+        handle: ResizeHandle,
+        drag_start: POINT,
+        cursor: POINT,
+        moved: bool,
+    },
+    Moving {
+        initial: RECT,
+        bounds: RECT,
+        drag_start: POINT,
+        cursor: POINT,
+    },
     Confirming {
         bounds: RECT,
         cursor: POINT,
         action_bar: ActionBarLayout,
         action_bar_hwnd: HWND,
         hover: Option<ActionBarButton>,
+        hover_handle: Option<ResizeHandle>,
     },
 }
 
 struct OverlaySession {
     windows: Vec<OverlayWindow>,
+    desktop: RECT,
     default_ocr_only: bool,
     phase: OverlayPhase,
     callback: Box<dyn FnOnce(OverlayAction, RECT, POINT)>,
@@ -390,6 +754,7 @@ where
     if monitors.is_empty() {
         return Err("无法获取显示器范围。".into());
     }
+    let desktop = virtual_desktop_bounds(&monitors);
 
     // 1. Freeze ALL monitors BEFORE creating or displaying any overlay window.
     let mut captured: Vec<(MonitorMetrics, HBITMAP, HBITMAP, HBITMAP)> =
@@ -449,6 +814,7 @@ where
 
         let font_ui = unsafe { create_ui_font(mon.px(14), true) };
         let font_pill = unsafe { create_ui_font(mon.px(13), true) };
+        let font_loupe = unsafe { create_ui_font(mon.px(11), false) };
 
         if cur.x >= mon.bounds.left
             && cur.x < mon.bounds.right
@@ -465,6 +831,7 @@ where
             back_bmp,
             font_ui,
             font_pill,
+            font_loupe,
         });
     }
 
@@ -478,6 +845,7 @@ where
     OVERLAY.with(|c| {
         *c.borrow_mut() = Some(OverlaySession {
             windows,
+            desktop,
             default_ocr_only,
             phase: OverlayPhase::Idle,
             callback: Box::new(on_done),
@@ -595,6 +963,159 @@ fn pick_anchor_monitor(windows: &[OverlayWindow], bounds: RECT) -> Option<(HWND,
     windows.first().map(|w| (w.hwnd, w.mon))
 }
 
+fn pick_loupe_monitor(windows: &[OverlayWindow], pt: POINT) -> Option<HWND> {
+    if let Some(w) = windows.iter().find(|w| pt_in_rect(w.mon.bounds, pt)) {
+        return Some(w.hwnd);
+    }
+    if let Some(w) = windows.iter().find(|w| {
+        pt.x >= w.mon.bounds.left
+            && pt.x <= w.mon.bounds.right
+            && pt.y >= w.mon.bounds.top
+            && pt.y <= w.mon.bounds.bottom
+    }) {
+        return Some(w.hwnd);
+    }
+    windows.first().map(|w| w.hwnd)
+}
+
+fn hit_radius_for_point(windows: &[OverlayWindow], pt: POINT) -> i32 {
+    if let Some(w) = windows.iter().find(|w| pt_in_rect(w.mon.bounds, pt)) {
+        return w.mon.px(8).max(6);
+    }
+    if let Some(w) = windows.first() {
+        return w.mon.px(8).max(6);
+    }
+    8
+}
+
+fn cursor_for_handle(handle: ResizeHandle) -> PCWSTR {
+    match handle {
+        ResizeHandle::NorthWest | ResizeHandle::SouthEast => IDC_SIZENWSE,
+        ResizeHandle::NorthEast | ResizeHandle::SouthWest => IDC_SIZENESW,
+        ResizeHandle::West | ResizeHandle::East => IDC_SIZEWE,
+        ResizeHandle::North | ResizeHandle::South => IDC_SIZENS,
+    }
+}
+
+fn cursor_for_session(session: &OverlaySession, pt: POINT) -> PCWSTR {
+    match session.phase {
+        OverlayPhase::Idle | OverlayPhase::Dragging { .. } => IDC_CROSS,
+        OverlayPhase::Resizing { handle, .. } => cursor_for_handle(handle),
+        OverlayPhase::Moving { .. } => IDC_SIZEALL,
+        OverlayPhase::Confirming {
+            bounds,
+            ref action_bar,
+            ..
+        } => {
+            let r = hit_radius_for_point(&session.windows, pt);
+            match confirm_hit_test(bounds, action_bar, pt, r) {
+                Some(ConfirmHit::ActionButton(_)) => IDC_HAND,
+                Some(ConfirmHit::ActionBarFrame) => IDC_ARROW,
+                Some(ConfirmHit::Handle(h)) => cursor_for_handle(h),
+                Some(ConfirmHit::Interior) => IDC_SIZEALL,
+                None => IDC_CROSS,
+            }
+        }
+    }
+}
+
+unsafe fn apply_cursor(cur_id: PCWSTR) {
+    if let Ok(hcur) = LoadCursorW(None, cur_id) {
+        let _ = SetCursor(hcur);
+    }
+}
+
+fn enter_confirming(session: &mut OverlaySession, bounds: RECT, cursor: POINT) -> bool {
+    if let Some((bar_hwnd, bar_mon)) = pick_anchor_monitor(&session.windows, bounds) {
+        let action_bar = compute_action_bar_layout(bounds, &bar_mon);
+        let r = hit_radius_for_point(&session.windows, cursor);
+        let (hover, hover_handle) = match confirm_hit_test(bounds, &action_bar, cursor, r) {
+            Some(ConfirmHit::ActionButton(btn)) => (Some(btn), None),
+            Some(ConfirmHit::Handle(h)) => (None, Some(h)),
+            _ => (None, None),
+        };
+        session.phase = OverlayPhase::Confirming {
+            bounds,
+            cursor,
+            action_bar,
+            action_bar_hwnd: bar_hwnd,
+            hover,
+            hover_handle,
+        };
+        true
+    } else {
+        false
+    }
+}
+
+struct LoupeTarget {
+    focus_global: POINT,
+    sel_w: i32,
+    sel_h: i32,
+    prefer_right: bool,
+    prefer_down: bool,
+}
+
+fn loupe_target_for_phase(phase: &OverlayPhase) -> Option<LoupeTarget> {
+    match *phase {
+        OverlayPhase::Dragging { origin, current } => {
+            let r = normalized_rect(origin, current);
+            Some(LoupeTarget {
+                focus_global: current,
+                sel_w: r.right - r.left,
+                sel_h: r.bottom - r.top,
+                prefer_right: current.x >= origin.x,
+                prefer_down: current.y >= origin.y,
+            })
+        }
+        OverlayPhase::Resizing {
+            bounds,
+            handle,
+            cursor,
+            ..
+        } => {
+            let (fx, fy, prefer_right, prefer_down) = match handle {
+                ResizeHandle::NorthWest => (bounds.left, bounds.top, false, false),
+                ResizeHandle::North => (
+                    safe_clamp(cursor.x, bounds.left, bounds.right),
+                    bounds.top,
+                    true,
+                    false,
+                ),
+                ResizeHandle::NorthEast => (bounds.right, bounds.top, true, false),
+                ResizeHandle::East => (
+                    bounds.right,
+                    safe_clamp(cursor.y, bounds.top, bounds.bottom),
+                    true,
+                    true,
+                ),
+                ResizeHandle::SouthEast => (bounds.right, bounds.bottom, true, true),
+                ResizeHandle::South => (
+                    safe_clamp(cursor.x, bounds.left, bounds.right),
+                    bounds.bottom,
+                    true,
+                    true,
+                ),
+                ResizeHandle::SouthWest => (bounds.left, bounds.bottom, false, true),
+                ResizeHandle::West => (
+                    bounds.left,
+                    safe_clamp(cursor.y, bounds.top, bounds.bottom),
+                    false,
+                    true,
+                ),
+            };
+            Some(LoupeTarget {
+                focus_global: POINT { x: fx, y: fy },
+                sel_w: bounds.right - bounds.left,
+                sel_h: bounds.bottom - bounds.top,
+                prefer_right,
+                prefer_down,
+            })
+        }
+        OverlayPhase::Idle | OverlayPhase::Moving { .. } | OverlayPhase::Confirming { .. } => None,
+    }
+}
+
 unsafe fn draw_rounded_box(
     hdc: HDC,
     r: RECT,
@@ -627,64 +1148,82 @@ unsafe fn draw_selection_chrome(
     client_h: i32,
     mon: &MonitorMetrics,
     font_pill: HFONT,
+    active_handle: Option<ResizeHandle>,
 ) {
     // 1. Crisp Fluent cobalt selection border
     let border_w = mon.px(2).max(2);
     let pen = CreatePen(PS_SOLID, border_w, rgb(59, 130, 246));
     let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
     let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = windows::Win32::Graphics::Gdi::Rectangle(
-        hdc,
-        local.left,
-        local.top,
-        local.right,
-        local.bottom,
-    );
+    let _ = Rectangle(hdc, local.left, local.top, local.right, local.bottom);
     let _ = SelectObject(hdc, old_p);
     let _ = SelectObject(hdc, old_b);
     let _ = DeleteObject(HGDIOBJ(pen.0));
 
     // 2. Corner handles (and edge midpoints when selection is large enough)
     let half = mon.px(4).max(3);
-    let mut handles = vec![
+    let mut handles: Vec<(ResizeHandle, POINT)> = Vec::with_capacity(8);
+    handles.push((
+        ResizeHandle::NorthWest,
         POINT {
             x: local.left,
             y: local.top,
         },
+    ));
+    handles.push((
+        ResizeHandle::NorthEast,
         POINT {
             x: local.right,
             y: local.top,
         },
+    ));
+    handles.push((
+        ResizeHandle::SouthWest,
         POINT {
             x: local.left,
             y: local.bottom,
         },
+    ));
+    handles.push((
+        ResizeHandle::SouthEast,
         POINT {
             x: local.right,
             y: local.bottom,
         },
-    ];
-    if (local.right - local.left) >= mon.px(48) {
+    ));
+    if (local.right - local.left) >= mon.px(36) {
         let mx = (local.left + local.right) / 2;
-        handles.push(POINT {
-            x: mx,
-            y: local.top,
-        });
-        handles.push(POINT {
-            x: mx,
-            y: local.bottom,
-        });
+        handles.push((
+            ResizeHandle::North,
+            POINT {
+                x: mx,
+                y: local.top,
+            },
+        ));
+        handles.push((
+            ResizeHandle::South,
+            POINT {
+                x: mx,
+                y: local.bottom,
+            },
+        ));
     }
-    if (local.bottom - local.top) >= mon.px(48) {
+    if (local.bottom - local.top) >= mon.px(36) {
         let my = (local.top + local.bottom) / 2;
-        handles.push(POINT {
-            x: local.left,
-            y: my,
-        });
-        handles.push(POINT {
-            x: local.right,
-            y: my,
-        });
+        handles.push((
+            ResizeHandle::West,
+            POINT {
+                x: local.left,
+                y: my,
+            },
+        ));
+        handles.push((
+            ResizeHandle::East,
+            POINT {
+                x: local.right,
+                y: my,
+            },
+        ));
     }
 
     let handle_fill = CreateSolidBrush(rgb(255, 255, 255));
@@ -692,7 +1231,12 @@ unsafe fn draw_selection_chrome(
     let old_hb = SelectObject(hdc, HGDIOBJ(handle_fill.0));
     let old_hp = SelectObject(hdc, HGDIOBJ(handle_pen.0));
     let hr = mon.px(2).max(2);
-    for pt in handles {
+    let mut highlighted_pt: Option<POINT> = None;
+    for (kind, pt) in handles {
+        if active_handle == Some(kind) {
+            highlighted_pt = Some(pt);
+            continue;
+        }
         let _ = RoundRect(
             hdc,
             pt.x - half,
@@ -707,6 +1251,27 @@ unsafe fn draw_selection_chrome(
     let _ = SelectObject(hdc, old_hb);
     let _ = DeleteObject(HGDIOBJ(handle_pen.0));
     let _ = DeleteObject(HGDIOBJ(handle_fill.0));
+
+    if let Some(pt) = highlighted_pt {
+        let active_half = half + 1;
+        let active_fill = CreateSolidBrush(rgb(59, 130, 246));
+        let active_pen = CreatePen(PS_SOLID, mon.px(2).max(1), rgb(255, 255, 255));
+        let old_ab = SelectObject(hdc, HGDIOBJ(active_fill.0));
+        let old_ap = SelectObject(hdc, HGDIOBJ(active_pen.0));
+        let _ = RoundRect(
+            hdc,
+            pt.x - active_half,
+            pt.y - active_half,
+            pt.x + active_half,
+            pt.y + active_half,
+            hr + 1,
+            hr + 1,
+        );
+        let _ = SelectObject(hdc, old_ap);
+        let _ = SelectObject(hdc, old_ab);
+        let _ = DeleteObject(HGDIOBJ(active_pen.0));
+        let _ = DeleteObject(HGDIOBJ(active_fill.0));
+    }
 
     // 3. Live pixel dimension pill (`420 × 128`)
     let label = format!("{} × {}", global_w.max(0), global_h.max(0));
@@ -888,6 +1453,229 @@ unsafe fn draw_guide_banner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_magnifier_loupe(
+    hdc: HDC,
+    frozen_dc: HDC,
+    loupe: RECT,
+    metrics: LoupeMetrics,
+    sample_local: POINT,
+    display_global: POINT,
+    sel_w: i32,
+    sel_h: i32,
+    cw: i32,
+    ch: i32,
+    mon: &MonitorMetrics,
+    font_loupe: HFONT,
+) {
+    let radius = mon.px(10).max(6);
+    draw_rounded_box(
+        hdc,
+        loupe,
+        radius,
+        rgb(18, 24, 36),
+        Some(rgb(59, 130, 246)),
+        mon.px(2).max(1),
+    );
+
+    let view = RECT {
+        left: loupe.left + metrics.pad,
+        top: loupe.top + metrics.pad,
+        right: loupe.left + metrics.pad + metrics.view_w,
+        bottom: loupe.top + metrics.pad + metrics.view_h,
+    };
+
+    // Clip viewport to a crisp rounded inner rect so zoomed pixels never spill over frame corners.
+    let inner_r = mon.px(6).max(4);
+    let clip_rgn = CreateRoundRectRgn(
+        view.left,
+        view.top,
+        view.right + 1,
+        view.bottom + 1,
+        inner_r * 2,
+        inner_r * 2,
+    );
+    if !clip_rgn.0.is_null() {
+        let _ = SelectClipRgn(hdc, clip_rgn);
+    }
+
+    let void_brush = CreateSolidBrush(rgb(12, 16, 26));
+    FillRect(hdc, &view, void_brush);
+    let _ = DeleteObject(HGDIOBJ(void_brush.0));
+
+    let half_w = metrics.src_w / 2;
+    let half_h = metrics.src_h / 2;
+    let src_x0 = sample_local.x - half_w;
+    let src_y0 = sample_local.y - half_h;
+    let src_x1 = src_x0 + metrics.src_w;
+    let src_y1 = src_y0 + metrics.src_h;
+
+    let clamped_x0 = src_x0.max(0);
+    let clamped_y0 = src_y0.max(0);
+    let clamped_x1 = src_x1.min(cw);
+    let clamped_y1 = src_y1.min(ch);
+
+    if clamped_x0 < clamped_x1 && clamped_y0 < clamped_y1 {
+        let dst_x = view.left + (clamped_x0 - src_x0) * LOUPE_ZOOM;
+        let dst_y = view.top + (clamped_y0 - src_y0) * LOUPE_ZOOM;
+        let dst_w = (clamped_x1 - clamped_x0) * LOUPE_ZOOM;
+        let dst_h = (clamped_y1 - clamped_y0) * LOUPE_ZOOM;
+
+        let prev_mode = SetStretchBltMode(hdc, COLORONCOLOR);
+        let _ = StretchBlt(
+            hdc,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            frozen_dc,
+            clamped_x0,
+            clamped_y0,
+            clamped_x1 - clamped_x0,
+            clamped_y1 - clamped_y0,
+            SRCCOPY,
+        );
+        if prev_mode != 0 {
+            let _ = SetStretchBltMode(hdc, STRETCH_BLT_MODE(prev_mode));
+        }
+    }
+
+    // Subtle cobalt crosshair + high-contrast center pixel reticle around the exact 4x4 center cell.
+    let cx0 = view.left + half_w * LOUPE_ZOOM;
+    let cy0 = view.top + half_h * LOUPE_ZOOM;
+    let cx1 = cx0 + LOUPE_ZOOM;
+    let cy1 = cy0 + LOUPE_ZOOM;
+    let mid_x = cx0 + LOUPE_ZOOM / 2;
+    let mid_y = cy0 + LOUPE_ZOOM / 2;
+
+    let cross_pen = CreatePen(PS_SOLID, 1, rgb(59, 130, 246));
+    let old_p = SelectObject(hdc, HGDIOBJ(cross_pen.0));
+    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+
+    let _ = MoveToEx(hdc, view.left, mid_y, None);
+    let _ = LineTo(hdc, (cx0 - 2).max(view.left), mid_y);
+    let _ = MoveToEx(hdc, (cx1 + 2).min(view.right), mid_y, None);
+    let _ = LineTo(hdc, view.right, mid_y);
+
+    let _ = MoveToEx(hdc, mid_x, view.top, None);
+    let _ = LineTo(hdc, mid_x, (cy0 - 2).max(view.top));
+    let _ = MoveToEx(hdc, mid_x, (cy1 + 2).min(view.bottom), None);
+    let _ = LineTo(hdc, mid_x, view.bottom);
+
+    let _ = Rectangle(hdc, cx0 - 2, cy0 - 2, cx1 + 2, cy1 + 2);
+    let _ = SelectObject(hdc, old_p);
+    let _ = DeleteObject(HGDIOBJ(cross_pen.0));
+
+    let reticle_pen = CreatePen(PS_SOLID, 1, rgb(255, 255, 255));
+    let old_rp = SelectObject(hdc, HGDIOBJ(reticle_pen.0));
+    let _ = Rectangle(hdc, cx0 - 1, cy0 - 1, cx1 + 1, cy1 + 1);
+    let _ = SelectObject(hdc, old_rp);
+    let _ = SelectObject(hdc, old_b);
+    let _ = DeleteObject(HGDIOBJ(reticle_pen.0));
+
+    if !clip_rgn.0.is_null() {
+        let _ = SelectClipRgn(hdc, HRGN::default());
+        let _ = DeleteObject(HGDIOBJ(clip_rgn.0));
+    }
+
+    // Crisp subtle border around viewport
+    let view_border_pen = CreatePen(PS_SOLID, 1, rgb(52, 72, 108));
+    let old_vp = SelectObject(hdc, HGDIOBJ(view_border_pen.0));
+    let old_vb = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let _ = RoundRect(
+        hdc,
+        view.left,
+        view.top,
+        view.right,
+        view.bottom,
+        inner_r * 2,
+        inner_r * 2,
+    );
+    let _ = SelectObject(hdc, old_vp);
+    let _ = SelectObject(hdc, old_vb);
+    let _ = DeleteObject(HGDIOBJ(view_border_pen.0));
+
+    // Footer divider & dark info strip: (x, y) + [center color swatch] W × H
+    let divider_y = view.bottom + (metrics.pad / 2).max(2);
+    let div_pen = CreatePen(PS_SOLID, 1, rgb(40, 54, 80));
+    let old_dp = SelectObject(hdc, HGDIOBJ(div_pen.0));
+    let _ = MoveToEx(hdc, loupe.left + metrics.pad, divider_y, None);
+    let _ = LineTo(hdc, loupe.right - metrics.pad, divider_y);
+    let _ = SelectObject(hdc, old_dp);
+    let _ = DeleteObject(HGDIOBJ(div_pen.0));
+
+    let footer_top = divider_y + 2;
+    let footer_bottom = (loupe.bottom - (metrics.pad / 2).max(2)).max(footer_top + 2);
+    let footer_mid = (footer_top + footer_bottom) / 2;
+
+    let sample_px = GetPixel(frozen_dc, sample_local.x, sample_local.y);
+    let swatch_color = if sample_px.0 == 0xFFFF_FFFF {
+        rgb(59, 130, 246)
+    } else {
+        sample_px
+    };
+
+    let old_f = if !font_loupe.0.is_null() {
+        Some(SelectObject(hdc, HGDIOBJ(font_loupe.0)))
+    } else {
+        None
+    };
+    SetBkMode(hdc, TRANSPARENT);
+
+    let mut row1 = RECT {
+        left: loupe.left + metrics.pad,
+        top: footer_top,
+        right: loupe.right - metrics.pad,
+        bottom: footer_mid,
+    };
+    SetTextColor(hdc, rgb(241, 245, 252));
+    let coord_label = format!("({}, {})", display_global.x, display_global.y);
+    let mut coord_w: Vec<u16> = HSTRING::from(coord_label).as_wide().to_vec();
+    DrawTextW(
+        hdc,
+        &mut coord_w,
+        &mut row1,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    let sw = mon.px(10).max(8);
+    let sw_y = footer_mid + ((footer_bottom - footer_mid - sw) / 2).max(0);
+    let sw_rect = RECT {
+        left: loupe.left + metrics.pad + mon.px(4),
+        top: sw_y,
+        right: loupe.left + metrics.pad + mon.px(4) + sw,
+        bottom: sw_y + sw,
+    };
+    draw_rounded_box(
+        hdc,
+        sw_rect,
+        mon.px(2).max(1),
+        swatch_color,
+        Some(rgb(148, 163, 184)),
+        1,
+    );
+
+    let mut row2 = RECT {
+        left: sw_rect.right + mon.px(4),
+        top: footer_mid,
+        right: loupe.right - metrics.pad,
+        bottom: footer_bottom,
+    };
+    SetTextColor(hdc, rgb(147, 197, 253));
+    let dim_label = format!("{} × {}", sel_w.max(0), sel_h.max(0));
+    let mut dim_w: Vec<u16> = HSTRING::from(dim_label).as_wide().to_vec();
+    DrawTextW(
+        hdc,
+        &mut dim_w,
+        &mut row2,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    if let Some(of) = old_f {
+        let _ = SelectObject(hdc, of);
+    }
+}
+
 unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
     let Some(win) = session.windows.iter().find(|w| w.hwnd == hwnd) else {
         return;
@@ -921,10 +1709,16 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
     }
 
     // 2. Paint selection cutout (100% original crisp brightness!) + Fluent chrome
-    let active_bounds = match session.phase {
-        OverlayPhase::Idle => None,
-        OverlayPhase::Dragging { origin, current } => Some(normalized_rect(origin, current)),
-        OverlayPhase::Confirming { bounds, .. } => Some(bounds),
+    let (active_bounds, active_handle) = match session.phase {
+        OverlayPhase::Idle => (None, None),
+        OverlayPhase::Dragging { origin, current } => (Some(normalized_rect(origin, current)), None),
+        OverlayPhase::Resizing { bounds, handle, .. } => (Some(bounds), Some(handle)),
+        OverlayPhase::Moving { bounds, .. } => (Some(bounds), None),
+        OverlayPhase::Confirming {
+            bounds,
+            hover_handle,
+            ..
+        } => (Some(bounds), hover_handle),
     };
 
     if let Some(global) = active_bounds {
@@ -960,6 +1754,7 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
                 ch,
                 &win.mon,
                 win.font_pill,
+                active_handle,
             );
         }
 
@@ -985,11 +1780,53 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
         draw_guide_banner(target_dc, cw, &win.mon, session.default_ocr_only, win.font_ui);
     }
 
+    // 3. Paint 4x pixel-accurate crosshair magnifier loupe during active selection drag or handle resize
+    if let Some(target) = loupe_target_for_phase(&session.phase) {
+        if pick_loupe_monitor(&session.windows, target.focus_global) == Some(hwnd)
+            && !src_dc.0.is_null()
+            && !win.frozen_bmp.0.is_null()
+        {
+            let focus_local_raw = POINT {
+                x: target.focus_global.x - win.mon.bounds.left,
+                y: target.focus_global.y - win.mon.bounds.top,
+            };
+            let sample_local = POINT {
+                x: safe_clamp(focus_local_raw.x, 0, cw - 1),
+                y: safe_clamp(focus_local_raw.y, 0, ch - 1),
+            };
+            let metrics = compute_loupe_metrics(&win.mon);
+            let loupe_rect = compute_loupe_rect(
+                sample_local,
+                target.prefer_right,
+                target.prefer_down,
+                cw,
+                ch,
+                &win.mon,
+            );
+            let old_src = SelectObject(src_dc, HGDIOBJ(win.frozen_bmp.0));
+            draw_magnifier_loupe(
+                target_dc,
+                src_dc,
+                loupe_rect,
+                metrics,
+                sample_local,
+                target.focus_global,
+                target.sel_w,
+                target.sel_h,
+                cw,
+                ch,
+                &win.mon,
+                win.font_loupe,
+            );
+            let _ = SelectObject(src_dc, old_src);
+        }
+    }
+
     if !src_dc.0.is_null() {
         let _ = DeleteDC(src_dc);
     }
 
-    // 3. Atomic flicker-free flip to screen
+    // 4. Atomic flicker-free flip to screen
     if let Some(ob) = old_back {
         let _ = BitBlt(hdc, 0, 0, cw, ch, buf_dc, 0, 0, SRCCOPY);
         let _ = SelectObject(buf_dc, ob);
@@ -1010,39 +1847,41 @@ unsafe extern "system" fn overlay_wnd_proc(
             return LRESULT(1);
         }
         WM_CAPTURECHANGED => {
-            let reset = OVERLAY.with(|c| {
+            let changed = OVERLAY.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(ref mut s) = *b {
-                        if matches!(s.phase, OverlayPhase::Dragging { .. }) {
-                            s.phase = OverlayPhase::Idle;
-                            return true;
+                        match s.phase {
+                            OverlayPhase::Dragging { .. } => {
+                                s.phase = OverlayPhase::Idle;
+                                return true;
+                            }
+                            OverlayPhase::Resizing { bounds, cursor, .. }
+                            | OverlayPhase::Moving { bounds, cursor, .. } => {
+                                return enter_confirming(s, bounds, cursor);
+                            }
+                            _ => {}
                         }
                     }
                 }
                 false
             });
-            if reset {
+            if changed {
                 repaint_all();
             }
             return LRESULT(0);
         }
         WM_SETCURSOR => {
-            let over_btn = OVERLAY.with(|c| {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let cur_id = OVERLAY.with(|c| {
                 if let Ok(b) = c.try_borrow() {
                     if let Some(ref s) = *b {
-                        if let OverlayPhase::Confirming { ref action_bar, .. } = s.phase {
-                            let mut pt = POINT::default();
-                            let _ = GetCursorPos(&mut pt);
-                            return action_bar.hit_test(pt).is_some();
-                        }
+                        return cursor_for_session(s, pt);
                     }
                 }
-                false
+                IDC_CROSS
             });
-            let cur_id = if over_btn { IDC_HAND } else { IDC_CROSS };
-            if let Ok(hcur) = LoadCursorW(None, cur_id) {
-                let _ = SetCursor(hcur);
-            }
+            apply_cursor(cur_id);
             return LRESULT(1);
         }
         WM_KEYDOWN => {
@@ -1081,43 +1920,84 @@ unsafe extern "system" fn overlay_wnd_proc(
             let _ = GetCursorPos(&mut pt);
             let _ = SetFocus(hwnd);
 
-            // Check if clicking one of the floating action bar buttons in Confirming state
-            let clicked = OVERLAY.with(|c| {
-                c.try_borrow().ok().and_then(|b| {
-                    b.as_ref().and_then(|s| match s.phase {
-                        OverlayPhase::Confirming {
+            enum DownOutcome {
+                Action(OverlayAction, RECT, POINT),
+                StartCapture(PCWSTR),
+                Ignore,
+            }
+
+            let outcome = OVERLAY.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(ref mut s) = *b {
+                        let OverlaySession {
+                            ref windows,
+                            ref mut phase,
+                            ..
+                        } = *s;
+                        if let OverlayPhase::Confirming {
                             bounds,
                             cursor,
                             ref action_bar,
                             ..
-                        } => action_bar.hit_test(pt).map(|btn| (btn, bounds, cursor)),
-                        _ => None,
-                    })
-                })
-            });
-            if let Some((btn, bounds, cursor)) = clicked {
-                let action = match btn {
-                    ActionBarButton::Translate => OverlayAction::Translate,
-                    ActionBarButton::OcrOnly => OverlayAction::OcrOnly,
-                    ActionBarButton::Cancel => OverlayAction::Cancelled,
-                };
-                finish_overlay(action, bounds, cursor);
-                return LRESULT(0);
-            }
-
-            // Otherwise start a fresh drag selection
-            SetCapture(hwnd);
-            OVERLAY.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(ref mut s) = *b {
-                        s.phase = OverlayPhase::Dragging {
+                        } = *phase
+                        {
+                            let r = hit_radius_for_point(windows, pt);
+                            match confirm_hit_test(bounds, action_bar, pt, r) {
+                                Some(ConfirmHit::ActionButton(btn)) => {
+                                    let action = match btn {
+                                        ActionBarButton::Translate => OverlayAction::Translate,
+                                        ActionBarButton::OcrOnly => OverlayAction::OcrOnly,
+                                        ActionBarButton::Cancel => OverlayAction::Cancelled,
+                                    };
+                                    return DownOutcome::Action(action, bounds, cursor);
+                                }
+                                Some(ConfirmHit::ActionBarFrame) => {
+                                    return DownOutcome::Ignore;
+                                }
+                                Some(ConfirmHit::Handle(handle)) => {
+                                    *phase = OverlayPhase::Resizing {
+                                        initial: bounds,
+                                        bounds,
+                                        handle,
+                                        drag_start: pt,
+                                        cursor: pt,
+                                        moved: false,
+                                    };
+                                    return DownOutcome::StartCapture(cursor_for_handle(handle));
+                                }
+                                Some(ConfirmHit::Interior) => {
+                                    *phase = OverlayPhase::Moving {
+                                        initial: bounds,
+                                        bounds,
+                                        drag_start: pt,
+                                        cursor: pt,
+                                    };
+                                    return DownOutcome::StartCapture(IDC_SIZEALL);
+                                }
+                                None => {}
+                            }
+                        }
+                        *phase = OverlayPhase::Dragging {
                             origin: pt,
                             current: pt,
                         };
+                        return DownOutcome::StartCapture(IDC_CROSS);
                     }
                 }
+                DownOutcome::Ignore
             });
-            repaint_all();
+
+            match outcome {
+                DownOutcome::Action(action, bounds, cursor) => {
+                    finish_overlay(action, bounds, cursor);
+                }
+                DownOutcome::StartCapture(cur_id) => {
+                    SetCapture(hwnd);
+                    apply_cursor(cur_id);
+                    repaint_all();
+                }
+                DownOutcome::Ignore => {}
+            }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -1126,21 +2006,71 @@ unsafe extern "system" fn overlay_wnd_proc(
             let need_repaint = OVERLAY.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(ref mut s) = *b {
-                        match s.phase {
+                        let OverlaySession {
+                            ref windows,
+                            desktop,
+                            ref mut phase,
+                            ..
+                        } = *s;
+                        match *phase {
                             OverlayPhase::Dragging {
                                 ref mut current, ..
                             } => {
-                                *current = pt;
-                                return true;
+                                if *current != pt {
+                                    *current = pt;
+                                    return true;
+                                }
+                            }
+                            OverlayPhase::Resizing {
+                                initial,
+                                ref mut bounds,
+                                handle,
+                                drag_start,
+                                ref mut cursor,
+                                ref mut moved,
+                            } => {
+                                if pt != drag_start {
+                                    *moved = true;
+                                }
+                                if *moved {
+                                    let next = apply_resize(initial, handle, pt, desktop);
+                                    if next != *bounds || *cursor != pt {
+                                        *bounds = next;
+                                        *cursor = pt;
+                                        return true;
+                                    }
+                                }
+                            }
+                            OverlayPhase::Moving {
+                                initial,
+                                ref mut bounds,
+                                drag_start,
+                                ref mut cursor,
+                            } => {
+                                let next = apply_move(initial, drag_start, pt, desktop);
+                                if next != *bounds || *cursor != pt {
+                                    *bounds = next;
+                                    *cursor = pt;
+                                    return true;
+                                }
                             }
                             OverlayPhase::Confirming {
+                                bounds,
                                 ref action_bar,
                                 ref mut hover,
+                                ref mut hover_handle,
                                 ..
                             } => {
-                                let new_hover = action_bar.hit_test(pt);
-                                if *hover != new_hover {
+                                let r = hit_radius_for_point(windows, pt);
+                                let (new_hover, new_handle) =
+                                    match confirm_hit_test(bounds, action_bar, pt, r) {
+                                        Some(ConfirmHit::ActionButton(btn)) => (Some(btn), None),
+                                        Some(ConfirmHit::Handle(h)) => (None, Some(h)),
+                                        _ => (None, None),
+                                    };
+                                if *hover != new_hover || *hover_handle != new_handle {
                                     *hover = new_hover;
+                                    *hover_handle = new_handle;
                                     return true;
                                 }
                             }
@@ -1159,41 +2089,74 @@ unsafe extern "system" fn overlay_wnd_proc(
             let mut cur = POINT::default();
             let _ = GetCursorPos(&mut cur);
             let mut should_repaint = false;
-            let mut was_dragging = false;
+            let mut was_captured = false;
+            let mut post_cursor: Option<PCWSTR> = None;
 
             OVERLAY.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(ref mut s) = *b {
-                        if let OverlayPhase::Dragging { origin, .. } = s.phase {
-                            was_dragging = true;
-                            let bounds = normalized_rect(origin, cur);
-                            if (bounds.right - bounds.left) >= MIN_REGION
-                                && (bounds.bottom - bounds.top) >= MIN_REGION
-                            {
-                                if let Some((bar_hwnd, bar_mon)) =
-                                    pick_anchor_monitor(&s.windows, bounds)
+                        match s.phase {
+                            OverlayPhase::Dragging { origin, .. } => {
+                                was_captured = true;
+                                let raw = normalized_rect(origin, cur);
+                                let desktop = s.desktop;
+                                let bounds = RECT {
+                                    left: safe_clamp(raw.left, desktop.left, desktop.right),
+                                    top: safe_clamp(raw.top, desktop.top, desktop.bottom),
+                                    right: safe_clamp(raw.right, desktop.left, desktop.right),
+                                    bottom: safe_clamp(raw.bottom, desktop.top, desktop.bottom),
+                                };
+                                if (bounds.right - bounds.left) >= MIN_REGION
+                                    && (bounds.bottom - bounds.top) >= MIN_REGION
                                 {
-                                    let action_bar = compute_action_bar_layout(bounds, &bar_mon);
-                                    let hover = action_bar.hit_test(cur);
-                                    s.phase = OverlayPhase::Confirming {
-                                        bounds,
-                                        cursor: cur,
-                                        action_bar,
-                                        action_bar_hwnd: bar_hwnd,
-                                        hover,
-                                    };
+                                    if enter_confirming(s, bounds, cur) {
+                                        should_repaint = true;
+                                    }
+                                } else {
+                                    s.phase = OverlayPhase::Idle;
                                     should_repaint = true;
                                 }
-                            } else {
-                                s.phase = OverlayPhase::Idle;
-                                should_repaint = true;
+                                post_cursor = Some(cursor_for_session(s, cur));
                             }
+                            OverlayPhase::Resizing {
+                                initial,
+                                handle,
+                                moved,
+                                ..
+                            } => {
+                                was_captured = true;
+                                let final_bounds = if moved {
+                                    apply_resize(initial, handle, cur, s.desktop)
+                                } else {
+                                    initial
+                                };
+                                if enter_confirming(s, final_bounds, cur) {
+                                    should_repaint = true;
+                                }
+                                post_cursor = Some(cursor_for_session(s, cur));
+                            }
+                            OverlayPhase::Moving {
+                                initial,
+                                drag_start,
+                                ..
+                            } => {
+                                was_captured = true;
+                                let final_bounds = apply_move(initial, drag_start, cur, s.desktop);
+                                if enter_confirming(s, final_bounds, cur) {
+                                    should_repaint = true;
+                                }
+                                post_cursor = Some(cursor_for_session(s, cur));
+                            }
+                            OverlayPhase::Idle | OverlayPhase::Confirming { .. } => {}
                         }
                     }
                 }
             });
-            if was_dragging {
+            if was_captured {
                 let _ = ReleaseCapture();
+            }
+            if let Some(cur_id) = post_cursor {
+                apply_cursor(cur_id);
             }
             if should_repaint {
                 repaint_all();
@@ -1216,4 +2179,387 @@ unsafe extern "system" fn overlay_wnd_proc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_monitor(left: i32, top: i32, right: i32, bottom: i32, dpi: u32) -> MonitorMetrics {
+        let bounds = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        MonitorMetrics {
+            bounds,
+            work: bounds,
+            dpi,
+        }
+    }
+
+    #[test]
+    fn hit_test_all_8_handles_interior_and_outside() {
+        let bounds = RECT {
+            left: 100,
+            top: 200,
+            right: 300,
+            bottom: 320,
+        };
+        let r = 8;
+
+        // Exact 4 corners & 4 edge midpoints
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 100, y: 200 }, r),
+            Some(ResizeHandle::NorthWest)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 200, y: 200 }, r),
+            Some(ResizeHandle::North)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 300, y: 200 }, r),
+            Some(ResizeHandle::NorthEast)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 300, y: 260 }, r),
+            Some(ResizeHandle::East)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 300, y: 320 }, r),
+            Some(ResizeHandle::SouthEast)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 200, y: 320 }, r),
+            Some(ResizeHandle::South)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 100, y: 320 }, r),
+            Some(ResizeHandle::SouthWest)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 100, y: 260 }, r),
+            Some(ResizeHandle::West)
+        );
+
+        // Comfortable outward hit radius (~8px outside edge/corner)
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 93, y: 194 }, r),
+            Some(ResizeHandle::NorthWest)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 240, y: 193 }, r),
+            Some(ResizeHandle::North)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 307, y: 270 }, r),
+            Some(ResizeHandle::East)
+        );
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 308, y: 328 }, r),
+            Some(ResizeHandle::SouthEast)
+        );
+        // Just beyond hit radius -> outside
+        assert_eq!(
+            hit_test_resize_handle(bounds, POINT { x: 91, y: 200 }, r),
+            None
+        );
+
+        // Interior & outside via confirm_hit_test
+        let mon = test_monitor(0, 0, 1920, 1080, 96);
+        let bar = compute_action_bar_layout(bounds, &mon);
+        assert_eq!(
+            confirm_hit_test(bounds, &bar, POINT { x: 200, y: 260 }, r),
+            Some(ConfirmHit::Interior)
+        );
+        assert_eq!(
+            confirm_hit_test(bounds, &bar, POINT { x: 40, y: 40 }, r),
+            None
+        );
+        // Action bar button priority
+        let tr_center = POINT {
+            x: (bar.translate_btn.left + bar.translate_btn.right) / 2,
+            y: (bar.translate_btn.top + bar.translate_btn.bottom) / 2,
+        };
+        assert_eq!(
+            confirm_hit_test(bounds, &bar, tr_center, r),
+            Some(ConfirmHit::ActionButton(ActionBarButton::Translate))
+        );
+    }
+
+    #[test]
+    fn hit_test_compact_selection_retains_handles_and_interior() {
+        let tiny = RECT {
+            left: 100,
+            top: 100,
+            right: 100 + MIN_REGION,
+            bottom: 100 + MIN_REGION,
+        };
+        let mon = test_monitor(0, 0, 1920, 1080, 96);
+        let bar = compute_action_bar_layout(tiny, &mon);
+        let r = 8;
+
+        assert_eq!(
+            hit_test_resize_handle(tiny, POINT { x: 100, y: 100 }, r),
+            Some(ResizeHandle::NorthWest)
+        );
+        assert_eq!(
+            hit_test_resize_handle(tiny, POINT { x: 104, y: 100 }, r),
+            Some(ResizeHandle::North)
+        );
+        assert_eq!(
+            hit_test_resize_handle(tiny, POINT { x: 108, y: 104 }, r),
+            Some(ResizeHandle::East)
+        );
+        assert_eq!(
+            confirm_hit_test(tiny, &bar, POINT { x: 104, y: 104 }, r),
+            Some(ConfirmHit::Interior)
+        );
+
+        // Full-screen selection where action bar tucks inside bottom-right: button wins over interior
+        let full = mon.bounds;
+        let full_bar = compute_action_bar_layout(full, &mon);
+        let cancel_center = POINT {
+            x: (full_bar.cancel_btn.left + full_bar.cancel_btn.right) / 2,
+            y: (full_bar.cancel_btn.top + full_bar.cancel_btn.bottom) / 2,
+        };
+        assert_eq!(
+            confirm_hit_test(full, &full_bar, cancel_center, r),
+            Some(ConfirmHit::ActionButton(ActionBarButton::Cancel))
+        );
+    }
+
+    #[test]
+    fn resize_corners_edges_and_min_region_and_desktop_clamping() {
+        let desktop = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let init = RECT {
+            left: 200,
+            top: 150,
+            right: 500,
+            bottom: 350,
+        };
+
+        // Normal drags for all 8 handles
+        assert_eq!(
+            apply_resize(init, ResizeHandle::NorthWest, POINT { x: 120, y: 90 }, desktop),
+            RECT { left: 120, top: 90, right: 500, bottom: 350 }
+        );
+        assert_eq!(
+            apply_resize(init, ResizeHandle::North, POINT { x: 999, y: 80 }, desktop),
+            RECT { left: 200, top: 80, right: 500, bottom: 350 }
+        );
+        assert_eq!(
+            apply_resize(init, ResizeHandle::NorthEast, POINT { x: 640, y: 110 }, desktop),
+            RECT { left: 200, top: 110, right: 640, bottom: 350 }
+        );
+        assert_eq!(
+            apply_resize(init, ResizeHandle::East, POINT { x: 620, y: 999 }, desktop),
+            RECT { left: 200, top: 150, right: 620, bottom: 350 }
+        );
+        assert_eq!(
+            apply_resize(init, ResizeHandle::SouthEast, POINT { x: 610, y: 460 }, desktop),
+            RECT { left: 200, top: 150, right: 610, bottom: 460 }
+        );
+        assert_eq!(
+            apply_resize(init, ResizeHandle::South, POINT { x: 10, y: 480 }, desktop),
+            RECT { left: 200, top: 150, right: 500, bottom: 480 }
+        );
+        assert_eq!(
+            apply_resize(init, ResizeHandle::SouthWest, POINT { x: 140, y: 420 }, desktop),
+            RECT { left: 140, top: 150, right: 500, bottom: 420 }
+        );
+        assert_eq!(
+            apply_resize(init, ResizeHandle::West, POINT { x: 130, y: 10 }, desktop),
+            RECT { left: 130, top: 150, right: 500, bottom: 350 }
+        );
+
+        // MIN_REGION clamping when dragging past opposite edges
+        let nw_clamped = apply_resize(
+            init,
+            ResizeHandle::NorthWest,
+            POINT { x: 900, y: 900 },
+            desktop,
+        );
+        assert_eq!(nw_clamped.right - nw_clamped.left, MIN_REGION);
+        assert_eq!(nw_clamped.bottom - nw_clamped.top, MIN_REGION);
+        assert_eq!(nw_clamped.right, init.right);
+        assert_eq!(nw_clamped.bottom, init.bottom);
+
+        let se_clamped = apply_resize(
+            init,
+            ResizeHandle::SouthEast,
+            POINT { x: 50, y: 50 },
+            desktop,
+        );
+        assert_eq!(se_clamped.right - se_clamped.left, MIN_REGION);
+        assert_eq!(se_clamped.bottom - se_clamped.top, MIN_REGION);
+        assert_eq!(se_clamped.left, init.left);
+        assert_eq!(se_clamped.top, init.top);
+
+        // Virtual desktop bounds clamping (including negative left monitor coordinates)
+        let multi = virtual_desktop_bounds(&[
+            test_monitor(-1920, 0, 0, 1080, 96),
+            test_monitor(0, 0, 1920, 1080, 144),
+        ]);
+        assert_eq!(
+            multi,
+            RECT {
+                left: -1920,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            }
+        );
+        let far_nw = apply_resize(
+            init,
+            ResizeHandle::NorthWest,
+            POINT { x: -2500, y: -120 },
+            multi,
+        );
+        assert_eq!(far_nw.left, -1920);
+        assert_eq!(far_nw.top, 0);
+
+        let far_se = apply_resize(
+            init,
+            ResizeHandle::SouthEast,
+            POINT { x: 2600, y: 1500 },
+            multi,
+        );
+        assert_eq!(far_se.right, 1920);
+        assert_eq!(far_se.bottom, 1080);
+    }
+
+    #[test]
+    fn interior_move_preserves_size_and_clamps_within_virtual_screen() {
+        let desktop = RECT {
+            left: -1920,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let init = RECT {
+            left: 100,
+            top: 200,
+            right: 400,
+            bottom: 350,
+        };
+        let drag_start = POINT { x: 250, y: 275 };
+
+        // Normal translation
+        let moved = apply_move(init, drag_start, POINT { x: 350, y: 325 }, desktop);
+        assert_eq!(
+            moved,
+            RECT {
+                left: 200,
+                top: 250,
+                right: 500,
+                bottom: 400,
+            }
+        );
+
+        // Clamp against left/top desktop boundary (negative left monitor)
+        let top_left = apply_move(init, drag_start, POINT { x: -4000, y: -500 }, desktop);
+        assert_eq!(top_left.left, -1920);
+        assert_eq!(top_left.top, 0);
+        assert_eq!(top_left.right - top_left.left, 300);
+        assert_eq!(top_left.bottom - top_left.top, 150);
+
+        // Clamp against right/bottom boundary while preserving dimensions
+        let bot_right = apply_move(init, drag_start, POINT { x: 5000, y: 3000 }, desktop);
+        assert_eq!(bot_right.right, 1920);
+        assert_eq!(bot_right.bottom, 1080);
+        assert_eq!(bot_right.right - bot_right.left, 300);
+        assert_eq!(bot_right.bottom - bot_right.top, 150);
+
+        // Slide smoothly along top edge while moving horizontally
+        let slid = apply_move(init, drag_start, POINT { x: 450, y: -200 }, desktop);
+        assert_eq!(slid.top, 0);
+        assert_eq!(slid.left, 300);
+        assert_eq!(slid.right - slid.left, 300);
+        assert_eq!(slid.bottom - slid.top, 150);
+    }
+
+    #[test]
+    fn loupe_placement_clamps_near_all_4_edges_and_never_covers_focus() {
+        let mon = test_monitor(0, 0, 1920, 1080, 96);
+        let cw = 1920;
+        let ch = 1080;
+
+        let metrics = compute_loupe_metrics(&mon);
+        assert_eq!(metrics.src_w % 2, 1);
+        assert_eq!(metrics.src_h % 2, 1);
+        assert_eq!(metrics.view_w, metrics.src_w * LOUPE_ZOOM);
+        assert_eq!(metrics.view_h, metrics.src_h * LOUPE_ZOOM);
+
+        // Test center in all 4 drag quadrants + near all 4 edges + all 4 corners
+        let cases = [
+            // (focus, prefer_right, prefer_down, label)
+            (POINT { x: 960, y: 540 }, true, true, "center SE"),
+            (POINT { x: 960, y: 540 }, false, false, "center NW"),
+            (POINT { x: 960, y: 540 }, true, false, "center NE"),
+            (POINT { x: 960, y: 540 }, false, true, "center SW"),
+            (POINT { x: 6, y: 540 }, false, true, "left edge"),
+            (POINT { x: 1914, y: 540 }, true, true, "right edge"),
+            (POINT { x: 960, y: 6 }, true, false, "top edge"),
+            (POINT { x: 960, y: 1074 }, true, true, "bottom edge"),
+            (POINT { x: 2, y: 2 }, false, false, "top-left corner"),
+            (POINT { x: 1918, y: 2 }, true, false, "top-right corner"),
+            (POINT { x: 2, y: 1078 }, false, true, "bottom-left corner"),
+            (POINT { x: 1918, y: 1078 }, true, true, "bottom-right corner"),
+        ];
+
+        for (focus, pr, pd, label) in cases {
+            let r = compute_loupe_rect(focus, pr, pd, cw, ch, &mon);
+            assert!(
+                r.left >= 0 && r.top >= 0 && r.right <= cw && r.bottom <= ch,
+                "{label}: loupe clipped out of client bounds: {r:?}"
+            );
+            assert_eq!(r.right - r.left, metrics.width, "{label}: width mismatch");
+            assert_eq!(r.bottom - r.top, metrics.height, "{label}: height mismatch");
+            assert!(
+                !pt_in_rect(r, focus),
+                "{label}: loupe {r:?} should not cover focus pixel {focus:?}"
+            );
+        }
+
+        // Verify flip directions near edges specifically
+        let near_right = compute_loupe_rect(POINT { x: 1905, y: 500 }, true, true, cw, ch, &mon);
+        assert!(near_right.right < 1905, "near right edge should flip left of focus");
+
+        let near_left = compute_loupe_rect(POINT { x: 15, y: 500 }, false, true, cw, ch, &mon);
+        assert!(near_left.left > 15, "near left edge should flip right of focus");
+
+        let near_bottom = compute_loupe_rect(POINT { x: 500, y: 1065 }, true, true, cw, ch, &mon);
+        assert!(near_bottom.bottom < 1065, "near bottom edge should flip above focus");
+
+        let near_top = compute_loupe_rect(POINT { x: 500, y: 15 }, true, false, cw, ch, &mon);
+        assert!(near_top.top > 15, "near top edge should flip below focus");
+
+        // High-DPI (150%) loupe metrics and edge clamping
+        let hidpi = test_monitor(0, 0, 2560, 1440, 144);
+        let hm = compute_loupe_metrics(&hidpi);
+        assert_eq!(hm.src_w % 2, 1);
+        assert_eq!(hm.src_h % 2, 1);
+        let hr = compute_loupe_rect(POINT { x: 2550, y: 1430 }, true, true, 2560, 1440, &hidpi);
+        assert!(hr.left >= 0 && hr.top >= 0 && hr.right <= 2560 && hr.bottom <= 1440);
+        assert!(!pt_in_rect(hr, POINT { x: 2550, y: 1430 }));
+    }
+
+    #[test]
+    fn resize_handle_cursors_match_win32_ids() {
+        assert_eq!(cursor_for_handle(ResizeHandle::NorthWest), IDC_SIZENWSE);
+        assert_eq!(cursor_for_handle(ResizeHandle::SouthEast), IDC_SIZENWSE);
+        assert_eq!(cursor_for_handle(ResizeHandle::NorthEast), IDC_SIZENESW);
+        assert_eq!(cursor_for_handle(ResizeHandle::SouthWest), IDC_SIZENESW);
+        assert_eq!(cursor_for_handle(ResizeHandle::West), IDC_SIZEWE);
+        assert_eq!(cursor_for_handle(ResizeHandle::East), IDC_SIZEWE);
+        assert_eq!(cursor_for_handle(ResizeHandle::North), IDC_SIZENS);
+        assert_eq!(cursor_for_handle(ResizeHandle::South), IDC_SIZENS);
+    }
 }
