@@ -1,19 +1,187 @@
 //! In-process COM SAPI5 (`ISpVoice`) asynchronous text-to-speech.
-//! Instant (<5ms) playback with <1 MB overhead — replaces the 500–900ms PowerShell subprocess!
+//! Instant (<5ms) playback with <1 MB overhead, automatic CJK/Latin voice
+//! selection, configurable speech rate, and completion monitoring.
 
+use crate::core::languages::is_han;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Media::Speech::{
-    ISpVoice, SpVoice, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK,
+    IEnumSpObjectTokens, ISpObjectToken, ISpObjectTokenCategory, ISpVoice, SpObjectTokenCategory,
+    SpVoice, SPCAT_VOICES, SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK, SPRS_DONE,
+    SPVOICESTATUS,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+    COINIT_APARTMENTTHREADED,
 };
+
+/// Supported UI speech rate options `(code, display_label)`.
+pub const SPEECH_RATES: &[(&str, &str)] = &[
+    ("0.8x", "0.8× 较慢"),
+    ("1.0x", "1.0× 标准"),
+    ("1.25x", "1.25× 较快"),
+    ("1.5x", "1.5× 快速"),
+];
+
+/// Map a UI speech rate code (`"0.8x"`, `"1.0x"`, `"1.25x"`, `"1.5x"`) to a SAPI5
+/// `ISpVoice::SetRate` value in `[-10, 10]`.
+pub fn rate_code_to_sapi(rate: &str) -> i32 {
+    match rate.trim().to_ascii_lowercase().as_str() {
+        "0.8x" => -2,
+        "1.0x" => 0,
+        "1.25x" => 2,
+        "1.5x" => 4,
+        _ => 0,
+    }
+}
+
+fn is_kana(c: char) -> bool {
+    let u = c as u32;
+    (0x3040..=0x309F).contains(&u)
+        || (0x30A0..=0x30FF).contains(&u)
+        || (0x31F0..=0x31FF).contains(&u)
+        || (0xFF66..=0xFF9F).contains(&u)
+}
+
+fn is_hangul(c: char) -> bool {
+    let u = c as u32;
+    (0xAC00..=0xD7AF).contains(&u)
+        || (0x1100..=0x11FF).contains(&u)
+        || (0x3130..=0x318F).contains(&u)
+}
+
+fn is_latin(c: char) -> bool {
+    c.is_ascii_alphabetic() || (('\u{00C0}'..='\u{024F}').contains(&c) && c.is_alphabetic())
+}
+
+/// Detect the dominant spoken language of `text` for SAPI5 voice selection.
+/// Returns `"zh"`, `"ja"`, `"ko"`, or `"en"` based on Han / Kana / Hangul / Latin ratios.
+pub fn detect_speech_lang(text: &str) -> &'static str {
+    let mut han = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    let mut latin = 0usize;
+
+    for ch in text.chars() {
+        if is_han(ch) {
+            han += 1;
+        } else if is_kana(ch) {
+            kana += 1;
+        } else if is_hangul(ch) {
+            hangul += 1;
+        } else if is_latin(ch) {
+            latin += 1;
+        }
+    }
+
+    let cjk = han + kana + hangul;
+    if cjk == 0 || latin > cjk.saturating_mul(3) {
+        return "en";
+    }
+    if hangul > 0 && hangul >= kana && (han == 0 || hangul.saturating_mul(4) >= han) {
+        return "ko";
+    }
+    if kana > 0 && kana >= hangul && (han == 0 || kana.saturating_mul(5) >= han) {
+        return "ja";
+    }
+    if han > 0 {
+        return "zh";
+    }
+    if hangul > 0 {
+        return "ko";
+    }
+    if kana > 0 {
+        return "ja";
+    }
+    "en"
+}
+
+fn match_lcid_rank(lang_attr: &str, preferred: &[&str]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for part in lang_attr.split(';') {
+        let norm = part.trim().trim_start_matches('0');
+        if norm.is_empty() {
+            continue;
+        }
+        if let Some(pos) = preferred.iter().position(|&p| p.eq_ignore_ascii_case(norm)) {
+            if best.is_none_or(|b| pos < b) {
+                best = Some(pos);
+            }
+        }
+    }
+    best
+}
+
+fn match_token_id_rank(token_id_lower: &str, lang: &str) -> Option<usize> {
+    let patterns: &[&str] = match lang {
+        "zh" => &["zh-cn", "zh_cn", "huihui", "yaoyao", "kangkang", "zh-tw", "zh-hk"],
+        "ja" => &["ja-jp", "ja_jp", "haruka", "ayumi", "ichiro"],
+        "ko" => &["ko-kr", "ko_kr", "heami"],
+        _ => &["en-us", "en_us", "zira", "david", "mark", "en-gb", "hazel"],
+    };
+    patterns
+        .iter()
+        .position(|p| token_id_lower.contains(p))
+        .map(|idx| idx + 10)
+}
+
+unsafe fn find_sapi_voice_for_lang(lang: &str) -> Option<ISpObjectToken> {
+    let cat: ISpObjectTokenCategory =
+        CoCreateInstance(&SpObjectTokenCategory, None, CLSCTX_ALL).ok()?;
+    cat.SetId(SPCAT_VOICES, false).ok()?;
+    let tokens: IEnumSpObjectTokens = cat.EnumTokens(PCWSTR::null(), PCWSTR::null()).ok()?;
+    let mut count = 0u32;
+    tokens.GetCount(&mut count).ok()?;
+
+    let preferred_lcids: &[&str] = match lang {
+        "zh" => &["804", "404", "c04", "1004", "4"],
+        "ja" => &["411", "11"],
+        "ko" => &["412", "12"],
+        _ => &["409", "809", "c09", "1009", "9"],
+    };
+
+    let mut best: Option<(usize, ISpObjectToken)> = None;
+    for i in 0..count {
+        let Ok(token) = tokens.Item(i) else {
+            continue;
+        };
+        let mut rank: Option<usize> = None;
+        if let Ok(attrs) = token.OpenKey(w!("Attributes")) {
+            if let Ok(pwstr) = attrs.GetStringValue(w!("Language")) {
+                if !pwstr.is_null() {
+                    let s = pwstr.to_string().unwrap_or_default().to_ascii_lowercase();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    rank = match_lcid_rank(&s, preferred_lcids);
+                }
+            }
+        }
+        if rank.is_none() {
+            if let Ok(pwstr) = token.GetId() {
+                if !pwstr.is_null() {
+                    let id = pwstr.to_string().unwrap_or_default().to_ascii_lowercase();
+                    CoTaskMemFree(Some(pwstr.0 as *const _));
+                    rank = match_token_id_rank(&id, lang);
+                }
+            }
+        }
+        if let Some(r) = rank {
+            if best.as_ref().is_none_or(|(br, _)| r < *br) {
+                best = Some((r, token));
+                if r == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    best.map(|(_, tok)| tok)
+}
 
 enum SpeechCmd {
     Speak(String),
+    SetRate(i32),
     Stop,
     Shutdown,
 }
@@ -29,6 +197,14 @@ impl Speech {
     where
         F: Fn(String) + Send + 'static,
     {
+        Self::new_with_callbacks(on_error, || {})
+    }
+
+    pub fn new_with_callbacks<F, G>(on_error: F, on_finished: G) -> Self
+    where
+        F: Fn(String) + Send + 'static,
+        G: Fn() + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel::<SpeechCmd>();
         let speaking = Arc::new(AtomicBool::new(false));
         let speaking_bg = Arc::clone(&speaking);
@@ -39,8 +215,62 @@ impl Speech {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                     let mut voice: Option<ISpVoice> = None;
+                    let mut default_voice: Option<ISpObjectToken> = None;
+                    let mut voice_cache: HashMap<&'static str, Option<ISpObjectToken>> =
+                        HashMap::new();
+                    let mut current_rate: i32 = 0;
+                    let mut active_speaking = false;
 
-                    while let Ok(cmd) = rx.recv() {
+                    loop {
+                        let cmd = if active_speaking {
+                            match rx.try_recv() {
+                                Ok(c) => Some(c),
+                                Err(mpsc::TryRecvError::Disconnected) => break,
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    if let Some(ref v) = voice {
+                                        let _ = v.WaitUntilDone(120);
+                                        let mut st = SPVOICESTATUS::default();
+                                        let done = if v
+                                            .GetStatus(&mut st, std::ptr::null_mut())
+                                            .is_ok()
+                                        {
+                                            st.dwRunningState == (SPRS_DONE.0 as u32)
+                                        } else {
+                                            true
+                                        };
+                                        if done {
+                                            active_speaking = false;
+                                            match rx.try_recv() {
+                                                Ok(next_cmd) => Some(next_cmd),
+                                                Err(mpsc::TryRecvError::Disconnected) => break,
+                                                Err(mpsc::TryRecvError::Empty) => {
+                                                    speaking_bg.store(false, Ordering::Relaxed);
+                                                    on_finished();
+                                                    None
+                                                }
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        active_speaking = false;
+                                        speaking_bg.store(false, Ordering::Relaxed);
+                                        on_finished();
+                                        None
+                                    }
+                                }
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(c) => Some(c),
+                                Err(_) => break,
+                            }
+                        };
+
+                        let Some(cmd) = cmd else {
+                            continue;
+                        };
+
                         match cmd {
                             SpeechCmd::Shutdown => {
                                 if let Some(ref v) = voice {
@@ -61,7 +291,14 @@ impl Speech {
                                         None,
                                     );
                                 }
+                                active_speaking = false;
                                 speaking_bg.store(false, Ordering::Relaxed);
+                            }
+                            SpeechCmd::SetRate(rate) => {
+                                current_rate = rate.clamp(-10, 10);
+                                if let Some(ref v) = voice {
+                                    let _ = v.SetRate(current_rate);
+                                }
                             }
                             SpeechCmd::Speak(text) => {
                                 if voice.is_none() {
@@ -70,28 +307,55 @@ impl Speech {
                                         None,
                                         CLSCTX_ALL,
                                     ) {
-                                        Ok(v) => voice = Some(v),
+                                        Ok(v) => {
+                                            default_voice = v.GetVoice().ok();
+                                            let _ = v.SetRate(current_rate);
+                                            voice = Some(v);
+                                        }
                                         Err(_) => {
+                                            active_speaking = false;
                                             speaking_bg.store(false, Ordering::Relaxed);
-                                            on_error("Windows 朗读不可用，请检查系统语音功能。".into());
+                                            on_error(
+                                                "Windows 朗读不可用，请检查系统语音功能。".into(),
+                                            );
                                             continue;
                                         }
                                     }
                                 }
                                 if let Some(ref v) = voice {
+                                    let _ = v.SetRate(current_rate);
+                                    let lang = detect_speech_lang(&text);
+                                    let matched = voice_cache
+                                        .entry(lang)
+                                        .or_insert_with(|| find_sapi_voice_for_lang(lang));
+                                    if let Some(ref tok) = matched {
+                                        let _ = v.SetVoice(tok);
+                                    } else if let Some(ref def_tok) = default_voice {
+                                        let _ = v.SetVoice(def_tok);
+                                    }
+
                                     let wide = HSTRING::from(text);
                                     let flags = (SPF_ASYNC.0
                                         | SPF_PURGEBEFORESPEAK.0
                                         | SPF_IS_NOT_XML.0)
                                         as u32;
                                     if v.Speak(PCWSTR(wide.as_ptr()), flags, None).is_err() {
+                                        active_speaking = false;
                                         speaking_bg.store(false, Ordering::Relaxed);
-                                        on_error("Windows 朗读失败，请检查系统语音包。".into());
+                                        on_error(
+                                            "Windows 朗读失败，请检查系统语音包。".into(),
+                                        );
+                                    } else {
+                                        active_speaking = true;
+                                        speaking_bg.store(true, Ordering::Relaxed);
                                     }
                                 }
                             }
                         }
                     }
+
+                    voice_cache.clear();
+                    drop(default_voice);
                     drop(voice);
                     CoUninitialize();
                 }
@@ -103,6 +367,15 @@ impl Speech {
             speaking,
             worker,
         }
+    }
+
+    pub fn set_rate(&self, rate_code: &str) {
+        let rate = rate_code_to_sapi(rate_code);
+        let _ = self.tx.send(SpeechCmd::SetRate(rate));
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking.load(Ordering::Relaxed)
     }
 
     pub fn speak(&self, text: &str) {
