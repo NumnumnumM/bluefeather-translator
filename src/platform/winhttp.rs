@@ -85,9 +85,23 @@ impl Drop for WinHttpHandle {
     }
 }
 
+/// Upper bound for JSON responses read by `HttpClient::get_json` (4 MiB).
+const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Thread-safe native WinHTTP session wrapper.
+///
+/// An `HINTERNET` session handle returned by `WinHttpOpen` is thread-safe for
+/// concurrent `WinHttpConnect` calls and maintains an internal HTTP/1.1 & HTTP/2
+/// keep-alive connection pool. Sharing a single `Arc<HttpClient>` across requests
+/// lets repeated calls reuse TCP connections and TLS sessions.
 pub struct HttpClient {
     session: WinHttpHandle,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<HttpClient>();
+};
 
 impl HttpClient {
     pub fn new() -> Result<Self, String> {
@@ -138,6 +152,49 @@ impl HttpClient {
         cancel: Option<&'c AtomicBool>,
     ) -> Result<HttpResponseStream<'c>, HttpError> {
         self.send_request("POST", url, headers, Some(body), timeout_ms, cancel, false)
+    }
+
+    /// Perform an HTTP/HTTPS GET expecting a JSON payload (bounded to 4 MiB).
+    ///
+    /// Sets `User-Agent: Bluefeather-Translator` and `Accept: application/json`
+    /// when not already supplied by the caller. Disables redirects whenever an
+    /// `Authorization` header is present to prevent cross-origin credential
+    /// leakage; unauthenticated requests (e.g. GitHub Releases API) allow
+    /// WinHTTP's default HTTPS-safe redirects (HTTPS->HTTP downgrades remain blocked).
+    pub fn get_json(
+        &self,
+        url: &ParsedUrl,
+        headers: &[(&str, String)],
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(u16, Vec<u8>), HttpError> {
+        let mut req_headers: Vec<(&str, String)> = headers.to_vec();
+        if !req_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+        {
+            req_headers.push(("User-Agent", "Bluefeather-Translator".to_string()));
+        }
+        if !req_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept"))
+        {
+            req_headers.push(("Accept", "application/json".to_string()));
+        }
+        let has_auth = req_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+        let mut resp = self.send_request(
+            "GET",
+            url,
+            &req_headers,
+            None,
+            timeout_ms,
+            cancel,
+            !has_auth,
+        )?;
+        let body = resp.read_bounded(MAX_JSON_RESPONSE_BYTES, cancel)?;
+        Ok((resp.status, body))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -203,15 +260,14 @@ impl HttpClient {
             }
         }
 
-        let mut header_block = String::new();
+        // Add headers individually so WINHTTP_ADDREQ_FLAG_REPLACE reliably
+        // overrides defaults such as the session User-Agent.
         for (k, v) in headers {
-            header_block.push_str(k);
-            header_block.push_str(": ");
-            header_block.push_str(v);
-            header_block.push_str("\r\n");
-        }
-        if !header_block.is_empty() {
-            let hdr_w: Vec<u16> = header_block.encode_utf16().collect();
+            if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
+                return Err(HttpError::Network(87));
+            }
+            let line = format!("{k}: {v}\r\n");
+            let hdr_w: Vec<u16> = line.encode_utf16().collect();
             unsafe {
                 let _ = WinHttpAddRequestHeaders(
                     req.0,

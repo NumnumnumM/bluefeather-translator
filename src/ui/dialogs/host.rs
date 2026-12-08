@@ -177,6 +177,68 @@ pub fn pick_doc_file(owner: HWND) -> Option<PathBuf> {
     None
 }
 
+pub fn pick_anki_export_file(owner: HWND) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 32768];
+    for (i, ch) in "bluefeather-vocab.tsv".encode_utf16().enumerate() {
+        buf[i] = ch;
+    }
+    let filter: Vec<u16> = "Anki 卡片 (*.tsv)\0*.tsv\0\0".encode_utf16().collect();
+    let def_ext = HSTRING::from("tsv");
+    let title = HSTRING::from("导出 Anki 闪卡（TSV）");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if end > 0 {
+            let mut path = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
+            if path.extension().is_none() {
+                path.set_extension("tsv");
+            }
+            return Some(path);
+        }
+    }
+    None
+}
+
+pub fn pick_image_or_doc_file(owner: HWND) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 32768];
+    let filter: Vec<u16> = concat!(
+        "文档与图片 (*.txt;*.md;*.srt;*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0",
+        "*.txt;*.md;*.srt;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0",
+        "文档与字幕 (*.txt;*.md;*.srt)\0*.txt;*.md;*.srt\0",
+        "图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0\0"
+    )
+    .encode_utf16()
+    .collect();
+    let title = HSTRING::from("选择要翻译的文档或图片");
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if end > 0 {
+            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])));
+        }
+    }
+    None
+}
+
 fn pick_save_json_csv(owner: HWND, title_str: &str, default_name: &str) -> Option<PathBuf> {
     let mut buf = vec![0u16; 32768];
     for (i, ch) in default_name.encode_utf16().enumerate() {

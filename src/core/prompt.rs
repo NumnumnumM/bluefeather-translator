@@ -73,6 +73,77 @@ pub fn compose_effective_prompt(custom_template: Option<&str>, tone: &str) -> Op
     }
 }
 
+/// Built-in writing refinement / polishing modes operating in the source language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolishMode {
+    Polish,
+    Grammar,
+    Formal,
+    Concise,
+}
+
+pub const POLISH_CHOICES: &[(&str, &str)] = &[
+    ("polish", "润色表达"),
+    ("grammar", "语法纠错"),
+    ("formal", "正式商务"),
+    ("concise", "精简提炼"),
+];
+
+impl PolishMode {
+    pub fn from_code(code: &str) -> Self {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "grammar" => Self::Grammar,
+            "formal" => Self::Formal,
+            "concise" => Self::Concise,
+            _ => Self::Polish,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Polish => "polish",
+            Self::Grammar => "grammar",
+            Self::Formal => "formal",
+            Self::Concise => "concise",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Polish => "润色表达",
+            Self::Grammar => "语法纠错",
+            Self::Formal => "正式商务",
+            Self::Concise => "精简提炼",
+        }
+    }
+}
+
+/// Prompt template (containing `{text}`) instructing the model to polish, fix
+/// grammar, formalize, or condense text in its original language and output
+/// only the revised text without extra explanation.
+pub fn polish_prompt_template(mode: PolishMode) -> &'static str {
+    match mode {
+        PolishMode::Polish => {
+            "请使用原文所使用的语言润色以下文本，使表达更加自然流畅、地道清晰，同时保持原意不变。不要翻译成其他语言，只输出修改后的文本，无需任何额外解释。\n\n{text}"
+        }
+        PolishMode::Grammar => {
+            "请使用原文所使用的语言纠正以下文本中的语法、拼写、标点与用词错误，尽量保留原有句式与含义。不要翻译成其他语言，只输出修改后的文本，无需任何额外解释。\n\n{text}"
+        }
+        PolishMode::Formal => {
+            "请使用原文所使用的语言将以下文本改写为正式、得体、专业的书面或商务表达，同时保持原意不变。不要翻译成其他语言，只输出修改后的文本，无需任何额外解释。\n\n{text}"
+        }
+        PolishMode::Concise => {
+            "请使用原文所使用的语言精简提炼以下文本，去除冗余与啰嗦表达，保留全部核心信息与关键含义。不要翻译成其他语言，只输出修改后的文本，无需任何额外解释。\n\n{text}"
+        }
+    }
+}
+
+/// Render a polishing instruction safely substituting `{text}` without re-expanding
+/// placeholders that may appear inside `source`.
+pub fn build_polish_instruction(mode: PolishMode, source: &str) -> String {
+    render_prompt_template(polish_prompt_template(mode), source, "")
+}
+
 pub const WORD_PROMPT: &str = "请用{target_language}解释下面这个词。分项给出词性、常见释义、两个简短例句及对应翻译。\
 如有多种常见含义请区分。无法确定的内容请注明。仅输出词卡正文。\n\n{text}";
 

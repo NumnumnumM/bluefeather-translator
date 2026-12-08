@@ -1,22 +1,147 @@
 //! OpenAI-compatible Chat Completions backend over native WinHTTP with
-//! connection pooling, SSE streaming, Qwen-MT-Plus cumulative snapshots,
-//! and automatic non-streaming fallback on 400/422/501.
+//! connection pooling, SSE streaming, Qwen-MT cumulative snapshots,
+//! provider presets, model discovery, and automatic non-streaming fallback on 400/422/501.
 
 use crate::core::backend::{
     check_cancelled, clean_translation_text, PartialThrottler, TranslationEngine, TranslationError,
     MAX_RESPONSE_BYTES,
 };
-use crate::core::config::{cloud_completion_url, validate_cloud_settings, CloudSettings};
+use crate::core::config::{
+    cloud_completion_url, normalize_base_url, validate_cloud_settings, CloudSettings,
+};
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl};
 use std::io::BufRead;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Cumulative streams resend prior content in every SSE event; transport limit
 /// is larger while the decoded result remains bounded by `MAX_RESPONSE_BYTES`.
 pub const MAX_CUMULATIVE_STREAM_BYTES: usize = 64 * MAX_RESPONSE_BYTES;
 
+/// Built-in OpenAI-compatible cloud / local provider preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub base_url: &'static str,
+    pub default_model: &'static str,
+    pub requires_key: bool,
+}
+
+/// Curated list of popular cloud and local OpenAI-compatible translation providers.
+pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
+    ProviderPreset {
+        id: "dashscope",
+        name: "阿里云百炼 (Qwen-MT)",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        default_model: "qwen-mt-turbo",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "deepseek",
+        name: "DeepSeek",
+        base_url: "https://api.deepseek.com/v1",
+        default_model: "deepseek-chat",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "openai",
+        name: "OpenAI",
+        base_url: "https://api.openai.com/v1",
+        default_model: "gpt-4o-mini",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "zhipu",
+        name: "智谱 GLM",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        default_model: "glm-4-flash",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "ollama",
+        name: "Ollama (本地)",
+        base_url: "http://127.0.0.1:11434/v1",
+        default_model: "qwen2.5:7b",
+        requires_key: false,
+    },
+    ProviderPreset {
+        id: "lmstudio",
+        name: "LM Studio (本地)",
+        base_url: "http://127.0.0.1:1234/v1",
+        default_model: "local-model",
+        requires_key: false,
+    },
+];
+
+/// Look up a built-in provider preset by its identifier (case-insensitive).
+pub fn find_provider_preset(id: &str) -> Option<&'static ProviderPreset> {
+    let key = id.trim();
+    PROVIDER_PRESETS
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(key))
+}
+
+/// Returns `true` for Qwen-MT models whose OpenAI-compatible SSE streams resend
+/// full cumulative snapshots in each `delta.content` frame instead of deltas.
+pub fn is_cumulative_stream_model(model: &str) -> bool {
+    let family = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    family == "qwen-mt-plus"
+        || family.starts_with("qwen-mt-plus-")
+        || family == "qwen-mt-turbo"
+        || family.starts_with("qwen-mt-turbo-")
+}
+
+/// Thread-safe WinHTTP session pool that reuses a single `Arc<HttpClient>`
+/// across requests so repeated cloud translations avoid re-creating WinHTTP
+/// sessions and re-doing TCP/TLS handshakes.
+#[derive(Default)]
+pub struct CloudClientPool {
+    client: Mutex<Option<Arc<HttpClient>>>,
+}
+
+impl CloudClientPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Process-wide shared pool for callers that do not own a dedicated pool.
+    pub fn shared() -> &'static Self {
+        static SHARED: OnceLock<CloudClientPool> = OnceLock::new();
+        SHARED.get_or_init(CloudClientPool::new)
+    }
+
+    /// Acquire the pooled `Arc<HttpClient>`, lazily creating it on first use.
+    pub fn client(&self) -> Result<Arc<HttpClient>, String> {
+        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let created = Arc::new(HttpClient::new()?);
+        *guard = Some(Arc::clone(&created));
+        Ok(created)
+    }
+
+    /// Construct a `CloudBackend` backed by this pool's shared `Arc<HttpClient>`.
+    pub fn backend(
+        &self,
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        timeout_secs: u32,
+    ) -> Result<CloudBackend, TranslationError> {
+        let client = self.client().map_err(TranslationError::Other)?;
+        CloudBackend::new_with_client(base_url, model, api_key, timeout_secs, client)
+    }
+}
+
 pub struct CloudBackend {
-    client: HttpClient,
+    client: Arc<HttpClient>,
     url: ParsedUrl,
     model: String,
     api_key: String,
@@ -31,6 +156,17 @@ impl CloudBackend {
         api_key: &str,
         timeout_secs: u32,
     ) -> Result<Self, TranslationError> {
+        let client = Arc::new(HttpClient::new().map_err(TranslationError::Other)?);
+        Self::new_with_client(base_url, model, api_key, timeout_secs, client)
+    }
+
+    pub fn new_with_client(
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        timeout_secs: u32,
+        client: Arc<HttpClient>,
+    ) -> Result<Self, TranslationError> {
         let settings = validate_cloud_settings(&CloudSettings {
             base_url: base_url.to_string(),
             model: model.to_string(),
@@ -40,15 +176,7 @@ impl CloudBackend {
         .map_err(TranslationError::Other)?;
         let full_url = cloud_completion_url(&settings.base_url).map_err(TranslationError::Other)?;
         let url = ParsedUrl::parse(&full_url).map_err(TranslationError::Other)?;
-        let family = settings
-            .model
-            .rsplit('/')
-            .next()
-            .unwrap_or(&settings.model)
-            .to_lowercase();
-        let cumulative_stream =
-            family == "qwen-mt-plus" || family.starts_with("qwen-mt-plus-");
-        let client = HttpClient::new().map_err(TranslationError::Other)?;
+        let cumulative_stream = is_cumulative_stream_model(&settings.model);
         Ok(Self {
             client,
             url,
@@ -57,6 +185,14 @@ impl CloudBackend {
             cumulative_stream,
             timeout_ms: timeout_secs.saturating_mul(1000).max(5000),
         })
+    }
+
+    pub fn http_client(&self) -> &Arc<HttpClient> {
+        &self.client
+    }
+
+    pub fn is_cumulative_stream(&self) -> bool {
+        self.cumulative_stream
     }
 
     pub fn test_connection(&self, cancel: Option<&AtomicBool>) -> Result<(), TranslationError> {
@@ -387,4 +523,92 @@ fn status_error(status: u16) -> String {
         500..=599 => format!("云端 API 暂时不可用（HTTP {status}），请稍后重试。"),
         _ => format!("云端 API 请求失败（HTTP {status}），请检查配置。"),
     }
+}
+
+/// Derive the OpenAI-compatible `GET {base_url}/models` endpoint URL from a
+/// configured base URL, stripping a trailing `/chat/completions` suffix if present.
+pub fn cloud_models_url(base_url: &str) -> Result<String, String> {
+    let normalized = normalize_base_url(base_url)?;
+    let lower = normalized.to_ascii_lowercase();
+    let root = if lower.ends_with("/chat/completions") {
+        &normalized[..normalized.len() - "/chat/completions".len()]
+    } else {
+        normalized.as_str()
+    }
+    .trim_end_matches('/');
+    if root.to_ascii_lowercase().ends_with("/models") {
+        Ok(root.to_string())
+    } else {
+        Ok(format!("{root}/models"))
+    }
+}
+
+/// Query `GET {base_url}/models` (stripping trailing `/chat/completions` if present)
+/// using the shared `CloudClientPool` and return sorted, deduplicated model IDs.
+pub fn fetch_cloud_models(
+    base_url: &str,
+    api_key: &str,
+    timeout_secs: u32,
+) -> Result<Vec<String>, String> {
+    let client = CloudClientPool::shared().client()?;
+    fetch_cloud_models_with_client(base_url, api_key, timeout_secs, &client, None)
+}
+
+/// Query `GET {base_url}/models` with an explicit `HttpClient` and optional cancel flag.
+pub fn fetch_cloud_models_with_client(
+    base_url: &str,
+    api_key: &str,
+    timeout_secs: u32,
+    client: &HttpClient,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<String>, String> {
+    let models_url = cloud_models_url(base_url)?;
+    let parsed_url = ParsedUrl::parse(&models_url)?;
+    let trimmed_key = api_key.trim_matches(' ');
+    if trimmed_key.len() > 4096 || !trimmed_key.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err("API 密钥包含无效字符。请重新复制服务商提供的密钥。".into());
+    }
+    let mut headers = Vec::new();
+    if !trimmed_key.is_empty() {
+        headers.push(("Authorization", format!("Bearer {trimmed_key}")));
+    }
+    let timeout_ms = timeout_secs.saturating_mul(1000).max(5000);
+    let (status, raw) = client
+        .get_json(&parsed_url, &headers, timeout_ms, cancel)
+        .map_err(|e| map_http_error(e).message().to_string())?;
+    if status != 200 {
+        return Err(status_error(status));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|_| "云端 API 返回了无法读取的模型列表。".to_string())?;
+    if val.get("error").is_some() {
+        return Err("云端 API 未返回模型列表，请检查密钥和模型权限。".into());
+    }
+    let entries = val
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.get("models").and_then(|v| v.as_array()))
+        .or_else(|| val.as_array())
+        .ok_or_else(|| "云端 API 返回了不兼容的模型列表格式。".to_string())?;
+
+    let mut models = Vec::with_capacity(entries.len());
+    for item in entries {
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("name").and_then(|v| v.as_str()))
+            .or_else(|| item.as_str());
+        if let Some(raw_id) = id {
+            let clean = raw_id.trim();
+            if !clean.is_empty()
+                && clean.chars().count() <= 512
+                && !clean.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+            {
+                models.push(clean.to_string());
+            }
+        }
+    }
+    models.sort();
+    models.dedup();
+    Ok(models)
 }

@@ -1,11 +1,13 @@
 //! History & Favourites Dialog (`历史与收藏`) with scrollbar drag & live `WM_DPICHANGED`.
 
 use super::host::{
-    create_fluent_edit, draw_dropdown_pill, draw_input_shell, get_win_text, pick_export_file,
-    rect_contains, run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
+    create_fluent_edit, draw_dropdown_pill, draw_input_shell, get_win_text, pick_anki_export_file,
+    pick_export_file, rect_contains, run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
 };
-use super::message::confirm_yes_no;
-use crate::core::history::{export_records, HistoryRecord, HistoryStore, MAX_HISTORY};
+use super::message::{confirm_yes_no, show_info};
+use crate::core::history::{
+    export_anki_tsv, export_records, HistoryRecord, HistoryStore, VocabFilter, MAX_HISTORY,
+};
 use crate::core::languages::language_label;
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
@@ -42,6 +44,7 @@ struct HistoryModel {
     ed_query: HWND,
     orig_box: RichEditBox,
     tr_box: RichEditBox,
+    vocab_count: usize,
     status: String,
     out: Arc<RefCell<Option<HistoryRecord>>>,
 }
@@ -83,6 +86,7 @@ impl HistoryModel {
     }
 
     fn refresh(&mut self) {
+        self.vocab_count = self.store.vocab_stats().map(|(tot, _)| tot).unwrap_or(0);
         let q = get_win_text(self.ed_query);
         let kind = if self.kind_word_only { Some("word") } else { None };
         match self.store.search(&q, self.fav_only, kind, 200) {
@@ -453,16 +457,19 @@ impl FluentDialogModel for HistoryModel {
         let b_clr = D2D_RECT_F { left: b_del.right + 8.0 * sc, top: by, right: b_del.right + 8.0 * sc + 86.0 * sc, bottom: by + bh };
         let b_open = D2D_RECT_F { left: w - 18.0 * sc - 96.0 * sc, top: by, right: w - 18.0 * sc, bottom: by + bh };
         let b_exp = D2D_RECT_F { left: b_open.left - 8.0 * sc - 80.0 * sc, top: by, right: b_open.left - 8.0 * sc, bottom: by + bh };
+        let b_anki = D2D_RECT_F { left: b_exp.left - 8.0 * sc - 104.0 * sc, top: by, right: b_exp.left - 8.0 * sc, bottom: by + bh };
 
         c.draw_pill_button(b_fav, "收藏 / 取消", Some(IconKind::Star), BtnStyle::Secondary, hover == Some(30), pressed == Some(30), !has_sel, dpi, &pal);
         c.draw_pill_button(b_del, "删除", None, BtnStyle::Secondary, hover == Some(31), pressed == Some(31), !has_sel, dpi, &pal);
         c.draw_pill_button(b_clr, "清空全部", None, BtnStyle::Secondary, hover == Some(32), pressed == Some(32), self.records.is_empty(), dpi, &pal);
+        c.draw_pill_button(b_anki, "导出 Anki", Some(IconKind::Book), BtnStyle::Secondary, hover == Some(34), pressed == Some(34), self.vocab_count == 0, dpi, &pal);
         c.draw_pill_button(b_exp, "导出…", None, BtnStyle::Secondary, hover == Some(33), pressed == Some(33), self.records.is_empty(), dpi, &pal);
         c.draw_pill_button(b_open, "打开记录", None, BtnStyle::Primary, hover == Some(1), pressed == Some(1), !has_sel, dpi, &pal);
 
         hits.push(HitBox { id: 30, rect: b_fav, enabled: has_sel });
         hits.push(HitBox { id: 31, rect: b_del, enabled: has_sel });
         hits.push(HitBox { id: 32, rect: b_clr, enabled: !self.records.is_empty() });
+        hits.push(HitBox { id: 34, rect: b_anki, enabled: self.vocab_count > 0 });
         hits.push(HitBox { id: 33, rect: b_exp, enabled: !self.records.is_empty() });
         hits.push(HitBox { id: 1, rect: b_open, enabled: has_sel });
     }
@@ -530,6 +537,33 @@ impl FluentDialogModel for HistoryModel {
                             Err(_) => self.status = "无法导出记录，请检查保存位置。".into(),
                         }
                     }
+                }
+                false
+            }
+            34 => {
+                match self.store.list_vocab_cards(VocabFilter::All) {
+                    Ok(cards) if cards.is_empty() => {
+                        self.status = "暂无生词卡可导出为 Anki。".into();
+                    }
+                    Ok(cards) => {
+                        if let Some(dest) = pick_anki_export_file(hwnd) {
+                            match export_anki_tsv(&dest, &cards) {
+                                Ok(n) => {
+                                    self.status = format!("已导出 {n} 张 Anki 闪卡。");
+                                    show_info(
+                                        hwnd,
+                                        "导出 Anki 成功",
+                                        &format!(
+                                            "已导出 {n} 张生词闪卡至：\n{}\n\n在 Anki 中点击「文件 → 导入」，选择制表符（Tab）分隔即可。",
+                                            dest.display()
+                                        ),
+                                    );
+                                }
+                                Err(e) => self.status = e,
+                            }
+                        }
+                    }
+                    Err(e) => self.status = e,
                 }
                 false
             }
@@ -680,6 +714,7 @@ pub fn open_history_dialog(
             ed_query,
             orig_box,
             tr_box,
+            vocab_count: 0,
             status: String::new(),
             out,
         };

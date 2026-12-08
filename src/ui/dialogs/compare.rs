@@ -1,0 +1,1007 @@
+//! Multi-Engine Side-by-Side Review Compare Dialog (`多引擎精翻复核对照`) — Item #7.
+//! Fluent Direct2D modal dialog with collapsible source preview, secondary profile picker,
+//! live streaming review polled every 40ms with latency badge, Fluent pill scrollbars,
+//! clean cancellation on profile switch or close, copy, and adopt action.
+
+use super::host::{
+    draw_dropdown_pill, rect_contains, run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
+};
+use crate::core::rich_text::RichText;
+use crate::platform::clipboard::copy_formatted_text;
+use crate::platform::theme::scale_px;
+use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
+use crate::ui::palette::Palette;
+use crate::ui::richedit::RichEditBox;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Instant;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, KillTimer, SetTimer};
+
+const COMPARE_TIMER_ID: usize = 93;
+const POLL_INTERVAL_MS: u32 = 40;
+
+const ID_ADOPT: u32 = 1;
+const ID_CLOSE: u32 = 2;
+const ID_TOGGLE_SOURCE: u32 = 10;
+const ID_PROFILE_PICKER: u32 = 11;
+const ID_RERUN: u32 = 12;
+const ID_COPY: u32 = 20;
+
+#[derive(Debug, Clone)]
+pub enum CompareUpdate {
+    Partial(String),
+    Done { text: String, elapsed_ms: u64 },
+    Error(String),
+}
+
+#[derive(Clone, Copy)]
+enum CompareDrag {
+    Source,
+    Primary,
+    Review,
+}
+
+type ReviewRunner = Box<dyn Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>)>;
+
+struct CompareModel {
+    hwnd: HWND,
+    dpi: u32,
+    source_flat: String,
+    source_chars: usize,
+    source_expanded: bool,
+    primary_label: String,
+    primary_chars: usize,
+    profiles: Vec<String>,
+    selected_profile: usize,
+    review_text: String,
+    running: bool,
+    started_at: Option<Instant>,
+    elapsed_ms: Option<u64>,
+    error_msg: Option<String>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    rx: Option<mpsc::Receiver<CompareUpdate>>,
+    run_review: ReviewRunner,
+    source_box: RichEditBox,
+    primary_box: RichEditBox,
+    review_box: RichEditBox,
+    source_track: Option<D2D_RECT_F>,
+    primary_track: Option<D2D_RECT_F>,
+    review_track: Option<D2D_RECT_F>,
+    source_card: D2D_RECT_F,
+    left_card: D2D_RECT_F,
+    right_card: D2D_RECT_F,
+    active_drag: Option<CompareDrag>,
+    status: String,
+    status_is_error: bool,
+    out: Arc<RefCell<Option<String>>>,
+}
+
+impl Drop for CompareModel {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.rx = None;
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, COMPARE_TIMER_ID);
+            }
+        }
+    }
+}
+
+impl CompareModel {
+    fn current_profile(&self) -> Option<&str> {
+        self.profiles.get(self.selected_profile).map(|s| s.as_str())
+    }
+
+    fn layout_children(&self, hwnd: HWND, dpi: u32) {
+        let px = |v| scale_px(v, dpi);
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+
+        if self.source_expanded {
+            let sx = px(32);
+            let sy = px(54 + 36);
+            let sw = (cw - px(74)).max(160);
+            let sh = px(68);
+            self.source_box.set_bounds(sx, sy, sw, sh);
+        }
+
+        let body_top = if self.source_expanded {
+            px(176)
+        } else {
+            px(100)
+        };
+        let body_bot = ch - px(68);
+        let gap = px(14);
+        let card_w = ((cw - px(40) - gap) / 2).max(180);
+        let box_y = body_top + px(42);
+        let box_h = (body_bot - box_y - px(10)).max(80);
+        let left_x = px(20) + px(12);
+        let right_x = px(20) + card_w + gap + px(12);
+        let left_w = (card_w - px(28)).max(120);
+        let right_w = (cw - px(20) - right_x - px(16)).max(120);
+
+        self.primary_box.set_bounds(left_x, box_y, left_w, box_h);
+        self.review_box.set_bounds(right_x, box_y, right_w, box_h);
+    }
+
+    fn cancel_active(&mut self, hwnd: HWND) {
+        if let Some(cancel) = self.active_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.rx = None;
+        self.running = false;
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
+            }
+        }
+    }
+
+    fn start_review(&mut self, hwnd: HWND) {
+        self.cancel_active(hwnd);
+        let Some(profile) = self.current_profile().map(|s| s.to_string()) else {
+            self.error_msg = Some("暂无可用的复核配置。".into());
+            self.review_text.clear();
+            self.review_box
+                .set_plain("暂无可用复核配置，请先在设置中配置云端或本地引擎。");
+            self.status = "暂无可用复核配置。".into();
+            self.status_is_error = true;
+            return;
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        self.running = true;
+        self.started_at = Some(Instant::now());
+        self.elapsed_ms = None;
+        self.error_msg = None;
+        self.review_text.clear();
+        self.review_box
+            .set_plain(&format!("正在使用「{profile}」精翻复核…"));
+        self.status = format!("正在向「{profile}」请求复核译文…");
+        self.status_is_error = false;
+        self.active_cancel = Some(Arc::clone(&cancel));
+        self.rx = Some(rx);
+
+        (self.run_review)(profile, cancel, tx);
+        unsafe {
+            let _ = SetTimer(hwnd, COMPARE_TIMER_ID, POLL_INTERVAL_MS, None);
+        }
+    }
+
+    fn apply_drag(&mut self, which: CompareDrag, y: f32) -> bool {
+        let (track, box_ref) = match which {
+            CompareDrag::Source => (self.source_track, &self.source_box),
+            CompareDrag::Primary => (self.primary_track, &self.primary_box),
+            CompareDrag::Review => (self.review_track, &self.review_box),
+        };
+        if let Some(tr) = track {
+            let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
+            box_ref.scroll_to_fraction(frac);
+            return true;
+        }
+        false
+    }
+}
+
+fn format_latency(ms: u64) -> String {
+    if ms >= 1000 {
+        format!("{:.2} s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+impl FluentDialogModel for CompareModel {
+    fn paint(
+        &mut self,
+        c: &mut Canvas<'_>,
+        w: f32,
+        h: f32,
+        sc: f32,
+        dpi: u32,
+        pal: Palette,
+        hover: Option<u32>,
+        pressed: Option<u32>,
+        hits: &mut Vec<HitBox<u32>>,
+    ) {
+        // --- Header Strip: Title + Profile Selector + Rerun Button ---
+        let rerun_r = D2D_RECT_F {
+            left: w - 20.0 * sc - 98.0 * sc,
+            top: 12.0 * sc,
+            right: w - 20.0 * sc,
+            bottom: 44.0 * sc,
+        };
+        let prof_w = 274.0 * sc;
+        let prof_r = D2D_RECT_F {
+            left: (rerun_r.left - 10.0 * sc - prof_w).max(210.0 * sc),
+            top: 12.0 * sc,
+            right: rerun_r.left - 10.0 * sc,
+            bottom: 44.0 * sc,
+        };
+        c.draw_text(
+            "多引擎精翻复核对照",
+            D2D_RECT_F {
+                left: 20.0 * sc,
+                top: 12.0 * sc,
+                right: (prof_r.left - 12.0 * sc).max(160.0 * sc),
+                bottom: 44.0 * sc,
+            },
+            15.5 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+
+        let has_profiles = !self.profiles.is_empty();
+        let prof_label = match self.current_profile() {
+            Some(p) => format!("复核配置：{p}"),
+            None => "复核配置：暂无可用配置".into(),
+        };
+        draw_dropdown_pill(
+            c,
+            prof_r,
+            &prof_label,
+            has_profiles && hover == Some(ID_PROFILE_PICKER),
+            has_profiles && pressed == Some(ID_PROFILE_PICKER),
+            sc,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: ID_PROFILE_PICKER,
+            rect: prof_r,
+            enabled: has_profiles,
+        });
+
+        c.draw_pill_button(
+            rerun_r,
+            "重新复核",
+            Some(IconKind::Reload),
+            BtnStyle::SoftAccent,
+            hover == Some(ID_RERUN),
+            pressed == Some(ID_RERUN),
+            !has_profiles,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: ID_RERUN,
+            rect: rerun_r,
+            enabled: has_profiles,
+        });
+
+        // --- Compact Collapsible Source Preview Strip ---
+        let src_h = if self.source_expanded {
+            112.0 * sc
+        } else {
+            36.0 * sc
+        };
+        let src_card = D2D_RECT_F {
+            left: 20.0 * sc,
+            top: 54.0 * sc,
+            right: w - 20.0 * sc,
+            bottom: 54.0 * sc + src_h,
+        };
+        self.source_card = src_card;
+        c.draw_card(src_card, 10.0 * sc, pal.card, pal.border, pal.dark);
+
+        let tag_r = D2D_RECT_F {
+            left: src_card.left + 12.0 * sc,
+            top: src_card.top + 7.0 * sc,
+            right: src_card.left + 54.0 * sc,
+            bottom: src_card.top + 29.0 * sc,
+        };
+        c.fill_round_rect(tag_r, 10.0 * sc, pal.subtle, 1.0);
+        c.draw_text("原文", tag_r, 11.0 * sc, 1, 1, pal.muted, false);
+
+        let toggle_r = D2D_RECT_F {
+            left: src_card.right - 10.0 * sc - 88.0 * sc,
+            top: src_card.top + 5.0 * sc,
+            right: src_card.right - 10.0 * sc,
+            bottom: src_card.top + 31.0 * sc,
+        };
+        c.draw_pill_button(
+            toggle_r,
+            if self.source_expanded {
+                "收起原文 ▴"
+            } else {
+                "展开原文 ▾"
+            },
+            None,
+            BtnStyle::Ghost,
+            hover == Some(ID_TOGGLE_SOURCE),
+            pressed == Some(ID_TOGGLE_SOURCE),
+            false,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: ID_TOGGLE_SOURCE,
+            rect: toggle_r,
+            enabled: true,
+        });
+
+        if !self.source_expanded {
+            self.source_track = None;
+            c.draw_text(
+                &self.source_flat,
+                D2D_RECT_F {
+                    left: tag_r.right + 10.0 * sc,
+                    top: src_card.top + 4.0 * sc,
+                    right: toggle_r.left - 10.0 * sc,
+                    bottom: src_card.bottom - 4.0 * sc,
+                },
+                11.5 * sc,
+                0,
+                0,
+                pal.muted,
+                false,
+            );
+        } else {
+            c.draw_text(
+                &format!("共 {} 字", self.source_chars),
+                D2D_RECT_F {
+                    left: tag_r.right + 10.0 * sc,
+                    top: src_card.top + 7.0 * sc,
+                    right: toggle_r.left - 10.0 * sc,
+                    bottom: src_card.top + 29.0 * sc,
+                },
+                11.0 * sc,
+                0,
+                0,
+                pal.muted,
+                false,
+            );
+            c.draw_line(
+                src_card.left + 12.0 * sc,
+                src_card.top + 33.0 * sc,
+                src_card.right - 12.0 * sc,
+                src_card.top + 33.0 * sc,
+                pal.border,
+                0.55,
+                1.0,
+            );
+            if let Some(ss) = self.source_box.scroll_state() {
+                let tr = D2D_RECT_F {
+                    left: src_card.right - 10.0 * sc,
+                    top: src_card.top + 36.0 * sc,
+                    right: src_card.right - 2.0 * sc,
+                    bottom: src_card.bottom - 8.0 * sc,
+                };
+                self.source_track = Some(tr);
+                c.draw_fluent_scrollbar(
+                    tr,
+                    ss.ratio_top,
+                    ss.ratio_size,
+                    false,
+                    matches!(self.active_drag, Some(CompareDrag::Source)),
+                    sc,
+                    &pal,
+                );
+            } else {
+                self.source_track = None;
+            }
+        }
+
+        // --- Side-by-Side Dual Fluent Cards ---
+        let body_top = if self.source_expanded {
+            176.0 * sc
+        } else {
+            100.0 * sc
+        };
+        let body_bot = h - 68.0 * sc;
+        let gap = 14.0 * sc;
+        let card_w = (w - 40.0 * sc - gap) * 0.5;
+        let left_card = D2D_RECT_F {
+            left: 20.0 * sc,
+            top: body_top,
+            right: 20.0 * sc + card_w,
+            bottom: body_bot,
+        };
+        let right_card = D2D_RECT_F {
+            left: left_card.right + gap,
+            top: body_top,
+            right: w - 20.0 * sc,
+            bottom: body_bot,
+        };
+        self.left_card = left_card;
+        self.right_card = right_card;
+
+        // Left card: Primary translation
+        c.draw_card(left_card, 12.0 * sc, pal.card, pal.border, pal.dark);
+        let p_badge = D2D_RECT_F {
+            left: left_card.right - 12.0 * sc - 62.0 * sc,
+            top: left_card.top + 8.0 * sc,
+            right: left_card.right - 12.0 * sc,
+            bottom: left_card.top + 30.0 * sc,
+        };
+        c.fill_round_rect(p_badge, 10.0 * sc, pal.subtle, 1.0);
+        c.draw_text(
+            &format!("{} 字", self.primary_chars),
+            p_badge,
+            10.5 * sc,
+            0,
+            1,
+            pal.muted,
+            false,
+        );
+        c.draw_text(
+            &format!("主译文 · {}", self.primary_label),
+            D2D_RECT_F {
+                left: left_card.left + 14.0 * sc,
+                top: left_card.top + 7.0 * sc,
+                right: p_badge.left - 8.0 * sc,
+                bottom: left_card.top + 31.0 * sc,
+            },
+            12.5 * sc,
+            1,
+            0,
+            pal.ink,
+            false,
+        );
+        c.draw_line(
+            left_card.left + 12.0 * sc,
+            left_card.top + 36.0 * sc,
+            left_card.right - 12.0 * sc,
+            left_card.top + 36.0 * sc,
+            pal.border,
+            0.55,
+            1.0,
+        );
+        if let Some(ss) = self.primary_box.scroll_state() {
+            let tr = D2D_RECT_F {
+                left: left_card.right - 10.0 * sc,
+                top: left_card.top + 42.0 * sc,
+                right: left_card.right - 2.0 * sc,
+                bottom: left_card.bottom - 10.0 * sc,
+            };
+            self.primary_track = Some(tr);
+            c.draw_fluent_scrollbar(
+                tr,
+                ss.ratio_top,
+                ss.ratio_size,
+                false,
+                matches!(self.active_drag, Some(CompareDrag::Primary)),
+                sc,
+                &pal,
+            );
+        } else {
+            self.primary_track = None;
+        }
+
+        // Right card: Secondary review translation
+        let review_border = if self.error_msg.is_some() {
+            pal.error
+        } else {
+            pal.border_accent
+        };
+        c.draw_card(right_card, 12.0 * sc, pal.card_result, review_border, pal.dark);
+
+        let (lat_txt, lat_bg, lat_fg) = if self.running {
+            let ms = self
+                .started_at
+                .map(|t| t.elapsed().as_millis() as u64)
+                .unwrap_or(0);
+            (
+                format!("复核中 · {:.1}s", ms as f64 / 1000.0),
+                pal.accent_soft,
+                pal.accent_text,
+            )
+        } else if self.error_msg.is_some() {
+            (
+                "复核失败".into(),
+                if pal.dark { 0x3B1D24 } else { 0xFEE2E2 },
+                pal.error,
+            )
+        } else if let Some(ms) = self.elapsed_ms {
+            (
+                format!("耗时 {}", format_latency(ms)),
+                if pal.dark { 0x163327 } else { 0xDCFCE7 },
+                pal.success,
+            )
+        } else {
+            ("就绪".into(), pal.subtle, pal.muted)
+        };
+        let lat_w = (lat_txt.chars().count() as f32 * 8.5 + 24.0).clamp(64.0, 146.0) * sc;
+        let lat_badge = D2D_RECT_F {
+            left: right_card.right - 12.0 * sc - lat_w,
+            top: right_card.top + 8.0 * sc,
+            right: right_card.right - 12.0 * sc,
+            bottom: right_card.top + 30.0 * sc,
+        };
+        c.fill_round_rect(lat_badge, 10.0 * sc, lat_bg, 1.0);
+        c.draw_text(&lat_txt, lat_badge, 10.5 * sc, 1, 1, lat_fg, false);
+
+        let rev_name = self.current_profile().unwrap_or("未选择");
+        c.draw_text(
+            &format!("精翻复核 · {rev_name}"),
+            D2D_RECT_F {
+                left: right_card.left + 14.0 * sc,
+                top: right_card.top + 7.0 * sc,
+                right: lat_badge.left - 8.0 * sc,
+                bottom: right_card.top + 31.0 * sc,
+            },
+            12.5 * sc,
+            1,
+            0,
+            pal.accent_text,
+            false,
+        );
+        c.draw_line(
+            right_card.left + 12.0 * sc,
+            right_card.top + 36.0 * sc,
+            right_card.right - 12.0 * sc,
+            right_card.top + 36.0 * sc,
+            pal.border,
+            0.55,
+            1.0,
+        );
+        if let Some(ss) = self.review_box.scroll_state() {
+            let tr = D2D_RECT_F {
+                left: right_card.right - 10.0 * sc,
+                top: right_card.top + 42.0 * sc,
+                right: right_card.right - 2.0 * sc,
+                bottom: right_card.bottom - 10.0 * sc,
+            };
+            self.review_track = Some(tr);
+            c.draw_fluent_scrollbar(
+                tr,
+                ss.ratio_top,
+                ss.ratio_size,
+                false,
+                matches!(self.active_drag, Some(CompareDrag::Review)),
+                sc,
+                &pal,
+            );
+        } else {
+            self.review_track = None;
+        }
+
+        // --- Footer Bar ---
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
+        let has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
+        let can_adopt = has_review && !self.running;
+
+        let b_close = D2D_RECT_F {
+            left: w - 20.0 * sc - 76.0 * sc,
+            top: by,
+            right: w - 20.0 * sc,
+            bottom: by + bh,
+        };
+        let b_adopt = D2D_RECT_F {
+            left: b_close.left - 8.0 * sc - 118.0 * sc,
+            top: by,
+            right: b_close.left - 8.0 * sc,
+            bottom: by + bh,
+        };
+        let b_copy = D2D_RECT_F {
+            left: b_adopt.left - 8.0 * sc - 124.0 * sc,
+            top: by,
+            right: b_adopt.left - 8.0 * sc,
+            bottom: by + bh,
+        };
+
+        c.draw_text(
+            &self.status,
+            D2D_RECT_F {
+                left: 20.0 * sc,
+                top: by,
+                right: (b_copy.left - 12.0 * sc).max(160.0 * sc),
+                bottom: by + bh,
+            },
+            11.5 * sc,
+            0,
+            0,
+            if self.status_is_error {
+                pal.error
+            } else {
+                pal.muted
+            },
+            false,
+        );
+
+        c.draw_pill_button(
+            b_copy,
+            "复制复核译文",
+            Some(IconKind::Copy),
+            BtnStyle::Secondary,
+            hover == Some(ID_COPY),
+            pressed == Some(ID_COPY),
+            !has_review,
+            dpi,
+            &pal,
+        );
+        c.draw_pill_button(
+            b_adopt,
+            "采用复核译文",
+            None,
+            BtnStyle::Primary,
+            hover == Some(ID_ADOPT),
+            pressed == Some(ID_ADOPT),
+            !can_adopt,
+            dpi,
+            &pal,
+        );
+        c.draw_pill_button(
+            b_close,
+            "关闭",
+            None,
+            BtnStyle::Secondary,
+            hover == Some(ID_CLOSE),
+            pressed == Some(ID_CLOSE),
+            false,
+            dpi,
+            &pal,
+        );
+
+        hits.push(HitBox {
+            id: ID_COPY,
+            rect: b_copy,
+            enabled: has_review,
+        });
+        hits.push(HitBox {
+            id: ID_ADOPT,
+            rect: b_adopt,
+            enabled: can_adopt,
+        });
+        hits.push(HitBox {
+            id: ID_CLOSE,
+            rect: b_close,
+            enabled: true,
+        });
+    }
+
+    fn on_click(&mut self, hwnd: HWND, id: u32, anchor: D2D_RECT_F, _y: f32) -> bool {
+        match id {
+            ID_TOGGLE_SOURCE => {
+                self.source_expanded = !self.source_expanded;
+                self.source_box.set_visible(self.source_expanded);
+                self.layout_children(hwnd, self.dpi);
+                false
+            }
+            ID_PROFILE_PICKER => {
+                let items: Vec<(String, bool)> = self
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| (name.clone(), i == self.selected_profile))
+                    .collect();
+                if let Some(idx) = show_dropdown_menu(hwnd, anchor, &items) {
+                    if idx != self.selected_profile {
+                        self.selected_profile = idx;
+                        self.start_review(hwnd);
+                    }
+                }
+                false
+            }
+            ID_RERUN => {
+                self.start_review(hwnd);
+                false
+            }
+            ID_COPY => {
+                if !self.review_text.trim().is_empty() && self.error_msg.is_none() {
+                    match copy_formatted_text(hwnd, &RichText::plain(&self.review_text)) {
+                        Ok(()) => {
+                            self.status = "已复制复核译文到剪贴板。".into();
+                            self.status_is_error = false;
+                        }
+                        Err(e) => {
+                            self.status = e;
+                            self.status_is_error = true;
+                        }
+                    }
+                }
+                false
+            }
+            ID_ADOPT => {
+                if !self.running && !self.review_text.trim().is_empty() && self.error_msg.is_none()
+                {
+                    if let Ok(mut out) = self.out.try_borrow_mut() {
+                        *out = Some(self.review_text.clone());
+                    }
+                    self.cancel_active(hwnd);
+                    return true;
+                }
+                false
+            }
+            ID_CLOSE => {
+                self.cancel_active(hwnd);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_timer(&mut self, hwnd: HWND) -> bool {
+        let mut latest_partial: Option<String> = None;
+        let mut finished: Option<Result<(String, u64), String>> = None;
+        let mut disconnected = false;
+
+        if let Some(ref rx) = self.rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(CompareUpdate::Partial(txt)) => {
+                        latest_partial = Some(txt);
+                    }
+                    Ok(CompareUpdate::Done { text, elapsed_ms }) => {
+                        finished = Some(Ok((text, elapsed_ms)));
+                        break;
+                    }
+                    Ok(CompareUpdate::Error(err)) => {
+                        finished = Some(Err(err));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(res) = finished {
+            unsafe {
+                let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
+            }
+            self.rx = None;
+            self.active_cancel = None;
+            self.running = false;
+            match res {
+                Ok((text, elapsed_ms)) => {
+                    self.review_text = text;
+                    self.elapsed_ms = Some(elapsed_ms);
+                    self.error_msg = None;
+                    self.review_box.set_plain(&self.review_text);
+                    let rev_chars = self.review_text.chars().count();
+                    self.status = format!(
+                        "复核完成（{} 字，耗时 {}），可对比后点击「采用复核译文」。",
+                        rev_chars,
+                        format_latency(elapsed_ms)
+                    );
+                    self.status_is_error = false;
+                }
+                Err(err) => {
+                    self.error_msg = Some(err.clone());
+                    self.review_box.set_plain(&format!("复核失败：{err}"));
+                    self.status = format!("复核失败：{err}");
+                    self.status_is_error = true;
+                }
+            }
+            return true;
+        }
+
+        if let Some(partial) = latest_partial {
+            self.review_text = partial;
+            self.review_box.set_plain(&self.review_text);
+        }
+
+        if disconnected && self.running {
+            unsafe {
+                let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
+            }
+            self.rx = None;
+            self.active_cancel = None;
+            self.running = false;
+            if self.review_text.trim().is_empty() {
+                let msg = "复核任务意外中断，请点击「重新复核」重试。".to_string();
+                self.error_msg = Some(msg.clone());
+                self.review_box.set_plain(&msg);
+                self.status = msg;
+                self.status_is_error = true;
+            } else {
+                let ms = self
+                    .started_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                self.elapsed_ms = Some(ms);
+                self.status = format!("复核已结束（耗时 {}）。", format_latency(ms));
+                self.status_is_error = false;
+            }
+            return true;
+        }
+
+        self.running
+    }
+
+    fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
+        if self.source_expanded && rect_contains(self.source_card, x, y) {
+            return self.source_box.scroll_by_wheel(delta);
+        }
+        if rect_contains(self.left_card, x, y) {
+            return self.primary_box.scroll_by_wheel(delta);
+        }
+        if rect_contains(self.right_card, x, y) {
+            return self.review_box.scroll_by_wheel(delta);
+        }
+        false
+    }
+
+    fn on_mouse_down(&mut self, x: f32, y: f32) -> bool {
+        for (which, track) in [
+            (CompareDrag::Source, self.source_track),
+            (CompareDrag::Primary, self.primary_track),
+            (CompareDrag::Review, self.review_track),
+        ] {
+            if let Some(tr) = track {
+                if rect_contains(tr, x, y) {
+                    self.active_drag = Some(which);
+                    let _ = self.apply_drag(which, y);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn on_drag(&mut self, _x: f32, y: f32) -> bool {
+        if let Some(which) = self.active_drag {
+            return self.apply_drag(which, y);
+        }
+        false
+    }
+
+    fn on_drag_end(&mut self) {
+        self.active_drag = None;
+    }
+
+    fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32, _font: HFONT) {
+        self.dpi = dpi;
+        self.layout_children(hwnd, dpi);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_compare_dialog<F>(
+    owner: HWND,
+    source: &str,
+    primary_label: &str,
+    primary_result: &str,
+    profiles: &[String],
+    initial_review_profile: &str,
+    palette: Palette,
+    run_review: F,
+) -> Option<String>
+where
+    F: Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>) + 'static,
+{
+    let mut profile_list: Vec<String> = profiles
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if profile_list.is_empty() && !initial_review_profile.trim().is_empty() {
+        profile_list.push(initial_review_profile.trim().to_string());
+    }
+    let selected_profile = profile_list
+        .iter()
+        .position(|p| p == initial_review_profile)
+        .or_else(|| {
+            profile_list
+                .iter()
+                .position(|p| !p.eq_ignore_ascii_case(primary_label))
+        })
+        .unwrap_or(0);
+
+    let adopted = Arc::new(RefCell::new(None));
+    let out = Arc::clone(&adopted);
+    let src_owned = source.to_string();
+    let src_flat_full = source.split_whitespace().collect::<Vec<_>>().join(" ");
+    let src_flat = if src_flat_full.chars().count() > 200 {
+        format!("{}…", src_flat_full.chars().take(199).collect::<String>())
+    } else {
+        src_flat_full
+    };
+    let src_chars = source.chars().count();
+    let prim_lbl = if primary_label.trim().is_empty() {
+        "当前引擎".to_string()
+    } else {
+        primary_label.to_string()
+    };
+    let prim_res = primary_result.to_string();
+    let prim_chars = primary_result.chars().count();
+    let runner: ReviewRunner = Box::new(run_review);
+
+    run_fluent_dialog(
+        owner,
+        "多引擎精翻复核对照",
+        900,
+        600,
+        palette,
+        move |hwnd, dpi, _font| {
+            let mut source_box = RichEditBox::create_with_scrollbar(
+                hwnd,
+                21,
+                true,
+                palette.card,
+                palette.ink,
+                "",
+                10,
+                4,
+                false,
+            )
+            .unwrap();
+            source_box.set_plain(&src_owned);
+            source_box.set_visible(false);
+
+            let mut primary_box = RichEditBox::create_with_scrollbar(
+                hwnd,
+                22,
+                true,
+                palette.card,
+                palette.ink,
+                "",
+                11,
+                5,
+                false,
+            )
+            .unwrap();
+            primary_box.set_plain(&prim_res);
+
+            let review_box = RichEditBox::create_with_scrollbar(
+                hwnd,
+                23,
+                true,
+                palette.card_result,
+                palette.ink,
+                "",
+                11,
+                5,
+                false,
+            )
+            .unwrap();
+
+            let mut model = CompareModel {
+                hwnd,
+                dpi,
+                source_flat: src_flat,
+                source_chars: src_chars,
+                source_expanded: false,
+                primary_label: prim_lbl,
+                primary_chars: prim_chars,
+                profiles: profile_list,
+                selected_profile,
+                review_text: String::new(),
+                running: false,
+                started_at: None,
+                elapsed_ms: None,
+                error_msg: None,
+                active_cancel: None,
+                rx: None,
+                run_review: runner,
+                source_box,
+                primary_box,
+                review_box,
+                source_track: None,
+                primary_track: None,
+                review_track: None,
+                source_card: D2D_RECT_F::default(),
+                left_card: D2D_RECT_F::default(),
+                right_card: D2D_RECT_F::default(),
+                active_drag: None,
+                status: String::new(),
+                status_is_error: false,
+                out,
+            };
+            model.layout_children(hwnd, dpi);
+            model.start_review(hwnd);
+            Box::new(model)
+        },
+    );
+
+    let val = adopted.borrow().clone();
+    val
+}

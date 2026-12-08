@@ -20,6 +20,8 @@ use windows::Win32::Graphics::Gdi::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_PIXELS: i64 = 24_000_000;
 const MAX_SNAPSHOT_PIXELS: i64 = 48_000_000;
+const MAX_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_IMAGE_DIM: i32 = 8192;
 const OCR_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct MonitorSnapshot {
@@ -28,10 +30,15 @@ pub struct MonitorSnapshot {
     pub height: i32,
     /// Top-down 8-bit grayscale luminance pixels (4× less RAM than 32-bit BGRA!).
     pub gray: Vec<u8>,
+    /// Optional top-down 32-bit BGRA pixels (populated by `snapshot_all_monitors_bgra`).
+    pub bgra: Vec<u8>,
 }
 
-/// Capture a screen rectangle directly into compact 8-bit grayscale bytes.
-pub fn capture_region_gray(bounds: RECT) -> Result<(i32, i32, Vec<u8>), String> {
+/// Capture a screen rectangle into both top-down 32-bit BGRA and 8-bit grayscale in one `BitBlt`.
+fn capture_region_internal(
+    bounds: RECT,
+    keep_bgra: bool,
+) -> Result<(i32, i32, Vec<u8>, Vec<u8>), String> {
     let width = bounds.right - bounds.left;
     let height = bounds.bottom - bounds.top;
     if width < 1 || height < 1 || (width as i64) * (height as i64) > MAX_PIXELS {
@@ -39,6 +46,11 @@ pub fn capture_region_gray(bounds: RECT) -> Result<(i32, i32, Vec<u8>), String> 
     }
     let pixel_count = (width as usize) * (height as usize);
     let mut gray = vec![0u8; pixel_count];
+    let mut bgra_out = if keep_bgra {
+        vec![0u8; pixel_count * 4]
+    } else {
+        Vec::new()
+    };
 
     unsafe {
         let src_dc = GetDC(HWND::default());
@@ -83,6 +95,9 @@ pub fn capture_region_gray(bounds: RECT) -> Result<(i32, i32, Vec<u8>), String> 
                 let _ = GdiFlush();
                 let copy_res = if ok {
                     let bgra = std::slice::from_raw_parts(bits as *const u8, pixel_count * 4);
+                    if keep_bgra {
+                        bgra_out.copy_from_slice(bgra);
+                    }
                     // Fast integer BT.601 luma conversion: (29*B + 150*G + 77*R) >> 8
                     for (dst, px) in gray.iter_mut().zip(bgra.chunks_exact(4)) {
                         let y = (29u32 * px[0] as u32
@@ -105,7 +120,19 @@ pub fn capture_region_gray(bounds: RECT) -> Result<(i32, i32, Vec<u8>), String> 
         let _ = ReleaseDC(HWND::default(), src_dc);
         res?;
     }
-    Ok((width, height, gray))
+    Ok((width, height, gray, bgra_out))
+}
+
+/// Capture a screen rectangle directly into compact 8-bit grayscale bytes.
+pub fn capture_region_gray(bounds: RECT) -> Result<(i32, i32, Vec<u8>), String> {
+    let (w, h, gray, _) = capture_region_internal(bounds, false)?;
+    Ok((w, h, gray))
+}
+
+/// Capture a screen rectangle directly into top-down 32-bit BGRA bytes.
+pub fn capture_region_bgra(bounds: RECT) -> Result<(i32, i32, Vec<u8>), String> {
+    let (w, h, _, bgra) = capture_region_internal(bounds, true)?;
+    Ok((w, h, bgra))
 }
 
 /// Snapshot all monitors into compact grayscale before showing the dim selection overlay.
@@ -120,12 +147,40 @@ pub fn snapshot_all_monitors() -> Vec<MonitorSnapshot> {
     }
     let mut out = Vec::with_capacity(monitors.len());
     for mon in monitors {
-        if let Ok((w, h, gray)) = capture_region_gray(mon.bounds) {
+        if let Ok((w, h, gray, _)) = capture_region_internal(mon.bounds, false) {
             out.push(MonitorSnapshot {
                 bounds: mon.bounds,
                 width: w,
                 height: h,
                 gray,
+                bgra: Vec::new(),
+            });
+        } else {
+            return Vec::new();
+        }
+    }
+    out
+}
+
+/// Snapshot all monitors into both grayscale and full-color 32-bit BGRA in a single `BitBlt` pass.
+pub fn snapshot_all_monitors_bgra() -> Vec<MonitorSnapshot> {
+    let monitors = all_monitors();
+    let total_pixels: i64 = monitors
+        .iter()
+        .map(|m| ((m.bounds.right - m.bounds.left) as i64) * ((m.bounds.bottom - m.bounds.top) as i64))
+        .sum();
+    if total_pixels > MAX_SNAPSHOT_PIXELS {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(monitors.len());
+    for mon in monitors {
+        if let Ok((w, h, gray, bgra)) = capture_region_internal(mon.bounds, true) {
+            out.push(MonitorSnapshot {
+                bounds: mon.bounds,
+                width: w,
+                height: h,
+                gray,
+                bgra,
             });
         } else {
             return Vec::new();
@@ -465,4 +520,186 @@ pub fn strip_cjk_ocr_spaces(text: &str) -> String {
         i += 1;
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Native WinRT Image File Decoder -> 8-bit Grayscale (Item #6)
+// ---------------------------------------------------------------------------
+
+/// Return `true` if `path` has a supported raster image extension
+/// (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, case-insensitive).
+pub fn is_supported_image_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "bmp" | "webp"
+            )
+        })
+}
+
+/// Decode in-memory raster image bytes (PNG / JPG / BMP / WebP) via Windows WinRT
+/// `BitmapDecoder` into compact top-down 8-bit grayscale `(width, height, gray_u8)`.
+pub fn decode_image_bytes_gray(bytes: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap,
+    };
+    use windows::Storage::Streams::{Buffer, DataReader, DataWriter, InMemoryRandomAccessStream};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    if bytes.is_empty() {
+        return Err("图片数据为空。".into());
+    }
+    if (bytes.len() as u64) > MAX_IMAGE_FILE_BYTES {
+        return Err("图片文件过大（最大支持 20 MB）。".into());
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = hr.is_ok();
+
+    let res = (|| -> Result<(i32, i32, Vec<u8>), String> {
+        let stream = InMemoryRandomAccessStream::new()
+            .map_err(|e| format!("无法创建图像内存流：{e}"))?;
+        let writer = DataWriter::CreateDataWriter(&stream)
+            .map_err(|e| format!("无法创建图像流写入器：{e}"))?;
+        writer
+            .WriteBytes(bytes)
+            .map_err(|e| format!("写入图像数据失败：{e}"))?;
+        writer
+            .StoreAsync()
+            .map_err(|e| format!("提交图像数据失败：{e}"))?
+            .get()
+            .map_err(|e| format!("等待图像写入失败：{e}"))?;
+        let _ = writer.FlushAsync().and_then(|op| op.get());
+        let _ = writer.DetachStream();
+        stream
+            .Seek(0)
+            .map_err(|e| format!("重置图像流位置失败：{e}"))?;
+
+        let decoder = BitmapDecoder::CreateAsync(&stream)
+            .map_err(|e| format!("无法初始化图像解码器：{e}"))?
+            .get()
+            .map_err(|e| format!("无法解析图片格式，请确认图片未损坏：{e}"))?;
+
+        let pw = decoder
+            .PixelWidth()
+            .map_err(|e| format!("读取图片宽度失败：{e}"))? as i64;
+        let ph = decoder
+            .PixelHeight()
+            .map_err(|e| format!("读取图片高度失败：{e}"))? as i64;
+        if pw < 1
+            || ph < 1
+            || pw > MAX_IMAGE_DIM as i64
+            || ph > MAX_IMAGE_DIM as i64
+            || pw * ph > MAX_SNAPSHOT_PIXELS
+        {
+            return Err("图片分辨率超出允许范围（最大 8192×8192）。".into());
+        }
+
+        let raw_bmp = decoder
+            .GetSoftwareBitmapAsync()
+            .map_err(|e| format!("无法解码图片像素：{e}"))?
+            .get()
+            .map_err(|e| format!("解码图片像素失败：{e}"))?;
+        let width = raw_bmp
+            .PixelWidth()
+            .map_err(|e| format!("读取位图宽度失败：{e}"))?;
+        let height = raw_bmp
+            .PixelHeight()
+            .map_err(|e| format!("读取位图高度失败：{e}"))?;
+        if width < 1 || height < 1 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+            return Err("图片尺寸无效。".into());
+        }
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "图片像素数溢出。".to_string())?;
+
+        // Try direct Gray8 conversion first; fall back to Bgra8 + BT.601 luma if a codec's
+        // pixel/alpha combination does not convert directly to Gray8.
+        let gray_direct = if raw_bmp.BitmapPixelFormat().ok() == Some(BitmapPixelFormat::Gray8) {
+            Ok(raw_bmp.clone())
+        } else {
+            SoftwareBitmap::ConvertWithAlpha(
+                &raw_bmp,
+                BitmapPixelFormat::Gray8,
+                BitmapAlphaMode::Ignore,
+            )
+            .or_else(|_| SoftwareBitmap::Convert(&raw_bmp, BitmapPixelFormat::Gray8))
+        };
+
+        if let Ok(gbmp) = gray_direct {
+            let ibuf = Buffer::Create(pixel_count as u32)
+                .map_err(|e| format!("无法分配灰度缓冲：{e}"))?;
+            gbmp.CopyToBuffer(&ibuf)
+                .map_err(|e| format!("复制灰度像素失败：{e}"))?;
+            let reader = DataReader::FromBuffer(&ibuf)
+                .map_err(|e| format!("无法读取灰度缓冲：{e}"))?;
+            let mut gray = vec![0u8; pixel_count];
+            reader
+                .ReadBytes(&mut gray)
+                .map_err(|e| format!("读取灰度像素失败：{e}"))?;
+            return Ok((width, height, gray));
+        }
+
+        let bgra_bmp = if raw_bmp.BitmapPixelFormat().ok() == Some(BitmapPixelFormat::Bgra8) {
+            raw_bmp
+        } else {
+            SoftwareBitmap::ConvertWithAlpha(
+                &raw_bmp,
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Ignore,
+            )
+            .or_else(|_| SoftwareBitmap::Convert(&raw_bmp, BitmapPixelFormat::Bgra8))
+            .map_err(|e| format!("转换图片像素格式失败：{e}"))?
+        };
+        let bgra_len = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| "图片缓冲大小溢出。".to_string())?;
+        let ibuf =
+            Buffer::Create(bgra_len as u32).map_err(|e| format!("无法分配图像缓冲：{e}"))?;
+        bgra_bmp
+            .CopyToBuffer(&ibuf)
+            .map_err(|e| format!("复制图像像素失败：{e}"))?;
+        let reader =
+            DataReader::FromBuffer(&ibuf).map_err(|e| format!("无法读取图像缓冲：{e}"))?;
+        let mut bgra = vec![0u8; bgra_len];
+        reader
+            .ReadBytes(&mut bgra)
+            .map_err(|e| format!("读取图像像素失败：{e}"))?;
+
+        let mut gray = vec![0u8; pixel_count];
+        for (dst, px) in gray.iter_mut().zip(bgra.chunks_exact(4)) {
+            let y = (29u32 * px[0] as u32 + 150u32 * px[1] as u32 + 77u32 * px[2] as u32) >> 8;
+            *dst = y as u8;
+        }
+        Ok((width, height, gray))
+    })();
+
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    res
+}
+
+/// Decode a local image file (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, `<= 20 MB`)
+/// into top-down 8-bit grayscale `(width, height, gray_u8)` using native Windows WinRT imaging.
+pub fn decode_image_file_gray(path: &Path) -> Result<(i32, i32, Vec<u8>), String> {
+    if !is_supported_image_file(path) {
+        return Err("不支持的图片格式，请选择 PNG、JPG、BMP 或 WebP 图片。".into());
+    }
+    let meta = std::fs::metadata(path).map_err(|_| "无法访问所选图片文件。".to_string())?;
+    if !meta.is_file() {
+        return Err("所选路径不是有效的图片文件。".into());
+    }
+    if meta.len() == 0 {
+        return Err("图片文件为空。".into());
+    }
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err("图片文件过大（最大支持 20 MB）。".into());
+    }
+    let bytes = std::fs::read(path).map_err(|_| "读取图片文件失败。".to_string())?;
+    decode_image_bytes_gray(&bytes)
 }
