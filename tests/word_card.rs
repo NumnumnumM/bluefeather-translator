@@ -283,3 +283,89 @@ fn live_win32_popup_structured_and_legacy_word_card_renders_without_raw_markdown
 
     popup.dismiss();
 }
+
+#[test]
+fn selection_popup_auto_matches_height_for_short_long_and_deep_word_card_content() {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let mons = all_monitors();
+    let mon = mons.first().copied().expect("at least one monitor");
+    let work_h = mon.work.bottom - mon.work.top;
+    let popup = SelectionPopup::create(DARK_PALETTE, DisplaySettings::default(), |_| {})
+        .expect("create SelectionPopup");
+    let x = mon.work.left + 120;
+    let y = mon.work.top + 120;
+
+    let rect_h = |hwnd| unsafe {
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(hwnd, &mut rc);
+        (rc.right - rc.left, rc.bottom - rc.top)
+    };
+
+    // 1. Short 1-line translation stays compact
+    popup.start_card(RichText::plain("Hello"), 0, x, y, "译文", "正在翻译…", false, false);
+    popup.complete(&RichText::plain("你好"), false, "120 ms", false, None);
+    let (_sw, sh) = rect_h(popup.hwnd());
+
+    // 2. Long multi-paragraph translation expands past old 240px body cap and stays within monitor work area
+    let long_translation = (1..=10)
+        .map(|i| {
+            format!(
+                "第 {i} 段：蓝羽翻译会自动测量译文排版后的真实高度，并在显示器工作区内平滑展开，无需反复拖拽或滚动就能完整阅读全部内容。"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    popup.start_card(
+        RichText::plain("Long paragraph source text"),
+        0,
+        x,
+        y,
+        "译文",
+        "正在翻译…",
+        false,
+        false,
+    );
+    popup.complete(&RichText::plain(&long_translation), false, "680 ms", false, None);
+    let (lw, lh) = rect_h(popup.hwnd());
+    assert!(
+        lh > sh + mon.px(160),
+        "long translation popup must auto-expand well beyond compact height (short={sh}, long={lh})"
+    );
+    assert!(
+        lh <= work_h,
+        "popup height ({lh}) must stay clamped inside monitor work area ({work_h})"
+    );
+    assert!(lw >= mon.px(420), "popup width ({lw}) should be >= base width");
+
+    // 3. Full structured Word Card with Deep Analysis expands to show all examples + etymology + nuance
+    let deep_card = "\
+[词头] alignments
+[原型] alignment
+[音标] /əˈlaɪnmənts/
+[标签] 学术高频
+[释义] n. | 生物信息学 | 序列比对；配准
+[释义] n. |  | 排列，对齐；一致性，协调
+[搭配] sequence alignment, in alignment with
+[例句] The alignments of the stars were believed to influence human destiny. | 星星的排列被认为会影响人类的命运。
+[例句] Multiple sequence alignments reveal conserved kinase motifs. | 多序列比对揭示了保守激酶基序。
+[近义] arrangement, coordination, calibration
+[反义] misalignment
+[词根] a-(向) + lign(源自 line，线) + -ment(名词后缀)，字面意为“拉成一条直线”
+[辨析] alignment 强调校准一致或序列比对；arrangement 侧重位置安排；coordination 侧重多方协同";
+    popup.start_card(RichText::plain("alignments"), 0, x, y, "词卡释义", "正在生成词卡…", false, false);
+    popup.set_word_card_mode(true, true);
+    popup.complete(&RichText::plain(deep_card), false, "1.1 s", false, Some("词卡释义"));
+    let (_dw, dh) = rect_h(popup.hwnd());
+    assert!(
+        dh > mon.px(440).min(work_h - mon.px(40)),
+        "expanded deep word card ({dh}) should auto-grow to show both examples + etymology + nuance"
+    );
+    assert!(
+        dh <= work_h,
+        "expanded deep word card ({dh}) must stay inside monitor work area ({work_h})"
+    );
+
+    popup.dismiss();
+}

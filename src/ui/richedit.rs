@@ -4,7 +4,7 @@
 
 use crate::core::rich_text::{InlineStyle, RichText};
 use crate::platform::theme::{apply_dark_control_theme, rgb_to_colorref, window_dpi};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use windows::core::{w, HSTRING};
@@ -14,21 +14,21 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::UI::Controls::RichEdit::{
     CFE_BOLD, CFE_ITALIC, CFE_UNDERLINE, CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE,
     CFM_UNDERLINE, CHARFORMAT2W, CHARRANGE, EM_EXSETSEL, EM_GETSCROLLPOS, EM_GETTEXTEX,
-    EM_GETTEXTLENGTHEX, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK, EM_SETPARAFORMAT,
-    EM_SETSCROLLPOS, EM_SETTEXTEX, ENM_CHANGE, GETTEXTEX, GETTEXTLENGTHEX, GTL_DEFAULT,
-    GTL_NUMCHARS, PARAFORMAT2, PFM_LINESPACING, PFM_SPACEAFTER, SCF_ALL, SCF_SELECTION, SETTEXTEX,
-    ST_DEFAULT,
+    EM_GETTEXTLENGTHEX, EM_REQUESTRESIZE, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK,
+    EM_SETPARAFORMAT, EM_SETSCROLLPOS, EM_SETTEXTEX, ENM_CHANGE, ENM_REQUESTRESIZE,
+    EN_REQUESTRESIZE, GETTEXTEX, GETTEXTLENGTHEX, GTL_DEFAULT, GTL_NUMCHARS, PARAFORMAT2,
+    PFM_LINESPACING, PFM_SPACEAFTER, REQRESIZE, SCF_ALL, SCF_SELECTION, SETTEXTEX, ST_DEFAULT,
 };
 use windows::Win32::UI::Controls::{
-    EM_GETLINECOUNT, EM_POSFROMCHAR, EM_REPLACESEL, EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL,
+    EM_GETLINECOUNT, EM_POSFROMCHAR, EM_REPLACESEL, EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL, NMHDR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, GetClientRect, GetParent, MoveWindow, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    ES_WANTRETURN, GWLP_WNDPROC, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYUP, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETREDRAW, WM_SIZE, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    ES_WANTRETURN, GWLP_WNDPROC, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYUP,
+    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETREDRAW, WM_SIZE, WM_VSCROLL, WNDPROC,
+    WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 static MSFTEDIT: OnceLock<()> = OnceLock::new();
@@ -49,6 +49,27 @@ struct SubclassEntry {
 
 thread_local! {
     static RICH_SUBCLASSES: RefCell<HashMap<isize, SubclassEntry>> = RefCell::new(HashMap::new());
+    static MEASURE_REQ_TARGET: Cell<isize> = const { Cell::new(0) };
+    static MEASURE_REQ_HEIGHT: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// Capture synchronous `WM_NOTIFY` / `EN_REQUESTRESIZE` height reported by `MSFTEDIT.DLL`
+/// without borrowing any parent `RefCell` (100% re-entrancy-safe).
+pub fn handle_request_resize_notify(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    let hdr = unsafe { *(lparam.0 as *const NMHDR) };
+    if hdr.code != EN_REQUESTRESIZE {
+        return false;
+    }
+    let target = MEASURE_REQ_TARGET.with(Cell::get);
+    if target != 0 && hdr.hwndFrom.0 as isize == target {
+        let req = unsafe { *(lparam.0 as *const REQRESIZE) };
+        let h = (req.rc.bottom - req.rc.top).max(1);
+        MEASURE_REQ_HEIGHT.with(|c| c.set(Some(h)));
+    }
+    true
 }
 
 fn query_scroll_metrics(hwnd: HWND, font_pt: i32, spacing_px: i32) -> Option<ScrollState> {
@@ -95,18 +116,18 @@ fn query_scroll_metrics(hwnd: HWND, font_pt: i32, spacing_px: i32) -> Option<Scr
         );
         let dpi = window_dpi(hwnd) as f32;
         let line_h =
-            ((font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.65).ceil() as i32 + spacing_px + 8;
+            ((font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.45).ceil() as i32 + spacing_px + 4;
         let line_count = SendMessageW(hwnd, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32;
         let pos_span = if p1.y >= p0.y {
             p1.y - p0.y + line_h
         } else {
             line_count.max(1) * line_h
         };
-        let min_line_h = ((font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.25).ceil() as i32;
+        let min_line_h = ((font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.20).ceil() as i32;
         let line_est = line_count.max(1) * min_line_h;
         let total_h = pos_span.max(line_est).max(client_h);
         let max_scroll = (total_h - client_h).max(0);
-        if max_scroll <= 2 {
+        if max_scroll <= 4 {
             return None;
         }
         let ratio_size = (client_h as f32 / total_h as f32).clamp(0.14, 0.92);
@@ -284,7 +305,12 @@ impl RichEditBox {
             .map_err(|_| "无法创建文本编辑控件。".to_string())?
         };
         unsafe {
-            SendMessageW(hwnd, EM_SETEVENTMASK, WPARAM(0), LPARAM(ENM_CHANGE as isize));
+            SendMessageW(
+                hwnd,
+                EM_SETEVENTMASK,
+                WPARAM(0),
+                LPARAM((ENM_CHANGE | ENM_REQUESTRESIZE) as isize),
+            );
             if read_only {
                 SendMessageW(hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
             }
@@ -333,7 +359,104 @@ impl RichEditBox {
     }
 
     pub fn scroll_state(&self) -> Option<ScrollState> {
-        query_scroll_metrics(self.hwnd, self.font_pt, self.spacing_px)
+        let eff_spacing = if self.compact_spacing {
+            2
+        } else {
+            self.spacing_px
+        };
+        query_scroll_metrics(self.hwnd, self.font_pt, eff_spacing)
+    }
+
+    pub fn scroll_to_top(&self) {
+        let pt = POINT { x: 0, y: 0 };
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                EM_SETSCROLLPOS,
+                WPARAM(0),
+                LPARAM(&pt as *const POINT as isize),
+            );
+        }
+    }
+
+    /// Measure the exact pixel height required to display 100% of the RichEdit's formatted
+    /// content wrapped to `width_px` using `MSFTEDIT.DLL`'s native `EM_REQUESTRESIZE` layout
+    /// engine (with `EM_POSFROMCHAR` cross-check fallback).
+    pub fn measure_content_height(&self, width_px: i32) -> Option<i32> {
+        let target_w = width_px.max(48);
+        unsafe {
+            let gtl = GETTEXTLENGTHEX {
+                flags: GTL_NUMCHARS | GTL_DEFAULT,
+                codepage: 1200,
+            };
+            let len = SendMessageW(
+                self.hwnd,
+                EM_GETTEXTLENGTHEX,
+                WPARAM(&gtl as *const GETTEXTLENGTHEX as usize),
+                LPARAM(0),
+            )
+            .0 as isize;
+            if len <= 0 {
+                return None;
+            }
+
+            let mut cur_rc = RECT::default();
+            let _ = GetClientRect(self.hwnd, &mut cur_rc);
+            let cur_w = cur_rc.right - cur_rc.left;
+            let cur_h = (cur_rc.bottom - cur_rc.top).max(32);
+            if cur_w != target_w {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    target_w,
+                    cur_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+            }
+
+            let prev_target = MEASURE_REQ_TARGET.with(|c| c.replace(self.hwnd.0 as isize));
+            MEASURE_REQ_HEIGHT.with(|c| c.set(None));
+            SendMessageW(self.hwnd, EM_REQUESTRESIZE, WPARAM(0), LPARAM(0));
+            let req_h = MEASURE_REQ_HEIGHT.with(|c| c.take());
+            MEASURE_REQ_TARGET.with(|c| c.set(prev_target));
+
+            let dpi = window_dpi(self.hwnd) as f32;
+            let pad_bottom = ((dpi / 96.0) * 6.0).round() as i32;
+            if let Some(rh) = req_h {
+                return Some((rh + pad_bottom).max(16));
+            }
+
+            // Fallback: `EM_POSFROMCHAR(len) - EM_POSFROMCHAR(0) + single_line_h`
+            let mut p0 = POINT::default();
+            let mut p1 = POINT::default();
+            SendMessageW(
+                self.hwnd,
+                EM_POSFROMCHAR,
+                WPARAM(&mut p0 as *mut POINT as usize),
+                LPARAM(0),
+            );
+            SendMessageW(
+                self.hwnd,
+                EM_POSFROMCHAR,
+                WPARAM(&mut p1 as *mut POINT as usize),
+                LPARAM(len),
+            );
+            let eff_spacing = if self.compact_spacing {
+                2
+            } else {
+                self.spacing_px
+            };
+            let line_h =
+                ((self.font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.5).ceil() as i32 + eff_spacing + 4;
+            if p1.y >= p0.y {
+                Some((p1.y - p0.y + line_h + pad_bottom).max(16))
+            } else {
+                let lines = SendMessageW(self.hwnd, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32;
+                Some((lines.max(1) * line_h + pad_bottom).max(16))
+            }
+        }
     }
 
     pub fn scroll_to_fraction(&self, frac: f32) {

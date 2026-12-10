@@ -21,7 +21,7 @@ use crate::ui::d2d::{
     compute_tooltip_rect, pos_badge_colors, BtnStyle, Canvas, D2dSurface, HitBox, IconKind,
 };
 use crate::ui::palette::Palette;
-use crate::ui::richedit::RichEditBox;
+use crate::ui::richedit::{handle_request_resize_notify, RichEditBox};
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -45,8 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const MA_NOACTIVATE: isize = 3;
@@ -159,6 +159,7 @@ struct PopupInner {
     is_favourite: bool,
     speaking: bool,
     manual_bounds: Option<RECT>,
+    auto_orig_box_h: i32,
     drag_kind: Option<(PopupHit, POINT, RECT)>,
     res_scroll_track: Option<D2D_RECT_F>,
     orig_scroll_track: Option<D2D_RECT_F>,
@@ -320,6 +321,11 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
+        WM_NOTIFY => {
+            if handle_request_resize_notify(lparam) {
+                return LRESULT(0);
+            }
+        }
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => {
@@ -503,6 +509,7 @@ impl SelectionPopup {
             is_favourite: false,
             speaking: false,
             manual_bounds: None,
+            auto_orig_box_h: 0,
             drag_kind: None,
             res_scroll_track: None,
             orig_scroll_track: None,
@@ -1015,6 +1022,7 @@ impl PopupInner {
         self.running = false;
         self.source_hwnd = 0;
         self.manual_bounds = None;
+        self.auto_orig_box_h = 0;
         self.drag_kind = None;
         self.overflow_chips.clear();
         self.hover = None;
@@ -1278,16 +1286,15 @@ impl PopupInner {
                 if let Some(mb) = self.manual_bounds {
                     mb
                 } else {
-                    let base_w = if self.is_word_card {
+                    let base_w_log = if self.is_word_card {
                         468
                     } else if self.is_screenshot {
                         456
                     } else {
                         420
                     };
-                    let w = self
-                        .px(base_w)
-                        .min((work.right - work.left - self.px(32)).max(self.px(280)));
+                    let max_w = (work.right - work.left - self.px(32)).max(self.px(280));
+                    let max_popup_h = (work.bottom - work.top - gap * 2).max(self.px(180));
                     let head_h = self.px(38);
                     let banner_h = self.word_banner_height_px();
                     let drill_h = self.drill_strip_height_px();
@@ -1298,40 +1305,73 @@ impl PopupInner {
                     } else {
                         self.px(10)
                     };
-                    let inner_w = w - self.px(28);
+                    let chrome_base = head_h + banner_h + self.px(14) + drill_h + foot_h;
                     let display_txt = if self.result.text.is_empty() {
-                        &self.status
+                        self.status.clone()
                     } else {
-                        &self.result.text
+                        self.result.text.clone()
                     };
-                    let max_body = self
-                        .px(if self.is_word_card { 310 } else { 240 })
-                        .min((work.bottom - work.top - self.px(150)).max(self.px(64)));
-                    let body_h = self
-                        .estimate_text_height(
-                            display_txt,
-                            inner_w,
-                            self.display.font_size,
-                            if self.is_word_card {
-                                self.display.spacing.min(2)
-                            } else {
-                                self.display.spacing
-                            },
-                        )
-                        .clamp(self.px(48), max_body);
-                    let orig_h = if self.show_original && !self.selection.text.is_empty() {
-                        self.estimate_text_height(
-                            &self.selection.text,
-                            inner_w - self.px(16),
-                            (self.display.font_size - 1).max(9),
-                            3,
-                        )
-                        .clamp(self.px(42), self.px(110))
-                            + self.px(24)
+                    let body_spacing = if self.is_word_card {
+                        self.display.spacing.min(2)
                     } else {
+                        self.display.spacing
+                    };
+
+                    let measure_body = |this: &Self, width_px: i32| -> i32 {
+                        let inner_w = (width_px - this.px(28)).max(this.px(120));
+                        this.result_box
+                            .measure_content_height(inner_w)
+                            .unwrap_or_else(|| {
+                                this.estimate_text_height(
+                                    &display_txt,
+                                    inner_w,
+                                    this.display.font_size,
+                                    body_spacing,
+                                )
+                            })
+                    };
+
+                    let mut w = self.px(base_w_log).min(max_w);
+                    let mut raw_body_h = measure_body(self, w);
+
+                    // Gently widen for long passages / expanded deep word cards so full content
+                    // stays comfortable to read and fits cleanly inside the monitor work area.
+                    let wide_1 = self.px(540).min(max_w);
+                    if wide_1 > w && raw_body_h + chrome_base > (max_popup_h * 58 / 100) {
+                        w = wide_1;
+                        raw_body_h = measure_body(self, w);
+                        let wide_2 = self.px(620).min(max_w);
+                        if wide_2 > w && raw_body_h + chrome_base > (max_popup_h * 82 / 100) {
+                            w = wide_2;
+                            raw_body_h = measure_body(self, w);
+                        }
+                    }
+
+                    let inner_w = (w - self.px(28)).max(self.px(120));
+                    let orig_h = if self.show_original && !self.selection.text.is_empty() {
+                        let max_orig_box = (max_popup_h / 3).clamp(self.px(80), self.px(240));
+                        let measured_orig = self
+                            .orig_box
+                            .measure_content_height(inner_w - self.px(12))
+                            .unwrap_or_else(|| {
+                                self.estimate_text_height(
+                                    &self.selection.text,
+                                    inner_w - self.px(16),
+                                    (self.display.font_size - 1).max(9),
+                                    3,
+                                )
+                            })
+                            .clamp(self.px(36), max_orig_box);
+                        self.auto_orig_box_h = measured_orig;
+                        measured_orig + self.px(26)
+                    } else {
+                        self.auto_orig_box_h = 0;
                         0
                     };
-                    let h = head_h + banner_h + self.px(14) + body_h + drill_h + orig_h + foot_h;
+
+                    let max_body = (max_popup_h - chrome_base - orig_h).max(self.px(64));
+                    let body_h = raw_body_h.clamp(self.px(44), max_body);
+                    let h = (chrome_base + body_h + orig_h).min(max_popup_h);
                     let mut x = self.anchor.x + self.px(14);
                     let mut y = self.anchor.y + self.px(16);
                     x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left));
@@ -1385,6 +1425,14 @@ impl PopupInner {
         }
         self.surface.resize(w as u32, h as u32);
         self.layout_children(w, h);
+        if self.mode == PopupMode::Card && self.manual_bounds.is_none() {
+            if self.result_box.scroll_state().is_none() {
+                self.result_box.scroll_to_top();
+            }
+            if self.show_original && self.orig_box.scroll_state().is_none() {
+                self.orig_box.scroll_to_top();
+            }
+        }
     }
 
     fn layout_children(&mut self, w: i32, h: i32) {
@@ -1408,8 +1456,13 @@ impl PopupInner {
         let bottom = (h - foot_h - drill_h - self.px(6)).max(top + self.px(24));
 
         if self.show_original && !self.selection.text.is_empty() {
-            let avail = bottom - top;
-            let orig_box_h = (avail / 3).clamp(self.px(44), self.px(110));
+            let avail = (bottom - top).max(self.px(48));
+            let orig_box_h = if self.auto_orig_box_h > 0 && self.manual_bounds.is_none() {
+                self.auto_orig_box_h
+                    .min((avail - self.px(50)).max(self.px(36)))
+            } else {
+                (avail / 3).clamp(self.px(44), self.px(220))
+            };
             let res_bottom = (bottom - orig_box_h - self.px(26)).max(top + self.px(24));
             self.result_box.reposition_noactivate(RECT {
                 left: pad_x,
@@ -2266,6 +2319,11 @@ unsafe extern "system" fn popup_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
+        WM_NOTIFY => {
+            if handle_request_resize_notify(lparam) {
+                return LRESULT(0);
+            }
+        }
         WM_KEYDOWN => {
             if wparam.0 == VK_ESCAPE.0 as usize {
                 let mut emit = None;
