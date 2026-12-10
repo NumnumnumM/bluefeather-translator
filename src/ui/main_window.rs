@@ -144,6 +144,7 @@ pub enum MainAction {
     CheckUpdate,
     EditInteraction,
     TogglePopupEnabled,
+    ToggleAutoWordCard,
     ToggleStartup,
     ToggleHistoryEnabled,
     ToggleCacheEnabled,
@@ -236,6 +237,7 @@ enum MainHit {
     // Settings: Interaction
     EditRulesBtn,
     TogglePopup,
+    ToggleAutoWordCard,
     ToggleStartup,
     // Settings: Data
     ToggleHistory,
@@ -639,6 +641,14 @@ impl MainWindow {
         });
     }
 
+    pub fn set_result_compact(&self, compact: bool) {
+        MAIN_INST.with(|c| {
+            if let Some(m) = c.borrow_mut().as_mut() {
+                m.result_box.set_compact_spacing(compact);
+            }
+        });
+    }
+
     pub fn with_state<F>(&self, f: F)
     where
         F: FnOnce(&mut MainViewState),
@@ -745,8 +755,11 @@ impl MainInner {
 
     fn sync_editors(&mut self) {
         let pal = self.state.palette;
+        let code_rgb = if pal.dark { 0x7DD3FC } else { 0x0369A1 };
         self.source_box
             .update_appearance(pal.card, pal.ink, "", 12, 4);
+        self.result_box
+            .set_semantic_colors(pal.accent_text, pal.muted, code_rgb);
         self.result_box.update_appearance(
             pal.card_result,
             pal.ink,
@@ -2076,7 +2089,7 @@ fn settings_content_bottom_logical(st: &MainViewState) -> f32 {
             }
         }
         SettingsSection::Display => 426.0,
-        SettingsSection::Interaction => 382.0,
+        SettingsSection::Interaction => 446.0,
         SettingsSection::Data => 524.0,
         SettingsSection::About => 176.0 + (COMPONENTS.len() as f32) * 48.0 + 12.0 + 12.0 + 28.0 + 22.0,
     }
@@ -2663,11 +2676,13 @@ fn paint_settings_view(
             c.draw_pill_button(eb, "编辑规则", None, BtnStyle::Secondary, hover == Some(MainHit::EditRulesBtn), pressed == Some(MainHit::EditRulesBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::EditRulesBtn, rect: eb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 198.0 * sc + sy, right: cx + cw, bottom: 328.0 * sc + sy };
+            let c2 = D2D_RECT_F { left: cx, top: 198.0 * sc + sy, right: cx + cw, bottom: 392.0 * sc + sy };
             c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
             draw_toggle_row(c, c2.left, c2.right, c2.top + 14.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", st.preferences.popup_enabled, MainHit::TogglePopup, sc, &pal, hits);
             c.draw_line(c2.left + 16.0 * sc, c2.top + 66.0 * sc, c2.right - 16.0 * sc, c2.top + 66.0 * sc, pal.border, 0.7, 1.0);
-            draw_toggle_row(c, c2.left, c2.right, c2.top + 78.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", st.startup_enabled, MainHit::ToggleStartup, sc, &pal, hits);
+            draw_toggle_row(c, c2.left, c2.right, c2.top + 78.0 * sc, "划词直出词卡", "选中单个词时直接展示结构化词卡释义（免再点击词卡）。", st.preferences.auto_word_card_on_single_word, MainHit::ToggleAutoWordCard, sc, &pal, hits);
+            c.draw_line(c2.left + 16.0 * sc, c2.top + 130.0 * sc, c2.right - 16.0 * sc, c2.top + 130.0 * sc, pal.border, 0.7, 1.0);
+            draw_toggle_row(c, c2.left, c2.right, c2.top + 142.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", st.startup_enabled, MainHit::ToggleStartup, sc, &pal, hits);
             c.draw_text("关闭主窗口后，蓝羽翻译会继续在系统通知区域常驻运行。", D2D_RECT_F { left: cx, top: c2.bottom + 12.0 * sc, right: cx + cw, bottom: c2.bottom + 34.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
         }
 
@@ -3563,6 +3578,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             // Settings: Interaction & Data & About
             MainHit::EditRulesBtn => act = Some(MainAction::EditInteraction),
             MainHit::TogglePopup => act = Some(MainAction::TogglePopupEnabled),
+            MainHit::ToggleAutoWordCard => act = Some(MainAction::ToggleAutoWordCard),
             MainHit::ToggleStartup => act = Some(MainAction::ToggleStartup),
             MainHit::ToggleHistory => act = Some(MainAction::ToggleHistoryEnabled),
             MainHit::ToggleCache => act = Some(MainAction::ToggleCacheEnabled),

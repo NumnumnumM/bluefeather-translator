@@ -6,6 +6,7 @@ use crate::core::crypto::sha256_hex;
 use crate::core::glossary::Glossary;
 use crate::core::languages::language_label;
 use crate::core::rich_text::{ExportRichText, RichText};
+use crate::core::word_card::format_word_card_anki;
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
@@ -726,6 +727,56 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Look up the latest cached Word Card in SQLite (case-insensitive on trimmed term + target)
+    /// for 0ms instant Word Card display. Returns `(record_id, raw_definition, favourite)`.
+    pub fn find_cached_word_card(
+        &self,
+        word: &str,
+        target: &str,
+    ) -> Result<Option<(i64, String, bool)>, String> {
+        let clean = word.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.conn.lock().unwrap();
+        let stmt = conn.prepare(
+            "SELECT id, result, favourite
+             FROM history
+             WHERE kind IN ('word', 'word_card')
+               AND LOWER(TRIM(source)) = LOWER(TRIM(?))
+               AND target = ?
+             ORDER BY id DESC
+             LIMIT 1",
+        )?;
+        stmt.bind_text(1, clean)?;
+        stmt.bind_text(2, target)?;
+        if stmt.step()? {
+            let id = stmt.col_i64(0);
+            let result = stmt.col_str(1);
+            let fav = stmt.col_i64(2) != 0;
+            if !result.trim().is_empty() {
+                return Ok(Some((id, result, fav)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Update an existing history record's stored result (e.g. after appending on-demand
+    /// Word Card deep analysis).
+    pub fn update_record_result(&self, id: i64, result: &RichText) -> Result<(), String> {
+        if result.text.trim().is_empty() || result.char_len() > MAX_TEXT {
+            return Ok(());
+        }
+        let spans = result.spans_to_json();
+        let conn = self.conn.lock().unwrap();
+        let stmt = conn.prepare("UPDATE history SET result = ?, result_spans = ? WHERE id = ?")?;
+        stmt.bind_text(1, &result.text)?;
+        stmt.bind_text(2, &spans)?;
+        stmt.bind_i64(3, id)?;
+        stmt.step()?;
+        Ok(())
+    }
+
     /// Return `(total, mastered)` counts for vocabulary word cards.
     pub fn vocab_stats(&self) -> Result<(usize, usize), String> {
         let conn = self.conn.lock().unwrap();
@@ -968,8 +1019,9 @@ pub fn export_anki_tsv(path: &Path, cards: &[VocabCard]) -> Result<usize, String
     let mut out = String::with_capacity(cards.len() * 96 + 64);
     out.push_str("#separator:tab\n#html:false\n#tags column:3\n");
     for card in cards {
-        let front = sanitize_anki_field(&card.word);
-        let back = sanitize_anki_field(&card.definition);
+        let (raw_front, raw_back) = format_word_card_anki(&card.word, &card.definition);
+        let front = sanitize_anki_field(&raw_front);
+        let back = sanitize_anki_field(&raw_back);
         let mut tags = vec!["bluefeather".to_string()];
         let tgt = sanitize_anki_tag(&card.target);
         if !tgt.is_empty() {

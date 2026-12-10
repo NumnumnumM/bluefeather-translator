@@ -10,10 +10,16 @@ use crate::core::document::format_popup_rich;
 use crate::core::languages::{is_word, language_label, TARGET_LANGUAGES};
 use crate::core::prompt::POLISH_CHOICES;
 use crate::core::rich_text::RichText;
+use crate::core::word_card::{
+    extract_drill_chips, format_word_card_plain_copy, format_word_card_rich, DrillChip,
+    DrillChipKind, WordCardData,
+};
 use crate::platform::theme::{
     decorate_window, monitor_at, scale_px, set_window_border_color, MonitorMetrics,
 };
-use crate::ui::d2d::{compute_tooltip_rect, BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
+use crate::ui::d2d::{
+    compute_tooltip_rect, pos_badge_colors, BtnStyle, Canvas, D2dSurface, HitBox, IconKind,
+};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::{Cell, RefCell};
@@ -61,6 +67,12 @@ pub enum PopupAction {
     Cancel,
     EditSource,
     WordCard,
+    BackToTranslation,
+    WordCardDeep,
+    WordCardRefresh,
+    WordCardDrill(String),
+    WordCardBack,
+    SpeakText(String),
     AlignedReading,
     ToggleFavourite,
     ToggleSpeech,
@@ -80,6 +92,13 @@ enum PopupHit {
     Cancel,
     EditSource,
     WordCard,
+    BackToTranslation,
+    WordCardDeep,
+    WordCardRefresh,
+    WordCardBack,
+    WordSpeakHead,
+    WordSpeakExample,
+    DrillChip(u8),
     Aligned,
     Favourite,
     Speech,
@@ -130,6 +149,12 @@ struct PopupInner {
     source_copied_feedback: bool,
     menu_open: bool,
     is_screenshot: bool,
+    is_word_card: bool,
+    word_card_can_back: bool,
+    word_card_deep_loading: bool,
+    word_card_raw: String,
+    word_card_data: Option<WordCardData>,
+    word_card_drill_chips: Vec<DrillChip>,
     has_segments: bool,
     is_favourite: bool,
     speaking: bool,
@@ -468,6 +493,12 @@ impl SelectionPopup {
             source_copied_feedback: false,
             menu_open: false,
             is_screenshot: false,
+            is_word_card: false,
+            word_card_can_back: false,
+            word_card_deep_loading: false,
+            word_card_raw: String::new(),
+            word_card_data: None,
+            word_card_drill_chips: Vec::new(),
             has_segments: false,
             is_favourite: false,
             speaking: false,
@@ -592,9 +623,106 @@ impl SelectionPopup {
         POPUP_INST.with(|c| {
             c.borrow()
                 .as_ref()
-                .map(|p| p.result.clone())
+                .map(|p| {
+                    if p.is_word_card && !p.word_card_raw.is_empty() {
+                        RichText::plain(format_word_card_plain_copy(
+                            &p.selection.text,
+                            &p.word_card_raw,
+                        ))
+                    } else {
+                        p.result.clone()
+                    }
+                })
                 .unwrap_or_default()
         })
+    }
+
+    pub fn is_word_card(&self) -> bool {
+        POPUP_INST.with(|c| c.borrow().as_ref().is_some_and(|p| p.is_word_card))
+    }
+
+    pub fn word_card_raw(&self) -> String {
+        POPUP_INST.with(|c| {
+            c.borrow()
+                .as_ref()
+                .map(|p| p.word_card_raw.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    pub fn word_card_data(&self) -> Option<WordCardData> {
+        POPUP_INST.with(|c| {
+            c.borrow()
+                .as_ref()
+                .and_then(|p| p.word_card_data.clone())
+        })
+    }
+
+    pub fn set_word_card_mode(&self, enabled: bool, can_back: bool) {
+        POPUP_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(p) = b.as_mut() {
+                    p.is_word_card = enabled;
+                    p.word_card_can_back = can_back;
+                    p.word_card_deep_loading = false;
+                    if !enabled {
+                        p.word_card_raw.clear();
+                        p.word_card_data = None;
+                        p.word_card_drill_chips.clear();
+                    } else if p.word_card_data.is_none() && !p.selection.text.trim().is_empty() {
+                        p.word_card_data = Some(WordCardData {
+                            headword: p.selection.text.trim().to_string(),
+                            raw_fallback: true,
+                            ..Default::default()
+                        });
+                    }
+                    p.result_box.set_compact_spacing(enabled);
+                    if p.mode == PopupMode::Card {
+                        p.place_window();
+                        p.repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn set_word_card_can_back(&self, can_back: bool) {
+        POPUP_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(p) = b.as_mut() {
+                    if p.word_card_can_back != can_back {
+                        p.word_card_can_back = can_back;
+                        p.repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn set_word_card_deep_loading(&self, loading: bool, status: &str) {
+        POPUP_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(p) = b.as_mut() {
+                    p.word_card_deep_loading = loading;
+                    p.running = loading;
+                    if loading {
+                        p.anim_start = Instant::now();
+                        p.status = status.to_string();
+                        p.status_error = false;
+                        p.start_anim();
+                    } else {
+                        p.stop_anim();
+                        if !status.is_empty() {
+                            p.status = status.to_string();
+                        } else {
+                            p.status.clear();
+                        }
+                    }
+                    p.place_window();
+                    p.repaint();
+                }
+            }
+        });
     }
 
     pub fn anchor(&self) -> POINT {
@@ -658,12 +786,18 @@ impl SelectionPopup {
             p.copy_feedback = false;
             p.source_copied_feedback = false;
             p.is_screenshot = is_screenshot;
+            p.is_word_card = false;
+            p.word_card_deep_loading = false;
+            p.word_card_raw.clear();
+            p.word_card_data = None;
+            p.word_card_drill_chips.clear();
             p.has_segments = false;
             p.is_favourite = false;
             p.speaking = false;
             p.dismiss_on_focus_loss = dismiss_on_focus_loss;
             p.show_original = false;
             p.manual_bounds = None;
+            p.result_box.set_compact_spacing(false);
             p.sync_editors();
             p.result_box.set_text_color(p.palette.muted);
             p.result_box.set_plain(status);
@@ -691,12 +825,22 @@ impl SelectionPopup {
         POPUP_INST.with(|c| {
             let mut borrow = c.borrow_mut();
             let Some(p) = borrow.as_mut() else { return };
-            p.result = partial.clone();
             p.status = status.to_string();
             p.status_error = false;
-            let formatted = format_popup_rich(partial);
-            p.result_box.set_text_color(p.palette.ink);
-            p.result_box.set_rich_text(&formatted);
+            if p.is_word_card {
+                p.word_card_raw = partial.text.clone();
+                let (data, formatted) =
+                    format_word_card_rich(&p.selection.text, &partial.text, false, true);
+                p.word_card_data = Some(data);
+                p.result = formatted.clone();
+                p.result_box.set_text_color(p.palette.ink);
+                p.result_box.set_rich_text(&formatted);
+            } else {
+                p.result = partial.clone();
+                let formatted = format_popup_rich(partial);
+                p.result_box.set_text_color(p.palette.ink);
+                p.result_box.set_rich_text(&formatted);
+            }
             p.place_window();
             p.repaint();
         });
@@ -715,6 +859,7 @@ impl SelectionPopup {
             let Some(p) = borrow.as_mut() else { return };
             p.stop_anim();
             p.running = false;
+            p.word_card_deep_loading = false;
             if let Some(h) = heading_override {
                 p.heading = h.to_string();
             }
@@ -730,12 +875,23 @@ impl SelectionPopup {
             } else {
                 p.status.clear();
                 p.status_error = false;
-                p.result = result.clone();
                 p.latency_badge = latency_label.to_string();
                 p.has_segments = has_segments;
-                let formatted = format_popup_rich(result);
-                p.result_box.set_text_color(p.palette.ink);
-                p.result_box.set_rich_text(&formatted);
+                if p.is_word_card {
+                    p.word_card_raw = result.text.clone();
+                    let (data, formatted) =
+                        format_word_card_rich(&p.selection.text, &result.text, false, false);
+                    p.word_card_drill_chips = extract_drill_chips(&data);
+                    p.word_card_data = Some(data);
+                    p.result = formatted.clone();
+                    p.result_box.set_text_color(p.palette.ink);
+                    p.result_box.set_rich_text(&formatted);
+                } else {
+                    p.result = result.clone();
+                    let formatted = format_popup_rich(result);
+                    p.result_box.set_text_color(p.palette.ink);
+                    p.result_box.set_rich_text(&formatted);
+                }
             }
             p.place_window();
             p.repaint();
@@ -869,11 +1025,22 @@ impl PopupInner {
         self.menu_open = false;
         self.status.clear();
         self.latency_badge.clear();
+        self.is_screenshot = false;
+        self.is_word_card = false;
+        self.word_card_can_back = false;
+        self.word_card_deep_loading = false;
+        self.word_card_raw.clear();
+        self.word_card_data = None;
+        self.word_card_drill_chips.clear();
+        self.result_box.set_compact_spacing(false);
         self.result_box.set_visible(false);
         self.orig_box.set_visible(false);
     }
 
     fn sync_editors(&mut self) {
+        let code_rgb = if self.palette.dark { 0x7DD3FC } else { 0x0369A1 };
+        self.result_box
+            .set_semantic_colors(self.palette.accent_text, self.palette.muted, code_rgb);
         self.result_box.update_appearance(
             self.palette.card,
             if self.running && self.result.text.is_empty() {
@@ -892,6 +1059,35 @@ impl PopupInner {
             (self.display.font_size - 1).max(9),
             3,
         );
+        if self.is_word_card && !self.result.text.is_empty() {
+            let formatted = self.result.clone();
+            self.result_box.set_rich_text(&formatted);
+        }
+    }
+
+    fn word_banner_height_px(&self) -> i32 {
+        if self.is_word_card
+            && self
+                .word_card_data
+                .as_ref()
+                .is_some_and(|d| !d.headword.is_empty())
+        {
+            self.px(58)
+        } else {
+            0
+        }
+    }
+
+    fn drill_strip_height_px(&self) -> i32 {
+        if self.is_word_card
+            && !self.running
+            && !self.word_card_drill_chips.is_empty()
+            && !self.show_original
+        {
+            self.px(32)
+        } else {
+            0
+        }
     }
 
     fn start_anim(&self) {
@@ -1082,11 +1278,19 @@ impl PopupInner {
                 if let Some(mb) = self.manual_bounds {
                     mb
                 } else {
-                    let base_w = if self.is_screenshot { 456 } else { 420 };
+                    let base_w = if self.is_word_card {
+                        468
+                    } else if self.is_screenshot {
+                        456
+                    } else {
+                        420
+                    };
                     let w = self
                         .px(base_w)
                         .min((work.right - work.left - self.px(32)).max(self.px(280)));
                     let head_h = self.px(38);
+                    let banner_h = self.word_banner_height_px();
+                    let drill_h = self.drill_strip_height_px();
                     let foot_h = if !self.running && !self.result.text.is_empty() {
                         self.px(38)
                     } else if self.running || !self.status.is_empty() {
@@ -1101,14 +1305,18 @@ impl PopupInner {
                         &self.result.text
                     };
                     let max_body = self
-                        .px(240)
+                        .px(if self.is_word_card { 310 } else { 240 })
                         .min((work.bottom - work.top - self.px(150)).max(self.px(64)));
                     let body_h = self
                         .estimate_text_height(
                             display_txt,
                             inner_w,
                             self.display.font_size,
-                            self.display.spacing,
+                            if self.is_word_card {
+                                self.display.spacing.min(2)
+                            } else {
+                                self.display.spacing
+                            },
                         )
                         .clamp(self.px(48), max_body);
                     let orig_h = if self.show_original && !self.selection.text.is_empty() {
@@ -1123,7 +1331,7 @@ impl PopupInner {
                     } else {
                         0
                     };
-                    let h = head_h + self.px(14) + body_h + orig_h + foot_h;
+                    let h = head_h + banner_h + self.px(14) + body_h + drill_h + orig_h + foot_h;
                     let mut x = self.anchor.x + self.px(14);
                     let mut y = self.anchor.y + self.px(16);
                     x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left));
@@ -1186,6 +1394,8 @@ impl PopupInner {
             return;
         }
         let head_h = self.px(38);
+        let banner_h = self.word_banner_height_px();
+        let drill_h = self.drill_strip_height_px();
         let foot_h = if !self.running && !self.result.text.is_empty() {
             self.px(38)
         } else if self.running || !self.status.is_empty() {
@@ -1194,8 +1404,8 @@ impl PopupInner {
             self.px(10)
         };
         let pad_x = self.px(14);
-        let top = head_h + self.px(8);
-        let bottom = (h - foot_h - self.px(6)).max(top + self.px(24));
+        let top = head_h + banner_h + self.px(8);
+        let bottom = (h - foot_h - drill_h - self.px(6)).max(top + self.px(24));
 
         if self.show_original && !self.selection.text.is_empty() {
             let avail = bottom - top;
@@ -1250,6 +1460,13 @@ impl PopupInner {
         let has_result = !self.result.text.is_empty();
         let has_sel = !self.selection.text.is_empty();
         let is_scr = self.is_screenshot;
+        let is_wc = self.is_word_card;
+        let wc_can_back = self.word_card_can_back;
+        let wc_deep_loading = self.word_card_deep_loading;
+        let wc_data = self.word_card_data.clone();
+        let wc_chips = self.word_card_drill_chips.clone();
+        let banner_h = self.word_banner_height_px() as f32;
+        let drill_h = self.drill_strip_height_px() as f32;
         let is_word_sel = is_word(&self.selection.text);
         let has_seg = self.has_segments;
         let fav = self.is_favourite;
@@ -1489,24 +1706,215 @@ impl PopupInner {
                 enabled: true,
             });
 
-            // Heading text + draggable header region
+            // Heading text + optional Word Card back button + draggable header region
+            let mut title_left = logo_r.right + 7.0 * sc;
+            if is_wc && wc_can_back {
+                let back_r = D2D_RECT_F {
+                    left: logo_r.right + 5.0 * sc,
+                    top: btn_y,
+                    right: logo_r.right + 5.0 * sc + btn_h,
+                    bottom: btn_y + btn_h,
+                };
+                c.draw_pill_button(
+                    back_r,
+                    "",
+                    Some(IconKind::Back),
+                    BtnStyle::Ghost,
+                    hover == Some(PopupHit::WordCardBack),
+                    pressed == Some(PopupHit::WordCardBack),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                new_hits.push(HitBox {
+                    id: PopupHit::WordCardBack,
+                    rect: back_r,
+                    enabled: true,
+                });
+                title_left = back_r.right + 4.0 * sc;
+            }
             let title_r = D2D_RECT_F {
-                left: logo_r.right + 7.0 * sc,
+                left: title_left,
                 top: 0.0,
-                right: (lang_r.left - 6.0 * sc).max(logo_r.right + 20.0 * sc),
+                right: (lang_r.left - 6.0 * sc).max(title_left + 20.0 * sc),
                 bottom: head_h,
             };
             c.draw_text(&heading, title_r, 12.5 * sc, 2, 0, pal.ink, false);
             new_hits.push(HitBox {
                 id: PopupHit::DragHeader,
                 rect: D2D_RECT_F {
-                    left: 12.0 * sc,
+                    left: title_left,
                     top: 0.0,
                     right: lang_r.left,
                     bottom: head_h,
                 },
                 enabled: true,
             });
+
+            // Structured Direct2D Word Card Banner (headword + lemma + IPA + word TTS + POS pills)
+            if banner_h > 0.0 {
+                if let Some(ref wd) = wc_data {
+                    let b_top = head_h;
+                    let b_bot = head_h + banner_h;
+                    c.fill_rect(
+                        D2D_RECT_F {
+                            left: 0.0,
+                            top: b_top,
+                            right: w,
+                            bottom: b_bot,
+                        },
+                        pal.card_result,
+                        1.0,
+                    );
+                    c.draw_line(0.0, b_bot, w, b_bot, pal.border, 1.0, 1.0);
+
+                    // Row 1: Headword + optional `→ lemma` on left; `读词` + optional level pill on right
+                    let r1_top = b_top + 6.0 * sc;
+                    let r1_bot = b_top + 30.0 * sc;
+                    let mut right_edge = w - 12.0 * sc;
+
+                    let speak_hw_w = 60.0 * sc;
+                    let speak_hw_r = D2D_RECT_F {
+                        left: right_edge - speak_hw_w,
+                        top: r1_top + 1.0 * sc,
+                        right: right_edge,
+                        bottom: r1_bot - 1.0 * sc,
+                    };
+                    c.draw_pill_button(
+                        speak_hw_r,
+                        "读词",
+                        Some(IconKind::Speaker),
+                        BtnStyle::SoftAccent,
+                        hover == Some(PopupHit::WordSpeakHead),
+                        pressed == Some(PopupHit::WordSpeakHead),
+                        false,
+                        dpi,
+                        &pal,
+                    );
+                    new_hits.push(HitBox {
+                        id: PopupHit::WordSpeakHead,
+                        rect: speak_hw_r,
+                        enabled: true,
+                    });
+                    right_edge = speak_hw_r.left - 6.0 * sc;
+
+                    if !wd.level.is_empty() {
+                        let lv_w = ((wd.level.chars().count() as f32) * 10.0 + 16.0)
+                            .clamp(42.0, 108.0)
+                            * sc;
+                        if right_edge - lv_w > 160.0 * sc {
+                            let lv_r = D2D_RECT_F {
+                                left: right_edge - lv_w,
+                                top: r1_top + 2.0 * sc,
+                                right: right_edge,
+                                bottom: r1_bot - 2.0 * sc,
+                            };
+                            c.draw_tag_pill(
+                                lv_r,
+                                &wd.level,
+                                pal.subtle,
+                                Some(pal.border),
+                                pal.muted,
+                                10.0 * sc,
+                                false,
+                                6.0 * sc,
+                            );
+                            right_edge = lv_r.left - 6.0 * sc;
+                        }
+                    }
+
+                    let hw_display = if !wd.lemma.is_empty() {
+                        format!("{}  → {}", wd.headword, wd.lemma)
+                    } else {
+                        wd.headword.clone()
+                    };
+                    c.draw_text(
+                        &hw_display,
+                        D2D_RECT_F {
+                            left: 14.0 * sc,
+                            top: r1_top,
+                            right: right_edge.max(110.0 * sc),
+                            bottom: r1_bot,
+                        },
+                        16.0 * sc,
+                        2,
+                        0,
+                        pal.ink,
+                        false,
+                    );
+
+                    // Row 2: IPA phonetic + colored POS capsules on left; optional `读例句` on right
+                    let r2_top = b_top + 33.0 * sc;
+                    let r2_bot = b_top + 53.0 * sc;
+                    let mut r2_right = w - 12.0 * sc;
+
+                    if !wd.examples.is_empty() {
+                        let ex_w = 78.0 * sc;
+                        let ex_r = D2D_RECT_F {
+                            left: r2_right - ex_w,
+                            top: r2_top,
+                            right: r2_right,
+                            bottom: r2_bot,
+                        };
+                        c.draw_pill_button(
+                            ex_r,
+                            "读例句",
+                            Some(IconKind::Speaker),
+                            BtnStyle::Ghost,
+                            hover == Some(PopupHit::WordSpeakExample),
+                            pressed == Some(PopupHit::WordSpeakExample),
+                            false,
+                            dpi,
+                            &pal,
+                        );
+                        new_hits.push(HitBox {
+                            id: PopupHit::WordSpeakExample,
+                            rect: ex_r,
+                            enabled: true,
+                        });
+                        r2_right = ex_r.left - 6.0 * sc;
+                    }
+
+                    let mut mx = 14.0 * sc;
+                    if !wd.phonetic.is_empty() {
+                        let ph_w = ((wd.phonetic.chars().count() as f32) * 6.5 + 10.0)
+                            .clamp(44.0, 175.0)
+                            * sc;
+                        let ph_r = D2D_RECT_F {
+                            left: mx,
+                            top: r2_top,
+                            right: (mx + ph_w).min(r2_right),
+                            bottom: r2_bot,
+                        };
+                        c.draw_text(
+                            &wd.phonetic,
+                            ph_r,
+                            11.5 * sc,
+                            1,
+                            0,
+                            pal.accent_text,
+                            false,
+                        );
+                        mx = ph_r.right + 6.0 * sc;
+                    }
+
+                    for pos in wd.unique_pos_tags() {
+                        let pw = ((pos.chars().count() as f32) * 7.2 + 14.0).clamp(28.0, 62.0) * sc;
+                        if mx + pw > r2_right {
+                            break;
+                        }
+                        let (bg, br, fg) = pos_badge_colors(&pos, pal.dark);
+                        let pr = D2D_RECT_F {
+                            left: mx,
+                            top: r2_top + 1.0 * sc,
+                            right: mx + pw,
+                            bottom: r2_bot - 1.0 * sc,
+                        };
+                        c.draw_tag_pill(pr, &pos, bg, Some(br), fg, 10.5 * sc, true, 5.0 * sc);
+                        mx = pr.right + 5.0 * sc;
+                    }
+                }
+            }
 
             // Original collapsed card frame
             let foot_h = if !running && has_result {
@@ -1549,8 +1957,57 @@ impl PopupInner {
                 );
             }
 
-            // Footer area
+            // Footer area & optional Word Card interactive drill-down chip strip
             let fy = h - foot_h;
+            if drill_h > 0.0 && !wc_chips.is_empty() {
+                let d_top = fy - drill_h;
+                c.draw_line(12.0 * sc, d_top, w - 12.0 * sc, d_top, pal.border, 0.75, 1.0);
+                let ch = 22.0 * sc;
+                let cy = d_top + (drill_h - ch) * 0.5;
+                let mut dx = 12.0 * sc;
+                let max_dx = w - 12.0 * sc;
+                for (idx, chip) in wc_chips.iter().enumerate().take(8) {
+                    let hit_id = PopupHit::DrillChip(idx as u8);
+                    let display = if chip.kind == DrillChipKind::Lemma {
+                        format!("原型 {}", chip.label)
+                    } else {
+                        chip.label.clone()
+                    };
+                    let est_units: f32 = display
+                        .chars()
+                        .map(|ch| if ch.is_ascii() { 6.6 } else { 11.0 })
+                        .sum();
+                    let cw = (est_units + 16.0) * sc;
+                    if dx + cw > max_dx {
+                        break;
+                    }
+                    let cr = D2D_RECT_F {
+                        left: dx,
+                        top: cy,
+                        right: dx + cw,
+                        bottom: cy + ch,
+                    };
+                    let is_hov = hover == Some(hit_id);
+                    let is_pre = pressed == Some(hit_id);
+                    let (bg, br, fg) = if is_pre {
+                        (pal.pressed, pal.accent, pal.ink)
+                    } else if is_hov {
+                        (pal.accent_soft, pal.accent, pal.accent_text)
+                    } else if chip.kind == DrillChipKind::Lemma {
+                        (pal.accent_soft, pal.border_accent, pal.accent_text)
+                    } else {
+                        (pal.subtle, pal.border, pal.muted)
+                    };
+                    c.draw_tag_pill(cr, &display, bg, Some(br), fg, 10.5 * sc, false, 6.0 * sc);
+                    new_hits.push(HitBox {
+                        id: hit_id,
+                        rect: cr,
+                        enabled: true,
+                    });
+                    dx = cr.right + 5.0 * sc;
+                }
+            }
+
             if running || !status.is_empty() {
                 c.draw_line(0.0, fy, w, fy, pal.border, 1.0, 1.0);
                 let mut text_right = w - 12.0 * sc;
@@ -1599,15 +2056,22 @@ impl PopupInner {
                 c.draw_line(0.0, fy, w, fy, pal.border, 1.0, 1.0);
                 let chip_h = 24.0 * sc;
                 let cy = fy + (foot_h - chip_h) * 0.5;
-                let eligible = collect_footer_chips(
-                    is_scr,
-                    has_sel,
-                    is_word_sel,
-                    has_seg,
-                    src_copied,
-                    fav,
-                    speaking,
-                );
+                let eligible = if is_wc {
+                    let has_deep = wc_data
+                        .as_ref()
+                        .is_some_and(WordCardData::has_deep_analysis);
+                    collect_word_card_footer_chips(has_deep, wc_deep_loading, fav, speaking, has_sel)
+                } else {
+                    collect_footer_chips(
+                        is_scr,
+                        has_sel,
+                        is_word_sel,
+                        has_seg,
+                        src_copied,
+                        fav,
+                        speaking,
+                    )
+                };
                 let max_right = if latency.is_empty() {
                     w - 22.0 * sc
                 } else {
@@ -2276,6 +2740,39 @@ unsafe extern "system" fn popup_wnd_proc(
                         PopupHit::Cancel => action = Some(PopupAction::Cancel),
                         PopupHit::EditSource => action = Some(PopupAction::EditSource),
                         PopupHit::WordCard => action = Some(PopupAction::WordCard),
+                        PopupHit::BackToTranslation => {
+                            action = Some(PopupAction::BackToTranslation)
+                        }
+                        PopupHit::WordCardDeep => action = Some(PopupAction::WordCardDeep),
+                        PopupHit::WordCardRefresh => action = Some(PopupAction::WordCardRefresh),
+                        PopupHit::WordCardBack => action = Some(PopupAction::WordCardBack),
+                        PopupHit::WordSpeakHead => {
+                            let term = p
+                                .word_card_data
+                                .as_ref()
+                                .map(|d| d.headword.clone())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| p.selection.text.trim().to_string());
+                            if !term.is_empty() {
+                                action = Some(PopupAction::SpeakText(term));
+                            }
+                        }
+                        PopupHit::WordSpeakExample => {
+                            if let Some(ex) = p
+                                .word_card_data
+                                .as_ref()
+                                .and_then(|d| d.examples.first())
+                                .map(|e| e.sentence.clone())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                action = Some(PopupAction::SpeakText(ex));
+                            }
+                        }
+                        PopupHit::DrillChip(idx) => {
+                            if let Some(chip) = p.word_card_drill_chips.get(idx as usize) {
+                                action = Some(PopupAction::WordCardDrill(chip.term.clone()));
+                            }
+                        }
                         PopupHit::Aligned => action = Some(PopupAction::AlignedReading),
                         PopupHit::Favourite => action = Some(PopupAction::ToggleFavourite),
                         PopupHit::Speech => action = Some(PopupAction::ToggleSpeech),
@@ -2588,6 +3085,73 @@ fn layout_footer_chips(
     }
 }
 
+fn collect_word_card_footer_chips(
+    has_deep: bool,
+    deep_loading: bool,
+    fav: bool,
+    speaking: bool,
+    has_sel: bool,
+) -> Vec<FooterChipSpec> {
+    let mut chips = Vec::with_capacity(7);
+    if has_sel {
+        chips.push(FooterChipSpec {
+            id: PopupHit::BackToTranslation,
+            label: "译文",
+            icon: IconKind::ArrowLR,
+            active: false,
+        });
+    }
+    chips.push(FooterChipSpec {
+        id: PopupHit::WordCardDeep,
+        label: if deep_loading {
+            "解析中"
+        } else if has_deep {
+            "已深度"
+        } else {
+            "深度"
+        },
+        icon: IconKind::Wand,
+        active: has_deep || deep_loading,
+    });
+    chips.push(FooterChipSpec {
+        id: PopupHit::Favourite,
+        label: if fav { "已藏" } else { "收藏" },
+        icon: if fav {
+            IconKind::StarFilled
+        } else {
+            IconKind::Star
+        },
+        active: fav,
+    });
+    chips.push(FooterChipSpec {
+        id: PopupHit::Speech,
+        label: if speaking { "停止" } else { "朗读" },
+        icon: IconKind::Speaker,
+        active: speaking,
+    });
+    chips.push(FooterChipSpec {
+        id: PopupHit::WordCardRefresh,
+        label: "刷新",
+        icon: IconKind::Reload,
+        active: false,
+    });
+    if has_sel {
+        chips.push(FooterChipSpec {
+            id: PopupHit::Compare,
+            label: "复核",
+            icon: IconKind::Zap,
+            active: false,
+        });
+        chips.push(FooterChipSpec {
+            id: PopupHit::Polish,
+            label: "润色",
+            icon: IconKind::Wand,
+            active: false,
+        });
+    }
+    chips
+}
+
 fn overflow_menu_label(
     hit: PopupHit,
     src_copied: bool,
@@ -2598,6 +3162,9 @@ fn overflow_menu_label(
         PopupHit::EditSource => Some("校正原文"),
         PopupHit::CopySource => Some(if src_copied { "已复制原文" } else { "复制原文" }),
         PopupHit::WordCard => Some("词卡"),
+        PopupHit::BackToTranslation => Some("切回译文"),
+        PopupHit::WordCardDeep => Some("深度解析（词根与辨析）"),
+        PopupHit::WordCardRefresh => Some("重新生成词卡"),
         PopupHit::Aligned => Some("对照阅读"),
         PopupHit::Favourite => Some(if is_fav { "取消收藏" } else { "收藏" }),
         PopupHit::Speech => Some(if speaking { "停止朗读" } else { "朗读" }),
@@ -2612,6 +3179,9 @@ fn overflow_hit_to_action(hit: PopupHit) -> Option<PopupAction> {
         PopupHit::EditSource => Some(PopupAction::EditSource),
         PopupHit::CopySource => Some(PopupAction::CopySource),
         PopupHit::WordCard => Some(PopupAction::WordCard),
+        PopupHit::BackToTranslation => Some(PopupAction::BackToTranslation),
+        PopupHit::WordCardDeep => Some(PopupAction::WordCardDeep),
+        PopupHit::WordCardRefresh => Some(PopupAction::WordCardRefresh),
         PopupHit::Aligned => Some(PopupAction::AlignedReading),
         PopupHit::Favourite => Some(PopupAction::ToggleFavourite),
         PopupHit::Speech => Some(PopupAction::ToggleSpeech),
@@ -2646,6 +3216,13 @@ fn popup_hit_tooltip(
         PopupHit::Close => Some("关闭 (Esc)"),
         PopupHit::MoreMenu => Some("更多操作"),
         PopupHit::TargetLang => Some("切换目标语言"),
+        PopupHit::WordCardBack => Some("返回上一个词"),
+        PopupHit::WordSpeakHead => Some("仅朗读词条发音"),
+        PopupHit::WordSpeakExample => Some("朗读例句"),
+        PopupHit::BackToTranslation => Some("切回简明译文"),
+        PopupHit::WordCardDeep => Some("展开词根记忆与近义辨析"),
+        PopupHit::WordCardRefresh => Some("忽略缓存重新生成"),
+        PopupHit::DrillChip(_) => Some("点击下钻查词"),
         PopupHit::Badge => Some("点击翻译选中文本"),
         _ => None,
     }

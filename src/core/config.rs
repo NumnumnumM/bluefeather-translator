@@ -155,6 +155,8 @@ pub struct Preferences {
     pub review_profile: String, // "" = auto-pick first other profile
     #[serde(default)]
     pub recent_target_languages: Vec<String>,
+    #[serde(default)]
+    pub auto_word_card_on_single_word: bool,
 }
 
 impl Default for Preferences {
@@ -177,6 +179,7 @@ impl Default for Preferences {
             speech_rate: default_speech_rate(),
             review_profile: default_review_profile(),
             recent_target_languages: Vec::new(),
+            auto_word_card_on_single_word: false,
         }
     }
 }
@@ -309,6 +312,12 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
             .into_iter()
             .map(|(code, _)| code.to_string())
             .collect();
+    }
+    if let Some(b) = obj
+        .get("auto_word_card_on_single_word")
+        .and_then(|v| v.as_bool())
+    {
+        pref.auto_word_card_on_single_word = b;
     }
     pref
 }

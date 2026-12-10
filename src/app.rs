@@ -20,14 +20,17 @@ use crate::core::doc_file::{
 };
 use crate::core::glossary::Glossary;
 use crate::core::history::{cache_key, HistoryRecord, HistoryStore};
-use crate::core::languages::{is_word, language_label, resolve_document_target, resolve_target};
+use crate::core::languages::{
+    is_single_word, is_word, language_label, resolve_document_target, resolve_target,
+};
 use crate::core::local_engine::{app_directory, LocalEngine, MODEL_FILE};
 use crate::core::prompt::{
-    build_polish_instruction, compose_effective_prompt, polish_prompt_template, PolishMode,
-    TranslationTone, WORD_PROMPT,
+    build_polish_instruction, build_word_card_prompt_template, build_word_deep_prompt_template,
+    compose_effective_prompt, polish_prompt_template, PolishMode, TranslationTone, WORD_PROMPT,
 };
 use crate::core::rich_text::RichText;
 use crate::core::updater::{self, ReleaseInfo, DEFAULT_GITHUB_REPO};
+use crate::core::word_card::{format_word_card_rich, merge_deep_analysis};
 use crate::core::{APP_VERSION, CONTACT_EMAIL, PRODUCT_NAME};
 use crate::platform::clipboard::{
     copy_formatted_text, paste_replacement_to_foreground, read_clipboard_image_gray,
@@ -92,6 +95,7 @@ enum JobOrigin {
     MainPolish(PolishMode),
     Popup,
     PopupWordCard,
+    PopupWordCardDeep,
     PopupPolish(PolishMode),
     Screenshot,
     Replace,
@@ -109,6 +113,10 @@ impl JobOrigin {
         matches!(self, Self::MainWordCard | Self::PopupWordCard)
     }
 
+    fn is_word_card_deep(self) -> bool {
+        self == Self::PopupWordCardDeep
+    }
+
     fn polish_mode(self) -> Option<PolishMode> {
         match self {
             Self::MainPolish(m) | Self::PopupPolish(m) => Some(m),
@@ -119,7 +127,7 @@ impl JobOrigin {
     fn history_kind(self) -> &'static str {
         match self {
             Self::Main => "window",
-            Self::MainWordCard | Self::PopupWordCard => "word",
+            Self::MainWordCard | Self::PopupWordCard | Self::PopupWordCardDeep => "word",
             Self::MainBackTranslate => "back_translate",
             Self::MainPolish(_) | Self::PopupPolish(_) => "polish",
             Self::Popup => "selection",
@@ -439,6 +447,7 @@ struct TranslateJob {
     target_code: String,
     glossary: Glossary,
     prompt_template: Option<String>,
+    deep_base: Option<(String, Option<i64>)>,
     model_settings: ModelSettings,
     inference_device: String,
     use_cache: bool,
@@ -669,10 +678,11 @@ fn run_translation_job(
     }
 
     let is_wc = job.origin.is_word_card();
+    let is_wc_deep = job.origin.is_word_card_deep();
     let polish_mode = job.origin.polish_mode();
     let effective_target = if let Some(pm) = polish_mode {
         format!("polish:{}", pm.code())
-    } else if is_wc {
+    } else if is_wc || is_wc_deep {
         match resolve_target(&source.text, &job.target_code) {
             Ok(c) => c,
             Err(e) => {
@@ -741,7 +751,25 @@ fn run_translation_job(
         job.prompt_template.as_deref()
     };
 
-    // 1. Check SQLite persistent cache
+    // 1. Check SQLite persistent cache (including 0ms cached Word Cards unless force-refreshed)
+    if job.use_cache && is_wc {
+        if let Ok(Some((rec_id, cached_raw, _fav))) =
+            history.find_cached_word_card(&source.text, &effective_target)
+        {
+            bridge.send(AppEvent::TranslateDone {
+                id: job.id,
+                origin: job.origin,
+                source,
+                result: RichText::plain(cached_raw),
+                segments: Vec::new(),
+                target_code: effective_target,
+                record_id: Some(rec_id),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                cached: true,
+            });
+            return;
+        }
+    }
     let ckey = cache_key(
         &source,
         &effective_target,
@@ -749,7 +777,7 @@ fn run_translation_job(
         prompt_for_cache,
         glossary_opt,
     );
-    if job.use_cache && !is_wc {
+    if job.use_cache && !is_wc && !is_wc_deep {
         if let Ok(Some((cached_rt, cached_segs))) = history.cache_get_full(&ckey) {
             let record_id = if job.save_history {
                 history
@@ -878,7 +906,41 @@ fn run_translation_job(
             job.id,
             job.origin,
         )
+    } else if is_wc_deep {
+        let base_raw = job
+            .deep_base
+            .as_ref()
+            .map(|(b, _)| b.clone())
+            .unwrap_or_default();
+        let prompt_tpl = job
+            .prompt_template
+            .clone()
+            .unwrap_or_else(|| build_word_deep_prompt_template(None));
+        let base_for_stream = base_raw.clone();
+        let mut on_part = |partial_str: &str| {
+            let merged = merge_deep_analysis(&base_for_stream, partial_str);
+            bridge.send(AppEvent::TranslatePartial {
+                id: job.id,
+                origin: job.origin,
+                partial: RichText::plain(merged),
+                status: "正在深度解析词根与近义辨析…".into(),
+            });
+        };
+        engine_ref
+            .translate_plain(
+                &source.text,
+                &effective_target,
+                Some(prompt_tpl.as_str()),
+                "",
+                Some(&job.cancel),
+                Some(&mut on_part),
+            )
+            .map(|deep| RichText::plain(merge_deep_analysis(&base_raw, &deep)))
     } else if is_wc {
+        let prompt_tpl = job
+            .prompt_template
+            .as_deref()
+            .unwrap_or(WORD_PROMPT);
         let mut on_part = |partial_str: &str| {
             bridge.send(AppEvent::TranslatePartial {
                 id: job.id,
@@ -891,7 +953,7 @@ fn run_translation_job(
             .translate_plain(
                 &source.text,
                 &effective_target,
-                Some(WORD_PROMPT),
+                Some(prompt_tpl),
                 "",
                 Some(&job.cancel),
                 Some(&mut on_part),
@@ -946,10 +1008,29 @@ fn run_translation_job(
                 });
                 return;
             }
-            if job.use_cache && !is_wc {
+            if job.use_cache && !is_wc && !is_wc_deep {
                 let _ = history.cache_put(&ckey, &translated, &segments);
             }
-            let record_id = if job.save_history {
+            let record_id = if is_wc_deep {
+                if let Some((_, Some(existing_id))) = job.deep_base {
+                    let _ = history.update_record_result(existing_id, &translated);
+                    Some(existing_id)
+                } else if job.save_history {
+                    history
+                        .record(
+                            &source,
+                            &translated,
+                            &effective_target,
+                            &model_label,
+                            job.origin.history_kind(),
+                            &segments,
+                        )
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                }
+            } else if job.save_history {
                 history
                     .record(
                         &source,
@@ -1136,6 +1217,16 @@ struct PendingPopupTrigger {
     anchor: POINT,
 }
 
+#[derive(Clone)]
+struct WordCardSnapshot {
+    selection: RichText,
+    raw_result: String,
+    target_code: String,
+    record_id: Option<i64>,
+    favourite: bool,
+    badge: String,
+}
+
 struct App {
     app_dir: PathBuf,
     bridge: EventBridge,
@@ -1189,6 +1280,9 @@ struct App {
     popup_record_id: Option<i64>,
     popup_favourite: bool,
     popup_speaking: bool,
+    popup_last_badge: String,
+    popup_word_card_stack: Vec<WordCardSnapshot>,
+    last_context_sentence: Option<String>,
 
     // Latest mouse serial to ignore stale UIA results
     latest_mouse_serial: u64,
@@ -1448,9 +1542,18 @@ impl App {
             s.status_is_error = false;
             s.status_is_success = false;
         });
+        self.main_win.set_result_compact(word_card);
         self.main_win.set_result_rich(&RichText::default());
+        if !word_card {
+            self.remember_context(&source.text);
+        }
 
-        let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
+        let effective_tpl = if word_card {
+            let ctx = self.context_for_word(&source.text);
+            Some(build_word_card_prompt_template(ctx.as_deref()))
+        } else {
+            self.effective_prompt(profile.settings.prompt_template.as_deref())
+        };
         self.worker.send(WorkerCmd::Translate(TranslateJob {
             id,
             origin: if word_card {
@@ -1462,6 +1565,7 @@ impl App {
             target_code: self.target_code.clone(),
             glossary: self.glossary.clone(),
             prompt_template: effective_tpl,
+            deep_base: None,
             model_settings: profile.settings,
             inference_device: profile.inference_device,
             use_cache: self.preferences.cache_enabled,
@@ -1501,6 +1605,7 @@ impl App {
             s.status_is_error = false;
             s.status_is_success = false;
         });
+        self.main_win.set_result_compact(false);
         self.main_win.set_result_rich(&RichText::default());
 
         self.worker.send(WorkerCmd::Translate(TranslateJob {
@@ -1510,6 +1615,7 @@ impl App {
             target_code: format!("polish:{}", mode.code()),
             glossary: Glossary::default(),
             prompt_template: None,
+            deep_base: None,
             model_settings: profile.settings,
             inference_device: profile.inference_device,
             use_cache: self.preferences.cache_enabled,
@@ -1554,6 +1660,7 @@ impl App {
             s.status_is_error = false;
             s.status_is_success = false;
         });
+        self.main_win.set_result_compact(false);
         self.main_win.set_result_rich(&RichText::default());
 
         let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
@@ -1564,6 +1671,7 @@ impl App {
             target_code: back_target,
             glossary: self.glossary.clone(),
             prompt_template: effective_tpl,
+            deep_base: None,
             model_settings: profile.settings,
             inference_device: profile.inference_device,
             use_cache: self.preferences.cache_enabled,
@@ -1572,6 +1680,29 @@ impl App {
         }));
     }
 
+    fn remember_context(&mut self, text: &str) {
+        let trimmed = text.trim();
+        let len = trimmed.chars().count();
+        if (12..=420).contains(&len) && !is_single_word(trimmed) {
+            self.last_context_sentence = Some(trimmed.to_string());
+        }
+    }
+
+    fn context_for_word(&self, word: &str) -> Option<String> {
+        let w = word.trim().to_lowercase();
+        if w.chars().count() < 2 {
+            return None;
+        }
+        self.last_context_sentence.as_ref().and_then(|ctx| {
+            if ctx.to_lowercase().contains(&w) {
+                Some(ctx.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn start_popup_translation(
         &mut self,
         source: RichText,
@@ -1581,7 +1712,34 @@ impl App {
         dismiss_on_focus_loss: bool,
         target_override: Option<String>,
     ) {
+        self.start_popup_translation_ex(
+            source,
+            source_hwnd,
+            anchor,
+            origin,
+            dismiss_on_focus_loss,
+            target_override,
+            false,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_popup_translation_ex(
+        &mut self,
+        source: RichText,
+        source_hwnd: isize,
+        anchor: POINT,
+        origin: JobOrigin,
+        dismiss_on_focus_loss: bool,
+        target_override: Option<String>,
+        force_refresh: bool,
+        preserve_wc_stack: bool,
+    ) {
         self.cancel_popup_job();
+        if !preserve_wc_stack {
+            self.popup_word_card_stack.clear();
+        }
         let (id, cancel) = self.alloc_job();
         self.popup_job = Some(ActiveJob {
             id,
@@ -1591,8 +1749,13 @@ impl App {
         self.popup_record_id = None;
         self.popup_favourite = false;
         self.popup_speaking = false;
+        self.popup_last_badge.clear();
         self.popup.set_speaking_state(false);
         self.popup_is_screenshot = origin == JobOrigin::Screenshot;
+
+        if !origin.is_word_card() && !origin.is_word_card_deep() {
+            self.remember_context(&source.text);
+        }
 
         let effective_target = target_override.unwrap_or_else(|| self.target_code.clone());
         if origin.polish_mode().is_none() {
@@ -1602,7 +1765,7 @@ impl App {
         let heading_owned: String;
         let heading: &str = match origin {
             JobOrigin::Screenshot => "截屏翻译",
-            JobOrigin::PopupWordCard => "词卡释义",
+            JobOrigin::PopupWordCard | JobOrigin::PopupWordCardDeep => "词卡释义",
             JobOrigin::Replace => "原地替换",
             JobOrigin::PopupPolish(pm) => {
                 heading_owned = format!("润色 · {}", pm.label());
@@ -1631,12 +1794,21 @@ impl App {
             origin == JobOrigin::Screenshot,
             dismiss_on_focus_loss,
         );
+        if origin.is_word_card() {
+            self.popup
+                .set_word_card_mode(true, !self.popup_word_card_stack.is_empty());
+        }
         if origin == JobOrigin::Replace {
             self.pending_replace = Some((id, source_hwnd, anchor));
         }
 
         let profile = self.profiles.current();
-        let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
+        let effective_tpl = if origin.is_word_card() {
+            let ctx = self.context_for_word(&source.text);
+            Some(build_word_card_prompt_template(ctx.as_deref()))
+        } else {
+            self.effective_prompt(profile.settings.prompt_template.as_deref())
+        };
         self.worker.send(WorkerCmd::Translate(TranslateJob {
             id,
             origin,
@@ -1644,9 +1816,51 @@ impl App {
             target_code: effective_target,
             glossary: self.glossary.clone(),
             prompt_template: effective_tpl,
+            deep_base: None,
             model_settings: profile.settings,
             inference_device: profile.inference_device,
-            use_cache: self.preferences.cache_enabled,
+            use_cache: self.preferences.cache_enabled && !force_refresh,
+            save_history: self.preferences.history_enabled,
+            cancel,
+        }));
+    }
+
+    fn start_popup_word_card_deep(&mut self) {
+        if !self.popup.is_word_card() {
+            return;
+        }
+        let sel = self.popup.selection();
+        let base_raw = self.popup.word_card_raw();
+        if sel.text.trim().is_empty() || base_raw.trim().is_empty() {
+            return;
+        }
+        let hint = self
+            .popup
+            .word_card_data()
+            .map(|d| d.brief_summary())
+            .filter(|s| !s.is_empty());
+        self.cancel_popup_job();
+        let (id, cancel) = self.alloc_job();
+        self.popup_job = Some(ActiveJob {
+            id,
+            cancel: Arc::clone(&cancel),
+        });
+        self.popup
+            .set_word_card_deep_loading(true, "正在深度解析词根与近义辨析…");
+
+        let profile = self.profiles.current();
+        let target_code = self.popup.target_code();
+        self.worker.send(WorkerCmd::Translate(TranslateJob {
+            id,
+            origin: JobOrigin::PopupWordCardDeep,
+            source: sel,
+            target_code,
+            glossary: Glossary::default(),
+            prompt_template: Some(build_word_deep_prompt_template(hint.as_deref())),
+            deep_base: Some((base_raw, self.popup_record_id)),
+            model_settings: profile.settings,
+            inference_device: profile.inference_device,
+            use_cache: false,
             save_history: self.preferences.history_enabled,
             cancel,
         }));
@@ -2170,11 +2384,18 @@ impl App {
                 if pending.job_id != job_id {
                     return;
                 }
+                let origin = if self.preferences.auto_word_card_on_single_word
+                    && is_single_word(&text.text)
+                {
+                    JobOrigin::PopupWordCard
+                } else {
+                    JobOrigin::Popup
+                };
                 self.start_popup_translation(
                     text,
                     pending.source_hwnd,
                     pending.anchor,
-                    JobOrigin::Popup,
+                    origin,
                     true,
                     None,
                 );
@@ -2422,7 +2643,13 @@ impl App {
             } => {
                 if origin.is_main() {
                     if self.main_job.as_ref().is_some_and(|j| j.id == id) {
-                        self.main_win.set_result_rich(&partial);
+                        if origin.is_word_card() {
+                            let (_, formatted) =
+                                format_word_card_rich(&self.main_source.text, &partial.text, true, true);
+                            self.main_win.set_result_rich(&formatted);
+                        } else {
+                            self.main_win.set_result_rich(&partial);
+                        }
                         self.set_main_status(&status, false, false);
                     }
                 } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
@@ -2477,20 +2704,33 @@ impl App {
                         self.main_source = source;
                         self.main_last_target = target_code.clone();
                     }
-                    self.main_result = result.clone();
+                    let display_result = if origin.is_word_card() {
+                        format_word_card_rich(&self.main_source.text, &result.text, true, false).1
+                    } else {
+                        result.clone()
+                    };
+                    self.main_result = display_result.clone();
                     self.main_segments = segments;
                     self.main_record_id = record_id;
-                    self.main_favourite = false;
-                    self.main_win.set_result_rich(&result);
+                    self.main_favourite = record_id
+                        .and_then(|rid| self.history.get(rid).ok().flatten())
+                        .is_some_and(|r| r.favourite);
+                    self.main_win.set_result_rich(&display_result);
                     let result_badge = if let Some(pm) = origin.polish_mode() {
                         format!("润色 · {}", pm.label())
                     } else if origin == JobOrigin::MainBackTranslate {
                         format!("回译校验 · {lang_name}")
+                    } else if origin.is_word_card() {
+                        format!("词卡 · {badge}")
                     } else {
                         format!("{lang_name} · {badge}")
                     };
                     let status_text = if cached {
-                        "已命中本地翻译缓存".into()
+                        if origin.is_word_card() {
+                            "已秒开本地缓存词卡".into()
+                        } else {
+                            "已命中本地翻译缓存".into()
+                        }
                     } else if let Some(pm) = origin.polish_mode() {
                         format!("{}完成（{badge}）", pm.label())
                     } else if origin == JobOrigin::MainBackTranslate {
@@ -2500,11 +2740,12 @@ impl App {
                     } else {
                         format!("翻译完成（{badge}）")
                     };
+                    let is_fav = self.main_favourite;
                     self.main_win.with_state(|s| {
                         s.translating = false;
-                        s.has_result = !result.text.is_empty();
+                        s.has_result = !display_result.text.is_empty();
                         s.has_segments = has_segs;
-                        s.is_favourite = false;
+                        s.is_favourite = is_fav;
                         s.result_badge = result_badge;
                         s.status_text = status_text;
                         s.status_is_error = false;
@@ -2541,18 +2782,22 @@ impl App {
                     self.popup_job = None;
                     self.popup_segments = segments;
                     self.popup_record_id = record_id;
-                    self.popup_favourite = false;
+                    self.popup_favourite = record_id
+                        .and_then(|rid| self.history.get(rid).ok().flatten())
+                        .is_some_and(|r| r.favourite);
+                    self.popup_last_badge = badge.clone();
                     let polish_heading: String;
                     let heading = if let Some(pm) = origin.polish_mode() {
                         polish_heading = format!("润色 · {}", pm.label());
                         Some(polish_heading.as_str())
-                    } else if origin.is_word_card() {
+                    } else if origin.is_word_card() || origin.is_word_card_deep() {
                         Some("词卡释义")
                     } else if origin == JobOrigin::Screenshot {
                         Some("截屏翻译")
                     } else {
                         None
                     };
+                    self.popup.set_favourite_state(self.popup_favourite);
                     self.popup
                         .complete(&result, false, &badge, has_segs, heading);
                 }
@@ -3225,6 +3470,18 @@ impl App {
                 };
                 self.set_main_status(status, false, self.preferences.popup_enabled);
             }
+            MainAction::ToggleAutoWordCard => {
+                self.preferences.auto_word_card_on_single_word =
+                    !self.preferences.auto_word_card_on_single_word;
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+                let status = if self.preferences.auto_word_card_on_single_word {
+                    "已开启：划选单个词时直接展示词卡。"
+                } else {
+                    "已关闭划词直出词卡，将先展示译文。"
+                };
+                self.set_main_status(status, false, self.preferences.auto_word_card_on_single_word);
+            }
             MainAction::ToggleStartup => {
                 let target = !self.startup.enabled();
                 if let Err(e) = self.startup.set_enabled(target) {
@@ -3389,22 +3646,32 @@ impl App {
                     source_hwnd: src_hwnd,
                     anchor,
                 });
+                let auto_wc = self.preferences.auto_word_card_on_single_word
+                    && is_single_word(&sel.text);
                 self.popup.start_card(
                     sel.clone(),
                     src_hwnd,
                     anchor.x,
                     anchor.y,
-                    "译文",
-                    "正在准备翻译…",
+                    if auto_wc { "词卡释义" } else { "译文" },
+                    if auto_wc { "正在准备词卡…" } else { "正在准备翻译…" },
                     false,
                     true,
                 );
+                if auto_wc {
+                    self.popup.set_word_card_mode(true, false);
+                }
                 if src_hwnd != 0 {
                     self.uia
                         .upgrade_rich(job_id, src_hwnd, anchor.x, anchor.y, sel);
                 } else {
                     self.pending_rich_trigger = None;
-                    self.start_popup_translation(sel, src_hwnd, anchor, JobOrigin::Popup, true, None);
+                    let origin = if auto_wc {
+                        JobOrigin::PopupWordCard
+                    } else {
+                        JobOrigin::Popup
+                    };
+                    self.start_popup_translation(sel, src_hwnd, anchor, origin, true, None);
                 }
             }
             PopupAction::ChangeTarget(code) => {
@@ -3421,12 +3688,24 @@ impl App {
                 if !sel.text.trim().is_empty() {
                     let src_hwnd = self.popup.source_hwnd();
                     let anchor = self.popup.anchor();
-                    let origin = if self.popup_is_screenshot {
+                    let was_wc = self.popup.is_word_card();
+                    let origin = if was_wc {
+                        JobOrigin::PopupWordCard
+                    } else if self.popup_is_screenshot {
                         JobOrigin::Screenshot
                     } else {
                         JobOrigin::Popup
                     };
-                    self.start_popup_translation(sel, src_hwnd, anchor, origin, false, Some(code));
+                    self.start_popup_translation_ex(
+                        sel,
+                        src_hwnd,
+                        anchor,
+                        origin,
+                        false,
+                        Some(code),
+                        false,
+                        was_wc,
+                    );
                 }
             }
             PopupAction::CopySource => {
@@ -3463,6 +3742,7 @@ impl App {
             }
             PopupAction::Close => {
                 self.cancel_popup_job();
+                self.popup_word_card_stack.clear();
                 self.speech.stop();
                 self.popup_speaking = false;
                 self.popup.set_speaking_state(false);
@@ -3504,6 +3784,116 @@ impl App {
                     );
                 }
             }
+            PopupAction::BackToTranslation => {
+                let sel = self.popup.selection();
+                if !sel.text.trim().is_empty() {
+                    let src_hwnd = self.popup.source_hwnd();
+                    let anchor = self.popup.anchor();
+                    self.start_popup_translation(
+                        sel,
+                        src_hwnd,
+                        anchor,
+                        JobOrigin::Popup,
+                        false,
+                        Some(self.popup.target_code()),
+                    );
+                }
+            }
+            PopupAction::WordCardDeep => {
+                self.start_popup_word_card_deep();
+            }
+            PopupAction::WordCardRefresh => {
+                let sel = self.popup.selection();
+                if !sel.text.trim().is_empty() {
+                    let src_hwnd = self.popup.source_hwnd();
+                    let anchor = self.popup.anchor();
+                    self.start_popup_translation_ex(
+                        sel,
+                        src_hwnd,
+                        anchor,
+                        JobOrigin::PopupWordCard,
+                        false,
+                        Some(self.popup.target_code()),
+                        true,
+                        true,
+                    );
+                }
+            }
+            PopupAction::WordCardDrill(term) => {
+                let clean = term.trim();
+                if clean.is_empty() {
+                    return;
+                }
+                let cur_raw = self.popup.word_card_raw();
+                if !cur_raw.is_empty() {
+                    if self.popup_word_card_stack.len() >= 16 {
+                        self.popup_word_card_stack.remove(0);
+                    }
+                    self.popup_word_card_stack.push(WordCardSnapshot {
+                        selection: self.popup.selection(),
+                        raw_result: cur_raw,
+                        target_code: self.popup.target_code(),
+                        record_id: self.popup_record_id,
+                        favourite: self.popup_favourite,
+                        badge: self.popup_last_badge.clone(),
+                    });
+                }
+                let src_hwnd = self.popup.source_hwnd();
+                let anchor = self.popup.anchor();
+                let target = self.popup.target_code();
+                self.start_popup_translation_ex(
+                    RichText::plain(clean),
+                    src_hwnd,
+                    anchor,
+                    JobOrigin::PopupWordCard,
+                    false,
+                    Some(target),
+                    false,
+                    true,
+                );
+            }
+            PopupAction::WordCardBack => {
+                let Some(snap) = self.popup_word_card_stack.pop() else {
+                    self.popup.set_word_card_can_back(false);
+                    return;
+                };
+                self.cancel_popup_job();
+                let src_hwnd = self.popup.source_hwnd();
+                let anchor = self.popup.anchor();
+                let can_back = !self.popup_word_card_stack.is_empty();
+                self.popup_record_id = snap.record_id;
+                self.popup_favourite = snap.favourite;
+                self.popup_last_badge = snap.badge.clone();
+                self.popup.set_target_code(&snap.target_code);
+                self.popup.start_card(
+                    snap.selection,
+                    src_hwnd,
+                    anchor.x,
+                    anchor.y,
+                    "词卡释义",
+                    "",
+                    false,
+                    false,
+                );
+                self.popup.set_word_card_mode(true, can_back);
+                self.popup.set_favourite_state(snap.favourite);
+                self.popup.complete(
+                    &RichText::plain(snap.raw_result),
+                    false,
+                    &snap.badge,
+                    false,
+                    Some("词卡释义"),
+                );
+            }
+            PopupAction::SpeakText(text) => {
+                let clean = text.trim();
+                if !clean.is_empty() {
+                    self.speech.stop();
+                    self.speech.speak(clean);
+                    self.popup_speaking = true;
+                    self.popup.set_speaking_state(true);
+                }
+            }
             PopupAction::AlignedReading => {
                 if !self.popup_segments.is_empty() {
                     open_aligned_reading(self.main_win.hwnd(), &self.popup_segments, self.palette);
@@ -3524,9 +3914,17 @@ impl App {
                     self.popup_speaking = false;
                     self.popup.set_speaking_state(false);
                 } else {
-                    let res = self.popup.result();
-                    if !res.text.trim().is_empty() {
-                        self.speech.speak(&res.text);
+                    let speak_txt = if self.popup.is_word_card() {
+                        self.popup
+                            .word_card_data()
+                            .map(|d| d.headword)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| self.popup.selection().text)
+                    } else {
+                        self.popup.result().text
+                    };
+                    if !speak_txt.trim().is_empty() {
+                        self.speech.speak(speak_txt.trim());
                         self.popup_speaking = true;
                         self.popup.set_speaking_state(true);
                     }
@@ -3580,11 +3978,18 @@ impl App {
             HotkeyEvent::Screenshot => self.begin_screenshot(false, false),
             HotkeyEvent::OcrOnly => self.begin_screenshot(false, true),
             HotkeyEvent::Selection { text, x, y } => {
+                let origin = if self.preferences.auto_word_card_on_single_word
+                    && is_single_word(&text.text)
+                {
+                    JobOrigin::PopupWordCard
+                } else {
+                    JobOrigin::Popup
+                };
                 self.start_popup_translation(
                     text,
                     0,
                     POINT { x, y },
-                    JobOrigin::Popup,
+                    origin,
                     false,
                     None,
                 );
@@ -3990,6 +4395,9 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         popup_record_id: None,
         popup_favourite: false,
         popup_speaking: false,
+        popup_last_badge: String::new(),
+        popup_word_card_stack: Vec::new(),
+        last_context_sentence: None,
         latest_mouse_serial: 0,
         pending_geom: None,
         exiting: false,

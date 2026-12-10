@@ -9,8 +9,9 @@ use super::host::{
 use super::message::{show_error, show_info};
 use crate::core::history::{export_anki_tsv, HistoryStore, VocabCard, VocabFilter};
 use crate::core::languages::language_label;
+use crate::core::word_card::{format_word_card_rich, parse_word_card};
 use crate::platform::theme::scale_px;
-use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
+use crate::ui::d2d::{pos_badge_colors, BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -83,7 +84,8 @@ impl VocabReviewModel {
 
     fn sync_card_ui(&mut self) {
         if let Some(card) = self.cards.get(self.index) {
-            self.def_box.set_plain(&card.definition);
+            let (_, rich) = format_word_card_rich(&card.word, &card.definition, false, false);
+            self.def_box.set_rich_text(&rich);
             self.def_box.set_visible(self.revealed);
         } else {
             self.def_box.set_plain("");
@@ -478,25 +480,34 @@ impl FluentDialogModel for VocabReviewModel {
                 false,
             );
 
-            // Prominent large bold DirectWrite word/phrase (~26pt)
+            // Prominent large bold DirectWrite word/phrase + structured IPA/lemma/POS strip
+            let parsed = parse_word_card(&card.word, &card.definition);
             let word_clean = card.word.split_whitespace().collect::<Vec<_>>().join(" ");
             let char_cnt = word_clean.chars().count();
+            let has_meta = !parsed.phonetic.is_empty()
+                || !parsed.lemma.is_empty()
+                || !parsed.unique_pos_tags().is_empty();
             let word_sz = if char_cnt <= 18 {
-                34.0 * sc // ~26pt at 96 DPI
+                if has_meta { 28.0 * sc } else { 34.0 * sc }
             } else if char_cnt <= 30 {
-                26.0 * sc
+                23.0 * sc
             } else if char_cnt <= 46 {
-                20.0 * sc
+                19.0 * sc
             } else {
-                16.5 * sc
+                16.0 * sc
+            };
+            let word_bot = if has_meta {
+                card_r.top + 88.0 * sc
+            } else {
+                card_r.top + 114.0 * sc
             };
             c.draw_text(
                 &word_clean,
                 D2D_RECT_F {
                     left: card_r.left + 24.0 * sc,
-                    top: card_r.top + 46.0 * sc,
+                    top: card_r.top + 42.0 * sc,
                     right: card_r.right - 24.0 * sc,
-                    bottom: card_r.top + 114.0 * sc,
+                    bottom: word_bot,
                 },
                 word_sz,
                 2,
@@ -504,6 +515,103 @@ impl FluentDialogModel for VocabReviewModel {
                 pal.ink,
                 false,
             );
+
+            if has_meta {
+                let row_y = card_r.top + 92.0 * sc;
+                let row_h = 22.0 * sc;
+                let pos_tags = parsed.unique_pos_tags();
+                let mut total_w = 0.0f32;
+                let lemma_txt = if !parsed.lemma.is_empty() {
+                    format!("→ {}", parsed.lemma)
+                } else {
+                    String::new()
+                };
+                let ph_w = if !parsed.phonetic.is_empty() {
+                    ((parsed.phonetic.chars().count() as f32) * 7.6 + 10.0).clamp(44.0, 180.0) * sc
+                } else {
+                    0.0
+                };
+                let lem_w = if !lemma_txt.is_empty() {
+                    ((lemma_txt.chars().count() as f32) * 7.4 + 10.0).clamp(44.0, 160.0) * sc
+                } else {
+                    0.0
+                };
+                if ph_w > 0.0 {
+                    total_w += ph_w;
+                }
+                if lem_w > 0.0 {
+                    if total_w > 0.0 {
+                        total_w += 8.0 * sc;
+                    }
+                    total_w += lem_w;
+                }
+                let mut pos_widths = Vec::new();
+                for p in &pos_tags {
+                    let pw = ((p.chars().count() as f32) * 7.2 + 16.0).clamp(30.0, 64.0) * sc;
+                    if total_w > 0.0 {
+                        total_w += 6.0 * sc;
+                    }
+                    total_w += pw;
+                    pos_widths.push(pw);
+                }
+                let mut mx = ((card_r.left + card_r.right - total_w) * 0.5).max(card_r.left + 20.0 * sc);
+                if ph_w > 0.0 {
+                    c.draw_text(
+                        &parsed.phonetic,
+                        D2D_RECT_F {
+                            left: mx,
+                            top: row_y,
+                            right: mx + ph_w,
+                            bottom: row_y + row_h,
+                        },
+                        12.0 * sc,
+                        1,
+                        1,
+                        pal.accent_text,
+                        false,
+                    );
+                    mx += ph_w + 8.0 * sc;
+                }
+                if lem_w > 0.0 {
+                    c.draw_text(
+                        &lemma_txt,
+                        D2D_RECT_F {
+                            left: mx,
+                            top: row_y,
+                            right: mx + lem_w,
+                            bottom: row_y + row_h,
+                        },
+                        11.5 * sc,
+                        1,
+                        1,
+                        pal.muted,
+                        false,
+                    );
+                    mx += lem_w + 6.0 * sc;
+                }
+                for (p, pw) in pos_tags.iter().zip(pos_widths.iter()) {
+                    if mx + pw > card_r.right - 20.0 * sc {
+                        break;
+                    }
+                    let (bg, br, fg) = pos_badge_colors(p, pal.dark);
+                    c.draw_tag_pill(
+                        D2D_RECT_F {
+                            left: mx,
+                            top: row_y + 1.0 * sc,
+                            right: mx + *pw,
+                            bottom: row_y + row_h - 1.0 * sc,
+                        },
+                        p,
+                        bg,
+                        Some(br),
+                        fg,
+                        10.5 * sc,
+                        true,
+                        5.5 * sc,
+                    );
+                    mx += *pw + 6.0 * sc;
+                }
+            }
 
             c.draw_line(
                 card_r.left + 20.0 * sc,
@@ -947,7 +1055,7 @@ pub fn open_vocab_review_dialog<F>(
         540,
         palette,
         move |hwnd, dpi, _font| {
-            let def_box = RichEditBox::create_with_scrollbar(
+            let mut def_box = RichEditBox::create_with_scrollbar(
                 hwnd,
                 25,
                 true,
@@ -955,10 +1063,13 @@ pub fn open_vocab_review_dialog<F>(
                 palette.ink,
                 "",
                 11,
-                5,
+                4,
                 false,
             )
             .unwrap();
+            let code_rgb = if palette.dark { 0x7DD3FC } else { 0x0369A1 };
+            def_box.set_semantic_colors(palette.accent_text, palette.muted, code_rgb);
+            def_box.set_compact_spacing(true);
             def_box.set_visible(false);
 
             let mut model = VocabReviewModel {

@@ -27,8 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
     ES_WANTRETURN, GWLP_WNDPROC, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYUP, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_NCDESTROY, WM_SIZE, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETREDRAW, WM_SIZE, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
 static MSFTEDIT: OnceLock<()> = OnceLock::new();
@@ -197,9 +197,22 @@ pub struct RichEditBox {
     has_spans: bool,
     bg_rgb: u32,
     fg_rgb: u32,
+    accent_rgb: u32,
+    muted_rgb: u32,
+    code_rgb: u32,
+    compact_spacing: bool,
     font_family: String,
     font_pt: i32,
     spacing_px: i32,
+}
+
+fn default_semantic_colors(bg_rgb: u32) -> (u32, u32, u32) {
+    let is_dark = ((bg_rgb >> 16) & 0xFF) < 128;
+    if is_dark {
+        (0x93C5FD, 0x94A3B8, 0x7DD3FC)
+    } else {
+        (0x1D4ED8, 0x64748B, 0x0369A1)
+    }
 }
 
 impl RichEditBox {
@@ -295,6 +308,7 @@ impl RichEditBox {
                 }
             }
         }
+        let (accent_rgb, muted_rgb, code_rgb) = default_semantic_colors(bg_rgb);
         let bx = Self {
             hwnd,
             read_only,
@@ -302,6 +316,10 @@ impl RichEditBox {
             has_spans: false,
             bg_rgb,
             fg_rgb,
+            accent_rgb,
+            muted_rgb,
+            code_rgb,
+            compact_spacing: false,
             font_family: if font_family.is_empty() {
                 "Microsoft YaHei UI".into()
             } else {
@@ -396,13 +414,36 @@ impl RichEditBox {
         }
         self.bg_rgb = bg_rgb;
         self.fg_rgb = fg_rgb;
+        let (accent_rgb, muted_rgb, code_rgb) = default_semantic_colors(bg_rgb);
+        self.accent_rgb = accent_rgb;
+        self.muted_rgb = muted_rgb;
+        self.code_rgb = code_rgb;
         self.font_family = fam.to_string();
         self.font_pt = font_pt;
         self.spacing_px = spacing_px;
         RICH_SUBCLASSES.with(|m| {
             if let Some(entry) = m.borrow_mut().get_mut(&(self.hwnd.0 as isize)) {
                 entry.font_pt = font_pt;
-                entry.spacing_px = spacing_px;
+                entry.spacing_px = if self.compact_spacing { 2 } else { spacing_px };
+            }
+        });
+        self.apply_style();
+    }
+
+    pub fn set_semantic_colors(&mut self, accent_rgb: u32, muted_rgb: u32, code_rgb: u32) {
+        self.accent_rgb = accent_rgb;
+        self.muted_rgb = muted_rgb;
+        self.code_rgb = code_rgb;
+    }
+
+    pub fn set_compact_spacing(&mut self, compact: bool) {
+        if self.compact_spacing == compact {
+            return;
+        }
+        self.compact_spacing = compact;
+        RICH_SUBCLASSES.with(|m| {
+            if let Some(entry) = m.borrow_mut().get_mut(&(self.hwnd.0 as isize)) {
+                entry.spacing_px = if compact { 2 } else { self.spacing_px };
             }
         });
         self.apply_style();
@@ -452,9 +493,15 @@ impl RichEditBox {
             let mut pf = PARAFORMAT2::default();
             pf.Base.cbSize = std::mem::size_of::<PARAFORMAT2>() as u32;
             pf.Base.dwMask = PFM_SPACEAFTER | PFM_LINESPACING;
-            pf.dySpaceAfter = (self.spacing_px.max(0) * 15) as i32; // px -> twips
-            pf.bLineSpacingRule = 5; // multiple of 20 (24 = 1.2x + spacing)
-            pf.dyLineSpacing = 22 + (self.spacing_px.clamp(0, 16) / 2);
+            if self.compact_spacing {
+                pf.dySpaceAfter = (self.spacing_px.clamp(0, 4) * 9) as i32;
+                pf.bLineSpacingRule = 5;
+                pf.dyLineSpacing = 22;
+            } else {
+                pf.dySpaceAfter = (self.spacing_px.max(0) * 15) as i32; // px -> twips
+                pf.bLineSpacingRule = 5; // multiple of 20 (24 = 1.2x + spacing)
+                pf.dyLineSpacing = 22 + (self.spacing_px.clamp(0, 16) / 2);
+            }
             let sel = CHARRANGE { cpMin: 0, cpMax: -1 };
             SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&sel as *const CHARRANGE as isize));
             SendMessageW(
@@ -536,6 +583,10 @@ impl RichEditBox {
 
         // Full update (initial render, revised snapshot, or rich styled text)
         unsafe {
+            let batch_redraw = !content.spans.is_empty();
+            if batch_redraw {
+                SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+            }
             if self.read_only {
                 SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
             }
@@ -572,9 +623,9 @@ impl RichEditBox {
                     SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&cr as *const CHARRANGE as isize));
                     let mut cf = CHARFORMAT2W::default();
                     cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
-                    cf.Base.dwMask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
+                    let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
                     let mut eff = 0u32;
-                    if sp.styles.contains(InlineStyle::BOLD) {
+                    if sp.styles.contains(InlineStyle::BOLD) || sp.styles.contains(InlineStyle::HEADING) {
                         eff |= CFE_BOLD.0;
                     }
                     if sp.styles.contains(InlineStyle::ITALIC) {
@@ -583,6 +634,21 @@ impl RichEditBox {
                     if sp.styles.contains(InlineStyle::UNDERLINE) {
                         eff |= CFE_UNDERLINE.0;
                     }
+                    if sp.styles.contains(InlineStyle::HEADING) {
+                        mask |= CFM_SIZE;
+                        cf.Base.yHeight = (self.font_pt + 2).clamp(8, 36) * 20;
+                    }
+                    if sp.styles.contains(InlineStyle::ACCENT) {
+                        mask |= CFM_COLOR;
+                        cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.accent_rgb));
+                    } else if sp.styles.contains(InlineStyle::MUTED) {
+                        mask |= CFM_COLOR;
+                        cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.muted_rgb));
+                    } else if sp.styles.contains(InlineStyle::CODE) {
+                        mask |= CFM_COLOR;
+                        cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.code_rgb));
+                    }
+                    cf.Base.dwMask = mask;
                     cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(eff);
                     SendMessageW(
                         self.hwnd,
@@ -597,6 +663,10 @@ impl RichEditBox {
             SendMessageW(self.hwnd, EM_SETMODIFY, WPARAM(0), LPARAM(0));
             if self.read_only {
                 SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+            }
+            if batch_redraw {
+                SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+                let _ = InvalidateRect(self.hwnd, None, true);
             }
         }
         self.last_plain = normalized;

@@ -139,16 +139,14 @@ pub fn resolve_document_target(text: &str, target: &str) -> Result<String, Strin
     }
 }
 
-/// Check if selection is a single Latin word eligible for Word Card (`词卡`).
-pub fn is_word(text: &str) -> bool {
-    let value = text.trim();
-    if value.is_empty() || value.chars().count() > 64 {
+fn is_latin_word_token(token: &str) -> bool {
+    if token.is_empty() || token.chars().count() > 48 {
         return false;
     }
     let is_latin_alpha = |c: char| {
-        c.is_ascii_alphabetic() || ('\u{00C0}'..='\u{017E}').contains(&c) && c.is_alphabetic()
+        c.is_ascii_alphabetic() || (('\u{00C0}'..='\u{024F}').contains(&c) && c.is_alphabetic())
     };
-    let mut chars = value.chars().peekable();
+    let mut chars = token.chars().peekable();
     let mut in_segment = false;
     while let Some(c) = chars.next() {
         if is_latin_alpha(c) {
@@ -165,4 +163,92 @@ pub fn is_word(text: &str) -> bool {
         }
     }
     in_segment
+}
+
+fn is_cjk_or_kana_hangul_char(c: char) -> bool {
+    is_han(c)
+        || ('\u{3040}'..='\u{30FF}').contains(&c) // Hiragana & Katakana
+        || ('\u{31F0}'..='\u{31FF}').contains(&c)
+        || ('\u{AC00}'..='\u{D7AF}').contains(&c) // Hangul syllables
+        || ('\u{FF65}'..='\u{FF9F}').contains(&c) // Halfwidth katakana
+        || c == '\u{30FC}' // Katakana prolonged sound mark ー
+}
+
+/// Check if selection is a single standalone word (ideal for auto-triggering Word Card
+/// on selection without hijacking multi-word sentences).
+pub fn is_single_word(text: &str) -> bool {
+    let value = text.trim();
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    if is_latin_word_token(value) {
+        return true;
+    }
+    let count = value.chars().count();
+    (1..=4).contains(&count) && value.chars().all(is_cjk_or_kana_hangul_char)
+}
+
+/// Check if selection is a single word or short 1–4 word lexical phrase/term eligible
+/// for Word Card (`词卡`), supporting Latin/European phrases and CJK/Japanese/Korean terms.
+pub fn is_word(text: &str) -> bool {
+    let value = text.trim();
+    if value.is_empty()
+        || value.chars().count() > 64
+        || value.contains('\n')
+        || value.contains('\r')
+        || value.contains("://")
+    {
+        return false;
+    }
+    if is_latin_word_token(value) {
+        return true;
+    }
+    // 1..=4 Latin/European word phrase (e.g. "activation loop", "in alignment with")
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if (2..=4).contains(&parts.len()) && parts.iter().all(|p| is_latin_word_token(p)) {
+        return true;
+    }
+    // Short CJK / Japanese / Korean lexical word or idiom (1..=8 chars, no spaces/punctuation)
+    let count = value.chars().count();
+    if (1..=8).contains(&count)
+        && !value.chars().any(|c| c.is_whitespace())
+        && value.chars().all(is_cjk_or_kana_hangul_char)
+    {
+        return true;
+    }
+    false
+}
+
+/// Explicit alias for callers emphasizing phrase & multilingual term eligibility.
+pub fn is_word_or_phrase(text: &str) -> bool {
+    is_word(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn word_and_phrase_detection_covers_terms_and_rejects_sentences() {
+        assert!(is_single_word("alignments"));
+        assert!(is_single_word("state-of-the-art"));
+        assert!(is_single_word("naïve"));
+        assert!(is_single_word("序列比对"));
+        assert!(!is_single_word("activation loop"));
+        assert!(!is_single_word("Hello world."));
+
+        assert!(is_word("alignments"));
+        assert!(is_word("activation loop"));
+        assert!(is_word("in alignment with"));
+        assert!(is_word("take it for granted"));
+        assert!(is_word("アルゴリズム"));
+        assert!(is_word("序列比对"));
+        assert!(is_word("정렬"));
+
+        assert!(!is_word("one two three four five"));
+        assert!(!is_word("The alignments of the stars."));
+        assert!(!is_word("https://example.com"));
+        assert!(!is_word("line1\nline2"));
+        assert!(!is_word(""));
+    }
 }

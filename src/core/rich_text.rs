@@ -12,7 +12,14 @@ impl InlineStyle {
     pub const BOLD: Self = Self(1);
     pub const ITALIC: Self = Self(2);
     pub const UNDERLINE: Self = Self(4);
+    /// Standard inline text styles propagated across translated segments.
     pub const ALL: Self = Self(7);
+    /// Semantic display styles used by structured cards & Markdown rendering.
+    pub const HEADING: Self = Self(8);
+    pub const ACCENT: Self = Self(16);
+    pub const MUTED: Self = Self(32);
+    pub const CODE: Self = Self(64);
+    pub const ALL_DISPLAY: Self = Self(127);
 
     pub fn is_empty(self) -> bool {
         self.0 == 0
@@ -35,12 +42,16 @@ impl InlineStyle {
             "bold" => Self::BOLD,
             "italic" => Self::ITALIC,
             "underline" => Self::UNDERLINE,
+            "heading" => Self::HEADING,
+            "accent" => Self::ACCENT,
+            "muted" => Self::MUTED,
+            "code" => Self::CODE,
             _ => Self::NONE,
         }
     }
 
     pub fn to_names(self) -> Vec<&'static str> {
-        let mut out = Vec::with_capacity(3);
+        let mut out = Vec::with_capacity(4);
         if self.contains(Self::BOLD) {
             out.push("bold");
         }
@@ -49,6 +60,18 @@ impl InlineStyle {
         }
         if self.contains(Self::UNDERLINE) {
             out.push("underline");
+        }
+        if self.contains(Self::HEADING) {
+            out.push("heading");
+        }
+        if self.contains(Self::ACCENT) {
+            out.push("accent");
+        }
+        if self.contains(Self::MUTED) {
+            out.push("muted");
+        }
+        if self.contains(Self::CODE) {
+            out.push("code");
         }
         out
     }
@@ -96,38 +119,39 @@ impl RichText {
             return Self { text, spans: Vec::new() };
         }
         let char_len = text.chars().count();
-        let mut boundaries: BTreeMap<usize, [i32; 3]> = BTreeMap::new();
+        const ALL_BITS: [(usize, InlineStyle); 7] = [
+            (0, InlineStyle::BOLD),
+            (1, InlineStyle::ITALIC),
+            (2, InlineStyle::UNDERLINE),
+            (3, InlineStyle::HEADING),
+            (4, InlineStyle::ACCENT),
+            (5, InlineStyle::MUTED),
+            (6, InlineStyle::CODE),
+        ];
+        let mut boundaries: BTreeMap<usize, [i32; 7]> = BTreeMap::new();
         for span in raw_spans {
             let start = span.start.min(char_len);
             let end = span.end.min(char_len);
             if start >= end || span.styles.is_empty() {
                 continue;
             }
-            for (bit, flag) in [
-                (0, InlineStyle::BOLD),
-                (1, InlineStyle::ITALIC),
-                (2, InlineStyle::UNDERLINE),
-            ] {
+            for (bit, flag) in ALL_BITS {
                 if span.styles.contains(flag) {
-                    boundaries.entry(start).or_insert([0; 3])[bit] += 1;
-                    boundaries.entry(end).or_insert([0; 3])[bit] -= 1;
+                    boundaries.entry(start).or_insert([0; 7])[bit] += 1;
+                    boundaries.entry(end).or_insert([0; 7])[bit] -= 1;
                 }
             }
         }
 
         let mut spans: Vec<StyleSpan> = Vec::new();
-        let mut active = [0i32; 3];
+        let mut active = [0i32; 7];
         let mut prev = 0usize;
         for (idx, delta) in boundaries {
             let mut st = InlineStyle::NONE;
-            if active[0] > 0 {
-                st = st.union(InlineStyle::BOLD);
-            }
-            if active[1] > 0 {
-                st = st.union(InlineStyle::ITALIC);
-            }
-            if active[2] > 0 {
-                st = st.union(InlineStyle::UNDERLINE);
+            for (bit, flag) in ALL_BITS {
+                if active[bit] > 0 {
+                    st = st.union(flag);
+                }
             }
             if prev < idx && !st.is_empty() {
                 if let Some(last) = spans.last_mut() {
@@ -140,7 +164,7 @@ impl RichText {
                     spans.push(StyleSpan::new(prev, idx, st));
                 }
             }
-            for i in 0..3 {
+            for i in 0..7 {
                 active[i] += delta[i];
             }
             prev = idx;

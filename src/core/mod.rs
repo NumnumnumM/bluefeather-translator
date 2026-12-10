@@ -12,6 +12,7 @@ pub mod model_manager;
 pub mod prompt;
 pub mod rich_text;
 pub mod updater;
+pub mod word_card;
 
 pub const PRODUCT_NAME: &str = "蓝羽翻译";
 pub const APP_VERSION: &str = "2.2.0";

@@ -144,8 +144,50 @@ pub fn build_polish_instruction(mode: PolishMode, source: &str) -> String {
     render_prompt_template(polish_prompt_template(mode), source, "")
 }
 
-pub const WORD_PROMPT: &str = "请用{target_language}解释下面这个词。分项给出词性、常见释义、两个简短例句及对应翻译。\
-如有多种常见含义请区分。无法确定的内容请注明。仅输出词卡正文。\n\n{text}";
+pub const WORD_PROMPT: &str = "请用{target_language}为下面的词条生成简洁、准确的词典词卡。\n\
+严格按以下纯文本标签行输出，禁止使用任何 Markdown 符号（严禁 **、##、```、- 列表符）：\n\
+[词头] 词条原文\n\
+[原型] 若为复数/时态/派生词则写词典原型，否则省略此行\n\
+[音标] IPA 音标（如 /əˈlaɪnmənt/，不确定可省略）\n\
+[标签] 难度或领域简标（如 学术高频 / CET-6，不确定可省略）\n\
+[释义] 词性缩写 | 领域标签(可选，无则留空) | 简明释义（多义项分多行，最多4行，优先列出最常用或最贴合语境的义项）\n\
+[词形] 常见词形变化，逗号分隔（可选）\n\
+[搭配] 2-4个地道常用搭配，逗号分隔\n\
+[例句] 简短地道例句 | 对应{target_language}翻译（给出2行）\n\
+[近义] 2-4个同近义词，逗号分隔（仅写词条本身）\n\
+[反义] 1-3个反义词，逗号分隔（可选）\n\
+仅输出上述标签行，不要附加任何说明。\n\n{text}";
+
+pub const WORD_DEEP_PROMPT: &str = "请用{target_language}对下面的词条做进阶深度学习解析。\n\
+严格按以下纯文本标签行输出，禁止使用任何 Markdown 符号（严禁 **、##、```、- 列表符）：\n\
+[词根] 词根词缀拆解与记忆助记（1-2句，清晰直观）\n\
+[辨析] 与2-3个常见近义词的核心语境差异（简明精炼，分号隔开）\n\
+[反义] 1-3个反义词，逗号分隔（可选）\n\
+[搭配] 2-3个进阶学术或书面搭配，逗号分隔（可选）\n\
+仅输出上述标签行，不要重复基础释义，不要附加额外说明。\n\n{text}";
+
+/// Build a Word Card prompt template, optionally embedding a concise context sentence
+/// so the model prioritizes the context-exact meaning first.
+pub fn build_word_card_prompt_template(context: Option<&str>) -> String {
+    let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) else {
+        return WORD_PROMPT.to_string();
+    };
+    let clipped: String = ctx.chars().take(240).collect();
+    let escaped = clipped.replace('{', "{{").replace('}', "}}");
+    format!(
+        "语境参考：「{escaped}」（请优先列出该语境下最贴切的释义并标注领域标签）。\n{WORD_PROMPT}"
+    )
+}
+
+/// Build an on-demand Deep Analysis prompt template for a Word Card.
+pub fn build_word_deep_prompt_template(existing_hint: Option<&str>) -> String {
+    let Some(hint) = existing_hint.map(str::trim).filter(|c| !c.is_empty()) else {
+        return WORD_DEEP_PROMPT.to_string();
+    };
+    let clipped: String = hint.chars().take(180).collect();
+    let escaped = clipped.replace('{', "{{").replace('}', "}}");
+    format!("已有基础释义摘要：「{escaped}」。\n{WORD_DEEP_PROMPT}")
+}
 
 const STYLE_INSTRUCTIONS: &str = "每对标签必须原样保留且只出现一次，并继续包裹对应的译文。\
 仅翻译可见文字，不得新增、删除、改写或转义标签。\

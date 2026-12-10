@@ -193,6 +193,7 @@ fn documented_behavioral_limits_match_executable_constants() {
     assert_eq!(prefs.speech_rate, "1.0x");
     assert_eq!(prefs.review_profile, "");
     assert!(prefs.recent_target_languages.is_empty());
+    assert!(!prefs.auto_word_card_on_single_word);
 
     // Legacy preferences JSON without v2.2 fields must deserialize cleanly with defaults.
     let legacy_json = r#"{

@@ -931,6 +931,34 @@ impl<'a> Canvas<'a> {
         self.fill_circle(cx, cy, knob_r.max(3.0), 0xFFFFFF, 1.0);
     }
 
+    /// Render a compact tinted dictionary tag/capsule (POS badge, domain pill, or drill-down chip).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tag_pill(
+        &mut self,
+        r: D2D_RECT_F,
+        text: &str,
+        bg_rgb: u32,
+        border_rgb: Option<u32>,
+        fg_rgb: u32,
+        font_px: f32,
+        bold: bool,
+        radius: f32,
+    ) {
+        self.fill_round_rect(r, radius, bg_rgb, 1.0);
+        if let Some(br) = border_rgb {
+            self.stroke_round_rect(r, radius, br, 1.0, 1.0);
+        }
+        self.draw_text(
+            text,
+            r,
+            font_px,
+            if bold { 2 } else { 1 },
+            1,
+            fg_rgb,
+            false,
+        );
+    }
+
     pub fn draw_pill_button(
         &mut self,
         r: D2D_RECT_F,
@@ -1175,6 +1203,24 @@ pub fn compute_tooltip_rect(
         top,
         right: left + pill_w,
         bottom: top + pill_h,
+    }
+}
+
+/// Harmonious Fluent `(bg, border, fg)` colors for dictionary part-of-speech pills.
+pub fn pos_badge_colors(pos: &str, dark: bool) -> (u32, u32, u32) {
+    let low = pos.trim().to_ascii_lowercase();
+    if low.starts_with('v') {
+        if dark { (0x163129, 0x265947, 0x6EE7B7) } else { (0xECFDF5, 0xA7F3D0, 0x047857) }
+    } else if low.starts_with("adj") || low == "a." {
+        if dark { (0x2B2042, 0x4E3878, 0xC4B5FD) } else { (0xF5F3FF, 0xDDD6FE, 0x6D28D9) }
+    } else if low.starts_with("adv") {
+        if dark { (0x362814, 0x694C22, 0xFCD34D) } else { (0xFFFBEB, 0xFDE68A, 0xB45309) }
+    } else if low.starts_with("phr") {
+        if dark { (0x142E38, 0x235668, 0x67E8F9) } else { (0xECFEFF, 0xA5F3FC, 0x0E7490) }
+    } else if dark {
+        (0x1D2F4E, 0x2E4F86, 0x93C5FD)
+    } else {
+        (0xEFF6FF, 0xBFD7FA, 0x1D4ED8)
     }
 }
 
