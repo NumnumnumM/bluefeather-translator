@@ -52,8 +52,9 @@ use crate::ui::dialogs::{
     confirm_yes_no, open_aligned_reading, open_cloud_model_picker_dialog, open_compare_dialog,
     open_glossary_dialog, open_history_dialog, open_interaction_dialog, open_model_manager_dialog,
     open_profile_name_dialog, open_prompt_dialog, open_source_editor, open_update_dialog,
-    open_update_mirror_dialog, open_vocab_review_dialog, pick_gguf_file, pick_image_or_doc_file,
-    show_error, show_info, CompareUpdate, UpdateDialogOutcome,
+    open_update_mirror_dialog, open_update_status_dialog, open_vocab_review_dialog, pick_gguf_file,
+    pick_image_or_doc_file, show_error, show_info, CompareUpdate, UpdateDialogOutcome,
+    UpdateStatusAction, UpdateStatusKind,
 };
 use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection, WM_APP_EVENT};
 use crate::ui::overlay::{close_screen_overlay, show_screen_overlay_v2, OverlayAction};
@@ -2974,11 +2975,18 @@ impl App {
                         self.pending_update = None;
                         self.sync_main_view();
                         if !silent {
-                            show_info(
+                            let act = open_update_status_dialog(
                                 self.main_win.hwnd(),
-                                "检查更新",
-                                &format!("当前已是最新版本（{PRODUCT_NAME} v{APP_VERSION}）。"),
+                                UpdateStatusKind::UpToDate,
+                                APP_VERSION,
+                                &self.preferences.update_mirror,
+                                self.preferences.auto_check_updates,
+                                self.palette,
                             );
+                            if act == UpdateStatusAction::OpenReleases {
+                                let url = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases");
+                                let _ = open_shell_target(&url);
+                            }
                         }
                     }
                     Ok(Some(info)) => {
@@ -3011,7 +3019,22 @@ impl App {
                     }
                     Err(err) => {
                         if !silent {
-                            show_error(self.main_win.hwnd(), "检查更新失败", &err);
+                            let act = open_update_status_dialog(
+                                self.main_win.hwnd(),
+                                UpdateStatusKind::CheckFailed(err),
+                                APP_VERSION,
+                                &self.preferences.update_mirror,
+                                self.preferences.auto_check_updates,
+                                self.palette,
+                            );
+                            match act {
+                                UpdateStatusAction::Retry => self.start_update_check(false),
+                                UpdateStatusAction::OpenReleases => {
+                                    let url = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases");
+                                    let _ = open_shell_target(&url);
+                                }
+                                UpdateStatusAction::Close => {}
+                            }
                         }
                     }
                 }

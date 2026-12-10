@@ -17,7 +17,7 @@ use crate::core::updater::{
 use crate::core::word_card::render_markdown_rich;
 use crate::platform::theme::scale_px;
 use crate::platform::winhttp::HttpClient;
-use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
+use crate::ui::d2d::{BtnStyle, Canvas, HitBox};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
@@ -326,17 +326,7 @@ impl FluentDialogModel for UpdateDialogModel {
             right: 60.0 * sc,
             bottom: 56.0 * sc,
         };
-        c.fill_round_rect(badge_r, 11.0 * sc, pal.accent, 1.0);
-        c.draw_icon(
-            IconKind::Brand,
-            D2D_RECT_F {
-                left: badge_r.left + 8.0 * sc,
-                top: badge_r.top + 8.0 * sc,
-                right: badge_r.right - 8.0 * sc,
-                bottom: badge_r.bottom - 8.0 * sc,
-            },
-            0xFFFFFF,
-        );
+        c.draw_brand_logo(badge_r);
 
         let mode_w = 154.0 * sc;
         let mode_r = D2D_RECT_F {
@@ -1235,4 +1225,411 @@ pub fn open_update_mirror_dialog(
 
     let val = result.borrow().clone();
     val
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Fluent Update Status Dialog (`当前已是最新版本` / `检查更新失败`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateStatusKind {
+    UpToDate,
+    CheckFailed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateStatusAction {
+    Close,
+    Retry,
+    OpenReleases,
+}
+
+const HIT_STATUS_OK: u32 = 1;
+const HIT_STATUS_RETRY: u32 = 2;
+const HIT_STATUS_RELEASES: u32 = 3;
+
+struct UpdateStatusModel {
+    kind: UpdateStatusKind,
+    current_version: String,
+    mirror_label: String,
+    auto_check_enabled: bool,
+    out: Arc<RefCell<UpdateStatusAction>>,
+}
+
+impl FluentDialogModel for UpdateStatusModel {
+    fn paint(
+        &mut self,
+        c: &mut Canvas<'_>,
+        w: f32,
+        h: f32,
+        sc: f32,
+        dpi: u32,
+        pal: Palette,
+        hover: Option<u32>,
+        pressed: Option<u32>,
+        hits: &mut Vec<HitBox<u32>>,
+    ) {
+        let footer_h = 56.0 * sc;
+        let fy = h - footer_h;
+
+        match &self.kind {
+            UpdateStatusKind::UpToDate => {
+                // Hero brand badge with soft ambient halo + emerald checkmark
+                let cx = w * 0.5;
+                let badge_sz = 50.0 * sc;
+                let badge_cy = 50.0 * sc;
+                c.fill_circle(cx, badge_cy, 36.0 * sc, pal.accent, if pal.dark { 0.14 } else { 0.10 });
+                let badge_r = D2D_RECT_F {
+                    left: cx - badge_sz * 0.5,
+                    top: badge_cy - badge_sz * 0.5,
+                    right: cx + badge_sz * 0.5,
+                    bottom: badge_cy + badge_sz * 0.5,
+                };
+                c.draw_brand_logo(badge_r);
+                // Crisp emerald checkmark badge at bottom-right of brand tile
+                let ck_x = badge_r.right - 2.0 * sc;
+                let ck_y = badge_r.bottom - 2.0 * sc;
+                c.fill_circle(ck_x, ck_y, 11.5 * sc, pal.canvas, 1.0);
+                c.fill_circle(ck_x, ck_y, 9.2 * sc, pal.success, 1.0);
+                c.draw_line(
+                    ck_x - 3.6 * sc,
+                    ck_y + 0.2 * sc,
+                    ck_x - 1.0 * sc,
+                    ck_y + 2.8 * sc,
+                    0xFFFFFF,
+                    1.0,
+                    2.0 * sc,
+                );
+                c.draw_line(
+                    ck_x - 1.0 * sc,
+                    ck_y + 2.8 * sc,
+                    ck_x + 4.0 * sc,
+                    ck_y - 2.6 * sc,
+                    0xFFFFFF,
+                    1.0,
+                    2.0 * sc,
+                );
+
+                // Clean headline (no redundant caption repeat)
+                c.draw_text(
+                    "当前已是最新版本",
+                    D2D_RECT_F {
+                        left: 24.0 * sc,
+                        top: 90.0 * sc,
+                        right: w - 24.0 * sc,
+                        bottom: 118.0 * sc,
+                    },
+                    16.5 * sc,
+                    2,
+                    1,
+                    pal.ink,
+                    false,
+                );
+
+                // Version + update source metadata pill
+                let meta = format!(
+                    "蓝羽翻译 v{}  ·  {}",
+                    self.current_version, self.mirror_label
+                );
+                let pill_w = ((meta.chars().count() as f32) * 8.4 + 34.0)
+                    .clamp(190.0, 340.0)
+                    * sc;
+                let pill_r = D2D_RECT_F {
+                    left: cx - pill_w * 0.5,
+                    top: 126.0 * sc,
+                    right: cx + pill_w * 0.5,
+                    bottom: 152.0 * sc,
+                };
+                c.fill_round_rect(pill_r, 13.0 * sc, pal.card, 1.0);
+                c.stroke_round_rect(pill_r, 13.0 * sc, pal.border, 1.0, 1.0);
+                c.draw_text(
+                    &meta,
+                    pill_r,
+                    11.5 * sc,
+                    1,
+                    1,
+                    pal.accent_text,
+                    false,
+                );
+
+                // Subtle reassurance line
+                let sub = if self.auto_check_enabled {
+                    "已开启后台自动检测，有新版本发布时将在顶栏温馨提醒。"
+                } else {
+                    "当前为最新稳定版；开启自动检测可第一时间获取后续更新。"
+                };
+                c.draw_text(
+                    sub,
+                    D2D_RECT_F {
+                        left: 24.0 * sc,
+                        top: 162.0 * sc,
+                        right: w - 24.0 * sc,
+                        bottom: fy - 10.0 * sc,
+                    },
+                    11.5 * sc,
+                    0,
+                    1,
+                    pal.muted,
+                    true,
+                );
+            }
+            UpdateStatusKind::CheckFailed(err_msg) => {
+                let cx = w * 0.5;
+                let icon_cy = 44.0 * sc;
+                let err_soft = if pal.dark { 0x3A1E26 } else { 0xFEE2E2 };
+                c.fill_circle(cx, icon_cy, 30.0 * sc, pal.error, if pal.dark { 0.14 } else { 0.09 });
+                c.fill_circle(cx, icon_cy, 21.0 * sc, err_soft, 1.0);
+                c.stroke_round_rect(
+                    D2D_RECT_F {
+                        left: cx - 21.0 * sc,
+                        top: icon_cy - 21.0 * sc,
+                        right: cx + 21.0 * sc,
+                        bottom: icon_cy + 21.0 * sc,
+                    },
+                    21.0 * sc,
+                    pal.error,
+                    0.55,
+                    1.2 * sc,
+                );
+                // Vector exclamation mark `!`
+                c.draw_line(
+                    cx,
+                    icon_cy - 9.0 * sc,
+                    cx,
+                    icon_cy + 2.0 * sc,
+                    pal.error,
+                    1.0,
+                    2.6 * sc,
+                );
+                c.fill_circle(cx, icon_cy + 8.0 * sc, 1.8 * sc, pal.error, 1.0);
+
+                c.draw_text(
+                    "检查更新失败",
+                    D2D_RECT_F {
+                        left: 24.0 * sc,
+                        top: 78.0 * sc,
+                        right: w - 24.0 * sc,
+                        bottom: 104.0 * sc,
+                    },
+                    16.0 * sc,
+                    2,
+                    1,
+                    pal.ink,
+                    false,
+                );
+
+                // Clean detail panel for exact error reason
+                let detail = D2D_RECT_F {
+                    left: 22.0 * sc,
+                    top: 112.0 * sc,
+                    right: w - 22.0 * sc,
+                    bottom: fy - 36.0 * sc,
+                };
+                c.fill_round_rect(detail, 10.0 * sc, pal.card, 1.0);
+                c.stroke_round_rect(detail, 10.0 * sc, pal.border, 1.0, 1.0);
+                c.draw_text(
+                    err_msg,
+                    D2D_RECT_F {
+                        left: detail.left + 14.0 * sc,
+                        top: detail.top + 10.0 * sc,
+                        right: detail.right - 14.0 * sc,
+                        bottom: detail.bottom - 10.0 * sc,
+                    },
+                    12.0 * sc,
+                    0,
+                    0,
+                    pal.ink,
+                    true,
+                );
+
+                c.draw_text(
+                    "提示：网络波动时可在「关于 → 更新下载源」切换加速镜像或稍后重试。",
+                    D2D_RECT_F {
+                        left: 22.0 * sc,
+                        top: fy - 28.0 * sc,
+                        right: w - 22.0 * sc,
+                        bottom: fy - 8.0 * sc,
+                    },
+                    11.0 * sc,
+                    0,
+                    1,
+                    pal.muted,
+                    false,
+                );
+            }
+        }
+
+        // Win11 Fluent ContentDialog footer strip
+        c.fill_rect(
+            D2D_RECT_F {
+                left: 0.0,
+                top: fy,
+                right: w,
+                bottom: h,
+            },
+            pal.header,
+            1.0,
+        );
+        c.draw_line(0.0, fy, w, fy, pal.border, 0.75, 1.0);
+
+        let bh = 32.0 * sc;
+        let by = fy + (footer_h - bh) * 0.5;
+        let rel_r = D2D_RECT_F {
+            left: 20.0 * sc,
+            top: by,
+            right: 20.0 * sc + 102.0 * sc,
+            bottom: by + bh,
+        };
+        c.draw_pill_button(
+            rel_r,
+            "查看发布页",
+            None,
+            BtnStyle::Secondary,
+            hover == Some(HIT_STATUS_RELEASES),
+            pressed == Some(HIT_STATUS_RELEASES),
+            false,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: HIT_STATUS_RELEASES,
+            rect: rel_r,
+            enabled: true,
+        });
+
+        match self.kind {
+            UpdateStatusKind::UpToDate => {
+                let ok_r = D2D_RECT_F {
+                    left: w - 20.0 * sc - 88.0 * sc,
+                    top: by,
+                    right: w - 20.0 * sc,
+                    bottom: by + bh,
+                };
+                c.draw_pill_button(
+                    ok_r,
+                    "好的",
+                    None,
+                    BtnStyle::Primary,
+                    hover == Some(HIT_STATUS_OK),
+                    pressed == Some(HIT_STATUS_OK),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                hits.push(HitBox {
+                    id: HIT_STATUS_OK,
+                    rect: ok_r,
+                    enabled: true,
+                });
+            }
+            UpdateStatusKind::CheckFailed(_) => {
+                let ok_r = D2D_RECT_F {
+                    left: w - 20.0 * sc - 78.0 * sc,
+                    top: by,
+                    right: w - 20.0 * sc,
+                    bottom: by + bh,
+                };
+                let retry_r = D2D_RECT_F {
+                    left: ok_r.left - 8.0 * sc - 88.0 * sc,
+                    top: by,
+                    right: ok_r.left - 8.0 * sc,
+                    bottom: by + bh,
+                };
+                c.draw_pill_button(
+                    retry_r,
+                    "重新检查",
+                    None,
+                    BtnStyle::SoftAccent,
+                    hover == Some(HIT_STATUS_RETRY),
+                    pressed == Some(HIT_STATUS_RETRY),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                c.draw_pill_button(
+                    ok_r,
+                    "关闭",
+                    None,
+                    BtnStyle::Primary,
+                    hover == Some(HIT_STATUS_OK),
+                    pressed == Some(HIT_STATUS_OK),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                hits.push(HitBox {
+                    id: HIT_STATUS_RETRY,
+                    rect: retry_r,
+                    enabled: true,
+                });
+                hits.push(HitBox {
+                    id: HIT_STATUS_OK,
+                    rect: ok_r,
+                    enabled: true,
+                });
+            }
+        }
+    }
+
+    fn on_click(&mut self, _hwnd: HWND, id: u32, _anchor: D2D_RECT_F, _y: f32) -> bool {
+        match id {
+            HIT_STATUS_OK => {
+                *self.out.borrow_mut() = UpdateStatusAction::Close;
+                true
+            }
+            HIT_STATUS_RETRY => {
+                *self.out.borrow_mut() = UpdateStatusAction::Retry;
+                true
+            }
+            HIT_STATUS_RELEASES => {
+                *self.out.borrow_mut() = UpdateStatusAction::OpenReleases;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn on_enter_key(&mut self, _hwnd: HWND) -> bool {
+        *self.out.borrow_mut() = UpdateStatusAction::Close;
+        true
+    }
+}
+
+/// Show a dedicated, branded Fluent dialog for "already up to date" or "update check failed".
+pub fn open_update_status_dialog(
+    owner: HWND,
+    kind: UpdateStatusKind,
+    current_version: &str,
+    mirror: &str,
+    auto_check_enabled: bool,
+    palette: Palette,
+) -> UpdateStatusAction {
+    let result = Arc::new(RefCell::new(UpdateStatusAction::Close));
+    let out = Arc::clone(&result);
+    let (logical_w, logical_h) = match &kind {
+        UpdateStatusKind::UpToDate => (420, 266),
+        UpdateStatusKind::CheckFailed(_) => (448, 286),
+    };
+    let ver = current_version.to_string();
+    let mirror_lbl = short_mirror_label(mirror);
+
+    run_fluent_dialog(
+        owner,
+        "蓝羽翻译 · 检查更新",
+        logical_w,
+        logical_h,
+        palette,
+        move |_hwnd, _dpi, _font| {
+            Box::new(UpdateStatusModel {
+                kind,
+                current_version: ver,
+                mirror_label: mirror_lbl,
+                auto_check_enabled,
+                out,
+            })
+        },
+    );
+
+    let act = *result.borrow();
+    act
 }

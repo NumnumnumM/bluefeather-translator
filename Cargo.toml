@@ -1,6 +1,6 @@
 [package]
 name = "bluefeather-translator"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 authors = ["shuaishek@gmail.com"]
 description = "蓝羽翻译 · Windows 原生高性能划词与截屏翻译工具"

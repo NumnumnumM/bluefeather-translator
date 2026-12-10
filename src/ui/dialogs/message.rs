@@ -37,20 +37,15 @@ impl FluentDialogModel for MessageDialogModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
-        let card = D2D_RECT_F {
-            left: 18.0 * sc,
-            top: 14.0 * sc,
-            right: w - 18.0 * sc,
-            bottom: h - 58.0 * sc,
-        };
-        c.draw_card(card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        let footer_h = 56.0 * sc;
+        let fy = h - footer_h;
 
-        // Semantic icon badge
+        // Clean Fluent ContentDialog body (no clunky box-in-a-box)
         let badge = D2D_RECT_F {
-            left: card.left + 16.0 * sc,
-            top: card.top + 16.0 * sc,
-            right: card.left + 44.0 * sc,
-            bottom: card.top + 44.0 * sc,
+            left: 22.0 * sc,
+            top: 22.0 * sc,
+            right: 54.0 * sc,
+            bottom: 54.0 * sc,
         };
         let (badge_bg, badge_fg, icon) = match self.kind {
             MsgKind::Info => (pal.accent_soft, pal.accent, IconKind::Info),
@@ -61,14 +56,14 @@ impl FluentDialogModel for MessageDialogModel {
             ),
             MsgKind::Confirm => (pal.accent_soft, pal.accent, IconKind::Info),
         };
-        c.fill_round_rect(badge, 8.0 * sc, badge_bg, 1.0);
+        c.fill_round_rect(badge, 10.0 * sc, badge_bg, 1.0);
         c.draw_icon(
             icon,
             D2D_RECT_F {
-                left: badge.left + 6.0 * sc,
-                top: badge.top + 6.0 * sc,
-                right: badge.right - 6.0 * sc,
-                bottom: badge.bottom - 6.0 * sc,
+                left: badge.left + 7.0 * sc,
+                top: badge.top + 7.0 * sc,
+                right: badge.right - 7.0 * sc,
+                bottom: badge.bottom - 7.0 * sc,
             },
             badge_fg,
         );
@@ -76,12 +71,12 @@ impl FluentDialogModel for MessageDialogModel {
         c.draw_text(
             &self.title,
             D2D_RECT_F {
-                left: badge.right + 12.0 * sc,
-                top: card.top + 14.0 * sc,
-                right: card.right - 16.0 * sc,
-                bottom: card.top + 38.0 * sc,
+                left: badge.right + 14.0 * sc,
+                top: 20.0 * sc,
+                right: w - 22.0 * sc,
+                bottom: 44.0 * sc,
             },
-            14.0 * sc,
+            14.5 * sc,
             2,
             0,
             pal.ink,
@@ -90,10 +85,10 @@ impl FluentDialogModel for MessageDialogModel {
         c.draw_text(
             &self.body,
             D2D_RECT_F {
-                left: badge.right + 12.0 * sc,
-                top: card.top + 42.0 * sc,
-                right: card.right - 16.0 * sc,
-                bottom: card.bottom - 12.0 * sc,
+                left: badge.right + 14.0 * sc,
+                top: 48.0 * sc,
+                right: w - 22.0 * sc,
+                bottom: fy - 14.0 * sc,
             },
             12.0 * sc,
             0,
@@ -102,14 +97,27 @@ impl FluentDialogModel for MessageDialogModel {
             true,
         );
 
-        let by = h - 46.0 * sc;
+        // Elevated Win11 ContentDialog footer strip
+        c.fill_rect(
+            D2D_RECT_F {
+                left: 0.0,
+                top: fy,
+                right: w,
+                bottom: h,
+            },
+            pal.header,
+            1.0,
+        );
+        c.draw_line(0.0, fy, w, fy, pal.border, 0.75, 1.0);
+
         let bh = 32.0 * sc;
+        let by = fy + (footer_h - bh) * 0.5;
         match self.kind {
             MsgKind::Info | MsgKind::Error => {
                 let ok_r = D2D_RECT_F {
-                    left: w - 18.0 * sc - 86.0 * sc,
+                    left: w - 20.0 * sc - 86.0 * sc,
                     top: by,
-                    right: w - 18.0 * sc,
+                    right: w - 20.0 * sc,
                     bottom: by + bh,
                 };
                 c.draw_pill_button(
@@ -208,8 +216,8 @@ fn open_fluent_message(owner: HWND, kind: MsgKind, title: &str, msg: &str) -> bo
         .lines()
         .map(|l| (l.chars().count() / 24) + 1)
         .sum::<usize>()
-        .clamp(2, 10) as i32;
-    let logical_h = (158 + line_est * 20).clamp(192, 360);
+        .clamp(1, 10) as i32;
+    let logical_h = (138 + line_est * 20).clamp(172, 340);
     let confirmed = Arc::new(RefCell::new(false));
     let out = Arc::clone(&confirmed);
     let t = title.to_string();

@@ -27,6 +27,7 @@ pub use message::{confirm_yes_no, show_error, show_info};
 pub use model_manager::open_model_manager_dialog;
 pub use model_picker::open_cloud_model_picker_dialog;
 pub use updater::{
-    open_update_dialog, open_update_mirror_dialog, short_mirror_label, UpdateDialogOutcome,
+    open_update_dialog, open_update_mirror_dialog, open_update_status_dialog, short_mirror_label,
+    UpdateDialogOutcome, UpdateStatusAction, UpdateStatusKind,
 };
 pub use vocab::open_vocab_review_dialog;

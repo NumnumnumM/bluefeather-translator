@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.2.0** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.3.0** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -116,6 +116,12 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <sub><b>云端模型选择器</b> · 实时关键词检索、键盘上下导航与 Fluent 胶囊滚动条</sub>
 </p>
 
+## 2.3.0 新功能与体验升级
+
+- **应用内在线更新（极速热更新 + 静默安装 + 国内加速镜像）**：启动后后台静默检测 GitHub Releases（每日最多一次，不拖慢启动），发现新版本时在顶栏展示「新版 vX.Y.Z」胶囊；内置全新 Fluent 更新与状态弹窗，支持 **~1.5 MB 主程序 2 秒极速热更新**（自动校验 `SHA-256` 与 PE 文件头、失败自动回滚）和 **Inno Setup 静默覆盖升级**，并支持在「设置 → 关于」切换直连 GitHub / `gh-proxy` / `ghfast` / 自定义 HTTPS 加速镜像（镜像失败自动回退直连）。
+- **结构化交互式词卡全面升级**：彻底消除词卡原始 Markdown 格式符号外露，升级为带音标、彩色词性标签、分级例句、同近义词/词形可点击下钻与返回栈的词典卡片；新增「深度解析（词根词缀与近义辨析）」、朗读单词与例句、SQLite 0ms 本地词卡缓存、纯净 Anki `.tsv` 导出，以及「划选单个词直接展示词卡」开关。
+- **划词浮窗自适应高度与智能加宽**：基于原生 `MSFTEDIT` `EM_REQUESTRESIZE` 实时测量译文排版真实高度，突破原固定高度上限并在显示器工作区内平滑展开与自适应加宽，长译文与展开词卡一目了然。
+
 ## 2.2.0 新功能与全场景升级
 
 - **云端连接池 + 常用服务商预设 + 一键拉取模型**：复用持久 WinHTTP 连接池降低云端首字延迟；新增「常用服务商 ▾」（阿里云百炼 Qwen-MT、DeepSeek、OpenAI、智谱 GLM、Ollama、LM Studio）与「拉取模型」自动查询 `/models` 列表，并扩展支持 `qwen-mt-turbo` 累积 SSE。
@@ -149,7 +155,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 ## 安装
 
-下载 `Bluefeather-Translator-Setup-2.2.0.exe` 在 Windows 10/11 x64 上安装：
+下载 `Bluefeather-Translator-Setup-2.3.0.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
 
 - 安装时可选下载 Hy-MT2 1.8B Q4_K_M 模型（约 1.13 GB），或选择已有兼容 GGUF 文件。
 - 使用云端 API 时可跳过模型下载，在「设置 → 模型与提示词」填写 Base URL、模型 ID 和 API Key（Windows DPAPI 加密保存）。
