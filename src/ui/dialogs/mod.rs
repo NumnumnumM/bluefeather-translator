@@ -10,6 +10,7 @@ mod interaction;
 mod message;
 mod model_manager;
 mod model_picker;
+mod updater;
 mod vocab;
 
 pub use aligned::open_aligned_reading;
@@ -25,4 +26,7 @@ pub use interaction::open_interaction_dialog;
 pub use message::{confirm_yes_no, show_error, show_info};
 pub use model_manager::open_model_manager_dialog;
 pub use model_picker::open_cloud_model_picker_dialog;
+pub use updater::{
+    open_update_dialog, open_update_mirror_dialog, short_mirror_label, UpdateDialogOutcome,
+};
 pub use vocab::open_vocab_review_dialog;

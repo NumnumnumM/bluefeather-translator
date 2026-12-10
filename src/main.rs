@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use bluefeather_translator::app;
+use bluefeather_translator::core::updater::cleanup_stale_update_files;
 use bluefeather_translator::core::PRODUCT_NAME;
 use bluefeather_translator::platform::lifecycle::{SingleInstance, StartupRegistration};
 use bluefeather_translator::ui::dialogs::show_error;
@@ -27,8 +28,9 @@ fn main() {
     }
 
     let background = has_flag("--background");
+    let after_update = has_flag("--after-update");
 
-    let instance = match SingleInstance::acquire() {
+    let instance = match SingleInstance::acquire_with_wait(if after_update { 6000 } else { 0 }) {
         Ok(inst) => inst,
         Err(err) => {
             show_error(HWND::default(), PRODUCT_NAME, &err);
@@ -40,6 +42,10 @@ fn main() {
             instance.notify_primary();
         }
         return;
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_stale_update_files(&exe);
     }
 
     if let Err(err) = app::run(instance, background) {

@@ -51,8 +51,9 @@ use crate::platform::uia::UiaReader;
 use crate::ui::dialogs::{
     confirm_yes_no, open_aligned_reading, open_cloud_model_picker_dialog, open_compare_dialog,
     open_glossary_dialog, open_history_dialog, open_interaction_dialog, open_model_manager_dialog,
-    open_profile_name_dialog, open_prompt_dialog, open_source_editor, open_vocab_review_dialog,
-    pick_gguf_file, pick_image_or_doc_file, show_error, show_info, CompareUpdate,
+    open_profile_name_dialog, open_prompt_dialog, open_source_editor, open_update_dialog,
+    open_update_mirror_dialog, open_vocab_review_dialog, pick_gguf_file, pick_image_or_doc_file,
+    show_error, show_info, CompareUpdate, UpdateDialogOutcome,
 };
 use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection, WM_APP_EVENT};
 use crate::ui::overlay::{close_screen_overlay, show_screen_overlay_v2, OverlayAction};
@@ -82,6 +83,7 @@ const TIMER_MAIN_COPY_FEEDBACK: usize = 1002;
 const TIMER_POPUP_COPY_FEEDBACK: usize = 1003;
 const TIMER_GEOM_SAVE: usize = 1004;
 const TIMER_POPUP_SRC_COPY_FEEDBACK: usize = 1005;
+const TIMER_AUTO_UPDATE_CHECK: usize = 1006;
 
 // ---------------------------------------------------------------------------
 // Cross-thread Event Bus (strictly push-based, zero polling)
@@ -243,7 +245,10 @@ enum AppEvent {
         req_id: u64,
         result: Result<Vec<String>, String>,
     },
-    UpdateChecked(Result<Option<ReleaseInfo>, String>),
+    UpdateChecked {
+        result: Result<Option<ReleaseInfo>, String>,
+        silent: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -1258,6 +1263,7 @@ struct App {
     cloud_test_seq: u64,
     cloud_models_seq: u64,
     checking_update: bool,
+    pending_update: Option<ReleaseInfo>,
 
     // Job tracking
     next_job_id: u64,
@@ -1446,6 +1452,62 @@ impl App {
         );
     }
 
+    fn start_update_check(&mut self, silent: bool) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        if !silent {
+            self.main_win.with_state(|s| s.checking_update = true);
+        }
+        let bridge = self.bridge.clone();
+        let _ = thread::Builder::new().name("update-check".into()).spawn(move || {
+            let res = updater::check_latest_release(DEFAULT_GITHUB_REPO, APP_VERSION);
+            bridge.send(AppEvent::UpdateChecked {
+                result: res,
+                silent,
+            });
+        });
+    }
+
+    fn present_update_dialog(&mut self, info: ReleaseInfo) {
+        let can_hot_swap = std::env::current_exe()
+            .ok()
+            .is_some_and(|p| updater::can_hot_swap_exe(&p));
+        let outcome = open_update_dialog(
+            self.main_win.hwnd(),
+            APP_VERSION,
+            &info,
+            &self.preferences.update_mirror,
+            can_hot_swap,
+            self.palette,
+        );
+        match outcome {
+            UpdateDialogOutcome::LaunchHotSwap(exe_path) => {
+                match updater::launch_after_hot_swap(&exe_path) {
+                    Ok(()) => self.shutdown(),
+                    Err(e) => show_error(self.main_win.hwnd(), "重启更新失败", &e),
+                }
+            }
+            UpdateDialogOutcome::LaunchInstaller(installer_path) => {
+                match updater::launch_silent_installer(&installer_path) {
+                    Ok(()) => self.shutdown(),
+                    Err(e) => show_error(self.main_win.hwnd(), "启动安装包失败", &e),
+                }
+            }
+            UpdateDialogOutcome::SkippedVersion(ver) => {
+                self.preferences.skipped_update_version = ver;
+                let _ = save_preferences(&self.preferences, None);
+                self.pending_update = None;
+                self.sync_main_view();
+            }
+            UpdateDialogOutcome::OpenedBrowser => {
+                let _ = open_shell_target(&info.html_url);
+            }
+            UpdateDialogOutcome::Later => {}
+        }
+    }
+
     fn sync_main_view(&self) {
         let profile = self.profiles.current();
         let (state, pill, detail_name, detail_dev) = self.compute_model_labels();
@@ -1461,6 +1523,7 @@ impl App {
         let glossary = self.glossary.clone();
         let target_code = self.target_code.clone();
         let palette = self.palette;
+        let available_update = self.pending_update.as_ref().map(|r| r.version.clone());
 
         self.main_win.with_state(|s| {
             s.palette = palette;
@@ -1474,6 +1537,7 @@ impl App {
             s.active_profile = active_name;
             s.model_settings = profile.settings;
             s.inference_device = profile.inference_device;
+            s.available_update = available_update;
             s.display = display;
             s.interaction = interaction;
             s.preferences = preferences;
@@ -2900,35 +2964,55 @@ impl App {
                     }
                 }
             }
-            AppEvent::UpdateChecked(result) => {
+            AppEvent::UpdateChecked { result, silent } => {
                 self.checking_update = false;
                 self.main_win.with_state(|s| s.checking_update = false);
                 match result {
                     Ok(None) => {
-                        show_info(
-                            self.main_win.hwnd(),
-                            "检查更新",
-                            &format!("当前已是最新版本（{PRODUCT_NAME} v{APP_VERSION}）。"),
-                        );
+                        self.preferences.last_update_check_epoch = updater::now_unix_secs();
+                        let _ = save_preferences(&self.preferences, None);
+                        self.pending_update = None;
+                        self.sync_main_view();
+                        if !silent {
+                            show_info(
+                                self.main_win.hwnd(),
+                                "检查更新",
+                                &format!("当前已是最新版本（{PRODUCT_NAME} v{APP_VERSION}）。"),
+                            );
+                        }
                     }
                     Ok(Some(info)) => {
-                        let notes_part = if info.notes.is_empty() {
-                            String::new()
+                        self.preferences.last_update_check_epoch = updater::now_unix_secs();
+                        let _ = save_preferences(&self.preferences, None);
+                        if silent
+                            && !self.preferences.skipped_update_version.is_empty()
+                            && self.preferences.skipped_update_version == info.version
+                        {
+                            return;
+                        }
+                        let ver = info.version.clone();
+                        self.pending_update = Some(info.clone());
+                        self.sync_main_view();
+                        if silent {
+                            self.set_main_status(
+                                &format!(
+                                    "发现新版本 v{ver}，点击右上角「新版 v{ver}」可一键在线更新。"
+                                ),
+                                false,
+                                true,
+                            );
                         } else {
-                            let brief = shorten_label(&info.notes, 320);
-                            format!("\n\n更新说明：\n{brief}")
-                        };
-                        let msg = format!(
-                            "发现新版本 v{}（当前版本 v{APP_VERSION}）。{notes_part}\n\n是否前往下载新版本？",
-                            info.version
-                        );
-                        if confirm_yes_no(self.main_win.hwnd(), "发现新版本", &msg) {
-                            let target_url = info.installer_url.as_deref().unwrap_or(&info.html_url);
-                            let _ = open_shell_target(target_url);
+                            if self.preferences.skipped_update_version == ver {
+                                self.preferences.skipped_update_version.clear();
+                                let _ = save_preferences(&self.preferences, None);
+                            }
+                            self.present_update_dialog(info);
                         }
                     }
                     Err(err) => {
-                        show_error(self.main_win.hwnd(), "检查更新失败", &err);
+                        if !silent {
+                            show_error(self.main_win.hwnd(), "检查更新失败", &err);
+                        }
                     }
                 }
             }
@@ -3422,16 +3506,44 @@ impl App {
                 self.sync_main_view();
             }
             MainAction::CheckUpdate => {
-                if self.checking_update {
-                    return;
+                if let Some(info) = self.pending_update.clone() {
+                    self.present_update_dialog(info);
+                } else {
+                    self.start_update_check(false);
                 }
-                self.checking_update = true;
-                self.main_win.with_state(|s| s.checking_update = true);
-                let bridge = self.bridge.clone();
-                let _ = thread::Builder::new().name("update-check".into()).spawn(move || {
-                    let res = updater::check_latest_release(DEFAULT_GITHUB_REPO, APP_VERSION);
-                    bridge.send(AppEvent::UpdateChecked(res));
-                });
+            }
+            MainAction::OpenAvailableUpdate => {
+                if let Some(info) = self.pending_update.clone() {
+                    self.present_update_dialog(info);
+                } else {
+                    self.start_update_check(false);
+                }
+            }
+            MainAction::ToggleAutoCheckUpdates => {
+                self.preferences.auto_check_updates = !self.preferences.auto_check_updates;
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+            }
+            MainAction::SetUpdateMirror(mirror) => {
+                match updater::validate_update_mirror(&mirror) {
+                    Ok(normalized) => {
+                        self.preferences.update_mirror = normalized;
+                        let _ = save_preferences(&self.preferences, None);
+                        self.sync_main_view();
+                    }
+                    Err(e) => show_error(self.main_win.hwnd(), "更新镜像配置", &e),
+                }
+            }
+            MainAction::EditCustomUpdateMirror => {
+                if let Some(next_mirror) = open_update_mirror_dialog(
+                    self.main_win.hwnd(),
+                    &self.preferences.update_mirror,
+                    self.palette,
+                ) {
+                    self.preferences.update_mirror = next_mirror;
+                    let _ = save_preferences(&self.preferences, None);
+                    self.sync_main_view();
+                }
             }
             MainAction::EditInteraction => {
                 if let Some(next) =
@@ -3623,6 +3735,18 @@ impl App {
                         let _ = KillTimer(self.main_win.hwnd(), TIMER_GEOM_SAVE);
                     }
                     self.flush_pending_geom();
+                }
+                TIMER_AUTO_UPDATE_CHECK => {
+                    unsafe {
+                        let _ = KillTimer(self.main_win.hwnd(), TIMER_AUTO_UPDATE_CHECK);
+                    }
+                    if updater::should_auto_check_updates(
+                        self.preferences.auto_check_updates,
+                        self.preferences.last_update_check_epoch,
+                        updater::now_unix_secs(),
+                    ) {
+                        self.start_update_check(true);
+                    }
                 }
                 _ => {}
             },
@@ -4261,6 +4385,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         cloud_testing: false,
         cloud_fetching_models: false,
         checking_update: false,
+        available_update: None,
         display: display.clone(),
         interaction: interaction.clone(),
         preferences: preferences.clone(),
@@ -4378,6 +4503,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         cloud_test_seq: 0,
         cloud_models_seq: 0,
         checking_update: false,
+        pending_update: None,
         next_job_id: 0,
         main_job: None,
         popup_job: None,
@@ -4406,6 +4532,15 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     app.borrow().sync_main_view();
     if !background {
         app.borrow().main_win.show(show_maximized);
+    }
+    if updater::should_auto_check_updates(
+        app.borrow().preferences.auto_check_updates,
+        app.borrow().preferences.last_update_check_epoch,
+        updater::now_unix_secs(),
+    ) {
+        unsafe {
+            let _ = SetTimer(main_hwnd, TIMER_AUTO_UPDATE_CHECK, 4_000, None);
+        }
     }
 
     // Install re-entrancy-safe drain closure (never double-borrows across modal dialogs)

@@ -10,10 +10,12 @@ use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::core::local_engine::MODEL_FILE;
 use crate::core::prompt::{TranslationTone, POLISH_CHOICES, TONE_CHOICES};
+use crate::core::updater::UPDATE_MIRROR_PRESETS;
 use crate::core::{APP_VERSION, COMPONENTS, CONTACT_EMAIL, PRODUCT_NAME};
 use crate::platform::speech::SPEECH_RATES;
 use crate::platform::theme::{decorate_window, monitor_at, rgb_to_colorref, scale_px, window_dpi};
 use crate::ui::d2d::{BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
+use crate::ui::dialogs::short_mirror_label;
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
@@ -142,6 +144,10 @@ pub enum MainAction {
     SetThemeMode(String),
     SetSpeechRate(String),
     CheckUpdate,
+    OpenAvailableUpdate,
+    ToggleAutoCheckUpdates,
+    SetUpdateMirror(String),
+    EditCustomUpdateMirror,
     EditInteraction,
     TogglePopupEnabled,
     ToggleAutoWordCard,
@@ -173,6 +179,7 @@ pub enum MainAction {
 enum MainHit {
     LangPicker,
     TonePicker,
+    AvailableUpdateBadge,
     EnginePill,
     VocabBtn,
     HistoryBtn,
@@ -256,6 +263,8 @@ enum MainHit {
     // Settings: About
     CheckUpdateBtn,
     CopyEmailBtn,
+    ToggleAutoUpdate,
+    MirrorPicker,
     CompSource(usize),
     OpenLicensesBtn,
     OpenOcrLicensesBtn,
@@ -295,6 +304,7 @@ pub struct MainViewState {
     pub cloud_testing: bool,
     pub cloud_fetching_models: bool,
     pub checking_update: bool,
+    pub available_update: Option<String>,
     pub display: DisplaySettings,
     pub interaction: InteractionSettings,
     pub preferences: Preferences,
@@ -1358,6 +1368,15 @@ fn paint_translation_view(
         dpi,
         &pal,
     );
+    if st.available_update.is_some() {
+        c.fill_circle(
+            set_r.right - 6.0 * sc,
+            set_r.top + 6.0 * sc,
+            3.5 * sc,
+            pal.accent,
+            1.0,
+        );
+    }
     hits.push(HitBox {
         id: MainHit::SettingsBtn,
         rect: set_r,
@@ -1410,12 +1429,44 @@ fn paint_translation_view(
         enabled: true,
     });
 
+    // Optional Update Available Pill + Engine Status Pill
+    let mut right_edge = vocab_r.left - 10.0 * sc;
+    if let Some(ref ver) = st.available_update {
+        let upd_lbl = format!("新版 v{ver}");
+        let upd_w = ((upd_lbl.chars().count() as f32) * 8.2 + 24.0).clamp(76.0, 114.0) * sc;
+        if right_edge - upd_w - 8.0 * sc - 130.0 * sc > tone_r.right + 10.0 * sc {
+            let upd_r = D2D_RECT_F {
+                left: right_edge - upd_w,
+                top: (topbar_h - 28.0 * sc) * 0.5,
+                right: right_edge,
+                bottom: (topbar_h + 28.0 * sc) * 0.5,
+            };
+            c.draw_pill_button(
+                upd_r,
+                &upd_lbl,
+                None,
+                BtnStyle::SoftAccent,
+                hover == Some(MainHit::AvailableUpdateBadge),
+                pressed == Some(MainHit::AvailableUpdateBadge),
+                false,
+                dpi,
+                &pal,
+            );
+            hits.push(HitBox {
+                id: MainHit::AvailableUpdateBadge,
+                rect: upd_r,
+                enabled: true,
+            });
+            right_edge = upd_r.left - 8.0 * sc;
+        }
+    }
+
     // Engine Status Pill with live colored indicator dot
     let eng_w = ((st.model_pill_label.chars().count() as f32) * 8.2 + 54.0).clamp(130.0, 235.0) * sc;
     let eng_r = D2D_RECT_F {
-        left: (vocab_r.left - 10.0 * sc - eng_w).max(tone_r.right + 10.0 * sc),
+        left: (right_edge - eng_w).max(tone_r.right + 10.0 * sc),
         top: (topbar_h - 30.0 * sc) * 0.5,
-        right: vocab_r.left - 10.0 * sc,
+        right: right_edge,
         bottom: (topbar_h + 30.0 * sc) * 0.5,
     };
     if eng_r.right - eng_r.left > 90.0 * sc {
@@ -2091,7 +2142,7 @@ fn settings_content_bottom_logical(st: &MainViewState) -> f32 {
         SettingsSection::Display => 426.0,
         SettingsSection::Interaction => 446.0,
         SettingsSection::Data => 524.0,
-        SettingsSection::About => 176.0 + (COMPONENTS.len() as f32) * 48.0 + 12.0 + 12.0 + 28.0 + 22.0,
+        SettingsSection::About => 310.0 + (COMPONENTS.len() as f32) * 48.0 + 12.0 + 12.0 + 28.0 + 22.0,
     }
 }
 
@@ -2195,6 +2246,15 @@ fn paint_settings_view(
             dpi,
             &pal,
         );
+        if sec == SettingsSection::About && st.available_update.is_some() {
+            c.fill_circle(
+                nr.right - 14.0 * sc,
+                (nr.top + nr.bottom) * 0.5,
+                3.5 * sc,
+                pal.accent,
+                1.0,
+            );
+        }
         hits.push(HitBox {
             id: hit_id,
             rect: nr,
@@ -2777,15 +2837,52 @@ fn paint_settings_view(
             c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
             c.draw_brand_logo(D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 18.0 * sc, right: c1.left + 56.0 * sc, bottom: c1.top + 58.0 * sc });
             let em_r = D2D_RECT_F { left: c1.right - 16.0 * sc - 84.0 * sc, top: c1.top + 24.0 * sc, right: c1.right - 16.0 * sc, bottom: c1.top + 52.0 * sc };
-            let upd_r = D2D_RECT_F { left: em_r.left - 8.0 * sc - 84.0 * sc, top: c1.top + 24.0 * sc, right: em_r.left - 8.0 * sc, bottom: c1.top + 52.0 * sc };
+            let upd_btn_w = if st.available_update.is_some() { 96.0 * sc } else { 84.0 * sc };
+            let upd_r = D2D_RECT_F { left: em_r.left - 8.0 * sc - upd_btn_w, top: c1.top + 24.0 * sc, right: em_r.left - 8.0 * sc, bottom: c1.top + 52.0 * sc };
             c.draw_text(&format!("{PRODUCT_NAME}  v{APP_VERSION}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 14.0 * sc, right: upd_r.left - 10.0 * sc, bottom: c1.top + 38.0 * sc }, 15.0 * sc, 2, 0, pal.ink, false);
-            c.draw_text(&format!("联系邮箱：{CONTACT_EMAIL}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 40.0 * sc, right: upd_r.left - 10.0 * sc, bottom: c1.top + 60.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
-            c.draw_pill_button(upd_r, if st.checking_update { "检查中…" } else { "检查更新" }, None, BtnStyle::SoftAccent, hover == Some(MainHit::CheckUpdateBtn), pressed == Some(MainHit::CheckUpdateBtn), st.checking_update, dpi, &pal);
+            let sub_line = match &st.available_update {
+                Some(ver) => format!("发现新版本 v{ver} · 联系邮箱：{CONTACT_EMAIL}"),
+                None => format!("联系邮箱：{CONTACT_EMAIL}"),
+            };
+            c.draw_text(&sub_line, D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 40.0 * sc, right: upd_r.left - 10.0 * sc, bottom: c1.top + 60.0 * sc }, 11.5 * sc, 0, 0, if st.available_update.is_some() { pal.accent_text } else { pal.muted }, false);
+            let (upd_lbl, upd_style) = if st.checking_update {
+                ("检查中…".to_string(), BtnStyle::SoftAccent)
+            } else if let Some(ref ver) = st.available_update {
+                (format!("升级 v{ver}"), BtnStyle::Primary)
+            } else {
+                ("检查更新".to_string(), BtnStyle::SoftAccent)
+            };
+            c.draw_pill_button(upd_r, &upd_lbl, None, upd_style, hover == Some(MainHit::CheckUpdateBtn), pressed == Some(MainHit::CheckUpdateBtn), st.checking_update, dpi, &pal);
             c.draw_pill_button(em_r, "复制邮箱", None, BtnStyle::Secondary, hover == Some(MainHit::CopyEmailBtn), pressed == Some(MainHit::CopyEmailBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::CheckUpdateBtn, rect: upd_r, enabled: !st.checking_update });
             hits.push(HitBox { id: MainHit::CopyEmailBtn, rect: em_r, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 176.0 * sc + sy, right: cx + cw, bottom: 176.0 * sc + sy + (COMPONENTS.len() as f32) * 48.0 * sc + 12.0 * sc };
+            // Online Update Preferences Card
+            let c_upd = D2D_RECT_F { left: cx, top: 176.0 * sc + sy, right: cx + cw, bottom: 298.0 * sc + sy };
+            c.draw_card(c_upd, 12.0 * sc, pal.card, pal.border, pal.dark);
+            draw_toggle_row(
+                c,
+                c_upd.left,
+                c_upd.right,
+                c_upd.top + 12.0 * sc,
+                "启动时自动检查更新",
+                "后台静默检测新版本（每日最多一次），支持应用内极速热更新。",
+                st.preferences.auto_check_updates,
+                MainHit::ToggleAutoUpdate,
+                sc,
+                &pal,
+                hits,
+            );
+            c.draw_line(c_upd.left + 16.0 * sc, c_upd.top + 62.0 * sc, c_upd.right - 16.0 * sc, c_upd.top + 62.0 * sc, pal.border, 0.7, 1.0);
+            let ym = c_upd.top + 72.0 * sc;
+            c.draw_text("更新下载源", D2D_RECT_F { left: c_upd.left + 16.0 * sc, top: ym, right: c_upd.right - 186.0 * sc, bottom: ym + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            c.draw_text("GitHub 下载慢时可切换加速镜像或填写自定义 HTTPS 代理。", D2D_RECT_F { left: c_upd.left + 16.0 * sc, top: ym + 22.0 * sc, right: c_upd.right - 186.0 * sc, bottom: ym + 40.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
+            let mir_lbl = format!("{} ▾", short_mirror_label(&st.preferences.update_mirror));
+            let mir_r = D2D_RECT_F { left: c_upd.right - 16.0 * sc - 156.0 * sc, top: ym + 6.0 * sc, right: c_upd.right - 16.0 * sc, bottom: ym + 34.0 * sc };
+            c.draw_pill_button(mir_r, &mir_lbl, None, BtnStyle::Secondary, hover == Some(MainHit::MirrorPicker), pressed == Some(MainHit::MirrorPicker), false, dpi, &pal);
+            hits.push(HitBox { id: MainHit::MirrorPicker, rect: mir_r, enabled: true });
+
+            let c2 = D2D_RECT_F { left: cx, top: 310.0 * sc + sy, right: cx + cw, bottom: 310.0 * sc + sy + (COMPONENTS.len() as f32) * 48.0 * sc + 12.0 * sc };
             c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
             for (i, &(role, name, lic, _url)) in COMPONENTS.iter().enumerate() {
                 let ry = c2.top + 6.0 * sc + (i as f32) * 48.0 * sc;
@@ -3602,8 +3699,27 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                     act = Some(MainAction::SetSpeechRate(code.to_string()));
                 }
             }
+            MainHit::AvailableUpdateBadge => act = Some(MainAction::OpenAvailableUpdate),
             MainHit::CheckUpdateBtn => act = Some(MainAction::CheckUpdate),
             MainHit::CopyEmailBtn => act = Some(MainAction::CopyContactEmail),
+            MainHit::ToggleAutoUpdate => act = Some(MainAction::ToggleAutoCheckUpdates),
+            MainHit::MirrorPicker => {
+                let cur = m.state.preferences.update_mirror.trim();
+                let mut is_preset = false;
+                let mut items: Vec<(String, bool)> = UPDATE_MIRROR_PRESETS
+                    .iter()
+                    .map(|&(url, label)| {
+                        let matched = cur.eq_ignore_ascii_case(url);
+                        if matched {
+                            is_preset = true;
+                        }
+                        (label.to_string(), matched)
+                    })
+                    .collect();
+                items.push(("---".into(), false));
+                items.push(("自定义镜像地址…".into(), !is_preset && !cur.is_empty()));
+                pending_menu = Some((m.hwnd, anchor, MainHit::MirrorPicker, items));
+            }
             MainHit::CompSource(idx) => {
                 if let Some(&(_, _, _, url)) = COMPONENTS.get(idx) {
                     act = Some(MainAction::OpenExternal(url.to_string()));
@@ -3679,6 +3795,13 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                             act = Some(MainAction::SetIdleMinutes(min));
                         }
                     }
+                    MainHit::MirrorPicker => {
+                        if let Some(&(url, _)) = UPDATE_MIRROR_PRESETS.get(idx) {
+                            act = Some(MainAction::SetUpdateMirror(url.to_string()));
+                        } else if idx > UPDATE_MIRROR_PRESETS.len() {
+                            act = Some(MainAction::EditCustomUpdateMirror);
+                        }
+                    }
                     MainHit::PolishBtn => {
                         if let Some(&(code, _)) = POLISH_CHOICES.get(idx) {
                             act = Some(MainAction::PolishText(code.to_string()));
@@ -3742,10 +3865,16 @@ fn main_hit_tooltip(
     match hit {
         MainHit::LangPicker => Some("切换目标语言"),
         MainHit::TonePicker => Some("切换译文风格"),
+        MainHit::AvailableUpdateBadge => Some("发现新版本，点击查看更新日志并在线升级"),
         MainHit::EnginePill => Some("切换或管理翻译引擎"),
         MainHit::VocabBtn => Some("生词本闪卡复习"),
         MainHit::HistoryBtn => Some("历史与收藏"),
-        MainHit::SettingsBtn => Some("设置"),
+        MainHit::SettingsBtn => Some(if st.available_update.is_some() {
+            "设置（有新版本可用）"
+        } else {
+            "设置"
+        }),
+        MainHit::MirrorPicker => Some("选择 GitHub 直连或加速镜像源"),
         MainHit::PolishBtn => Some("AI 写作润色"),
         MainHit::ClearSourceBtn => Some("清空原文"),
         MainHit::EditSourceBtn => Some("校正原文文本"),
@@ -3889,6 +4018,7 @@ mod tests {
             cloud_testing: false,
             cloud_fetching_models: false,
             checking_update: false,
+            available_update: None,
             display: DisplaySettings::default(),
             interaction: InteractionSettings::default(),
             preferences: Preferences::default(),

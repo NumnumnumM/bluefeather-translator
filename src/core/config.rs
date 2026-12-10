@@ -132,6 +132,10 @@ fn default_review_profile() -> String {
     String::new()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     pub target: String,
@@ -157,6 +161,14 @@ pub struct Preferences {
     pub recent_target_languages: Vec<String>,
     #[serde(default)]
     pub auto_word_card_on_single_word: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: String,
+    #[serde(default)]
+    pub last_update_check_epoch: u64,
+    #[serde(default)]
+    pub update_mirror: String,
 }
 
 impl Default for Preferences {
@@ -180,6 +192,10 @@ impl Default for Preferences {
             review_profile: default_review_profile(),
             recent_target_languages: Vec::new(),
             auto_word_card_on_single_word: false,
+            auto_check_updates: true,
+            skipped_update_version: String::new(),
+            last_update_check_epoch: 0,
+            update_mirror: String::new(),
         }
     }
 }
@@ -318,6 +334,28 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
         .and_then(|v| v.as_bool())
     {
         pref.auto_word_card_on_single_word = b;
+    }
+    if let Some(b) = obj.get("auto_check_updates").and_then(|v| v.as_bool()) {
+        pref.auto_check_updates = b;
+    }
+    if let Some(s) = obj.get("skipped_update_version").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if trimmed.len() <= 32 && !trimmed.contains('\0') {
+            pref.skipped_update_version = trimmed.to_string();
+        }
+    }
+    if let Some(n) = obj.get("last_update_check_epoch").and_then(|v| v.as_u64()) {
+        pref.last_update_check_epoch = n;
+    }
+    if let Some(s) = obj.get("update_mirror").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if trimmed.is_empty()
+            || (trimmed.to_ascii_lowercase().starts_with("https://")
+                && trimmed.len() <= 256
+                && !trimmed.chars().any(|c| c.is_whitespace() || (c as u32) < 32))
+        {
+            pref.update_mirror = trimmed.to_string();
+        }
     }
     pref
 }

@@ -1,0 +1,116 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v2.3.0; leave empty to use v<Cargo.toml version>)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Resolve version and release tag
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to parse version from Cargo.toml"
+          }
+          $ver = $Matches[1]
+          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            if ($env:INPUT_TAG.Trim()) { $env:INPUT_TAG.Trim() } else { "v$ver" }
+          } else {
+            $env:REF_NAME
+          }
+          if ($tag -ne "v$ver") {
+            throw "Release tag '$tag' does not match Cargo.toml version 'v$ver'. Bump APP_VERSION / Cargo.toml before tagging."
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run full test & invariant suite
+        run: cargo test --all-targets
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Stage standalone hot-swap executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-out, dist\Bluefeather-Translator | Out-Null
+          Copy-Item target\release\Bluefeather-Translator.exe release-out\Bluefeather-Translator.exe -Force
+          Copy-Item target\release\Bluefeather-Translator.exe dist\Bluefeather-Translator\Bluefeather-Translator.exe -Force
+
+      - name: Build Inno Setup online installer (when RUNTIME_ASSETS_URL is configured)
+        if: ${{ vars.RUNTIME_ASSETS_URL != '' }}
+        shell: pwsh
+        env:
+          RUNTIME_ASSETS_URL: ${{ vars.RUNTIME_ASSETS_URL }}
+          APP_VER: ${{ steps.meta.outputs.version }}
+        run: |
+          $zipPath = Join-Path $env:RUNNER_TEMP "runtime-assets.zip"
+          Invoke-WebRequest -Uri $env:RUNTIME_ASSETS_URL -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath runtime-assets -Force
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc "/DAppVersion=$env:APP_VER" "/DReleaseDir=..\runtime-assets" "installer\Bluefeather-Translator-online.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          $setupExe = "installer\build-online\Bluefeather-Translator-Setup-$env:APP_VER.exe"
+          Copy-Item $setupExe (Join-Path "release-out" (Split-Path $setupExe -Leaf)) -Force
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem release-out -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllLines((Resolve-Path release-out).Path + "\SHA256SUMS.txt", $lines, $utf8NoBom)
+          Get-Content release-out\SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $assets = Get-ChildItem release-out -File | ForEach-Object { $_.FullName }
+          gh release view $env:TAG 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG @assets --clobber
+          } else {
+            gh release create $env:TAG @assets --title "蓝羽翻译 $env:TAG" --generate-notes
+          }

@@ -194,6 +194,10 @@ fn documented_behavioral_limits_match_executable_constants() {
     assert_eq!(prefs.review_profile, "");
     assert!(prefs.recent_target_languages.is_empty());
     assert!(!prefs.auto_word_card_on_single_word);
+    assert!(prefs.auto_check_updates);
+    assert_eq!(prefs.skipped_update_version, "");
+    assert_eq!(prefs.last_update_check_epoch, 0);
+    assert_eq!(prefs.update_mirror, "");
 
     // Legacy preferences JSON without v2.2 fields must deserialize cleanly with defaults.
     let legacy_json = r#"{
@@ -216,6 +220,10 @@ fn documented_behavioral_limits_match_executable_constants() {
     assert_eq!(parsed.speech_rate, "1.0x");
     assert_eq!(parsed.review_profile, "");
     assert!(parsed.recent_target_languages.is_empty());
+    assert!(parsed.auto_check_updates);
+    assert_eq!(parsed.skipped_update_version, "");
+    assert_eq!(parsed.last_update_check_epoch, 0);
+    assert_eq!(parsed.update_mirror, "");
 
     let inter = InteractionSettings::default();
     assert_eq!(inter.selection.label(), "Ctrl + Alt + T");
