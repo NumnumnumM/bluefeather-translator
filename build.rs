@@ -37,7 +37,7 @@ fn push_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
 }
 fn align4(buf: &mut Vec<u8>) {
-    while buf.len() % 4 != 0 {
+    while !buf.len().is_multiple_of(4) {
         buf.push(0);
     }
 }
@@ -136,7 +136,7 @@ fn build_coff_rsrc(tree: &BTreeMap<u32, BTreeMap<u32, BTreeMap<u32, Vec<u8>>>>) 
     let mut leaf_entry_offsets = BTreeMap::new();
     for (&ty, ids) in tree {
         for (&id, langs) in ids {
-            for (&lang, _) in langs {
+            for &lang in langs.keys() {
                 leaf_entry_offsets.insert((ty, id, lang), cursor);
                 cursor += 16; // IMAGE_RESOURCE_DATA_ENTRY
             }
@@ -147,7 +147,7 @@ fn build_coff_rsrc(tree: &BTreeMap<u32, BTreeMap<u32, BTreeMap<u32, Vec<u8>>>>) 
     for (&ty, ids) in tree {
         for (&id, langs) in ids {
             for (&lang, data) in langs {
-                while cursor % 4 != 0 {
+                while !cursor.is_multiple_of(4) {
                     cursor += 1;
                 }
                 payload_offsets.insert((ty, id, lang), cursor);
@@ -155,7 +155,7 @@ fn build_coff_rsrc(tree: &BTreeMap<u32, BTreeMap<u32, BTreeMap<u32, Vec<u8>>>>) 
             }
         }
     }
-    while cursor % 4 != 0 {
+    while !cursor.is_multiple_of(4) {
         cursor += 1;
     }
 

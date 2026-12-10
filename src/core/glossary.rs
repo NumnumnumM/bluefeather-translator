@@ -103,7 +103,7 @@ impl Glossary {
             }
         }
         let mut list: Vec<&GlossaryEntry> = chosen.into_values().collect();
-        list.sort_by(|a, b| b.source.chars().count().cmp(&a.source.chars().count()));
+        list.sort_by_key(|a| std::cmp::Reverse(a.source.chars().count()));
         list
     }
 }
@@ -663,10 +663,10 @@ fn compact_term_spaces(
     let mut b_start = 0usize;
     let mut b_end = text.len();
 
-    if text.starts_with(' ') {
+    if let Some(stripped) = text.strip_prefix(' ') {
         if let Some(prev) = previous {
             if prev.translation.chars().last().is_some_and(is_cjk) {
-                let right = text[1..]
+                let right = stripped
                     .chars()
                     .next()
                     .or_else(|| following.and_then(|f| f.translation.chars().next()));

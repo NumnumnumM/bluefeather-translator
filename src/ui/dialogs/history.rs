@@ -14,6 +14,7 @@ use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -46,7 +47,7 @@ struct HistoryModel {
     tr_box: RichEditBox,
     vocab_count: usize,
     status: String,
-    out: Arc<RefCell<Option<HistoryRecord>>>,
+    out: Rc<RefCell<Option<HistoryRecord>>>,
 }
 
 impl HistoryModel {
@@ -646,8 +647,8 @@ pub fn open_history_dialog(
     store: &Arc<HistoryStore>,
     palette: Palette,
 ) -> Option<HistoryRecord> {
-    let reuse = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&reuse);
+    let reuse = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&reuse);
     let store_bg = Arc::clone(store);
 
     run_fluent_dialog(owner, "历史与收藏", 860, 610, palette, move |hwnd, dpi, font| {

@@ -759,6 +759,7 @@ impl SelectionPopup {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn start_card(
         &self,
         selection: RichText,
@@ -2842,8 +2843,8 @@ unsafe extern "system" fn popup_wnd_proc(
                                 pending_polish_menu = Some(hb.rect);
                             }
                         }
-                        PopupHit::MoreMenu => {
-                            if !p.overflow_chips.is_empty() {
+                        PopupHit::MoreMenu
+                            if !p.overflow_chips.is_empty() => {
                                 if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::MoreMenu).copied()
                                 {
                                     p.menu_open = true;
@@ -2857,7 +2858,6 @@ unsafe extern "system" fn popup_wnd_proc(
                                     ));
                                 }
                             }
-                        }
                         _ => {}
                     }
                 } else {

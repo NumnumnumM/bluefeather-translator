@@ -360,7 +360,7 @@ impl MainWindow {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
             let icon = LoadImageW(
                 hinst,
-                PCWSTR(1usize as *const u16),
+                PCWSTR(std::ptr::dangling::<u16>()),
                 IMAGE_ICON,
                 0,
                 0,
@@ -3434,7 +3434,8 @@ unsafe extern "system" fn main_wnd_proc(
 
 fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
     let mut act: Option<MainAction> = None;
-    let mut pending_menu: Option<(HWND, D2D_RECT_F, MainHit, Vec<(String, bool)>)> = None;
+    type PendingMainMenu = Option<(HWND, D2D_RECT_F, MainHit, Vec<(String, bool)>)>;
+    let mut pending_menu: PendingMainMenu = None;
     let mut pending_lang_codes: Vec<Option<&'static str>> = Vec::new();
 
     MAIN_INST.with(|c| {

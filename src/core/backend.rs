@@ -153,21 +153,13 @@ pub fn clean_translation_text(content: &str) -> Result<String, TranslationError>
     }
 }
 
+#[derive(Default)]
 pub struct IncrementalCallbacks<'a> {
     pub on_partial: Option<&'a mut dyn FnMut(RichText)>,
     pub on_progress: Option<&'a mut dyn FnMut(RichText, usize, usize)>,
     pub on_segment: Option<&'a mut dyn FnMut(RichText, RichText)>,
 }
 
-impl Default for IncrementalCallbacks<'_> {
-    fn default() -> Self {
-        Self {
-            on_partial: None,
-            on_progress: None,
-            on_segment: None,
-        }
-    }
-}
 
 /// Engine trait implemented by `LlamaCppBackend`, `CloudBackend`, and test fixtures.
 pub trait TranslationEngine {

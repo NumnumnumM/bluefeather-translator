@@ -239,11 +239,10 @@ fn append_inline_markdown(
 fn find_double_delim(chars: &[char], from: usize, delim: char) -> Option<usize> {
     let mut j = from;
     while j + 1 < chars.len() {
-        if chars[j] == delim && chars[j + 1] == delim {
-            if j > from {
+        if chars[j] == delim && chars[j + 1] == delim
+            && j > from {
                 return Some(j);
             }
-        }
         j += 1;
     }
     None
@@ -641,11 +640,10 @@ fn parse_tag_line(line: &str) -> Option<(String, String)> {
     let (tag, rest) = if let Some(inner) = s.strip_prefix('[') {
         let close = inner.find(']')?;
         (&inner[..close], &inner[close + 1..])
-    } else if let Some(inner) = s.strip_prefix('【') {
+    } else {
+        let inner = s.strip_prefix('【')?;
         let close = inner.find('】')?;
         (&inner[..close], &inner[close + '】'.len_utf8()..])
-    } else {
-        return None;
     };
 
     let tag_norm = tag.trim().to_ascii_lowercase();

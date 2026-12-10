@@ -22,6 +22,7 @@ use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -77,7 +78,7 @@ struct UpdateDialogModel {
     scroll_track: Option<D2D_RECT_F>,
     phase: DownloadPhase,
     anim_tick: u32,
-    out: Arc<RefCell<UpdateDialogOutcome>>,
+    out: Rc<RefCell<UpdateDialogOutcome>>,
 }
 
 impl Drop for UpdateDialogModel {
@@ -952,8 +953,8 @@ pub fn open_update_dialog(
     can_hot_swap: bool,
     palette: Palette,
 ) -> UpdateDialogOutcome {
-    let outcome = Arc::new(RefCell::new(UpdateDialogOutcome::Later));
-    let out = Arc::clone(&outcome);
+    let outcome = Rc::new(RefCell::new(UpdateDialogOutcome::Later));
+    let out = Rc::clone(&outcome);
     let cur_ver = current_version.to_string();
     let rel = info.clone();
     let mirror_s = mirror.to_string();
@@ -1011,7 +1012,7 @@ pub fn open_update_dialog(
 struct CustomMirrorModel {
     edit: HWND,
     error: String,
-    out: Arc<RefCell<Option<String>>>,
+    out: Rc<RefCell<Option<String>>>,
 }
 
 impl CustomMirrorModel {
@@ -1185,8 +1186,8 @@ pub fn open_update_mirror_dialog(
     current_mirror: &str,
     palette: Palette,
 ) -> Option<String> {
-    let result = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&result);
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
     let init_s = current_mirror.to_string();
 
     run_fluent_dialog(
@@ -1253,7 +1254,7 @@ struct UpdateStatusModel {
     current_version: String,
     mirror_label: String,
     auto_check_enabled: bool,
-    out: Arc<RefCell<UpdateStatusAction>>,
+    out: Rc<RefCell<UpdateStatusAction>>,
 }
 
 impl FluentDialogModel for UpdateStatusModel {
@@ -1604,8 +1605,8 @@ pub fn open_update_status_dialog(
     auto_check_enabled: bool,
     palette: Palette,
 ) -> UpdateStatusAction {
-    let result = Arc::new(RefCell::new(UpdateStatusAction::Close));
-    let out = Arc::clone(&result);
+    let result = Rc::new(RefCell::new(UpdateStatusAction::Close));
+    let out = Rc::clone(&result);
     let (logical_w, logical_h) = match &kind {
         UpdateStatusKind::UpToDate => (420, 266),
         UpdateStatusKind::CheckFailed(_) => (448, 286),

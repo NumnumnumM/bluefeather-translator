@@ -12,7 +12,7 @@ use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -27,7 +27,7 @@ struct ProfileNameModel {
     title: String,
     edit: HWND,
     error: String,
-    out: Arc<RefCell<Option<String>>>,
+    out: Rc<RefCell<Option<String>>>,
 }
 
 impl ProfileNameModel {
@@ -179,8 +179,8 @@ pub fn open_profile_name_dialog(
     initial: &str,
     palette: Palette,
 ) -> Option<String> {
-    let result = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&result);
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
     let init_s = initial.to_string();
     let heading = format!("{title}（请输入配置名称）");
 
@@ -223,7 +223,7 @@ struct PromptModel {
     editor: RichEditBox,
     scroll_track: Option<D2D_RECT_F>,
     error: String,
-    out: Arc<RefCell<Option<Option<String>>>>,
+    out: Rc<RefCell<Option<Option<String>>>>,
 }
 
 impl PromptModel {
@@ -495,8 +495,8 @@ pub fn open_prompt_dialog(
     current: Option<&str>,
     palette: Palette,
 ) -> Option<Option<String>> {
-    let result = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&result);
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
     let init = current.unwrap_or(DEFAULT_PROMPT_TEMPLATE).to_string();
 
     run_fluent_dialog(owner, "翻译提示词模板", 600, 410, palette, move |hwnd, dpi, _font| {
@@ -537,7 +537,7 @@ struct SourceEditorModel {
     editor: RichEditBox,
     scroll_track: Option<D2D_RECT_F>,
     error: String,
-    out: Arc<RefCell<Option<String>>>,
+    out: Rc<RefCell<Option<String>>>,
 }
 
 impl SourceEditorModel {
@@ -747,8 +747,8 @@ impl FluentDialogModel for SourceEditorModel {
 }
 
 pub fn open_source_editor(owner: HWND, initial: &str, palette: Palette) -> Option<String> {
-    let result = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&result);
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
     let init = initial.replace("\r\n", "\n");
 
     run_fluent_dialog(owner, "校正原文", 660, 470, palette, move |hwnd, dpi, _font| {

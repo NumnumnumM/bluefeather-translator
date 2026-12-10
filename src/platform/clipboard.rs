@@ -324,11 +324,10 @@ fn compute_tag_style(tag: &str, css: &str, inherited: InlineStyle) -> InlineStyl
                     st = st.difference(InlineStyle::ITALIC);
                 }
             }
-            "text-decoration" | "text-decoration-line" => {
-                if val.split_whitespace().any(|w| w == "underline") {
+            "text-decoration" | "text-decoration-line"
+                if val.split_whitespace().any(|w| w == "underline") => {
                     st = st.union(InlineStyle::UNDERLINE);
                 }
-            }
             _ => {}
         }
     }
@@ -724,15 +723,14 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
         if now_seq != seq_before {
             seq_after = now_seq;
             let clip_owner_pid = window_pid(unsafe { GetClipboardOwner().unwrap_or_default() });
-            if clip_owner_pid == 0 || clip_owner_pid == target_pid {
-                if open_clipboard_retry(owner_hwnd).is_ok() {
+            if (clip_owner_pid == 0 || clip_owner_pid == target_pid)
+                && open_clipboard_retry(owner_hwnd).is_ok() {
                     copied = read_clipboard_rich();
                     unsafe {
                         let _ = CloseClipboard();
                     }
                     break;
                 }
-            }
         }
         std::thread::sleep(Duration::from_millis(12));
     }
@@ -1004,7 +1002,7 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
                 let src_y = if top_down { y } else { h_usize - 1 - y };
                 let row = &dib[pixel_offset + src_y * row_stride..][..w_usize * 3];
                 let dst = &mut gray[y * w_usize..(y + 1) * w_usize];
-                for (d, px) in dst.iter_mut().zip(row.chunks_exact(3)) {
+                for (d, px) in dst.iter_mut().zip(row.as_chunks::<3>().0) {
                     *d = rgb_to_gray(px[2], px[1], px[0]);
                 }
             }
@@ -1017,12 +1015,12 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
                 let row = &dib[pixel_offset + src_y * row_stride..][..w_usize * 4];
                 let dst = &mut gray[y * w_usize..(y + 1) * w_usize];
                 if standard_bgra {
-                    for (d, px) in dst.iter_mut().zip(row.chunks_exact(4)) {
+                    for (d, px) in dst.iter_mut().zip(row.as_chunks::<4>().0) {
                         *d = rgb_to_gray(px[2], px[1], px[0]);
                     }
                 } else {
-                    for (d, px) in dst.iter_mut().zip(row.chunks_exact(4)) {
-                        let word = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+                    for (d, px) in dst.iter_mut().zip(row.as_chunks::<4>().0) {
+                        let word = u32::from_le_bytes(*px);
                         let r = extract_masked_channel(word, r_mask);
                         let g = extract_masked_channel(word, g_mask);
                         let b = extract_masked_channel(word, b_mask);
@@ -1034,7 +1032,7 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
         8 => {
             let pal = &dib[palette_offset..palette_offset + palette_bytes];
             let mut lut = [0u8; 256];
-            for (i, entry) in pal.chunks_exact(4).enumerate() {
+            for (i, entry) in pal.as_chunks::<4>().0.iter().enumerate() {
                 lut[i] = rgb_to_gray(entry[2], entry[1], entry[0]);
             }
             for y in 0..h_usize {

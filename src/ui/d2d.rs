@@ -435,6 +435,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_line(&self, x1: f32, y1: f32, x2: f32, y2: f32, rgb: u32, alpha: f32, width: f32) {
         self.set_color(rgb, alpha);
         unsafe {
@@ -959,6 +960,7 @@ impl<'a> Canvas<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_pill_button(
         &mut self,
         r: D2D_RECT_F,

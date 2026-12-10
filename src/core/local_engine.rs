@@ -669,29 +669,27 @@ impl LocalEngine {
 
         let confirmed = Arc::new(AtomicBool::new(!use_vulkan));
         if use_vulkan {
-            for pipe in [process.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), process.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)] {
-                if let Some(stream) = pipe {
-                    let flag = Arc::clone(&confirmed);
-                    std::thread::spawn(move || {
-                        let mut reader = BufReader::new(stream);
-                        let mut line = String::new();
-                        while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                            if !flag.load(Ordering::Relaxed) && line.contains("model buffer size =") && line.contains("Vulkan") {
-                                if let Some((_, rhs)) = line.split_once("model buffer size =") {
-                                    let num: String = rhs
-                                        .trim_start()
-                                        .chars()
-                                        .take_while(|c| c.is_ascii_digit() || *c == '.')
-                                        .collect();
-                                    if num.parse::<f64>().is_ok_and(|v| v > 0.0) {
-                                        flag.store(true, Ordering::Relaxed);
-                                    }
+            for stream in [process.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), process.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
+                let flag = Arc::clone(&confirmed);
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                        if !flag.load(Ordering::Relaxed) && line.contains("model buffer size =") && line.contains("Vulkan") {
+                            if let Some((_, rhs)) = line.split_once("model buffer size =") {
+                                let num: String = rhs
+                                    .trim_start()
+                                    .chars()
+                                    .take_while(|c| c.is_ascii_digit() || *c == '.')
+                                    .collect();
+                                if num.parse::<f64>().is_ok_and(|v| v > 0.0) {
+                                    flag.store(true, Ordering::Relaxed);
                                 }
                             }
-                            line.clear();
                         }
-                    });
-                }
+                        line.clear();
+                    }
+                });
             }
         }
 

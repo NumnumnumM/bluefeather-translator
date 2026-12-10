@@ -13,6 +13,7 @@ use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Instant;
@@ -77,7 +78,7 @@ struct CompareModel {
     active_drag: Option<CompareDrag>,
     status: String,
     status_is_error: bool,
-    out: Arc<RefCell<Option<String>>>,
+    out: Rc<RefCell<Option<String>>>,
 }
 
 impl Drop for CompareModel {
@@ -896,8 +897,8 @@ where
         })
         .unwrap_or(0);
 
-    let adopted = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&adopted);
+    let adopted = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&adopted);
     let src_owned = source.to_string();
     let src_flat_full = source.split_whitespace().collect::<Vec<_>>().join(" ");
     let src_flat = if src_flat_full.chars().count() > 200 {

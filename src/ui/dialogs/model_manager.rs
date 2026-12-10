@@ -13,6 +13,7 @@ use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
@@ -33,7 +34,7 @@ struct ModelManagerModel {
     app_dir: PathBuf,
     active_path: Option<PathBuf>,
     local_models: Vec<LocalModelInfo>,
-    selected_out: Arc<RefCell<Option<PathBuf>>>,
+    selected_out: Rc<RefCell<Option<PathBuf>>>,
     download: Option<DownloadJob>,
     status: String,
     status_err: bool,
@@ -647,8 +648,8 @@ pub fn open_model_manager_dialog(
     active_model_path: Option<&Path>,
     palette: Palette,
 ) -> Option<PathBuf> {
-    let selected = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&selected);
+    let selected = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&selected);
     let dir = app_dir.to_path_buf();
     let active = active_model_path.map(PathBuf::from);
 

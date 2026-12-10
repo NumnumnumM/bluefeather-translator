@@ -9,7 +9,7 @@ use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -24,7 +24,7 @@ struct InteractionModel {
     apps_box: RichEditBox,
     apps_track: Option<D2D_RECT_F>,
     error: String,
-    out: Arc<RefCell<Option<InteractionSettings>>>,
+    out: Rc<RefCell<Option<InteractionSettings>>>,
 }
 
 const HOTKEY_LABELS: [&str; 4] = [
@@ -504,8 +504,8 @@ pub fn open_interaction_dialog(
     current: &InteractionSettings,
     palette: Palette,
 ) -> Option<InteractionSettings> {
-    let result = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&result);
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
     let init_hotkeys = [
         current.selection.clone(),
         current.screenshot.clone(),

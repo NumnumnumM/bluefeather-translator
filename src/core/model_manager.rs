@@ -116,7 +116,7 @@ pub fn scan_local_models(app_dir: &Path) -> Vec<LocalModelInfo> {
             });
         }
     }
-    out.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase()));
+    out.sort_by_key(|a| a.file_name.to_lowercase());
     out
 }
 
@@ -128,7 +128,7 @@ pub fn format_size_human(bytes: u64) -> String {
     } else if bytes as f64 >= MB {
         format!("{:.1} MB", bytes as f64 / MB)
     } else {
-        format!("{} KB", (bytes + 1023) / 1024)
+        format!("{} KB", bytes.div_ceil(1024))
     }
 }
 
@@ -191,6 +191,7 @@ pub fn download_model_resumable(
     let mut file = if start_offset > 0 {
         let mut f = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&part_path)
             .map_err(|e| format!("无法打开断点文件：{e}"))?;

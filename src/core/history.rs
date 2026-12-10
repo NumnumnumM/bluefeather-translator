@@ -84,6 +84,7 @@ fn api() -> Result<&'static SqliteApi, String> {
                 ($name:literal) => {{
                     let ptr = GetProcAddress(module, windows::core::PCSTR(concat!($name, "\0").as_ptr()))
                         .ok_or_else(|| format!("winsqlite3.dll 缺少符号 {}", $name))?;
+                    #[allow(clippy::missing_transmute_annotations)]
                     std::mem::transmute(ptr)
                 }};
             }
@@ -795,6 +796,7 @@ impl HistoryStore {
     }
 
     /// Fetch both cached rich result and aligned segments in ONE single lock/query!
+    #[allow(clippy::type_complexity)]
     pub fn cache_get_full(
         &self,
         key: &str,

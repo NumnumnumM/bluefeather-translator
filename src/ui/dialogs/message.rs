@@ -6,7 +6,7 @@ use crate::platform::theme::is_effective_dark_mode;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::{DARK_PALETTE, LIGHT_PALETTE, Palette};
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
@@ -21,7 +21,7 @@ struct MessageDialogModel {
     kind: MsgKind,
     title: String,
     body: String,
-    confirmed: Arc<RefCell<bool>>,
+    confirmed: Rc<RefCell<bool>>,
 }
 
 impl FluentDialogModel for MessageDialogModel {
@@ -218,8 +218,8 @@ fn open_fluent_message(owner: HWND, kind: MsgKind, title: &str, msg: &str) -> bo
         .sum::<usize>()
         .clamp(1, 10) as i32;
     let logical_h = (138 + line_est * 20).clamp(172, 340);
-    let confirmed = Arc::new(RefCell::new(false));
-    let out = Arc::clone(&confirmed);
+    let confirmed = Rc::new(RefCell::new(false));
+    let out = Rc::clone(&confirmed);
     let t = title.to_string();
     let b = msg.to_string();
     run_fluent_dialog(owner, title, 430, logical_h, palette, move |_hwnd, _dpi, _font| {

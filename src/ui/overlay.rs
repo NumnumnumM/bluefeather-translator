@@ -180,7 +180,7 @@ pub fn hit_test_resize_handle(bounds: RECT, pt: POINT, hit_radius: i32) -> Optio
             let dx = (pt.x - cx) as i64;
             let dy = (pt.y - cy) as i64;
             let dist_sq = dx * dx + dy * dy;
-            if best_corner.map_or(true, |(_, best)| dist_sq < best) {
+            if best_corner.is_none_or(|(_, best)| dist_sq < best) {
                 best_corner = Some((handle, dist_sq));
             }
         }
@@ -198,7 +198,7 @@ pub fn hit_test_resize_handle(bounds: RECT, pt: POINT, hit_radius: i32) -> Optio
         }
         if pt.y >= bounds.bottom - in_y && pt.y <= bounds.bottom + r {
             let d = (pt.y - bounds.bottom).abs();
-            if best_edge.map_or(true, |(_, best)| d < best) {
+            if best_edge.is_none_or(|(_, best)| d < best) {
                 best_edge = Some((ResizeHandle::South, d));
             }
         }
@@ -206,13 +206,13 @@ pub fn hit_test_resize_handle(bounds: RECT, pt: POINT, hit_radius: i32) -> Optio
     if pt.y > bounds.top + in_y && pt.y < bounds.bottom - in_y {
         if pt.x >= bounds.left - r && pt.x <= bounds.left + in_x {
             let d = (pt.x - bounds.left).abs();
-            if best_edge.map_or(true, |(_, best)| d < best) {
+            if best_edge.is_none_or(|(_, best)| d < best) {
                 best_edge = Some((ResizeHandle::West, d));
             }
         }
         if pt.x >= bounds.right - in_x && pt.x <= bounds.right + r {
             let d = (pt.x - bounds.right).abs();
-            if best_edge.map_or(true, |(_, best)| d < best) {
+            if best_edge.is_none_or(|(_, best)| d < best) {
                 best_edge = Some((ResizeHandle::East, d));
             }
         }
@@ -1140,6 +1140,7 @@ unsafe fn draw_rounded_box(
     let _ = DeleteObject(HGDIOBJ(brush.0));
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn draw_selection_chrome(
     hdc: HDC,
     local: RECT,

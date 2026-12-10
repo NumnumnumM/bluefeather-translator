@@ -96,6 +96,7 @@ impl UiaReader {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn from_element(
         &self,
         mut current: Option<IUIAutomationElement>,

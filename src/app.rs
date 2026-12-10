@@ -1367,7 +1367,7 @@ impl App {
                     "cloud".into()
                 };
                 let pill = if s.cloud.credential_unavailable {
-                    format!("云端 · 需重填密钥")
+                    "云端 · 需重填密钥".to_string()
                 } else {
                     format!("云端 · {short_model}")
                 };
@@ -3857,8 +3857,8 @@ impl App {
             }
             PopupAction::CopySource => {
                 let sel = self.popup.selection();
-                if !sel.text.is_empty() {
-                    if copy_formatted_text(self.popup.hwnd(), &sel).is_ok() {
+                if !sel.text.is_empty()
+                    && copy_formatted_text(self.popup.hwnd(), &sel).is_ok() {
                         self.popup.set_source_copied_feedback(true);
                         unsafe {
                             let _ = SetTimer(
@@ -3869,12 +3869,11 @@ impl App {
                             );
                         }
                     }
-                }
             }
             PopupAction::Copy => {
                 let res = self.popup.result();
-                if !res.text.is_empty() {
-                    if copy_formatted_text(self.popup.hwnd(), &res).is_ok() {
+                if !res.text.is_empty()
+                    && copy_formatted_text(self.popup.hwnd(), &res).is_ok() {
                         self.popup.set_copied_feedback(true);
                         unsafe {
                             let _ = SetTimer(
@@ -3885,7 +3884,6 @@ impl App {
                             );
                         }
                     }
-                }
             }
             PopupAction::Close => {
                 self.cancel_popup_job();
@@ -4417,7 +4415,8 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     };
 
     // Re-entrancy-safe event drain handle installed once App is constructed
-    let drain_fn: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    type DrainHandle = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+    let drain_fn: DrainHandle = Rc::new(RefCell::new(None));
     let drain_for_wnd = Rc::clone(&drain_fn);
     let bridge_main = bridge.clone();
     let main_win = MainWindow::create(initial_view, move |act| {

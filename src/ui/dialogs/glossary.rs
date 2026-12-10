@@ -13,7 +13,7 @@ use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox};
 use crate::ui::palette::Palette;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -36,7 +36,7 @@ struct GlossaryModel {
     ed_tr: HWND,
     notice: String,
     notice_is_error: bool,
-    out: Arc<RefCell<Option<Glossary>>>,
+    out: Rc<RefCell<Option<Glossary>>>,
 }
 
 impl GlossaryModel {
@@ -696,8 +696,8 @@ pub fn open_glossary_dialog(
     recent_targets: &[String],
     palette: Palette,
 ) -> Option<Glossary> {
-    let result = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&result);
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
     let init_entries = current.entries.clone();
     let protect_init = current.protect_literals;
     let recent_init = recent_targets.to_vec();

@@ -400,9 +400,7 @@ fn cloud_qwen_mt_detection_segments_and_legacy_cache() {
     let tmp = TempDir::new("legacy-cache");
     let source = RichText::plain("Original");
     let identity = serde_json::json!(["cloud", "https://example.com/v1", "qwen-mt-plus"]);
-    let legacy_json = format!(
-        r#"{{"glossary":null,"model":["cloud","https://example.com/v1","qwen-mt-plus"],"prompt":null,"source":{{"spans":[],"text":"Original"}},"target":"zh","version":1}}"#
-    );
+    let legacy_json = r#"{"glossary":null,"model":["cloud","https://example.com/v1","qwen-mt-plus"],"prompt":null,"source":{"spans":[],"text":"Original"},"target":"zh","version":1}"#.to_string();
     let legacy_key = sha256_hex(legacy_json.as_bytes());
     let current_key = cache_key(&source, "zh", &identity, None, None);
     assert_ne!(legacy_key, current_key);
@@ -767,8 +765,7 @@ fn history_retention_cache_concurrency_and_exports() {
 
     let mut alt_glossary = glossary.clone();
     alt_glossary.protect_literals = false;
-    let alt_keys = vec![
-        cache_key(&RichText::plain(&source.text), "zh", &identity, None, Some(&glossary)),
+    let alt_keys = [cache_key(&RichText::plain(&source.text), "zh", &identity, None, Some(&glossary)),
         cache_key(&source, "en", &identity, None, Some(&glossary)),
         cache_key(
             &source,
@@ -791,8 +788,7 @@ fn history_retention_cache_concurrency_and_exports() {
             Some("Translate {text} to {target_language}."),
             Some(&glossary),
         ),
-        cache_key(&source, "zh", &identity, None, Some(&alt_glossary)),
-    ];
+        cache_key(&source, "zh", &identity, None, Some(&alt_glossary))];
     let mut uniq: HashSet<String> = alt_keys.iter().cloned().collect();
     uniq.insert(key.clone());
     assert_eq!(uniq.len(), alt_keys.len() + 1);
@@ -1080,7 +1076,7 @@ fn platform_cf_html_ocr_bmp_hotkey_and_soft_lines() {
     assert_eq!(strip_cjk_ocr_spaces("你 好 世 界 Hello world"), "你好世界 Hello world");
 
     // 8-bit grayscale BMP encoder validity
-    let bmp = encode_grayscale_bmp(5, 3, &vec![128u8; 15]);
+    let bmp = encode_grayscale_bmp(5, 3, &[128u8; 15]);
     assert_eq!(&bmp[0..2], b"BM");
     // 14 (file hdr) + 40 (info hdr) + 1024 (256-entry grayscale palette) + 3 * 8 (padded stride)
     assert_eq!(bmp.len(), 14 + 40 + 1024 + 24);
@@ -1098,8 +1094,10 @@ fn platform_cf_html_ocr_bmp_hotkey_and_soft_lines() {
 #[test]
 fn glossary_json_and_csv_import_export_roundtrip_and_edge_cases() {
     let tmp = TempDir::new("glossary-io");
-    let mut g = Glossary::default();
-    g.protect_literals = false;
+    let mut g = Glossary {
+        protect_literals: false,
+        ..Default::default()
+    };
     g.entries.push(GlossaryEntry {
         source: "OpenAI, Inc.".into(),
         translation: "开放人工智能".into(),

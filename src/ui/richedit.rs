@@ -237,6 +237,7 @@ fn default_semantic_colors(bg_rgb: u32) -> (u32, u32, u32) {
 }
 
 impl RichEditBox {
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         parent: HWND,
         control_id: usize,
@@ -617,11 +618,11 @@ impl RichEditBox {
             pf.Base.cbSize = std::mem::size_of::<PARAFORMAT2>() as u32;
             pf.Base.dwMask = PFM_SPACEAFTER | PFM_LINESPACING;
             if self.compact_spacing {
-                pf.dySpaceAfter = (self.spacing_px.clamp(0, 4) * 9) as i32;
+                pf.dySpaceAfter = self.spacing_px.clamp(0, 4) * 9;
                 pf.bLineSpacingRule = 5;
                 pf.dyLineSpacing = 22;
             } else {
-                pf.dySpaceAfter = (self.spacing_px.max(0) * 15) as i32; // px -> twips
+                pf.dySpaceAfter = self.spacing_px.max(0) * 15; // px -> twips
                 pf.bLineSpacingRule = 5; // multiple of 20 (24 = 1.2x + spacing)
                 pf.dyLineSpacing = 22 + (self.spacing_px.clamp(0, 16) / 2);
             }

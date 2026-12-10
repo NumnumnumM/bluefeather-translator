@@ -99,7 +99,7 @@ fn capture_region_internal(
                         bgra_out.copy_from_slice(bgra);
                     }
                     // Fast integer BT.601 luma conversion: (29*B + 150*G + 77*R) >> 8
-                    for (dst, px) in gray.iter_mut().zip(bgra.chunks_exact(4)) {
+                    for (dst, px) in gray.iter_mut().zip(bgra.as_chunks::<4>().0) {
                         let y = (29u32 * px[0] as u32
                             + 150u32 * px[1] as u32
                             + 77u32 * px[2] as u32)
@@ -253,9 +253,7 @@ pub fn encode_grayscale_bmp(width: i32, height: i32, gray: &[u8]) -> Vec<u8> {
     let pad = stride - (width as usize);
     for row in gray.chunks_exact(width as usize) {
         out.extend_from_slice(row);
-        for _ in 0..pad {
-            out.push(0);
-        }
+        out.resize(out.len() + pad, 0);
     }
     out
 }
@@ -669,7 +667,7 @@ pub fn decode_image_bytes_gray(bytes: &[u8]) -> Result<(i32, i32, Vec<u8>), Stri
             .map_err(|e| format!("读取图像像素失败：{e}"))?;
 
         let mut gray = vec![0u8; pixel_count];
-        for (dst, px) in gray.iter_mut().zip(bgra.chunks_exact(4)) {
+        for (dst, px) in gray.iter_mut().zip(bgra.as_chunks::<4>().0) {
             let y = (29u32 * px[0] as u32 + 150u32 * px[1] as u32 + 77u32 * px[2] as u32) >> 8;
             *dst = y as u8;
         }

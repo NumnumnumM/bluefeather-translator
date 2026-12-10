@@ -53,7 +53,7 @@ fn is_rule(s: &str) -> bool {
     if rest.bytes().all(|c| c == b'=') {
         return true;
     }
-    for marker in [b'-', b'*', b'_'] {
+    for marker in *b"-*_" {
         let min_count = if marker == b'-' { 2 } else { 3 };
         let mut count = 0usize;
         let mut ok = true;

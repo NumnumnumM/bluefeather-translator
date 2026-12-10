@@ -60,14 +60,18 @@ fn exec_raw_sqlite(db_path: &Path, sql: &str) {
 
     unsafe {
         let module = LoadLibraryW(w!("winsqlite3.dll")).expect("load winsqlite3.dll");
-        let open_v2: OpenV2 =
-            std::mem::transmute(GetProcAddress(module, PCSTR(b"sqlite3_open_v2\0".as_ptr())).unwrap());
-        let close_v2: CloseV2 =
-            std::mem::transmute(GetProcAddress(module, PCSTR(b"sqlite3_close_v2\0".as_ptr())).unwrap());
-        let exec: Exec =
-            std::mem::transmute(GetProcAddress(module, PCSTR(b"sqlite3_exec\0".as_ptr())).unwrap());
-        let free: Free =
-            std::mem::transmute(GetProcAddress(module, PCSTR(b"sqlite3_free\0".as_ptr())).unwrap());
+        let open_v2: OpenV2 = std::mem::transmute(
+            GetProcAddress(module, PCSTR(c"sqlite3_open_v2".as_ptr().cast())).unwrap(),
+        );
+        let close_v2: CloseV2 = std::mem::transmute(
+            GetProcAddress(module, PCSTR(c"sqlite3_close_v2".as_ptr().cast())).unwrap(),
+        );
+        let exec: Exec = std::mem::transmute(
+            GetProcAddress(module, PCSTR(c"sqlite3_exec".as_ptr().cast())).unwrap(),
+        );
+        let free: Free = std::mem::transmute(
+            GetProcAddress(module, PCSTR(c"sqlite3_free".as_ptr().cast())).unwrap(),
+        );
 
         let path_c = CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
         let mut db: *mut c_void = std::ptr::null_mut();
@@ -366,7 +370,8 @@ fn export_anki_tsv_header_sanitization_formula_guard_atomic_and_empty() {
 fn dialog_and_picker_public_api_signatures_compile() {
     // Compile-time signature check without spawning modal UI windows.
     let _vocab_fn: fn(HWND, &HistoryStore, Palette, fn(&str)) = open_vocab_review_dialog::<fn(&str)>;
-    let _compare_fn: fn(
+    type CompareRunFn = fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>);
+    type CompareDialogFn = fn(
         HWND,
         &str,
         &str,
@@ -374,9 +379,9 @@ fn dialog_and_picker_public_api_signatures_compile() {
         &[String],
         &str,
         Palette,
-        fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>),
-    ) -> Option<String> =
-        open_compare_dialog::<fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>)>;
+        CompareRunFn,
+    ) -> Option<String>;
+    let _compare_fn: CompareDialogFn = open_compare_dialog::<CompareRunFn>;
     let _anki_picker: fn(HWND) -> Option<PathBuf> = pick_anki_export_file;
     let _media_picker: fn(HWND) -> Option<PathBuf> = pick_image_or_doc_file;
 

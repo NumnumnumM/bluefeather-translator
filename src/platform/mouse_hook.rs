@@ -83,7 +83,8 @@ unsafe extern "system" fn low_level_mouse_proc(
         let msg = wparam.0 as u32;
         if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE {
             let pt = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
-            let mut pending_event: Option<(Arc<dyn Fn(MouseEvent)>, MouseEvent)> = None;
+            type PendingMouseEvent = Option<(Arc<dyn Fn(MouseEvent)>, MouseEvent)>;
+            let mut pending_event: PendingMouseEvent = None;
             HOOK_CTX.with(|cell| {
                 let Ok(mut borrow) = cell.try_borrow_mut() else {
                     return;

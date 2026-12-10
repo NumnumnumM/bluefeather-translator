@@ -210,13 +210,8 @@ pub fn is_word(text: &str) -> bool {
     }
     // Short CJK / Japanese / Korean lexical word or idiom (1..=8 chars, no spaces/punctuation)
     let count = value.chars().count();
-    if (1..=8).contains(&count)
-        && !value.chars().any(|c| c.is_whitespace())
-        && value.chars().all(is_cjk_or_kana_hangul_char)
-    {
-        return true;
-    }
-    false
+    (1..=8).contains(&count)
+        && !value.chars().any(|c| c.is_whitespace()) && value.chars().all(is_cjk_or_kana_hangul_char)
 }
 
 /// Explicit alias for callers emphasizing phrase & multilingual term eligibility.

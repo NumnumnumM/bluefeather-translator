@@ -35,9 +35,12 @@ pub enum HotkeyEvent {
     ReplaceError { message: String, x: i32, y: i32 },
 }
 
+type PendingConfigSlot =
+    Arc<Mutex<Option<(InteractionSettings, mpsc::Sender<Result<(), String>>)>>>;
+
 pub struct HotkeyManager {
     thread_id: u32,
-    pending_config: Arc<Mutex<Option<(InteractionSettings, mpsc::Sender<Result<(), String>>)>>>,
+    pending_config: PendingConfigSlot,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -47,9 +50,7 @@ impl HotkeyManager {
         F: Fn(HotkeyEvent) + Send + 'static,
     {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
-        let pending_config: Arc<
-            Mutex<Option<(InteractionSettings, mpsc::Sender<Result<(), String>>)>>,
-        > = Arc::new(Mutex::new(None));
+        let pending_config: PendingConfigSlot = Arc::new(Mutex::new(None));
         let pending_bg = Arc::clone(&pending_config);
 
         let worker = thread::Builder::new()

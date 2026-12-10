@@ -8,7 +8,7 @@ use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::rc::Rc;
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -131,7 +131,7 @@ struct ModelPickerModel {
     dragging_scroll: bool,
     drag_grab_offset: f32,
     ed_search: HWND,
-    out: Arc<RefCell<Option<String>>>,
+    out: Rc<RefCell<Option<String>>>,
 }
 
 impl ModelPickerModel {
@@ -804,8 +804,8 @@ pub fn open_cloud_model_picker_dialog(
         return None;
     }
 
-    let result = Arc::new(RefCell::new(None));
-    let out = Arc::clone(&result);
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
     let owned_models: Vec<String> = models.to_vec();
     let cur_model = current_model.trim().to_string();
 
