@@ -1353,26 +1353,28 @@ impl FluentDialogModel for UpdateStatusModel {
                     false,
                 );
 
-                // Subtle reassurance line
+                // Subtle reassurance line (always given clear vertical room above footer at 100%-200% DPI)
                 let sub = if self.auto_check_enabled {
                     "已开启后台自动检测，有新版本发布时将在顶栏温馨提醒。"
                 } else {
                     "当前为最新稳定版；开启自动检测可第一时间获取后续更新。"
                 };
-                c.draw_text(
-                    sub,
-                    D2D_RECT_F {
-                        left: 24.0 * sc,
-                        top: 162.0 * sc,
-                        right: w - 24.0 * sc,
-                        bottom: fy - 10.0 * sc,
-                    },
-                    11.5 * sc,
-                    0,
-                    1,
-                    pal.muted,
-                    true,
-                );
+                if fy - 166.0 * sc >= 20.0 * sc {
+                    c.draw_text(
+                        sub,
+                        D2D_RECT_F {
+                            left: 24.0 * sc,
+                            top: 164.0 * sc,
+                            right: w - 24.0 * sc,
+                            bottom: fy - 12.0 * sc,
+                        },
+                        11.5 * sc,
+                        0,
+                        1,
+                        pal.muted,
+                        true,
+                    );
+                }
             }
             UpdateStatusKind::CheckFailed(err_msg) => {
                 let cx = w * 0.5;
@@ -1424,7 +1426,7 @@ impl FluentDialogModel for UpdateStatusModel {
                     left: 22.0 * sc,
                     top: 112.0 * sc,
                     right: w - 22.0 * sc,
-                    bottom: fy - 36.0 * sc,
+                    bottom: fy - 40.0 * sc,
                 };
                 c.fill_round_rect(detail, 10.0 * sc, pal.card, 1.0);
                 c.stroke_round_rect(detail, 10.0 * sc, pal.border, 1.0, 1.0);
@@ -1447,7 +1449,7 @@ impl FluentDialogModel for UpdateStatusModel {
                     "提示：网络波动时可在「关于 → 更新下载源」切换加速镜像或稍后重试。",
                     D2D_RECT_F {
                         left: 22.0 * sc,
-                        top: fy - 28.0 * sc,
+                        top: fy - 32.0 * sc,
                         right: w - 22.0 * sc,
                         bottom: fy - 8.0 * sc,
                     },
@@ -1608,8 +1610,10 @@ pub fn open_update_status_dialog(
     let result = Rc::new(RefCell::new(UpdateStatusAction::Close));
     let out = Rc::clone(&result);
     let (logical_w, logical_h) = match &kind {
-        UpdateStatusKind::UpToDate => (420, 266),
-        UpdateStatusKind::CheckFailed(_) => (448, 286),
+        // Account for Win32 non-client caption + modal frame (~40-44px at 100% DPI) so the
+        // body subtitle & hint lines always have generous breathing room above the footer.
+        UpdateStatusKind::UpToDate => (436, 310),
+        UpdateStatusKind::CheckFailed(_) => (460, 336),
     };
     let ver = current_version.to_string();
     let mirror_lbl = short_mirror_label(mirror);

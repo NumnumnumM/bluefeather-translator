@@ -384,6 +384,21 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
         !msg_dlg.contains("is_system_dark_mode("),
         "src/ui/dialogs/message.rs must not call is_system_dark_mode()"
     );
+
+    // 7. Embedded Win32 icon resource ID 1 (MAKEINTRESOURCEW(1)) must NEVER be rewritten to
+    //    `std::ptr::dangling::<u16>()` (which has address 2 == align_of::<u16>() and breaks icon loading).
+    assert_eq!(std::ptr::without_provenance::<u16>(1) as usize, 1);
+    for icon_file in ["src/ui/main_window.rs", "src/platform/tray.rs"] {
+        let src = read_repo_file(icon_file);
+        assert!(
+            !src.contains("ptr::dangling::<u16>()"),
+            "{icon_file} must not pass std::ptr::dangling::<u16>() (addr 2) as Win32 resource ID 1"
+        );
+        assert!(
+            src.contains("without_provenance::<u16>(1)"),
+            "{icon_file} must load embedded icon resource ID 1 via without_provenance::<u16>(1)"
+        );
+    }
 }
 
 #[test]

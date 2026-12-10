@@ -294,7 +294,9 @@ impl TrayIcon {
                 let cx = GetSystemMetrics(SM_CXSMICON).max(16);
                 let cy = GetSystemMetrics(SM_CYSMICON).max(16);
                 let mut owned_icon: Option<HICON> = None;
-                let res_icon = LoadImageW(hinst, PCWSTR(std::ptr::dangling::<u16>()), IMAGE_ICON, cx, cy, LR_DEFAULTSIZE)
+                // Resource ID 1 = MAKEINTRESOURCEW(1) (exact address 1, never alignment-derived 2).
+                let res_id_1 = PCWSTR(std::ptr::without_provenance::<u16>(1));
+                let res_icon = LoadImageW(hinst, res_id_1, IMAGE_ICON, cx, cy, LR_DEFAULTSIZE)
                     .ok()
                     .map(|h| HICON(h.0));
                 let file_icon = if res_icon.is_none() {

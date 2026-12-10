@@ -38,12 +38,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DeferWindowPos, DestroyMenu, EndDeferWindowPos, GetClientRect, GetWindowPlacement,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, LoadImageW,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenuEx, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU,
-    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MINMAXINFO, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    DeferWindowPos, DestroyMenu, EndDeferWindowPos, GetClientRect, GetSystemMetrics,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer,
+    LoadCursorW, LoadImageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, ES_AUTOHSCROLL,
+    ES_PASSWORD, HICON, HMENU, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
     SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, TPM_LEFTALIGN,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
@@ -358,23 +359,27 @@ impl MainWindow {
     {
         MAIN_CLASS.get_or_init(|| unsafe {
             let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let icon = LoadImageW(
-                hinst,
-                PCWSTR(std::ptr::dangling::<u16>()),
-                IMAGE_ICON,
-                0,
-                0,
-                LR_DEFAULTSIZE,
-            )
-            .ok()
-            .map(|h| HICON(h.0))
-            .unwrap_or_default();
+            // Resource ID 1 = MAKEINTRESOURCEW(1) (exact address 1, never alignment-derived 2).
+            let res_id_1 = PCWSTR(std::ptr::without_provenance::<u16>(1));
+            let big_w = GetSystemMetrics(SM_CXICON).max(32);
+            let big_h = GetSystemMetrics(SM_CYICON).max(32);
+            let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+            let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+            let icon_big = LoadImageW(hinst, res_id_1, IMAGE_ICON, big_w, big_h, LR_DEFAULTCOLOR)
+                .or_else(|_| LoadImageW(hinst, res_id_1, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE))
+                .ok()
+                .map(|h| HICON(h.0))
+                .unwrap_or_default();
+            let icon_sm = LoadImageW(hinst, res_id_1, IMAGE_ICON, sm_w, sm_h, LR_DEFAULTCOLOR)
+                .ok()
+                .map(|h| HICON(h.0))
+                .unwrap_or(icon_big);
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(main_wnd_proc),
                 hInstance: hinst.into(),
-                hIcon: icon,
-                hIconSm: icon,
+                hIcon: icon_big,
+                hIconSm: icon_sm,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: w!("BluefeatherMainWindow"),
                 ..Default::default()

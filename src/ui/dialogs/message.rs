@@ -217,7 +217,7 @@ fn open_fluent_message(owner: HWND, kind: MsgKind, title: &str, msg: &str) -> bo
         .map(|l| (l.chars().count() / 24) + 1)
         .sum::<usize>()
         .clamp(1, 10) as i32;
-    let logical_h = (138 + line_est * 20).clamp(172, 340);
+    let logical_h = (172 + line_est * 22).clamp(210, 370);
     let confirmed = Rc::new(RefCell::new(false));
     let out = Rc::clone(&confirmed);
     let t = title.to_string();
