@@ -3041,14 +3041,13 @@ fn paint_settings_view(
             c.fill_round_rect(sample_box, 10.0 * sc, pal.subtle, 1.0);
             c.stroke_round_rect(sample_box, 10.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             let sample_sz = (st.display.font_size as f32 * (96.0 / 72.0)).clamp(10.0, 24.0) * sc;
-            c.draw_text(
+            c.draw_text_preview(
                 "好的想法始于一个问题。\n每天留一点时间核对译文，细节会更清楚。",
                 D2D_RECT_F { left: sample_box.left + 12.0 * sc, top: sample_box.top + 10.0 * sc, right: sample_box.right - 12.0 * sc, bottom: sample_box.bottom - 8.0 * sc },
+                &st.display.font_family,
                 sample_sz,
-                0,
-                0,
+                st.display.spacing as f32 * sc,
                 pal.ink,
-                true,
             );
             c.draw_text("划词按钮预览", D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.bottom - 58.0 * sc, right: prev.right - 72.0 * sc, bottom: prev.bottom - 16.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
             let bsz = st.display.button_px() as f32 * sc;

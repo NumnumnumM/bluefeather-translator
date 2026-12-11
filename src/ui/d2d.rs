@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use windows::core::w;
+use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED,
@@ -29,10 +29,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -671,6 +672,58 @@ impl<'a> Canvas<'a> {
         wrap: bool,
     ) {
         self.draw_text_inner(text, rect, size_px, weight, align, rgb, wrap);
+    }
+
+    /// Render wrapped preview text honoring a custom font family and extra logical line spacing.
+    pub fn draw_text_preview(
+        &mut self,
+        text: &str,
+        rect: D2D_RECT_F,
+        font_family: &str,
+        size_px: f32,
+        extra_spacing_px: f32,
+        rgb: u32,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let fam = if font_family.is_empty() {
+            "Microsoft YaHei UI"
+        } else {
+            font_family
+        };
+        let fam_w = HSTRING::from(fam);
+        let sz = size_px.max(8.0);
+        let line_h = (sz * 1.30 + extra_spacing_px.max(0.0)).max(sz * 1.15);
+        let baseline = sz * 1.02;
+        unsafe {
+            let Ok(fmt) = factories().dwrite.CreateTextFormat(
+                &fam_w,
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                sz,
+                w!("zh-CN"),
+            ) else {
+                self.draw_text_inner(text, rect, sz, 0, 0, rgb, true);
+                return;
+            };
+            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
+            self.set_color(rgb, 1.0);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            self.rt.DrawText(
+                &wide,
+                &fmt,
+                &rect,
+                self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
     }
 
     pub fn draw_brand_logo(&self, r: D2D_RECT_F) {

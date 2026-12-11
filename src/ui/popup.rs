@@ -475,7 +475,7 @@ impl SelectionPopup {
             palette.muted,
             &display.font_family,
             (display.font_size - 1).max(9),
-            3,
+            (display.spacing / 2).clamp(0, 12),
             false,
         )?;
         result_box.set_visible(false);
@@ -1086,10 +1086,14 @@ impl PopupInner {
             self.palette.muted,
             &self.display.font_family,
             (self.display.font_size - 1).max(9),
-            3,
+            (self.display.spacing / 2).clamp(0, 12),
         );
-        if self.is_word_card && !self.result.text.is_empty() {
-            let formatted = self.result.clone();
+        if !self.result.text.is_empty() && (self.is_word_card || !self.result.spans.is_empty()) {
+            let formatted = if self.is_word_card {
+                self.result.clone()
+            } else {
+                format_popup_rich(&self.result)
+            };
             self.result_box.set_rich_text(&formatted);
         }
     }
@@ -1355,11 +1359,7 @@ impl PopupInner {
                     } else {
                         self.result.text.clone()
                     };
-                    let body_spacing = if self.is_word_card {
-                        self.display.spacing.min(2)
-                    } else {
-                        self.display.spacing
-                    };
+                    let body_spacing = self.display.spacing;
 
                     let measure_body = |this: &Self, width_px: i32| -> i32 {
                         let inner_w = (width_px - this.px(28)).max(this.px(120));
@@ -3986,5 +3986,81 @@ mod tests {
             !unsafe { IsWindow(tip_hwnd).as_bool() },
             "tooltip HWND must be destroyed on popup WM_DESTROY"
         );
+    }
+
+    #[test]
+    fn selection_popup_applies_display_spacing_live_for_translations_and_word_cards() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, GetWindowRect, PeekMessageW, TranslateMessage, MSG,
+            PM_REMOVE,
+        };
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        let mut disp = DisplaySettings {
+            spacing: 0,
+            ..DisplaySettings::default()
+        };
+        let popup = SelectionPopup::create(Palette::for_dark(true), disp.clone(), |_| {})
+            .expect("create popup");
+        let hwnd = popup.hwnd();
+
+        let multi_line = "第一段较长译文用于验证划词浮窗在折成多行时严格按照用户设置的译文间距渲染行高，避免高间距被截断或忽略。\n第二段译文用于验证段落之间同样跟随间距变化。";
+        popup.start_card(RichText::plain("src"), 0, 140, 140, "译文", "…", false, false);
+        popup.complete(&RichText::plain(multi_line), false, "100 ms", false, None);
+        pump();
+
+        let height_now = || unsafe {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rc);
+            rc.bottom - rc.top
+        };
+
+        let h0 = height_now();
+        disp.spacing = 6;
+        popup.set_display(disp.clone());
+        let h6 = height_now();
+        disp.spacing = 16;
+        popup.set_display(disp.clone());
+        let h16 = height_now();
+        disp.spacing = 24;
+        popup.set_display(disp.clone());
+        let h24 = height_now();
+        assert!(
+            h0 < h6 && h6 < h16 && h16 < h24,
+            "normal popup height must strictly grow across spacing 0..24: h0={h0}, h6={h6}, h16={h16}, h24={h24}"
+        );
+
+        // Word Card mode must also honor display.spacing (previously hardcoded dyLineSpacing = 22).
+        let wc = r#"{"headword":"alignment","phonetic":"/əˈlaɪn.mənt/","senses":[{"pos":"n.","meaning":"排列，对齐；一致性，协调"}],"examples":[{"en":"The alignments of the stars were believed to influence human destiny.","zh":"星星的排列被认为会影响人类的命运。"}]}"#;
+        disp.spacing = 0;
+        popup.set_display(disp.clone());
+        popup.start_card(RichText::plain("alignment"), 0, 140, 140, "词卡释义", "…", false, false);
+        popup.set_word_card_mode(true, false);
+        popup.complete(&RichText::plain(wc), false, "120 ms", false, None);
+        pump();
+        let wc0 = height_now();
+        disp.spacing = 12;
+        popup.set_display(disp.clone());
+        let wc12 = height_now();
+        disp.spacing = 24;
+        popup.set_display(disp.clone());
+        let wc24 = height_now();
+        assert!(
+            wc0 + 20 < wc12 && wc12 + 20 < wc24,
+            "word card popup height must visibly scale across spacing 0..24: wc0={wc0}, wc12={wc12}, wc24={wc24}"
+        );
+
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump();
     }
 }

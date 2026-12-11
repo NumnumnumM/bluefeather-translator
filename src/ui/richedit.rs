@@ -360,12 +360,7 @@ impl RichEditBox {
     }
 
     pub fn scroll_state(&self) -> Option<ScrollState> {
-        let eff_spacing = if self.compact_spacing {
-            2
-        } else {
-            self.spacing_px
-        };
-        query_scroll_metrics(self.hwnd, self.font_pt, eff_spacing)
+        query_scroll_metrics(self.hwnd, self.font_pt, self.spacing_px)
     }
 
     pub fn scroll_to_top(&self) {
@@ -444,13 +439,10 @@ impl RichEditBox {
                 WPARAM(&mut p1 as *mut POINT as usize),
                 LPARAM(len),
             );
-            let eff_spacing = if self.compact_spacing {
-                2
-            } else {
-                self.spacing_px
-            };
             let line_h =
-                ((self.font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.5).ceil() as i32 + eff_spacing + 4;
+                ((self.font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.45).ceil() as i32
+                    + self.spacing_px
+                    + 4;
             if p1.y >= p0.y {
                 Some((p1.y - p0.y + line_h + pad_bottom).max(16))
             } else {
@@ -548,7 +540,7 @@ impl RichEditBox {
         RICH_SUBCLASSES.with(|m| {
             if let Some(entry) = m.borrow_mut().get_mut(&(self.hwnd.0 as isize)) {
                 entry.font_pt = font_pt;
-                entry.spacing_px = if self.compact_spacing { 2 } else { spacing_px };
+                entry.spacing_px = spacing_px;
             }
         });
         self.apply_style();
@@ -565,11 +557,6 @@ impl RichEditBox {
             return;
         }
         self.compact_spacing = compact;
-        RICH_SUBCLASSES.with(|m| {
-            if let Some(entry) = m.borrow_mut().get_mut(&(self.hwnd.0 as isize)) {
-                entry.spacing_px = if compact { 2 } else { self.spacing_px };
-            }
-        });
         self.apply_style();
     }
 
@@ -582,6 +569,20 @@ impl RichEditBox {
     }
 
     fn apply_style(&self) {
+        unsafe {
+            if self.read_only {
+                SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+            }
+        }
+        self.apply_style_unlocked();
+        unsafe {
+            if self.read_only {
+                SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+            }
+        }
+    }
+
+    fn apply_style_unlocked(&self) {
         let is_dark = ((self.bg_rgb >> 16) & 0xFF) < 128;
         apply_dark_control_theme(self.hwnd, is_dark);
         unsafe {
@@ -613,19 +614,15 @@ impl RichEditBox {
                 LPARAM(&cf as *const CHARFORMAT2W as isize),
             );
 
-            // Apply paragraph spacing & comfortable line height
+            // Apply proportional line spacing + paragraph spacing across the full 0..=24 px range
+            let (dy_line, dy_after) =
+                compute_para_spacing(self.font_pt, self.spacing_px, self.compact_spacing);
             let mut pf = PARAFORMAT2::default();
             pf.Base.cbSize = std::mem::size_of::<PARAFORMAT2>() as u32;
             pf.Base.dwMask = PFM_SPACEAFTER | PFM_LINESPACING;
-            if self.compact_spacing {
-                pf.dySpaceAfter = self.spacing_px.clamp(0, 4) * 9;
-                pf.bLineSpacingRule = 5;
-                pf.dyLineSpacing = 22;
-            } else {
-                pf.dySpaceAfter = self.spacing_px.max(0) * 15; // px -> twips
-                pf.bLineSpacingRule = 5; // multiple of 20 (24 = 1.2x + spacing)
-                pf.dyLineSpacing = 22 + (self.spacing_px.clamp(0, 16) / 2);
-            }
+            pf.dySpaceAfter = dy_after;
+            pf.bLineSpacingRule = 5; // multiples of 1/20th of the font's natural single-line height
+            pf.dyLineSpacing = dy_line;
             let sel = CHARRANGE { cpMin: 0, cpMax: -1 };
             SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&sel as *const CHARRANGE as isize));
             SendMessageW(
@@ -725,7 +722,7 @@ impl RichEditBox {
                 WPARAM(&st as *const SETTEXTEX as usize),
                 LPARAM(wide.as_ptr() as isize),
             );
-            self.apply_style();
+            self.apply_style_unlocked();
 
             if !content.spans.is_empty() {
                 // Convert Unicode scalar offsets to UTF-16 code unit offsets for RichEdit
@@ -822,6 +819,49 @@ impl RichEditBox {
     }
 }
 
+/// Compute Win32 RichEdit `PARAFORMAT2` `(dy_line_spacing_20ths, dy_space_after_twips)`
+/// for `bLineSpacingRule = 5` (multiples of 1/20th of the font's natural single-line height).
+///
+/// - `spacing_px == 0` produces exact `1.00x` (`20`) line spacing and `0` paragraph gap.
+/// - Every `+1 px` logical spacing adds ~`1 logical px` between wrapped lines across the
+///   full `0..=24 px` setting range, calibrated against `font_pt`.
+/// - Word cards (`compact = true`) still honor the full `spacing_px` line-spacing curve
+///   while using a lighter `dySpaceAfter` so dense `\n`-delimited dictionary lines do not
+///   double-inflate vertically.
+pub fn compute_para_spacing(font_pt: i32, spacing_px: i32, compact: bool) -> (i32, i32) {
+    let pt = font_pt.clamp(6, 36) as f32;
+    let sp = spacing_px.clamp(0, 32);
+    let natural_line_px = (pt * 1.733).max(10.0);
+    let extra_20ths = ((sp as f32) * 20.0 / natural_line_px).round() as i32;
+    let dy_line = (20 + extra_20ths).clamp(20, 120);
+    let dy_after = if compact { sp * 5 } else { sp * 10 };
+    (dy_line, dy_after)
+}
+
 fn hwnd_raw(h: HWND) -> HWND {
     h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn para_spacing_scales_faithfully_across_full_range_including_word_cards() {
+        assert_eq!(compute_para_spacing(12, 0, false), (20, 0));
+        assert_eq!(compute_para_spacing(12, 0, true), (20, 0));
+
+        // Strictly monotonic across 0 -> 6 -> 12 -> 18 -> 24 for both normal and Word Card modes.
+        let mut prev_norm = (0, -1);
+        let mut prev_card = (0, -1);
+        for sp in [0, 4, 6, 12, 18, 24] {
+            let norm = compute_para_spacing(12, sp, false);
+            let card = compute_para_spacing(12, sp, true);
+            assert!(norm.0 > prev_norm.0 && norm.1 > prev_norm.1, "normal failed at {sp}: {norm:?}");
+            assert!(card.0 > prev_card.0 && card.1 > prev_card.1, "card failed at {sp}: {card:?}");
+            assert_eq!(norm.0, card.0, "line spacing must match user setting in Word Card too");
+            prev_norm = norm;
+            prev_card = card;
+        }
+    }
 }
