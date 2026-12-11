@@ -27,9 +27,9 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, GetClientRect, GetParent, GetWindowRect, IsWindowVisible,
+    CallWindowProcW, CreateWindowExW, GetClientRect, GetParent, GetWindowLongPtrW, GetWindowRect,
     MoveWindow, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL,
-    ES_MULTILINE, ES_READONLY, ES_WANTRETURN, GWLP_WNDPROC, HMENU, SWP_FRAMECHANGED,
+    ES_MULTILINE, ES_READONLY, ES_WANTRETURN, GWLP_WNDPROC, GWL_STYLE, HMENU, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEWHEEL,
     WM_NCDESTROY, WM_SETREDRAW, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -738,7 +738,13 @@ impl RichEditBox {
 
     pub fn set_visible(&self, visible: bool) {
         unsafe {
-            if IsWindowVisible(self.hwnd).as_bool() != visible {
+            // Check this child's own WS_VISIBLE style bit rather than IsWindowVisible(),
+            // because IsWindowVisible() returns false whenever the parent window is still
+            // hidden during dialog construction — which would skip SW_HIDE and leak a
+            // stray 100x100 child at (0, 0) once the parent is later shown!
+            let has_visible =
+                (GetWindowLongPtrW(self.hwnd, GWL_STYLE) & (WS_VISIBLE.0 as isize)) != 0;
+            if has_visible != visible {
                 let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
             }
         }
@@ -1653,5 +1659,72 @@ mod tests {
         ];
         assert_eq!(valid_span_prefix_chars(10, &s1, &s2), 5);
         assert_eq!(valid_span_prefix_chars(10, &s1, &s1), 10);
+    }
+
+    #[test]
+    fn set_visible_false_clears_ws_visible_even_while_parent_is_hidden() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, IsWindowVisible, WS_POPUP,
+        };
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        // Hidden top-level host window (mimics CompareDialog / VocabDialog / SelectionPopup before ShowWindow)
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                200,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create hidden host")
+        };
+        let bx = RichEditBox::create_with_scrollbar(
+            parent,
+            999,
+            true,
+            0x1E222B,
+            0xF1F5F9,
+            "Microsoft YaHei UI",
+            11,
+            4,
+            false,
+        )
+        .expect("create child richedit");
+
+        // Hide child BEFORE parent is shown
+        bx.set_visible(false);
+        let style_after_hide = unsafe { GetWindowLongPtrW(bx.hwnd, GWL_STYLE) };
+        assert_eq!(
+            style_after_hide & (WS_VISIBLE.0 as isize),
+            0,
+            "WS_VISIBLE must be cleared even when parent is hidden"
+        );
+
+        // Once parent becomes visible, child must remain hidden (never leak at 0,0)
+        unsafe {
+            let _ = ShowWindow(parent, SW_SHOW);
+        }
+        assert!(
+            !unsafe { IsWindowVisible(bx.hwnd).as_bool() },
+            "hidden child RichEdit leaked visibly when parent was shown!"
+        );
+
+        // Toggling back to visible works cleanly
+        bx.set_visible(true);
+        assert!(unsafe { IsWindowVisible(bx.hwnd).as_bool() });
+        bx.set_visible(false);
+        assert!(!unsafe { IsWindowVisible(bx.hwnd).as_bool() });
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
     }
 }
