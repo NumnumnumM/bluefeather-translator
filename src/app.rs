@@ -2711,9 +2711,9 @@ impl App {
                         if origin.is_word_card() {
                             let (_, formatted) =
                                 format_word_card_rich(&self.main_source.text, &partial.text, true, true);
-                            self.main_win.set_result_rich(&formatted);
+                            self.main_win.stream_result_rich(&formatted);
                         } else {
-                            self.main_win.set_result_rich(&partial);
+                            self.main_win.stream_result_rich(&partial);
                         }
                         self.set_main_status(&status, false, false);
                     }
@@ -2731,7 +2731,7 @@ impl App {
                 let status = format!("正在翻译第 {done}/{total} 段…");
                 if origin.is_main() {
                     if self.main_job.as_ref().is_some_and(|j| j.id == id) {
-                        self.main_win.set_result_rich(&partial);
+                        self.main_win.stream_result_rich(&partial);
                         self.set_main_status(&status, false, false);
                     }
                 } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
@@ -2780,7 +2780,7 @@ impl App {
                     self.main_favourite = record_id
                         .and_then(|rid| self.history.get(rid).ok().flatten())
                         .is_some_and(|r| r.favourite);
-                    self.main_win.set_result_rich(&display_result);
+                    self.main_win.finish_result_rich(&display_result);
                     let result_badge = if let Some(pm) = origin.polish_mode() {
                         format!("润色 · {}", pm.label())
                     } else if origin == JobOrigin::MainBackTranslate {

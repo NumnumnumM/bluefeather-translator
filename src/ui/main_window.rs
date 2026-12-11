@@ -19,7 +19,7 @@ use crate::platform::theme::{
 use crate::ui::d2d::{BtnStyle, Canvas, CaptionBtnKind, D2dSurface, HitBox, IconKind};
 use crate::ui::dialogs::short_mirror_label;
 use crate::ui::palette::{blend_rgb, Palette};
-use crate::ui::richedit::RichEditBox;
+use crate::ui::richedit::{RichEditBox, StreamRevealer};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -333,6 +333,7 @@ struct MainInner {
     surface: D2dSurface,
     source_box: RichEditBox,
     result_box: RichEditBox,
+    result_revealer: StreamRevealer,
     // Native single-line Edit controls shown only inside Settings -> Model -> Cloud
     cloud_url_edit: HWND,
     cloud_model_edit: HWND,
@@ -534,6 +535,7 @@ impl MainWindow {
             surface: D2dSurface::new(hwnd),
             source_box,
             result_box,
+            result_revealer: StreamRevealer::new(),
             cloud_url_edit,
             cloud_model_edit,
             cloud_key_edit,
@@ -655,6 +657,7 @@ impl MainWindow {
                 if let Some(m) = b.as_mut() {
                     m.clear_tooltip();
                     m.stop_anim();
+                    m.result_box.finish_fade_immediately();
                     m.hover = None;
                     m.hover_t.clear();
                     m.surface.discard();
@@ -691,8 +694,54 @@ impl MainWindow {
     pub fn set_result_rich(&self, content: &crate::core::rich_text::RichText) {
         MAIN_INST.with(|c| {
             if let Some(m) = c.borrow_mut().as_mut() {
+                m.result_revealer.reset();
+                m.result_box.clear_fade();
                 m.result_box.set_rich_text(content);
                 m.state.has_result = !content.text.is_empty();
+                m.repaint();
+            }
+        });
+    }
+
+    /// Feed a streaming partial `RichText` snapshot into the 60 FPS smooth revealer +
+    /// liquid-ink fade-in engine so tokens glide smoothly instead of popping abruptly.
+    pub fn stream_result_rich(&self, partial: &crate::core::rich_text::RichText) {
+        MAIN_INST.with(|c| {
+            if let Some(m) = c.borrow_mut().as_mut() {
+                let first_chunk = !m.result_revealer.is_active();
+                if first_chunk {
+                    m.result_box.clear_fade();
+                    m.result_box.set_plain("");
+                }
+                m.result_revealer.push_partial(partial);
+                if let Some(slice) = m.result_revealer.advance(0.016) {
+                    m.result_box.set_rich_text_animated(&slice, 0.0, true);
+                }
+                m.state.has_result = !partial.text.is_empty();
+                m.ensure_anim_running();
+                m.repaint();
+            }
+        });
+    }
+
+    /// Finalize a translation into `result_box`: commits 100% of the final text immediately
+    /// (for instant Copy/selection) while smoothly sweeping any remaining newly-added characters
+    /// from background into crisp ink over ~240ms.
+    pub fn finish_result_rich(&self, content: &crate::core::rich_text::RichText) {
+        MAIN_INST.with(|c| {
+            if let Some(m) = c.borrow_mut().as_mut() {
+                let was_streaming = m.result_revealer.is_active();
+                if !was_streaming {
+                    m.result_box.clear_fade();
+                    m.result_box.set_plain("");
+                }
+                m.result_revealer.finish(content);
+                let stagger = if was_streaming { 14.0 } else { 10.0 };
+                m.result_box.set_rich_text_animated(content, stagger, false);
+                m.state.has_result = !content.text.is_empty();
+                if m.result_box.has_active_fade() {
+                    m.ensure_anim_running();
+                }
                 m.repaint();
             }
         });
@@ -896,6 +945,7 @@ impl MainInner {
         self.last_anim_tick = Some(now);
 
         let mut any_moving = false;
+        let mut need_chrome_repaint = false;
         let hover_step = dt / HOVER_FADE_SECS;
         if let Some(h) = self.hover {
             self.hover_t.entry(h).or_insert(0.0);
@@ -904,6 +954,9 @@ impl MainInner {
         for (&id, val) in self.hover_t.iter_mut() {
             let target = if self.hover == Some(id) { 1.0 } else { 0.0 };
             if (*val - target).abs() <= hover_step {
+                if (*val - target).abs() > f32::EPSILON {
+                    need_chrome_repaint = true;
+                }
                 *val = target;
                 if target == 0.0 {
                     stale.push(id);
@@ -911,9 +964,11 @@ impl MainInner {
             } else if *val < target {
                 *val = (*val + hover_step).min(1.0);
                 any_moving = true;
+                need_chrome_repaint = true;
             } else {
                 *val = (*val - hover_step).max(0.0);
                 any_moving = true;
+                need_chrome_repaint = true;
             }
         }
         for id in stale {
@@ -925,20 +980,40 @@ impl MainInner {
             let target = if on { 1.0 } else { 0.0 };
             let val = self.toggle_t.entry(id).or_insert(target);
             if (*val - target).abs() <= toggle_step {
+                if (*val - target).abs() > f32::EPSILON {
+                    need_chrome_repaint = true;
+                }
                 *val = target;
             } else if *val < target {
                 *val = (*val + toggle_step).min(1.0);
                 any_moving = true;
+                need_chrome_repaint = true;
             } else {
                 *val = (*val - toggle_step).max(0.0);
                 any_moving = true;
+                need_chrome_repaint = true;
             }
+        }
+
+        if self.result_revealer.has_pending() {
+            if let Some(slice) = self.result_revealer.advance(dt) {
+                self.result_box.set_rich_text_animated(&slice, 0.0, true);
+                need_chrome_repaint = true;
+            }
+            if self.result_revealer.has_pending() {
+                any_moving = true;
+            }
+        }
+        if self.result_box.tick_fade() {
+            any_moving = true;
         }
 
         if !any_moving {
             self.stop_anim();
         }
-        self.repaint();
+        if need_chrome_repaint {
+            self.repaint();
+        }
     }
 
     fn arm_tooltip_for_hover(&mut self) {

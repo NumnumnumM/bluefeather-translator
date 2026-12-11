@@ -2,26 +2,30 @@
 //! rounded cards: full Chinese IME, undo/redo, rich inline bold/italic/underline spans,
 //! O(1) incremental streaming append, and precise height measurement.
 
-use crate::core::rich_text::{InlineStyle, RichText};
+use crate::core::rich_text::{InlineStyle, RichText, StyleSpan};
 use crate::platform::theme::{apply_dark_control_theme, rgb_to_colorref, window_dpi};
+use crate::ui::palette::blend_rgb;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::UI::Controls::RichEdit::{
     CFE_BOLD, CFE_ITALIC, CFE_UNDERLINE, CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE,
-    CFM_UNDERLINE, CHARFORMAT2W, CHARRANGE, EM_EXSETSEL, EM_GETSCROLLPOS, EM_GETTEXTEX,
-    EM_GETTEXTLENGTHEX, EM_REQUESTRESIZE, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK,
-    EM_SETPARAFORMAT, EM_SETSCROLLPOS, EM_SETTEXTEX, ENM_CHANGE, ENM_REQUESTRESIZE,
-    EN_REQUESTRESIZE, GETTEXTEX, GETTEXTLENGTHEX, GTL_DEFAULT, GTL_NUMCHARS, PARAFORMAT2,
-    PFM_LINESPACING, PFM_SPACEAFTER, REQRESIZE, SCF_ALL, SCF_SELECTION, SETTEXTEX, ST_DEFAULT,
+    CFM_UNDERLINE, CHARFORMAT2W, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
+    EM_GETTEXTEX, EM_GETTEXTLENGTHEX, EM_REQUESTRESIZE, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT,
+    EM_SETEVENTMASK, EM_SETPARAFORMAT, EM_SETSCROLLPOS, EM_SETTEXTEX, ENM_CHANGE,
+    ENM_REQUESTRESIZE, EN_REQUESTRESIZE, GETTEXTEX, GETTEXTLENGTHEX, GTL_DEFAULT, GTL_NUMCHARS,
+    PARAFORMAT2, PFM_LINESPACING, PFM_SPACEAFTER, REQRESIZE, SCF_ALL, SCF_SELECTION, SETTEXTEX,
+    ST_DEFAULT,
 };
 use windows::Win32::UI::Controls::{
     EM_GETLINECOUNT, EM_POSFROMCHAR, EM_REPLACESEL, EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL, NMHDR,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, GetClientRect, GetParent, MoveWindow, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
@@ -211,11 +215,217 @@ pub fn ensure_richedit_loaded() {
     });
 }
 
+/// Duration (seconds) over which newly revealed streaming characters glide from
+/// background color into full crisp ink via cubic ease-out.
+const INK_FADE_DURATION_SECS: f32 = 0.24;
+
+/// Maximum total stagger window (seconds) across trailing micro-cohorts during
+/// instant or completion reveals so full paragraphs still settle swiftly.
+const MAX_STAGGER_SECS: f32 = 0.16;
+
+/// Adaptive 60 FPS character pacer that smooths bursty LLM SSE token streams into
+/// a steady, fluid reading ribbon without lagging behind fast cloud engines.
+#[derive(Debug, Default, Clone)]
+pub struct StreamRevealer {
+    target: RichText,
+    target_chars: usize,
+    displayed_chars: usize,
+    budget: f32,
+    active: bool,
+}
+
+impl StreamRevealer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.target = RichText::default();
+        self.target_chars = 0;
+        self.displayed_chars = 0;
+        self.budget = 0.0;
+        self.active = false;
+    }
+
+    /// Feed the latest cumulative partial `RichText` snapshot from a streaming engine.
+    pub fn push_partial(&mut self, incoming: &RichText) {
+        let normalized = normalize_newlines(&incoming.text);
+        let common = common_prefix_chars(&self.target.text, &normalized);
+        if common < self.displayed_chars {
+            self.displayed_chars = common;
+        }
+        self.target_chars = normalized.chars().count();
+        self.target = RichText {
+            text: normalized,
+            spans: incoming.spans.clone(),
+        };
+        if !self.active && self.target_chars > 0 {
+            // Seed immediate first-frame glide so there is zero perceived latency
+            self.budget = self.budget.max(1.0);
+        }
+        self.active = true;
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.active && self.displayed_chars < self.target_chars
+    }
+
+    /// Advance the reveal frontier by `dt_secs` and return the next sliced `RichText`
+    /// snapshot if at least one new character is ready to glide into view.
+    pub fn advance(&mut self, dt_secs: f32) -> Option<RichText> {
+        if !self.active || self.displayed_chars >= self.target_chars {
+            return None;
+        }
+        let backlog = (self.target_chars - self.displayed_chars) as f32;
+        let dt = dt_secs.clamp(0.004, 0.05);
+        // Smooth adaptive curve: gentle 34-55 chars/sec for small bursts,
+        // smoothly scaling up to 360 chars/sec so fast cloud engines never lag behind.
+        let rate = (34.0 + backlog * 5.8).min(360.0);
+        self.budget = (self.budget + rate * dt).min(backlog);
+        let step = self.budget.floor() as usize;
+        if step == 0 {
+            return None;
+        }
+        self.budget -= step as f32;
+        self.displayed_chars = (self.displayed_chars + step).min(self.target_chars);
+        Some(slice_rich_text(&self.target, self.displayed_chars))
+    }
+
+    /// Mark streaming finished and advance cursor to full final content.
+    pub fn finish(&mut self, final_content: &RichText) {
+        let normalized = normalize_newlines(&final_content.text);
+        self.target_chars = normalized.chars().count();
+        self.displayed_chars = self.target_chars;
+        self.target = RichText {
+            text: normalized,
+            spans: final_content.spans.clone(),
+        };
+        self.budget = 0.0;
+        self.active = false;
+    }
+}
+
+fn normalize_newlines(s: &str) -> String {
+    if !s.contains('\r') {
+        s.to_string()
+    } else {
+        s.replace("\r\n", "\n").replace('\r', "\n")
+    }
+}
+
+/// Count the longest matching prefix in Unicode scalar values.
+pub fn common_prefix_chars(a: &str, b: &str) -> usize {
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+/// Slice a `RichText` to its first `max_chars` Unicode scalars, trimming spans cleanly.
+pub fn slice_rich_text(rt: &RichText, max_chars: usize) -> RichText {
+    if max_chars == 0 {
+        return RichText::default();
+    }
+    let byte_end = rt
+        .text
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(rt.text.len());
+    let text = rt.text[..byte_end].to_string();
+    let spans = if rt.spans.is_empty() {
+        Vec::new()
+    } else {
+        rt.spans
+            .iter()
+            .filter_map(|sp| {
+                if sp.start >= max_chars {
+                    return None;
+                }
+                let end = sp.end.min(max_chars);
+                if end > sp.start {
+                    Some(StyleSpan {
+                        start: sp.start,
+                        end,
+                        styles: sp.styles,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    RichText { text, spans }
+}
+
+/// Largest character prefix `<= common_chars` where formatting spans are unchanged
+/// between `old_spans` and `new_spans`.
+fn valid_span_prefix_chars(
+    common_chars: usize,
+    old_spans: &[StyleSpan],
+    new_spans: &[StyleSpan],
+) -> usize {
+    if old_spans.is_empty() && new_spans.is_empty() {
+        return common_chars;
+    }
+    let mut limit = common_chars;
+    let mut oi = 0usize;
+    let mut ni = 0usize;
+    while oi < old_spans.len() || ni < new_spans.len() {
+        let o = old_spans.get(oi).filter(|s| s.start < limit);
+        let n = new_spans.get(ni).filter(|s| s.start < limit);
+        match (o, n) {
+            (None, None) => break,
+            (Some(a), Some(b))
+                if a.start == b.start && a.end == b.end && a.styles == b.styles =>
+            {
+                oi += 1;
+                ni += 1;
+            }
+            (Some(a), Some(b)) => {
+                limit = limit.min(a.start.min(b.start));
+                break;
+            }
+            (Some(a), None) => {
+                limit = limit.min(a.start);
+                break;
+            }
+            (None, Some(b)) => {
+                limit = limit.min(b.start);
+                break;
+            }
+        }
+    }
+    limit
+}
+
+/// Cubic ease-out progress curve `[0.0, 1.0]` for smooth liquid-ink character reveal.
+pub fn compute_fade_progress(elapsed_secs: f32, duration_secs: f32) -> f32 {
+    if elapsed_secs <= 0.0 || duration_secs <= 0.0 {
+        return 0.0;
+    }
+    let t = (elapsed_secs / duration_secs).clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+#[derive(Clone, Copy)]
+struct FadeCohort {
+    utf16_start: i32,
+    utf16_end: i32,
+    target_rgb: u32,
+    started_at: Instant,
+    duration_secs: f32,
+    last_rgb: u32,
+}
+
 pub struct RichEditBox {
     pub hwnd: HWND,
     pub read_only: bool,
     last_plain: String,
+    last_spans: Vec<StyleSpan>,
     has_spans: bool,
+    fade_cohorts: Vec<FadeCohort>,
     bg_rgb: u32,
     fg_rgb: u32,
     accent_rgb: u32,
@@ -340,7 +550,9 @@ impl RichEditBox {
             hwnd,
             read_only,
             last_plain: String::new(),
+            last_spans: Vec::new(),
             has_spans: false,
+            fade_cohorts: Vec::new(),
             bg_rgb,
             fg_rgb,
             accent_rgb,
@@ -543,6 +755,7 @@ impl RichEditBox {
                 entry.spacing_px = spacing_px;
             }
         });
+        self.fade_cohorts.clear();
         self.apply_style();
     }
 
@@ -557,6 +770,7 @@ impl RichEditBox {
             return;
         }
         self.compact_spacing = compact;
+        self.fade_cohorts.clear();
         self.apply_style();
     }
 
@@ -565,7 +779,55 @@ impl RichEditBox {
             return;
         }
         self.fg_rgb = fg_rgb;
+        self.fade_cohorts.clear();
         self.apply_style();
+    }
+
+    pub fn has_active_fade(&self) -> bool {
+        !self.fade_cohorts.is_empty()
+    }
+
+    pub fn clear_fade(&mut self) {
+        self.fade_cohorts.clear();
+    }
+
+    /// Snap any active fade cohorts immediately to their crisp target colors (e.g. when hiding window).
+    pub fn finish_fade_immediately(&mut self) {
+        if self.fade_cohorts.is_empty() {
+            return;
+        }
+        let pending: Vec<(i32, i32, u32)> = self
+            .fade_cohorts
+            .drain(..)
+            .map(|c| (c.utf16_start, c.utf16_end, c.target_rgb))
+            .collect();
+        unsafe {
+            let mut prev_sel = CHARRANGE::default();
+            SendMessageW(
+                self.hwnd,
+                EM_EXGETSEL,
+                WPARAM(0),
+                LPARAM(&mut prev_sel as *mut CHARRANGE as isize),
+            );
+            SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+            if self.read_only {
+                SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+            }
+            for (s, e, rgb) in pending {
+                self.apply_color_range(s, e, rgb);
+            }
+            SendMessageW(
+                self.hwnd,
+                EM_EXSETSEL,
+                WPARAM(0),
+                LPARAM(&prev_sel as *const CHARRANGE as isize),
+            );
+            if self.read_only {
+                SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+            }
+            SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
     }
 
     fn apply_style(&self) {
@@ -673,11 +935,452 @@ impl RichEditBox {
         }
     }
 
-    /// Set full `RichText` with O(1) incremental append optimization during streaming!
-    pub fn set_rich_text(&mut self, content: &RichText) {
-        let normalized = content.text.replace("\r\n", "\n").replace('\r', "\n");
+    fn span_target_rgb(&self, styles: InlineStyle) -> u32 {
+        if styles.contains(InlineStyle::ACCENT) {
+            self.accent_rgb
+        } else if styles.contains(InlineStyle::MUTED) {
+            self.muted_rgb
+        } else if styles.contains(InlineStyle::CODE) {
+            self.code_rgb
+        } else {
+            self.fg_rgb
+        }
+    }
 
-        // O(1) streaming fast path: plain text growing monotonically
+    fn char_target_rgb(&self, char_idx: usize, spans: &[StyleSpan]) -> u32 {
+        let mut rgb = self.fg_rgb;
+        for sp in spans {
+            if sp.start <= char_idx
+                && char_idx < sp.end
+                && (sp.styles.contains(InlineStyle::ACCENT)
+                    || sp.styles.contains(InlineStyle::MUTED)
+                    || sp.styles.contains(InlineStyle::CODE))
+            {
+                rgb = self.span_target_rgb(sp.styles);
+            }
+        }
+        rgb
+    }
+
+    unsafe fn apply_base_char_format_range(&self, start_u16: i32, end_u16: i32, color_rgb: u32) {
+        if start_u16 >= end_u16 {
+            return;
+        }
+        let cr = CHARRANGE {
+            cpMin: start_u16,
+            cpMax: end_u16,
+        };
+        SendMessageW(
+            self.hwnd,
+            EM_EXSETSEL,
+            WPARAM(0),
+            LPARAM(&cr as *const CHARRANGE as isize),
+        );
+        let mut cf = CHARFORMAT2W::default();
+        cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+        cf.Base.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
+        cf.Base.yHeight = self.font_pt.clamp(6, 36) * 20;
+        cf.Base.crTextColor = COLORREF(rgb_to_colorref(color_rgb));
+        cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(0);
+        let face_u16: Vec<u16> = self.font_family.encode_utf16().collect();
+        let copy_len = face_u16.len().min(cf.Base.szFaceName.len() - 1);
+        cf.Base.szFaceName[..copy_len].copy_from_slice(&face_u16[..copy_len]);
+        SendMessageW(
+            self.hwnd,
+            EM_SETCHARFORMAT,
+            WPARAM(SCF_SELECTION as usize),
+            LPARAM(&cf as *const CHARFORMAT2W as isize),
+        );
+    }
+
+    unsafe fn apply_color_range(&self, start_u16: i32, end_u16: i32, rgb: u32) {
+        if start_u16 >= end_u16 {
+            return;
+        }
+        let cr = CHARRANGE {
+            cpMin: start_u16,
+            cpMax: end_u16,
+        };
+        SendMessageW(
+            self.hwnd,
+            EM_EXSETSEL,
+            WPARAM(0),
+            LPARAM(&cr as *const CHARRANGE as isize),
+        );
+        let mut cf = CHARFORMAT2W::default();
+        cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+        cf.Base.dwMask = CFM_COLOR;
+        cf.Base.crTextColor = COLORREF(rgb_to_colorref(rgb));
+        SendMessageW(
+            self.hwnd,
+            EM_SETCHARFORMAT,
+            WPARAM(SCF_SELECTION as usize),
+            LPARAM(&cf as *const CHARFORMAT2W as isize),
+        );
+    }
+
+    unsafe fn apply_spans_range(&self, spans: &[StyleSpan], utf16_map: &[i32], from_char: usize) {
+        let total_u16 = *utf16_map.last().unwrap_or(&0);
+        for sp in spans {
+            if sp.end <= from_char {
+                continue;
+            }
+            let sc_idx = sp.start.max(from_char);
+            let s = *utf16_map.get(sc_idx).unwrap_or(&total_u16);
+            let e = *utf16_map.get(sp.end).unwrap_or(&total_u16);
+            if s >= e {
+                continue;
+            }
+            let cr = CHARRANGE { cpMin: s, cpMax: e };
+            SendMessageW(
+                self.hwnd,
+                EM_EXSETSEL,
+                WPARAM(0),
+                LPARAM(&cr as *const CHARRANGE as isize),
+            );
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+            let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
+            let mut eff = 0u32;
+            if sp.styles.contains(InlineStyle::BOLD) || sp.styles.contains(InlineStyle::HEADING) {
+                eff |= CFE_BOLD.0;
+            }
+            if sp.styles.contains(InlineStyle::ITALIC) {
+                eff |= CFE_ITALIC.0;
+            }
+            if sp.styles.contains(InlineStyle::UNDERLINE) {
+                eff |= CFE_UNDERLINE.0;
+            }
+            if sp.styles.contains(InlineStyle::HEADING) {
+                mask |= CFM_SIZE;
+                cf.Base.yHeight = (self.font_pt + 2).clamp(8, 36) * 20;
+            }
+            if sp.styles.contains(InlineStyle::ACCENT)
+                || sp.styles.contains(InlineStyle::MUTED)
+                || sp.styles.contains(InlineStyle::CODE)
+            {
+                mask |= CFM_COLOR;
+                cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.span_target_rgb(sp.styles)));
+            }
+            cf.Base.dwMask = mask;
+            cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(eff);
+            SendMessageW(
+                self.hwnd,
+                EM_SETCHARFORMAT,
+                WPARAM(SCF_SELECTION as usize),
+                LPARAM(&cf as *const CHARFORMAT2W as isize),
+            );
+        }
+    }
+
+    /// Incrementally update `RichText` with zero-flicker common-prefix diffing and
+    /// smooth 60 FPS liquid-ink color fade-in on newly revealed characters.
+    ///
+    /// - `stagger_ms == 0.0`: ideal during 60 FPS frame-paced streaming (each frame's
+    ///   newly revealed characters enter softly at 10% ink and glide to 100% over 240ms).
+    /// - `stagger_ms > 0.0`: ideal when flushing a trailing burst or cached result so
+    ///   100% of the text is immediately present for Copy/auto-height while visually
+    ///   sweeping smoothly left-to-right across the newly added range.
+    pub fn set_rich_text_animated(
+        &mut self,
+        content: &RichText,
+        stagger_ms: f32,
+        follow_bottom: bool,
+    ) {
+        let normalized = normalize_newlines(&content.text);
+        if normalized == self.last_plain && content.spans == self.last_spans {
+            return;
+        }
+        if normalized.is_empty() {
+            self.set_rich_text(content);
+            return;
+        }
+
+        let common_chars = common_prefix_chars(&self.last_plain, &normalized);
+        let valid_prefix = valid_span_prefix_chars(common_chars, &self.last_spans, &content.spans);
+
+        let mut utf16_map: Vec<i32> = Vec::with_capacity(normalized.chars().count() + 1);
+        let mut u16_pos = 0i32;
+        for ch in normalized.chars() {
+            utf16_map.push(u16_pos);
+            u16_pos += ch.len_utf16() as i32;
+        }
+        utf16_map.push(u16_pos);
+        let total_chars = utf16_map.len() - 1;
+        let prefix_u16 = *utf16_map.get(valid_prefix).unwrap_or(&0);
+        let total_u16 = u16_pos;
+
+        // Trim any existing fade cohorts affected by the replacement boundary
+        self.fade_cohorts.retain_mut(|coh| {
+            if coh.utf16_start >= prefix_u16 {
+                return false;
+            }
+            if coh.utf16_end > prefix_u16 {
+                coh.utf16_end = prefix_u16;
+            }
+            coh.utf16_end > coh.utf16_start
+        });
+
+        unsafe {
+            let mut prev_sel = CHARRANGE::default();
+            SendMessageW(
+                self.hwnd,
+                EM_EXGETSEL,
+                WPARAM(0),
+                LPARAM(&mut prev_sel as *mut CHARRANGE as isize),
+            );
+            let mut prev_scroll = POINT::default();
+            SendMessageW(
+                self.hwnd,
+                EM_GETSCROLLPOS,
+                WPARAM(0),
+                LPARAM(&mut prev_scroll as *mut POINT as isize),
+            );
+            let was_near_bottom = if follow_bottom {
+                match self.scroll_state() {
+                    None => true,
+                    Some(st) => st.max_scroll <= 0 || prev_scroll.y >= st.max_scroll - 28,
+                }
+            } else {
+                false
+            };
+
+            SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+            if self.read_only {
+                SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+            }
+
+            if valid_prefix == 0 {
+                let st = SETTEXTEX {
+                    flags: ST_DEFAULT,
+                    codepage: 1200,
+                };
+                let wide = HSTRING::from(&normalized);
+                SendMessageW(
+                    self.hwnd,
+                    EM_SETTEXTEX,
+                    WPARAM(&st as *const SETTEXTEX as usize),
+                    LPARAM(wide.as_ptr() as isize),
+                );
+                self.apply_style_unlocked();
+                if !content.spans.is_empty() {
+                    self.apply_spans_range(&content.spans, &utf16_map, 0);
+                }
+            } else {
+                let byte_start = normalized
+                    .char_indices()
+                    .nth(valid_prefix)
+                    .map(|(i, _)| i)
+                    .unwrap_or(normalized.len());
+                let suffix = &normalized[byte_start..];
+                let cr = CHARRANGE {
+                    cpMin: prefix_u16,
+                    cpMax: -1,
+                };
+                SendMessageW(
+                    self.hwnd,
+                    EM_EXSETSEL,
+                    WPARAM(0),
+                    LPARAM(&cr as *const CHARRANGE as isize),
+                );
+                let wide = HSTRING::from(suffix);
+                SendMessageW(
+                    self.hwnd,
+                    EM_REPLACESEL,
+                    WPARAM(0),
+                    LPARAM(wide.as_ptr() as isize),
+                );
+                if total_u16 > prefix_u16 {
+                    self.apply_base_char_format_range(prefix_u16, total_u16, self.fg_rgb);
+                    if !content.spans.is_empty() {
+                        self.apply_spans_range(&content.spans, &utf16_map, valid_prefix);
+                    }
+                }
+            }
+
+            // Enqueue smooth liquid-ink fade cohorts for genuinely new trailing characters
+            let fade_from = common_chars.min(total_chars);
+            if total_chars > fade_from {
+                let new_len = total_chars - fade_from;
+                let max_chunk = if stagger_ms > 0.0 {
+                    ((new_len as f32) / 14.0).ceil().max(2.0) as usize
+                } else {
+                    new_len.max(1)
+                };
+                let now = Instant::now();
+                let mut cursor = fade_from;
+                let mut wave_idx = 0usize;
+                while cursor < total_chars {
+                    let target_rgb = self.char_target_rgb(cursor, &content.spans);
+                    let mut end_c = cursor + 1;
+                    while end_c < total_chars
+                        && (end_c - cursor) < max_chunk
+                        && self.char_target_rgb(end_c, &content.spans) == target_rgb
+                    {
+                        end_c += 1;
+                    }
+                    let u_start = utf16_map[cursor];
+                    let u_end = utf16_map[end_c];
+                    if u_end > u_start {
+                        let delay_s = if stagger_ms > 0.0 {
+                            ((wave_idx as f32) * stagger_ms / 1000.0).min(MAX_STAGGER_SECS)
+                        } else {
+                            0.0
+                        };
+                        let init_rgb = blend_rgb(self.bg_rgb, target_rgb, 0.10);
+                        self.apply_color_range(u_start, u_end, init_rgb);
+                        self.fade_cohorts.push(FadeCohort {
+                            utf16_start: u_start,
+                            utf16_end: u_end,
+                            target_rgb,
+                            started_at: now + Duration::from_secs_f32(delay_s),
+                            duration_secs: INK_FADE_DURATION_SECS,
+                            last_rgb: init_rgb,
+                        });
+                        wave_idx += 1;
+                    }
+                    cursor = end_c;
+                }
+            }
+
+            let restore_sel = if prev_sel.cpMin != prev_sel.cpMax {
+                CHARRANGE {
+                    cpMin: prev_sel.cpMin.clamp(0, total_u16),
+                    cpMax: prev_sel.cpMax.clamp(0, total_u16),
+                }
+            } else {
+                CHARRANGE { cpMin: 0, cpMax: 0 }
+            };
+            SendMessageW(
+                self.hwnd,
+                EM_EXSETSEL,
+                WPARAM(0),
+                LPARAM(&restore_sel as *const CHARRANGE as isize),
+            );
+            if follow_bottom && was_near_bottom {
+                if let Some(st) = self.scroll_state() {
+                    let pt = POINT {
+                        x: 0,
+                        y: st.max_scroll.max(0),
+                    };
+                    SendMessageW(
+                        self.hwnd,
+                        EM_SETSCROLLPOS,
+                        WPARAM(0),
+                        LPARAM(&pt as *const POINT as isize),
+                    );
+                }
+            } else {
+                SendMessageW(
+                    self.hwnd,
+                    EM_SETSCROLLPOS,
+                    WPARAM(0),
+                    LPARAM(&prev_scroll as *const POINT as isize),
+                );
+            }
+
+            SendMessageW(self.hwnd, EM_SETMODIFY, WPARAM(0), LPARAM(0));
+            if self.read_only {
+                SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+            }
+            SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+
+        self.last_plain = normalized;
+        self.last_spans = content.spans.clone();
+        self.has_spans = !content.spans.is_empty();
+    }
+
+    /// Advance active liquid-ink fade-in cohorts by one 60 FPS frame.
+    /// Returns `true` while any cohort is still animating; `false` when 100% settled (0% idle CPU).
+    pub fn tick_fade(&mut self) -> bool {
+        if self.fade_cohorts.is_empty() {
+            return false;
+        }
+        unsafe {
+            // Never disturb an active mouse drag-selection inside this RichEdit
+            if GetCapture() == self.hwnd {
+                return true;
+            }
+        }
+        let now = Instant::now();
+        let mut updates: Vec<(i32, i32, u32)> = Vec::new();
+        for coh in &mut self.fade_cohorts {
+            let elapsed = if now >= coh.started_at {
+                now.saturating_duration_since(coh.started_at).as_secs_f32()
+            } else {
+                0.0
+            };
+            let eased = compute_fade_progress(elapsed, coh.duration_secs);
+            let alpha = (0.10 + 0.90 * eased).clamp(0.10, 1.0);
+            let next_rgb = if eased >= 0.999 {
+                coh.target_rgb
+            } else {
+                blend_rgb(self.bg_rgb, coh.target_rgb, alpha)
+            };
+            if next_rgb != coh.last_rgb {
+                coh.last_rgb = next_rgb;
+                updates.push((coh.utf16_start, coh.utf16_end, next_rgb));
+            }
+        }
+
+        if !updates.is_empty() {
+            unsafe {
+                let mut prev_sel = CHARRANGE::default();
+                SendMessageW(
+                    self.hwnd,
+                    EM_EXGETSEL,
+                    WPARAM(0),
+                    LPARAM(&mut prev_sel as *mut CHARRANGE as isize),
+                );
+                let mut prev_scroll = POINT::default();
+                SendMessageW(
+                    self.hwnd,
+                    EM_GETSCROLLPOS,
+                    WPARAM(0),
+                    LPARAM(&mut prev_scroll as *mut POINT as isize),
+                );
+                SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0));
+                if self.read_only {
+                    SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+                }
+                for (s, e, rgb) in updates {
+                    self.apply_color_range(s, e, rgb);
+                }
+                SendMessageW(
+                    self.hwnd,
+                    EM_EXSETSEL,
+                    WPARAM(0),
+                    LPARAM(&prev_sel as *const CHARRANGE as isize),
+                );
+                SendMessageW(
+                    self.hwnd,
+                    EM_SETSCROLLPOS,
+                    WPARAM(0),
+                    LPARAM(&prev_scroll as *const POINT as isize),
+                );
+                if self.read_only {
+                    SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+                }
+                SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+        }
+
+        self.fade_cohorts.retain(|coh| {
+            now < coh.started_at + Duration::from_secs_f32(coh.duration_secs)
+                || coh.last_rgb != coh.target_rgb
+        });
+        !self.fade_cohorts.is_empty()
+    }
+
+    /// Set full `RichText` immediately (with O(1) incremental append optimization).
+    pub fn set_rich_text(&mut self, content: &RichText) {
+        let normalized = normalize_newlines(&content.text);
+        self.fade_cohorts.clear();
+
+        // O(1) fast path: plain text growing monotonically
         if content.spans.is_empty()
             && !self.has_spans
             && !self.last_plain.is_empty()
@@ -725,7 +1428,6 @@ impl RichEditBox {
             self.apply_style_unlocked();
 
             if !content.spans.is_empty() {
-                // Convert Unicode scalar offsets to UTF-16 code unit offsets for RichEdit
                 let mut utf16_map: Vec<i32> = Vec::with_capacity(normalized.chars().count() + 1);
                 let mut u16_pos = 0i32;
                 for ch in normalized.chars() {
@@ -733,51 +1435,7 @@ impl RichEditBox {
                     u16_pos += ch.len_utf16() as i32;
                 }
                 utf16_map.push(u16_pos);
-
-                for sp in &content.spans {
-                    let s = *utf16_map.get(sp.start).unwrap_or(&u16_pos);
-                    let e = *utf16_map.get(sp.end).unwrap_or(&u16_pos);
-                    if s >= e {
-                        continue;
-                    }
-                    let cr = CHARRANGE { cpMin: s, cpMax: e };
-                    SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&cr as *const CHARRANGE as isize));
-                    let mut cf = CHARFORMAT2W::default();
-                    cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
-                    let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
-                    let mut eff = 0u32;
-                    if sp.styles.contains(InlineStyle::BOLD) || sp.styles.contains(InlineStyle::HEADING) {
-                        eff |= CFE_BOLD.0;
-                    }
-                    if sp.styles.contains(InlineStyle::ITALIC) {
-                        eff |= CFE_ITALIC.0;
-                    }
-                    if sp.styles.contains(InlineStyle::UNDERLINE) {
-                        eff |= CFE_UNDERLINE.0;
-                    }
-                    if sp.styles.contains(InlineStyle::HEADING) {
-                        mask |= CFM_SIZE;
-                        cf.Base.yHeight = (self.font_pt + 2).clamp(8, 36) * 20;
-                    }
-                    if sp.styles.contains(InlineStyle::ACCENT) {
-                        mask |= CFM_COLOR;
-                        cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.accent_rgb));
-                    } else if sp.styles.contains(InlineStyle::MUTED) {
-                        mask |= CFM_COLOR;
-                        cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.muted_rgb));
-                    } else if sp.styles.contains(InlineStyle::CODE) {
-                        mask |= CFM_COLOR;
-                        cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.code_rgb));
-                    }
-                    cf.Base.dwMask = mask;
-                    cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(eff);
-                    SendMessageW(
-                        self.hwnd,
-                        EM_SETCHARFORMAT,
-                        WPARAM(SCF_SELECTION as usize),
-                        LPARAM(&cf as *const CHARFORMAT2W as isize),
-                    );
-                }
+                self.apply_spans_range(&content.spans, &utf16_map, 0);
                 let home = CHARRANGE { cpMin: 0, cpMax: 0 };
                 SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&home as *const CHARRANGE as isize));
             }
@@ -787,10 +1445,11 @@ impl RichEditBox {
             }
             if batch_redraw {
                 SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
-                let _ = InvalidateRect(self.hwnd, None, true);
+                let _ = InvalidateRect(self.hwnd, None, false);
             }
         }
         self.last_plain = normalized;
+        self.last_spans = content.spans.clone();
         self.has_spans = !content.spans.is_empty();
     }
 
@@ -863,5 +1522,78 @@ mod tests {
             prev_norm = norm;
             prev_card = card;
         }
+    }
+
+    #[test]
+    fn stream_revealer_smooths_bursts_preserves_spans_and_handles_revisions() {
+        let mut rev = StreamRevealer::new();
+        assert!(!rev.is_active());
+        assert!(!rev.has_pending());
+
+        // Burst of 12 CJK chars arrives at once -> smoothed across multiple 16ms frames
+        let burst = RichText {
+            text: "蓝羽翻译让译文丝滑呈现！".into(),
+            spans: vec![StyleSpan {
+                start: 0,
+                end: 4,
+                styles: InlineStyle::BOLD.union(InlineStyle::ACCENT),
+            }],
+        };
+        rev.push_partial(&burst);
+        assert!(rev.is_active());
+        assert!(rev.has_pending());
+
+        let mut frames = Vec::new();
+        for _ in 0..30 {
+            if let Some(frame) = rev.advance(0.016) {
+                frames.push(frame);
+            }
+            if !rev.has_pending() {
+                break;
+            }
+        }
+        assert!(
+            frames.len() >= 4,
+            "12-char burst should glide across multiple 60fps frames, got {}",
+            frames.len()
+        );
+        // Strictly monotonic reveal ending at exact full burst + preserved span
+        for w in frames.windows(2) {
+            assert!(w[1].text.chars().count() > w[0].text.chars().count());
+        }
+        let last = frames.last().unwrap();
+        assert_eq!(last.text, burst.text);
+        assert_eq!(last.spans, burst.spans);
+
+        // Prefix revision (e.g. Word Card reformatted earlier text) clamps cursor cleanly
+        rev.push_partial(&RichText::plain("蓝羽翻译：全新排版已生效"));
+        assert!(rev.has_pending());
+        while rev.has_pending() {
+            let _ = rev.advance(0.016);
+        }
+        rev.finish(&RichText::plain("蓝羽翻译：全新排版已生效"));
+        assert!(!rev.is_active());
+        assert!(!rev.has_pending());
+    }
+
+    #[test]
+    fn fade_curve_and_span_prefix_diff_behave_cleanly() {
+        assert_eq!(compute_fade_progress(-0.05, 0.24), 0.0);
+        assert_eq!(compute_fade_progress(0.0, 0.24), 0.0);
+        let mid = compute_fade_progress(0.12, 0.24);
+        assert!(mid > 0.75 && mid < 0.95, "cubic ease-out at 50% should be ~0.875, got {mid}");
+        assert_eq!(compute_fade_progress(0.24, 0.24), 1.0);
+        assert_eq!(compute_fade_progress(1.0, 0.24), 1.0);
+
+        let s1 = vec![
+            StyleSpan { start: 0, end: 4, styles: InlineStyle::BOLD },
+            StyleSpan { start: 5, end: 9, styles: InlineStyle::ACCENT },
+        ];
+        let s2 = vec![
+            StyleSpan { start: 0, end: 4, styles: InlineStyle::BOLD },
+            StyleSpan { start: 5, end: 12, styles: InlineStyle::ACCENT },
+        ];
+        assert_eq!(valid_span_prefix_chars(10, &s1, &s2), 5);
+        assert_eq!(valid_span_prefix_chars(10, &s1, &s1), 10);
     }
 }

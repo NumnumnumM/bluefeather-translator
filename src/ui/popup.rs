@@ -21,7 +21,7 @@ use crate::ui::d2d::{
     compute_tooltip_rect, pos_badge_colors, BtnStyle, Canvas, D2dSurface, HitBox, IconKind,
 };
 use crate::ui::palette::Palette;
-use crate::ui::richedit::{handle_request_resize_notify, RichEditBox};
+use crate::ui::richedit::{handle_request_resize_notify, RichEditBox, StreamRevealer};
 use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -43,7 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
     SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
     IDC_HAND, IDC_SIZENWSE, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_DESTROY,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_TOPALIGN, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR,
     WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -167,6 +168,11 @@ struct PopupInner {
     speaking: bool,
     manual_bounds: Option<RECT>,
     auto_orig_box_h: i32,
+    revealer: StreamRevealer,
+    last_anim_tick: Option<Instant>,
+    anim_running: bool,
+    anim_bounds: Option<RECT>,
+    target_bounds: Option<RECT>,
     drag_kind: Option<(PopupHit, POINT, RECT)>,
     res_scroll_track: Option<D2D_RECT_F>,
     orig_scroll_track: Option<D2D_RECT_F>,
@@ -527,6 +533,11 @@ impl SelectionPopup {
             speaking: false,
             manual_bounds: None,
             auto_orig_box_h: 0,
+            revealer: StreamRevealer::new(),
+            last_anim_tick: None,
+            anim_running: false,
+            anim_bounds: None,
+            target_bounds: None,
             drag_kind: None,
             res_scroll_track: None,
             orig_scroll_track: None,
@@ -824,6 +835,10 @@ impl SelectionPopup {
             p.dismiss_on_focus_loss = dismiss_on_focus_loss;
             p.show_original = false;
             p.manual_bounds = None;
+            p.revealer.reset();
+            p.result_box.clear_fade();
+            p.anim_bounds = None;
+            p.target_bounds = None;
             p.result_box.set_compact_spacing(false);
             p.sync_editors();
             p.result_box.set_text_color(p.palette.muted);
@@ -857,21 +872,29 @@ impl SelectionPopup {
             let Some(p) = borrow.as_mut() else { return };
             p.status = status.to_string();
             p.status_error = false;
-            if p.is_word_card {
+            let formatted = if p.is_word_card {
                 p.word_card_raw = partial.text.clone();
                 let (data, formatted) =
                     format_word_card_rich(&p.selection.text, &partial.text, false, true);
                 p.word_card_data = Some(data);
                 p.result = formatted.clone();
-                p.result_box.set_text_color(p.palette.ink);
-                p.result_box.set_rich_text(&formatted);
+                formatted
             } else {
                 p.result = partial.clone();
-                let formatted = format_popup_rich(partial);
+                format_popup_rich(partial)
+            };
+            if !p.revealer.is_active() {
                 p.result_box.set_text_color(p.palette.ink);
-                p.result_box.set_rich_text(&formatted);
+                p.result_box.set_plain("");
+            } else {
+                p.result_box.set_text_color(p.palette.ink);
             }
-            p.place_window();
+            p.revealer.push_partial(&formatted);
+            if let Some(first_slice) = p.revealer.advance(0.016) {
+                p.result_box.set_rich_text_animated(&first_slice, 0.0, true);
+            }
+            p.update_stream_target_bounds();
+            p.start_anim();
             p.repaint();
         });
     }
@@ -887,13 +910,18 @@ impl SelectionPopup {
         POPUP_INST.with(|c| {
             let mut borrow = c.borrow_mut();
             let Some(p) = borrow.as_mut() else { return };
-            p.stop_anim();
+            let was_streaming = p.revealer.is_active();
             p.running = false;
             p.word_card_deep_loading = false;
+            p.anim_bounds = None;
+            p.target_bounds = None;
             if let Some(h) = heading_override {
                 p.heading = h.to_string();
             }
             if error {
+                p.revealer.reset();
+                p.result_box.clear_fade();
+                p.stop_anim();
                 if p.result.text.is_empty() {
                     p.status.clear();
                     p.result_box.set_text_color(p.palette.error);
@@ -907,20 +935,32 @@ impl SelectionPopup {
                 p.status_error = false;
                 p.latency_badge = latency_label.to_string();
                 p.has_segments = has_segments;
-                if p.is_word_card {
+                let formatted = if p.is_word_card {
                     p.word_card_raw = result.text.clone();
                     let (data, formatted) =
                         format_word_card_rich(&p.selection.text, &result.text, false, false);
                     p.word_card_drill_chips = extract_drill_chips(&data);
                     p.word_card_data = Some(data);
                     p.result = formatted.clone();
-                    p.result_box.set_text_color(p.palette.ink);
-                    p.result_box.set_rich_text(&formatted);
+                    formatted
                 } else {
                     p.result = result.clone();
-                    let formatted = format_popup_rich(result);
+                    format_popup_rich(result)
+                };
+                if !was_streaming {
+                    // Replace "正在翻译…" placeholder cleanly before fading in the final result
                     p.result_box.set_text_color(p.palette.ink);
-                    p.result_box.set_rich_text(&formatted);
+                    p.result_box.set_plain("");
+                } else {
+                    p.result_box.set_text_color(p.palette.ink);
+                }
+                p.revealer.finish(&formatted);
+                let stagger = if was_streaming { 14.0 } else { 10.0 };
+                p.result_box.set_rich_text_animated(&formatted, stagger, false);
+                if p.result_box.has_active_fade() {
+                    p.start_anim();
+                } else {
+                    p.stop_anim();
                 }
             }
             p.place_window();
@@ -934,6 +974,10 @@ impl SelectionPopup {
             let Some(p) = borrow.as_mut() else { return };
             p.stop_anim();
             p.running = false;
+            p.revealer.reset();
+            p.result_box.clear_fade();
+            p.anim_bounds = None;
+            p.target_bounds = None;
             if p.result.text.is_empty() {
                 p.status.clear();
                 p.result_box.set_text_color(p.palette.muted);
@@ -1047,6 +1091,10 @@ impl PopupInner {
         self.source_hwnd = 0;
         self.manual_bounds = None;
         self.auto_orig_box_h = 0;
+        self.revealer.reset();
+        self.result_box.clear_fade();
+        self.anim_bounds = None;
+        self.target_bounds = None;
         self.drag_kind = None;
         self.overflow_chips.clear();
         self.hover = None;
@@ -1126,15 +1174,84 @@ impl PopupInner {
         }
     }
 
-    fn start_anim(&self) {
-        unsafe {
-            let _ = SetTimer(self.hwnd, TIMER_ANIM, 24, None);
+    fn start_anim(&mut self) {
+        if !self.anim_running {
+            self.anim_running = true;
+            self.last_anim_tick = Some(Instant::now());
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+            }
         }
     }
 
-    fn stop_anim(&self) {
-        unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_ANIM);
+    fn stop_anim(&mut self) {
+        if self.anim_running {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            }
+            self.anim_running = false;
+        }
+        self.last_anim_tick = None;
+    }
+
+    fn step_anim(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .last_anim_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.016)
+            .clamp(0.004, 0.05);
+        self.last_anim_tick = Some(now);
+
+        let mut revealed_more = false;
+        if self.revealer.has_pending() {
+            if let Some(next_slice) = self.revealer.advance(dt) {
+                self.result_box.set_rich_text_animated(&next_slice, 0.0, true);
+                revealed_more = true;
+            }
+        }
+        if revealed_more {
+            self.update_stream_target_bounds();
+        }
+
+        let fading = self.result_box.tick_fade();
+        let mut bounds_moving = false;
+        if self.mode == PopupMode::Card && self.running && self.manual_bounds.is_none() {
+            if let (Some(cur), Some(tgt)) = (self.anim_bounds, self.target_bounds) {
+                let lerp_f = 1.0 - (-18.0 * dt).exp();
+                let step = |a: i32, b: i32| -> i32 {
+                    let diff = b - a;
+                    if diff.abs() <= 1 {
+                        b
+                    } else {
+                        let delta = (diff as f32 * lerp_f).round() as i32;
+                        if delta == 0 {
+                            a + diff.signum()
+                        } else {
+                            a + delta
+                        }
+                    }
+                };
+                let next = RECT {
+                    left: step(cur.left, tgt.left),
+                    top: step(cur.top, tgt.top),
+                    right: step(cur.right, tgt.right),
+                    bottom: step(cur.bottom, tgt.bottom),
+                };
+                if next != cur {
+                    self.anim_bounds = Some(next);
+                    self.apply_animated_card_bounds(next);
+                }
+                if next != tgt {
+                    bounds_moving = true;
+                }
+            }
+        }
+
+        if self.running || revealed_more || bounds_moving {
+            self.repaint();
+        } else if !fading && !self.revealer.has_pending() {
+            self.stop_anim();
         }
     }
 
@@ -1311,6 +1428,170 @@ impl PopupInner {
         ((lines.max(1) as f32) * line_h).ceil() as i32 + self.px(12)
     }
 
+    fn compute_card_bounds(&mut self) -> RECT {
+        if let Some(mb) = self.manual_bounds {
+            return mb;
+        }
+        let work = self.monitor.work;
+        let gap = self.px(10);
+        let base_w_log = if self.is_word_card {
+            476
+        } else if self.is_screenshot {
+            464
+        } else {
+            POPUP_CARD_BASE_W
+        };
+        let max_w = (work.right - work.left - self.px(32)).max(self.px(280));
+        let max_popup_h = (work.bottom - work.top - gap * 2).max(self.px(180));
+        let head_h = self.px(42);
+        let banner_h = self.word_banner_height_px();
+        let drill_h = self.drill_strip_height_px();
+        let foot_h = if !self.running && !self.result.text.is_empty() {
+            self.px(42)
+        } else if self.running || !self.status.is_empty() {
+            self.px(36)
+        } else {
+            self.px(14)
+        };
+        let chrome_base = head_h + banner_h + self.px(22) + drill_h + foot_h;
+        let display_txt = if self.result.text.is_empty() {
+            self.status.clone()
+        } else {
+            self.result.text.clone()
+        };
+        let body_spacing = self.display.spacing;
+
+        let measure_body = |this: &Self, width_px: i32| -> i32 {
+            let inner_w = (width_px - this.px(36)).max(this.px(120));
+            this.result_box
+                .measure_content_height(inner_w)
+                .unwrap_or_else(|| {
+                    this.estimate_text_height(
+                        &display_txt,
+                        inner_w,
+                        this.display.font_size,
+                        body_spacing,
+                    )
+                })
+        };
+
+        let mut w = self.px(base_w_log).min(max_w);
+        let mut raw_body_h = measure_body(self, w);
+
+        // Gently widen for long passages / expanded deep word cards so full content
+        // stays comfortable to read and fits cleanly inside the monitor work area.
+        let wide_1 = self.px(548).min(max_w);
+        if wide_1 > w && raw_body_h + chrome_base > (max_popup_h * 58 / 100) {
+            w = wide_1;
+            raw_body_h = measure_body(self, w);
+            let wide_2 = self.px(628).min(max_w);
+            if wide_2 > w && raw_body_h + chrome_base > (max_popup_h * 82 / 100) {
+                w = wide_2;
+                raw_body_h = measure_body(self, w);
+            }
+        }
+
+        let inner_w = (w - self.px(36)).max(self.px(120));
+        let orig_h = if self.show_original && !self.selection.text.is_empty() {
+            let max_orig_box = (max_popup_h / 3).clamp(self.px(80), self.px(240));
+            let measured_orig = self
+                .orig_box
+                .measure_content_height(inner_w - self.px(16))
+                .unwrap_or_else(|| {
+                    self.estimate_text_height(
+                        &self.selection.text,
+                        inner_w - self.px(20),
+                        (self.display.font_size - 1).max(9),
+                        3,
+                    )
+                })
+                .clamp(self.px(36), max_orig_box);
+            self.auto_orig_box_h = measured_orig;
+            measured_orig + self.px(36)
+        } else {
+            self.auto_orig_box_h = 0;
+            0
+        };
+
+        let max_body = (max_popup_h - chrome_base - orig_h).max(self.px(64));
+        let body_h = raw_body_h.clamp(self.px(44), max_body);
+        let h = (chrome_base + body_h + orig_h).min(max_popup_h);
+        let mut x = self.anchor.x + self.px(14);
+        let mut y = self.anchor.y + self.px(16);
+        x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left));
+        if y + h + gap > work.bottom {
+            y = self.anchor.y - h - gap;
+        }
+        y = y.clamp(work.top + gap, (work.bottom - h - gap).max(work.top));
+        RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    fn update_stream_target_bounds(&mut self) {
+        if self.mode != PopupMode::Card || self.manual_bounds.is_some() {
+            return;
+        }
+        let mut next = self.compute_card_bounds();
+        // Prevent downward height twitching mid-stream; card expands smoothly as text flows.
+        if let Some(prev) = self.target_bounds.or(self.anim_bounds) {
+            let prev_w = prev.right - prev.left;
+            let prev_h = prev.bottom - prev.top;
+            let next_w = (next.right - next.left).max(prev_w);
+            let next_h = (next.bottom - next.top).max(prev_h);
+            let work = self.monitor.work;
+            let gap = self.px(10);
+            let mut x = next.left.clamp(work.left + gap, (work.right - next_w - gap).max(work.left));
+            let mut y = next.top;
+            if y + next_h + gap > work.bottom {
+                y = (work.bottom - next_h - gap).max(work.top + gap);
+            }
+            x = x.clamp(work.left + gap, (work.right - next_w - gap).max(work.left));
+            next = RECT {
+                left: x,
+                top: y,
+                right: x + next_w,
+                bottom: y + next_h,
+            };
+        }
+        if self.anim_bounds.is_none() {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_ok()
+                && rc.right > rc.left
+                && rc.bottom > rc.top
+            {
+                self.anim_bounds = Some(rc);
+            } else {
+                self.anim_bounds = Some(next);
+            }
+        }
+        self.target_bounds = Some(next);
+    }
+
+    fn apply_animated_card_bounds(&mut self, bounds: RECT) {
+        let w = (bounds.right - bounds.left).max(1);
+        let h = (bounds.bottom - bounds.top).max(1);
+        {
+            let _placing = PlacingGuard::enter();
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    bounds.left,
+                    bounds.top,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        }
+        self.surface.resize(w as u32, h as u32);
+        self.layout_children(w, h);
+    }
+
     fn place_window(&mut self) {
         let work = self.monitor.work;
         let gap = self.px(10);
@@ -1334,105 +1615,10 @@ impl PopupInner {
                 }
             }
             PopupMode::Card => {
-                if let Some(mb) = self.manual_bounds {
-                    mb
-                } else {
-                    let base_w_log = if self.is_word_card {
-                        476
-                    } else if self.is_screenshot {
-                        464
-                    } else {
-                        POPUP_CARD_BASE_W
-                    };
-                    let max_w = (work.right - work.left - self.px(32)).max(self.px(280));
-                    let max_popup_h = (work.bottom - work.top - gap * 2).max(self.px(180));
-                    let head_h = self.px(42);
-                    let banner_h = self.word_banner_height_px();
-                    let drill_h = self.drill_strip_height_px();
-                    let foot_h = if !self.running && !self.result.text.is_empty() {
-                        self.px(42)
-                    } else if self.running || !self.status.is_empty() {
-                        self.px(36)
-                    } else {
-                        self.px(14)
-                    };
-                    let chrome_base = head_h + banner_h + self.px(22) + drill_h + foot_h;
-                    let display_txt = if self.result.text.is_empty() {
-                        self.status.clone()
-                    } else {
-                        self.result.text.clone()
-                    };
-                    let body_spacing = self.display.spacing;
-
-                    let measure_body = |this: &Self, width_px: i32| -> i32 {
-                        let inner_w = (width_px - this.px(36)).max(this.px(120));
-                        this.result_box
-                            .measure_content_height(inner_w)
-                            .unwrap_or_else(|| {
-                                this.estimate_text_height(
-                                    &display_txt,
-                                    inner_w,
-                                    this.display.font_size,
-                                    body_spacing,
-                                )
-                            })
-                    };
-
-                    let mut w = self.px(base_w_log).min(max_w);
-                    let mut raw_body_h = measure_body(self, w);
-
-                    // Gently widen for long passages / expanded deep word cards so full content
-                    // stays comfortable to read and fits cleanly inside the monitor work area.
-                    let wide_1 = self.px(548).min(max_w);
-                    if wide_1 > w && raw_body_h + chrome_base > (max_popup_h * 58 / 100) {
-                        w = wide_1;
-                        raw_body_h = measure_body(self, w);
-                        let wide_2 = self.px(628).min(max_w);
-                        if wide_2 > w && raw_body_h + chrome_base > (max_popup_h * 82 / 100) {
-                            w = wide_2;
-                            raw_body_h = measure_body(self, w);
-                        }
-                    }
-
-                    let inner_w = (w - self.px(36)).max(self.px(120));
-                    let orig_h = if self.show_original && !self.selection.text.is_empty() {
-                        let max_orig_box = (max_popup_h / 3).clamp(self.px(80), self.px(240));
-                        let measured_orig = self
-                            .orig_box
-                            .measure_content_height(inner_w - self.px(16))
-                            .unwrap_or_else(|| {
-                                self.estimate_text_height(
-                                    &self.selection.text,
-                                    inner_w - self.px(20),
-                                    (self.display.font_size - 1).max(9),
-                                    3,
-                                )
-                            })
-                            .clamp(self.px(36), max_orig_box);
-                        self.auto_orig_box_h = measured_orig;
-                        measured_orig + self.px(36)
-                    } else {
-                        self.auto_orig_box_h = 0;
-                        0
-                    };
-
-                    let max_body = (max_popup_h - chrome_base - orig_h).max(self.px(64));
-                    let body_h = raw_body_h.clamp(self.px(44), max_body);
-                    let h = (chrome_base + body_h + orig_h).min(max_popup_h);
-                    let mut x = self.anchor.x + self.px(14);
-                    let mut y = self.anchor.y + self.px(16);
-                    x = x.clamp(work.left + gap, (work.right - w - gap).max(work.left));
-                    if y + h + gap > work.bottom {
-                        y = self.anchor.y - h - gap;
-                    }
-                    y = y.clamp(work.top + gap, (work.bottom - h - gap).max(work.top));
-                    RECT {
-                        left: x,
-                        top: y,
-                        right: x + w,
-                        bottom: y + h,
-                    }
-                }
+                let b = self.compute_card_bounds();
+                self.anim_bounds = Some(b);
+                self.target_bounds = Some(b);
+                b
             }
         };
 
@@ -2427,11 +2613,9 @@ unsafe extern "system" fn popup_wnd_proc(
             }
             if wparam.0 == TIMER_ANIM {
                 POPUP_INST.with(|c| {
-                    if let Ok(b) = c.try_borrow() {
-                        if let Some(p) = b.as_ref() {
-                            if p.running {
-                                p.repaint();
-                            }
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(p) = b.as_mut() {
+                            p.step_anim();
                         }
                     }
                 });
@@ -4059,6 +4243,104 @@ mod tests {
             wc0 + 20 < wc12 && wc12 + 20 < wc24,
             "word card popup height must visibly scale across spacing 0..24: wc0={wc0}, wc12={wc12}, wc24={wc24}"
         );
+
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump();
+    }
+
+    #[test]
+    fn smooth_stream_reveal_and_liquid_ink_fade_settles_to_full_ink_and_stops_timer() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        let popup = SelectionPopup::create(
+            Palette::for_dark(true),
+            DisplaySettings::default(),
+            |_| {},
+        )
+        .expect("create popup");
+        let hwnd = popup.hwnd();
+
+        popup.start_card(
+            RichText::plain("Streaming smoothness test"),
+            0,
+            180,
+            180,
+            "划词翻译",
+            "正在翻译…",
+            false,
+            false,
+        );
+        let burst = "这是一段用于验证六十帧丝滑渐显与高度缓动动画的流式译文内容。";
+        popup.update_progress(&RichText::plain(burst), "正在生成译文…");
+        pump();
+
+        // After the first partial burst, revealer should pace gradually instead of dumping all at once,
+        // and newly revealed text must have active liquid-ink fade cohorts.
+        let (initial_shown, has_fade, is_running_timer) = POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            (
+                p.result_box.get_text().chars().count(),
+                p.result_box.has_active_fade(),
+                p.anim_running,
+            )
+        });
+        assert!(
+            initial_shown > 0 && initial_shown < burst.chars().count(),
+            "expected smooth paced reveal (< {} chars), got {initial_shown}",
+            burst.chars().count()
+        );
+        assert!(has_fade, "newly revealed streaming chars should start soft ink fade-in");
+        assert!(is_running_timer, "60fps TIMER_ANIM must be active during streaming");
+
+        // Advance several 60fps ticks -> shown length grows monotonically
+        for _ in 0..4 {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            unsafe {
+                SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
+            }
+            pump();
+        }
+        let mid_shown = POPUP_INST.with(|c| c.borrow().as_ref().unwrap().result_box.get_text().chars().count());
+        assert!(
+            mid_shown > initial_shown,
+            "stream revealer must advance smoothly on TIMER_ANIM: initial={initial_shown}, mid={mid_shown}"
+        );
+
+        // Complete immediately exposes 100% of final text in result_box while gliding trailing fade
+        let final_txt = format!("{burst}最终完成。");
+        popup.complete(&RichText::plain(&final_txt), false, "260 ms", false, None);
+        pump();
+        let shown_on_complete = POPUP_INST.with(|c| c.borrow().as_ref().unwrap().result_box.get_text());
+        assert_eq!(shown_on_complete, final_txt);
+
+        // Wait past fade + stagger window and tick TIMER_ANIM -> fade must finish and stop timer (0% idle CPU)
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
+        }
+        pump();
+        let (fade_after, timer_after) = POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            (p.result_box.has_active_fade(), p.anim_running)
+        });
+        assert!(!fade_after, "all fade cohorts must settle cleanly to full ink");
+        assert!(!timer_after, "TIMER_ANIM must auto-stop at 0% idle CPU once fade settles");
 
         popup.dismiss();
         unsafe {

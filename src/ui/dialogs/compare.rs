@@ -11,7 +11,7 @@ use crate::platform::clipboard::copy_formatted_text;
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
-use crate::ui::richedit::RichEditBox;
+use crate::ui::richedit::{RichEditBox, StreamRevealer};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, KillTimer, SetTimer};
 
 const COMPARE_TIMER_ID: usize = 93;
-const POLL_INTERVAL_MS: u32 = 40;
+const POLL_INTERVAL_MS: u32 = 16;
 
 const ID_ADOPT: u32 = 1;
 const ID_CLOSE: u32 = 2;
@@ -69,6 +69,8 @@ struct CompareModel {
     source_box: RichEditBox,
     primary_box: RichEditBox,
     review_box: RichEditBox,
+    review_revealer: StreamRevealer,
+    last_timer_tick: Option<Instant>,
     source_track: Option<D2D_RECT_F>,
     primary_track: Option<D2D_RECT_F>,
     review_track: Option<D2D_RECT_F>,
@@ -168,6 +170,9 @@ impl CompareModel {
         self.elapsed_ms = None;
         self.error_msg = None;
         self.review_text.clear();
+        self.review_revealer.reset();
+        self.review_box.clear_fade();
+        self.last_timer_tick = Some(Instant::now());
         self.review_box
             .set_plain(&format!("正在使用「{profile}」精翻复核…"));
         self.status = format!("正在向「{profile}」请求复核译文…");
@@ -731,6 +736,14 @@ impl FluentDialogModel for CompareModel {
     }
 
     fn on_timer(&mut self, hwnd: HWND) -> bool {
+        let now = Instant::now();
+        let dt = self
+            .last_timer_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.016)
+            .clamp(0.004, 0.05);
+        self.last_timer_tick = Some(now);
+
         let mut latest_partial: Option<String> = None;
         let mut finished: Option<Result<(String, u64), String>> = None;
         let mut disconnected = false;
@@ -759,18 +772,23 @@ impl FluentDialogModel for CompareModel {
         }
 
         if let Some(res) = finished {
-            unsafe {
-                let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
-            }
             self.rx = None;
             self.active_cancel = None;
             self.running = false;
             match res {
                 Ok((text, elapsed_ms)) => {
+                    let was_streaming = self.review_revealer.is_active();
+                    if !was_streaming {
+                        self.review_box.clear_fade();
+                        self.review_box.set_plain("");
+                    }
                     self.review_text = text;
                     self.elapsed_ms = Some(elapsed_ms);
                     self.error_msg = None;
-                    self.review_box.set_plain(&self.review_text);
+                    let rt = RichText::plain(&self.review_text);
+                    self.review_revealer.finish(&rt);
+                    self.review_box
+                        .set_rich_text_animated(&rt, if was_streaming { 14.0 } else { 10.0 }, false);
                     let rev_chars = self.review_text.chars().count();
                     self.status = format!(
                         "复核完成（{} 字，耗时 {}），可对比后点击「采用复核译文」。",
@@ -780,34 +798,57 @@ impl FluentDialogModel for CompareModel {
                     self.status_is_error = false;
                 }
                 Err(err) => {
+                    self.review_revealer.reset();
+                    self.review_box.clear_fade();
                     self.error_msg = Some(err.clone());
                     self.review_box.set_plain(&format!("复核失败：{err}"));
                     self.status = format!("复核失败：{err}");
                     self.status_is_error = true;
                 }
             }
+            if !self.review_box.has_active_fade() {
+                unsafe {
+                    let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
+                }
+            }
             return true;
         }
 
         if let Some(partial) = latest_partial {
+            if !self.review_revealer.is_active() {
+                self.review_box.clear_fade();
+                self.review_box.set_plain("");
+            }
             self.review_text = partial;
-            self.review_box.set_plain(&self.review_text);
+            self.review_revealer
+                .push_partial(&RichText::plain(&self.review_text));
         }
 
-        if disconnected && self.running {
-            unsafe {
-                let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
+        let mut revealed_more = false;
+        if self.review_revealer.has_pending() {
+            if let Some(slice) = self.review_revealer.advance(dt) {
+                self.review_box.set_rich_text_animated(&slice, 0.0, true);
+                revealed_more = true;
             }
+        }
+        let fading = self.review_box.tick_fade();
+
+        if disconnected && self.running {
             self.rx = None;
             self.active_cancel = None;
             self.running = false;
             if self.review_text.trim().is_empty() {
+                self.review_revealer.reset();
+                self.review_box.clear_fade();
                 let msg = "复核任务意外中断，请点击「重新复核」重试。".to_string();
                 self.error_msg = Some(msg.clone());
                 self.review_box.set_plain(&msg);
                 self.status = msg;
                 self.status_is_error = true;
             } else {
+                let rt = RichText::plain(&self.review_text);
+                self.review_revealer.finish(&rt);
+                self.review_box.set_rich_text_animated(&rt, 12.0, false);
                 let ms = self
                     .started_at
                     .map(|t| t.elapsed().as_millis() as u64)
@@ -816,10 +857,20 @@ impl FluentDialogModel for CompareModel {
                 self.status = format!("复核已结束（耗时 {}）。", format_latency(ms));
                 self.status_is_error = false;
             }
+            if !self.review_box.has_active_fade() {
+                unsafe {
+                    let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
+                }
+            }
             return true;
         }
 
-        self.running
+        if !self.running && !fading && !self.review_revealer.has_pending() {
+            unsafe {
+                let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
+            }
+        }
+        self.running || revealed_more
     }
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
@@ -990,6 +1041,8 @@ where
                 source_box,
                 primary_box,
                 review_box,
+                review_revealer: StreamRevealer::new(),
+                last_timer_tick: None,
                 source_track: None,
                 primary_track: None,
                 review_track: None,
