@@ -182,9 +182,10 @@ fn find_term_matches(text: &str, term: &str) -> Vec<(usize, usize)> {
     while let Some(rel) = lower_text[search_from..].find(&lower_term) {
         let start = search_from + rel;
         let end = start + lower_term.len();
+        let valid_bounds = text.is_char_boundary(start) && text.is_char_boundary(end);
         let left_ok = !check_left || start == 0 || !is_ascii_word(text.as_bytes()[start - 1]);
         let right_ok = !check_right || end == text.len() || !is_ascii_word(text.as_bytes()[end]);
-        if left_ok && right_ok {
+        if valid_bounds && left_ok && right_ok {
             out.push((start, end));
             search_from = end;
         } else {
@@ -292,7 +293,11 @@ fn scan_commands(text: &str) -> Vec<(usize, usize)> {
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if is_token_prev_blocked(text, i) {
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        if !b[i].is_ascii_alphabetic() || is_token_prev_blocked(text, i) {
             i += 1;
             continue;
         }
@@ -371,7 +376,7 @@ fn scan_commands(text: &str) -> Vec<(usize, usize)> {
                 while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
                     j += 1;
                 }
-                if j > sp1 && text[j..].starts_with("-m") {
+                if j > sp1 && b[j..].starts_with(b"-m") {
                     j += 2;
                     let sp2 = j;
                     while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
@@ -420,10 +425,11 @@ fn scan_tokens(text: &str) -> Vec<(usize, usize)> {
         }
         let rest = &text[i..];
         let matched = (|| -> Option<usize> {
-            // 1. URLs
-            if rest.len() >= 8
-                && (rest[..7].eq_ignore_ascii_case("http://")
-                    || rest[..8].eq_ignore_ascii_case("https://"))
+            // 1. URLs (use pure byte slices so non-ASCII UTF-8 text never slices mid-char)
+            let rest_b = rest.as_bytes();
+            if rest_b.len() >= 8
+                && (rest_b[..7].eq_ignore_ascii_case(b"http://")
+                    || rest_b[..8].eq_ignore_ascii_case(b"https://"))
             {
                 let mut j = i;
                 for (off, ch) in rest.char_indices() {
@@ -1327,5 +1333,40 @@ impl Glossary {
             updated,
             skipped,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protect_literals_handles_mixed_ascii_cjk_and_multibyte_utf8_without_panicking() {
+        let mut glos = Glossary::default();
+        glos.entries.push(GlossaryEntry {
+            source: "4K".into(),
+            translation: "4K".into(),
+            target: String::new(),
+        });
+        let samples = [
+            "不过在4K分辨率下，这个设置还会受到相机本身的限制。30帧每秒时快门速度就是1/60秒。",
+            "你好世界，欢迎使用蓝羽翻译！",
+            "Just don’t stop—keep going… 试试git status和https://example.com/a，还有README.md。",
+            "Emoji 🚀测试🚀 100%完成，--flag=1与foo_bar紧邻中文！",
+            "日本語テスト123あいうえお 한국어테스트456가나다라",
+        ];
+        for s in samples {
+            let rt = RichText::plain(s);
+            let protected = protect_literals(&rt, Some(&glos), "zh", true);
+            assert!(
+                !protected.content.text.is_empty(),
+                "protected content unexpectedly empty for: {s}"
+            );
+            // Round-trip restore must succeed cleanly without panicking
+            let restored = protected
+                .restore(&protected.content)
+                .expect("restore identity should succeed");
+            assert_eq!(restored.text, s);
+        }
     }
 }

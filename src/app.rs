@@ -2205,8 +2205,13 @@ impl App {
         let last_selected = Arc::new(Mutex::new(initial_review_profile.clone()));
         let last_selected_cb = Arc::clone(&last_selected);
 
+        let owner = if unsafe { IsWindowVisible(self.main_win.hwnd()).as_bool() } {
+            self.main_win.hwnd()
+        } else {
+            HWND::default()
+        };
         let adopted = open_compare_dialog(
-            self.main_win.hwnd(),
+            owner,
             &source_text,
             &active_name,
             &primary_result,
