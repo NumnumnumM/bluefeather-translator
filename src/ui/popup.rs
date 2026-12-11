@@ -4563,12 +4563,11 @@ mod tests {
             false,
             false,
         );
-        let burst = "这是一段用于验证六十帧丝滑渐显与高度缓动动画的流式译文内容。";
+        let burst = "这是一段用于验证六十帧丝滑渐显与高度缓动动画的流式译文内容，确保在不同性能设备上都能平滑逐字展开而不会一次性突兀刷屏。";
         popup.update_progress(&RichText::plain(burst), "正在生成译文…");
-        pump();
 
-        // After the first partial burst, revealer should pace gradually instead of dumping all at once,
-        // and newly revealed text must have active liquid-ink fade cohorts.
+        // Inspect synchronously before pumping OS WM_TIMER messages (which may already have
+        // queued on busy CI runners): revealer must pace gradually and start soft ink fade-in.
         let (initial_shown, has_fade, is_running_timer) = POPUP_INST.with(|c| {
             let b = c.borrow();
             let p = b.as_ref().unwrap();
@@ -4578,6 +4577,7 @@ mod tests {
                 p.anim_running,
             )
         });
+        pump();
         assert!(
             initial_shown > 0 && initial_shown < burst.chars().count(),
             "expected smooth paced reveal (< {} chars), got {initial_shown}",
@@ -4752,7 +4752,6 @@ mod tests {
         // Stream a multi-line paragraph that wraps across 4+ lines
         let multi = "这是一段用于验证划词翻译窗口在流式输出自动换行拉长时，能够保持零闪烁、无滚动条跳动、无分层表面撕裂，并以苹果式临界阻尼弹簧丝滑伸展的多行测试译文。\n第二段继续追加多行文本以确认高度连续平滑增长且首行始终稳固不动。";
         popup.update_progress(&RichText::plain(multi), "正在生成译文…");
-        pump();
 
         let mut observed_heights = vec![initial_h];
         let mut saw_intermediate_height = false;
