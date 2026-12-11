@@ -2,7 +2,7 @@
 //! Renders crisp rounded cards, pill buttons, Fluent toggles, segmented controls,
 //! vector icons, and the authentic Bluefeather quill Bézier logo at any Per-Monitor DPI.
 
-use crate::ui::palette::{d2d_color, Palette};
+use crate::ui::palette::{blend_rgb, d2d_color, darken_rgb, lighten_rgb, Palette};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -11,12 +11,14 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_MULTI_THREADED,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
@@ -473,18 +475,104 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draw a Fluent Mica elevated card with subtle shadow layer + crisp 1px border.
-    pub fn draw_card(&self, r: D2D_RECT_F, radius: f32, fill: u32, border: u32, dark: bool) {
-        let shadow_alpha = if dark { 0.24 } else { 0.045 };
-        let sh = D2D_RECT_F {
-            left: r.left,
-            top: r.top + 2.0,
-            right: r.right,
-            bottom: r.bottom + 3.0,
+    pub fn fill_round_rect_vgrad(
+        &self,
+        r: D2D_RECT_F,
+        radius: f32,
+        top_rgb: u32,
+        bot_rgb: u32,
+        alpha: f32,
+    ) {
+        let stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: d2d_color(top_rgb, alpha),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: d2d_color(bot_rgb, alpha),
+            },
+        ];
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt(r.left, r.top),
+            endPoint: pt(r.left, r.bottom),
         };
-        self.fill_round_rect(sh, radius + 1.0, 0x0F1C38, shadow_alpha);
-        self.fill_round_rect(r, radius, fill, 1.0);
-        self.stroke_round_rect(r, radius, border, 1.0, 1.0);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            if let Ok(sc) = self
+                .rt
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+            {
+                if let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &sc) {
+                    self.rt.FillRoundedRectangle(&rr, &grad);
+                    return;
+                }
+            }
+        }
+        self.fill_round_rect(r, radius, top_rgb, alpha);
+    }
+
+    /// Draw an Apple-inspired elevated card:
+    /// - Light mode: 3-tier diffused neutral ambient shadow + crisp whisper edge
+    /// - Dark mode: soft contact shadow + subtle glass rim + 1px specular top highlight
+    pub fn draw_card(&self, r: D2D_RECT_F, radius: f32, fill: u32, border: u32, dark: bool) {
+        if dark {
+            // Two-tier soft ambient shadow
+            for (dy, ex, alpha) in [(5.0f32, 2.0f32, 0.11f32), (2.0, 0.5, 0.24)] {
+                let sh = D2D_RECT_F {
+                    left: r.left - ex,
+                    top: r.top + dy,
+                    right: r.right + ex,
+                    bottom: r.bottom + dy + ex * 0.5,
+                };
+                self.fill_round_rect(sh, radius + ex, 0x000000, alpha);
+            }
+            self.fill_round_rect(r, radius, fill, 1.0);
+            // Subtle neutral translucent rim for default dark borders; explicit accent borders keep tint
+            if border == 0x38383C {
+                self.stroke_round_rect(r, radius, 0xFFFFFF, 0.085, 1.0);
+            } else {
+                self.stroke_round_rect(r, radius, border, 0.85, 1.0);
+            }
+            // Crisp 1px top specular highlight simulating overhead lighting
+            let rim_pad = radius.min((r.right - r.left) * 0.35);
+            if r.right - r.left > rim_pad * 2.0 + 4.0 {
+                self.draw_line(
+                    r.left + rim_pad,
+                    r.top + 0.8,
+                    r.right - rim_pad,
+                    r.top + 0.8,
+                    0xFFFFFF,
+                    0.13,
+                    1.0,
+                );
+            }
+        } else {
+            // Three-tier Apple Light Mode diffused elevation shadow
+            for (dy, ex, alpha) in [
+                (6.0f32, 2.5f32, 0.015f32),
+                (3.0, 1.0, 0.026),
+                (1.0, 0.0, 0.038),
+            ] {
+                let sh = D2D_RECT_F {
+                    left: r.left - ex,
+                    top: r.top + dy,
+                    right: r.right + ex,
+                    bottom: r.bottom + dy + ex * 0.4,
+                };
+                self.fill_round_rect(sh, radius + ex, 0x000000, alpha);
+            }
+            self.fill_round_rect(r, radius, fill, 1.0);
+            if border == 0xE2E2E7 {
+                self.stroke_round_rect(r, radius, 0x000000, 0.065, 1.0);
+            } else {
+                self.stroke_round_rect(r, radius, border, 0.9, 1.0);
+            }
+        }
     }
 
     fn format(&self, key: TextKey) -> IDWriteTextFormat {
@@ -500,7 +588,7 @@ impl<'a> Canvas<'a> {
                 let fmt = factories()
                     .dwrite
                     .CreateTextFormat(
-                        w!("Microsoft YaHei UI"),
+                        w!("Segoe UI Variable Text"),
                         None,
                         weight,
                         DWRITE_FONT_STYLE_NORMAL,
@@ -587,9 +675,10 @@ impl<'a> Canvas<'a> {
 
     pub fn draw_brand_logo(&self, r: D2D_RECT_F) {
         let size = (r.right - r.left).min(r.bottom - r.top);
-        let radius = size * (5.5 / 24.0);
-        self.fill_round_rect(r, radius, 0x2157CF, 1.0);
-        self.draw_feather_glyph(r, 0x2157CF);
+        let radius = size * (6.0 / 24.0);
+        self.fill_round_rect_vgrad(r, radius, 0x1F8DFF, 0x0064E0, 1.0);
+        self.stroke_round_rect(r, radius, 0xFFFFFF, 0.22, 0.8);
+        self.draw_feather_glyph(r, 0x0A6FE8);
     }
 
     /// Full-bleed borderless Bluefeather hover badge (relies on DWM rounded corners, zero outer frame).
@@ -922,14 +1011,130 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn draw_toggle(&self, r: D2D_RECT_F, on: bool, pal: &Palette) {
+        self.draw_toggle_progress(r, if on { 1.0 } else { 0.0 }, pal);
+    }
+
+    /// Smoothly animated Apple-style toggle switch (`progress` in `0.0..=1.0`).
+    pub fn draw_toggle_progress(&self, r: D2D_RECT_F, progress: f32, pal: &Palette) {
+        let t = progress.clamp(0.0, 1.0);
         let h = r.bottom - r.top;
         let rad = h * 0.5;
-        let bg = if on { pal.accent } else { pal.border };
+        let off_bg = if pal.dark { 0x39393D } else { 0xD1D1D6 };
+        let bg = blend_rgb(off_bg, pal.accent, t);
         self.fill_round_rect(r, rad, bg, 1.0);
-        let knob_r = (h * 0.5) - 2.5;
-        let cx = if on { r.right - rad } else { r.left + rad };
+        if pal.dark && t < 0.99 {
+            self.stroke_round_rect(r, rad, 0xFFFFFF, 0.08 * (1.0 - t), 1.0);
+        }
+        let knob_r = ((h * 0.5) - 2.2).max(3.0);
+        let cx = (r.left + rad) + ((r.right - rad) - (r.left + rad)) * t;
         let cy = r.top + rad;
-        self.fill_circle(cx, cy, knob_r.max(3.0), 0xFFFFFF, 1.0);
+        // Subtle knob contact shadow
+        self.fill_circle(cx, cy + 1.0, knob_r + 0.3, 0x000000, if pal.dark { 0.28 } else { 0.16 });
+        self.fill_circle(cx, cy, knob_r, 0xFFFFFF, 1.0);
+    }
+
+    /// Draw an integrated Windows 11 caption button (`Minimize`, `Maximize`, `Restore`, `Close`)
+    /// for our Unified single-row Titlebar.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_caption_button(
+        &self,
+        r: D2D_RECT_F,
+        kind: CaptionBtnKind,
+        hover_t: f32,
+        pressed: bool,
+        sc: f32,
+        pal: &Palette,
+    ) {
+        let ht = hover_t.clamp(0.0, 1.0);
+        let is_close = kind == CaptionBtnKind::Close;
+        if ht > 0.01 || pressed {
+            let (bg, alpha) = if is_close {
+                if pressed {
+                    (0xC42B1C, 0.92)
+                } else {
+                    (0xE81123, ht * 0.95)
+                }
+            } else if pressed {
+                (pal.pressed, 1.0)
+            } else if pal.dark {
+                (0xFFFFFF, ht * 0.09)
+            } else {
+                (0x000000, ht * 0.055)
+            };
+            self.fill_round_rect(r, 6.0 * sc, bg, alpha);
+        }
+        let fg = if is_close && (ht > 0.35 || pressed) {
+            0xFFFFFF
+        } else if ht > 0.35 || pressed {
+            pal.ink
+        } else {
+            pal.muted
+        };
+        let cx = (r.left + r.right) * 0.5;
+        let cy = (r.top + r.bottom) * 0.5;
+        let sw = (1.15 * sc).max(1.0);
+        match kind {
+            CaptionBtnKind::Minimize => {
+                let half = 5.0 * sc;
+                self.draw_line(cx - half, cy, cx + half, cy, fg, 1.0, sw);
+            }
+            CaptionBtnKind::Maximize => {
+                let half = 4.6 * sc;
+                self.stroke_round_rect(
+                    D2D_RECT_F {
+                        left: cx - half,
+                        top: cy - half,
+                        right: cx + half,
+                        bottom: cy + half,
+                    },
+                    1.2 * sc,
+                    fg,
+                    1.0,
+                    sw,
+                );
+            }
+            CaptionBtnKind::Restore => {
+                let half = 3.8 * sc;
+                let off = 1.6 * sc;
+                // Back square top-right L-frame
+                self.draw_line(
+                    cx - half + off,
+                    cy - half - off,
+                    cx + half + off,
+                    cy - half - off,
+                    fg,
+                    0.85,
+                    sw,
+                );
+                self.draw_line(
+                    cx + half + off,
+                    cy - half - off,
+                    cx + half + off,
+                    cy + half - off,
+                    fg,
+                    0.85,
+                    sw,
+                );
+                // Front square
+                self.stroke_round_rect(
+                    D2D_RECT_F {
+                        left: cx - half - off * 0.4,
+                        top: cy - half + off * 0.4,
+                        right: cx + half - off * 0.4,
+                        bottom: cy + half + off * 0.4,
+                    },
+                    1.0 * sc,
+                    fg,
+                    1.0,
+                    sw,
+                );
+            }
+            CaptionBtnKind::Close => {
+                let half = 4.5 * sc;
+                self.draw_line(cx - half, cy - half, cx + half, cy + half, fg, 1.0, sw);
+                self.draw_line(cx + half, cy - half, cx - half, cy + half, fg, 1.0, sw);
+            }
+        }
     }
 
     /// Render a compact tinted dictionary tag/capsule (POS badge, domain pill, or drill-down chip).
@@ -973,83 +1178,186 @@ impl<'a> Canvas<'a> {
         dpi: u32,
         pal: &Palette,
     ) {
+        self.draw_pill_button_fade(
+            r,
+            label,
+            icon,
+            style,
+            if hovered { 1.0 } else { 0.0 },
+            pressed,
+            disabled,
+            dpi,
+            pal,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_pill_button_fade(
+        &mut self,
+        r: D2D_RECT_F,
+        label: &str,
+        icon: Option<IconKind>,
+        style: BtnStyle,
+        hover_t: f32,
+        pressed: bool,
+        disabled: bool,
+        dpi: u32,
+        pal: &Palette,
+    ) {
         let sc = dpi as f32 / 96.0;
+        let ht = if disabled { 0.0 } else { hover_t.clamp(0.0, 1.0) };
         let radius = match style {
             BtnStyle::Pill | BtnStyle::EnginePill => (r.bottom - r.top) * 0.5,
-            _ => 8.0 * sc,
+            BtnStyle::Borderless | BtnStyle::Ghost => 7.5 * sc,
+            _ => 8.5 * sc,
         };
-        let (fill, border, fg) = if disabled {
-            (pal.disabled, Some(pal.border), pal.disabled_ink)
+        let fg = if disabled {
+            pal.disabled_ink
+        } else {
+            match style {
+                BtnStyle::Primary => pal.accent_ink,
+                BtnStyle::SoftAccent | BtnStyle::EnginePill | BtnStyle::NavSelected => {
+                    pal.accent_text
+                }
+                BtnStyle::Secondary | BtnStyle::Pill => pal.ink,
+                BtnStyle::Borderless => {
+                    if pressed || ht > 0.2 {
+                        blend_rgb(pal.muted, pal.ink, if pressed { 1.0 } else { ht })
+                    } else {
+                        pal.muted
+                    }
+                }
+                BtnStyle::Ghost => {
+                    if pressed || ht > 0.2 {
+                        blend_rgb(pal.muted, pal.ink, if pressed { 1.0 } else { ht })
+                    } else {
+                        pal.muted
+                    }
+                }
+            }
+        };
+
+        if disabled {
+            if !matches!(style, BtnStyle::Ghost | BtnStyle::Borderless) {
+                self.fill_round_rect(r, radius, pal.disabled, 1.0);
+                self.stroke_round_rect(
+                    r,
+                    radius,
+                    if pal.dark { 0xFFFFFF } else { 0x000000 },
+                    0.055,
+                    1.0,
+                );
+            }
         } else {
             match style {
                 BtnStyle::Primary => {
-                    let bg = if pressed {
+                    let base = if pressed {
                         pal.accent_press
-                    } else if hovered {
-                        pal.accent_hover
                     } else {
-                        pal.accent
+                        blend_rgb(pal.accent, pal.accent_hover, ht)
                     };
-                    (bg, None, pal.accent_ink)
+                    // Soft luminous drop shadow
+                    let sh = D2D_RECT_F {
+                        left: r.left,
+                        top: r.top + 2.0 * sc,
+                        right: r.right,
+                        bottom: r.bottom + 3.0 * sc,
+                    };
+                    self.fill_round_rect(sh, radius, pal.accent, if pal.dark { 0.26 } else { 0.22 });
+                    // Subtle Apple vertical sheen gradient
+                    let top_c = lighten_rgb(base, if pressed { 0.02 } else { 0.10 });
+                    let bot_c = darken_rgb(base, if pressed { 0.08 } else { 0.05 });
+                    self.fill_round_rect_vgrad(r, radius, top_c, bot_c, 1.0);
+                    // Crisp inner top specular highlight
+                    let rim = radius.min((r.right - r.left) * 0.35);
+                    if r.right - r.left > rim * 2.0 + 4.0 {
+                        self.draw_line(
+                            r.left + rim,
+                            r.top + 0.8,
+                            r.right - rim,
+                            r.top + 0.8,
+                            0xFFFFFF,
+                            if pressed { 0.10 } else { 0.26 },
+                            1.0,
+                        );
+                    }
                 }
                 BtnStyle::SoftAccent => {
                     let bg = if pressed {
                         pal.pressed
-                    } else if hovered {
-                        pal.hover
                     } else {
-                        pal.accent_soft
+                        blend_rgb(pal.accent_soft, pal.hover, ht * 0.55)
                     };
-                    (bg, Some(pal.border_accent), pal.accent_text)
+                    self.fill_round_rect(r, radius, bg, 1.0);
+                    self.stroke_round_rect(
+                        r,
+                        radius,
+                        pal.border_accent,
+                        if pal.dark { 0.55 } else { 0.70 },
+                        1.0,
+                    );
                 }
                 BtnStyle::Secondary | BtnStyle::Pill => {
+                    let rest_bg = if pal.dark { pal.subtle } else { pal.card };
                     let bg = if pressed {
                         pal.pressed
-                    } else if hovered {
-                        pal.hover
                     } else {
-                        pal.card
+                        blend_rgb(rest_bg, pal.hover, ht)
                     };
-                    (bg, Some(pal.border), pal.ink)
+                    if !pal.dark {
+                        let sh = D2D_RECT_F {
+                            left: r.left,
+                            top: r.top + 1.0 * sc,
+                            right: r.right,
+                            bottom: r.bottom + 1.5 * sc,
+                        };
+                        self.fill_round_rect(sh, radius, 0x000000, 0.035);
+                    }
+                    self.fill_round_rect(r, radius, bg, 1.0);
+                    self.stroke_round_rect(
+                        r,
+                        radius,
+                        if pal.dark { 0xFFFFFF } else { 0x000000 },
+                        if pal.dark { 0.10 } else { 0.09 },
+                        1.0,
+                    );
                 }
                 BtnStyle::EnginePill => {
                     let bg = if pressed {
                         pal.pressed
-                    } else if hovered {
-                        pal.accent_soft
                     } else {
-                        pal.card
+                        blend_rgb(pal.subtle, pal.hover, ht)
                     };
-                    (bg, Some(pal.border_accent), pal.accent_text)
+                    self.fill_round_rect(r, radius, bg, 1.0);
+                    self.stroke_round_rect(
+                        r,
+                        radius,
+                        if pal.dark { 0xFFFFFF } else { 0x000000 },
+                        if pal.dark { 0.09 } else { 0.08 },
+                        1.0,
+                    );
                 }
-                BtnStyle::Ghost => {
-                    let bg = if pressed {
-                        pal.pressed
-                    } else if hovered {
-                        pal.hover
-                    } else {
-                        0
-                    };
-                    (bg, None, pal.muted)
+                BtnStyle::Borderless | BtnStyle::Ghost => {
+                    if pressed {
+                        self.fill_round_rect(
+                            r,
+                            radius,
+                            if pal.dark { 0xFFFFFF } else { 0x000000 },
+                            if pal.dark { 0.12 } else { 0.085 },
+                        );
+                    } else if ht > 0.01 {
+                        self.fill_round_rect(
+                            r,
+                            radius,
+                            if pal.dark { 0xFFFFFF } else { 0x000000 },
+                            ht * if pal.dark { 0.08 } else { 0.055 },
+                        );
+                    }
                 }
-                BtnStyle::NavSelected => (pal.accent_soft, None, pal.accent_text),
+                BtnStyle::NavSelected => {
+                    self.fill_round_rect(r, radius, pal.accent_soft, 1.0);
+                }
             }
-        };
-
-        if style != BtnStyle::Ghost || hovered || pressed {
-            if style == BtnStyle::Primary && !disabled {
-                let sh = D2D_RECT_F {
-                    left: r.left,
-                    top: r.top + 2.0 * sc,
-                    right: r.right,
-                    bottom: r.bottom + 2.0 * sc,
-                };
-                self.fill_round_rect(sh, radius, pal.accent, 0.24);
-            }
-            self.fill_round_rect(r, radius, fill, 1.0);
-        }
-        if let Some(bc) = border {
-            self.stroke_round_rect(r, radius, bc, 1.0, 1.0);
         }
 
         let compact = (r.bottom - r.top) <= 26.5 * sc;
@@ -1153,17 +1461,23 @@ impl<'a> Canvas<'a> {
         }
         let sc = sc.max(0.5);
         let r = compute_tooltip_rect(anchor, bounds, text, sc);
-        let radius = 6.0 * sc;
-        let shadow_alpha = if pal.dark { 0.36 } else { 0.14 };
+        let radius = 7.0 * sc;
+        let shadow_alpha = if pal.dark { 0.42 } else { 0.14 };
         let sh = D2D_RECT_F {
             left: r.left,
-            top: r.top + 2.0 * sc,
+            top: r.top + 2.5 * sc,
             right: r.right,
-            bottom: r.bottom + 3.0 * sc,
+            bottom: r.bottom + 4.0 * sc,
         };
-        self.fill_round_rect(sh, radius + 1.0 * sc, 0x0F1C38, shadow_alpha);
+        self.fill_round_rect(sh, radius + 1.0 * sc, 0x000000, shadow_alpha);
         self.fill_round_rect(r, radius, pal.card, 1.0);
-        self.stroke_round_rect(r, radius, pal.border_accent, 1.0, 1.0);
+        self.stroke_round_rect(
+            r,
+            radius,
+            if pal.dark { 0xFFFFFF } else { 0x000000 },
+            if pal.dark { 0.12 } else { 0.08 },
+            1.0,
+        );
         self.draw_text_inner(text, r, 11.0 * sc, 0, 1, pal.ink, false);
     }
 }
@@ -1227,12 +1541,21 @@ pub fn pos_badge_colors(pos: &str, dark: bool) -> (u32, u32, u32) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptionBtnKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BtnStyle {
     Primary,
     Secondary,
     SoftAccent,
     Pill,
     EnginePill,
+    Borderless,
     Ghost,
     NavSelected,
 }

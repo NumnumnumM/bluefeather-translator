@@ -1,7 +1,9 @@
 //! Shared Direct2D 方案 A · 晴空流体 (Fluent Mica) modal dialog engine, native file
 //! pickers, `WM_DPICHANGED` live rescaling, scrollbar thumb drag capture, and live key capture.
 
-use crate::platform::theme::{decorate_window, monitor_at, rgb_to_colorref, scale_px, window_dpi};
+use crate::platform::theme::{
+    decorate_window, monitor_at, rgb_to_colorref, scale_px, set_window_border_color, window_dpi,
+};
 use crate::ui::d2d::{Canvas, D2dSurface, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use std::cell::RefCell;
@@ -491,8 +493,14 @@ pub(super) fn show_dropdown_menu(
 }
 
 pub(super) fn draw_input_shell(c: &Canvas<'_>, r: D2D_RECT_F, sc: f32, pal: &Palette) {
-    c.fill_round_rect(r, 7.0 * sc, pal.card, 1.0);
-    c.stroke_round_rect(r, 7.0 * sc, pal.border, 1.0, 1.0);
+    c.fill_round_rect(r, 8.0 * sc, pal.card, 1.0);
+    c.stroke_round_rect(
+        r,
+        8.0 * sc,
+        if pal.dark { 0xFFFFFF } else { 0x000000 },
+        if pal.dark { 0.11 } else { 0.09 },
+        1.0,
+    );
 }
 
 pub(super) fn draw_dropdown_pill(
@@ -511,9 +519,15 @@ pub(super) fn draw_dropdown_pill(
     } else {
         pal.card
     };
-    let rad = 7.0 * sc;
+    let rad = 8.0 * sc;
     c.fill_round_rect(r, rad, bg, 1.0);
-    c.stroke_round_rect(r, rad, pal.border, 1.0, 1.0);
+    c.stroke_round_rect(
+        r,
+        rad,
+        if pal.dark { 0xFFFFFF } else { 0x000000 },
+        if pal.dark { 0.11 } else { 0.09 },
+        1.0,
+    );
     c.draw_text(
         label,
         D2D_RECT_F {
@@ -942,6 +956,7 @@ pub(super) fn run_fluent_dialog<F>(
         false,
         false,
     );
+    set_window_border_color(hwnd, Some(palette.border));
 
     let edit_brush = unsafe { CreateSolidBrush(COLORREF(rgb_to_colorref(palette.card))) };
     let edit_font = make_edit_font(dpi, 10);

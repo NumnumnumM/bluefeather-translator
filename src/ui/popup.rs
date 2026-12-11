@@ -26,7 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, UpdateWindow, HDC,
@@ -40,22 +40,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClientRect, GetCursorPos, GetWindowRect, IsWindow, KillTimer, LoadCursorW,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos,
-    ShowWindow, TrackPopupMenuEx, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENWSE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, IDC_SIZENWSE, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const MA_NOACTIVATE: isize = 3;
 const TIMER_ANIM: usize = 901;
+const TIMER_FADE: usize = 902;
 const TIMER_BADGE_HIDE: usize = 2;
 const TIMER_TOOLTIP: usize = 3;
 const BADGE_IDLE_INITIAL_MS: u32 = 4500;
 const BADGE_IDLE_LEAVE_MS: u32 = 2500;
 const TOOLTIP_DELAY_MS: u32 = 400;
+const POPUP_FADE_SECS: f32 = 0.11;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
@@ -142,6 +145,7 @@ struct PopupInner {
     status_error: bool,
     running: bool,
     anim_start: Instant,
+    fade_start: Option<Instant>,
     latency_badge: String,
     target_code: String,
     recent_target_languages: Vec<String>,
@@ -202,7 +206,13 @@ impl PopupTooltipState {
                 right: (w - 0.5).max(1.0),
                 bottom: (h - 0.5).max(1.0),
             };
-            c.stroke_round_rect(inner, 4.0 * sc, pal.border_accent, 0.9, 1.0);
+            c.stroke_round_rect(
+                inner,
+                5.0 * sc,
+                if pal.dark { 0xFFFFFF } else { 0x000000 },
+                if pal.dark { 0.14 } else { 0.10 },
+                1.0,
+            );
             c.draw_text(
                 &text,
                 D2D_RECT_F {
@@ -428,7 +438,7 @@ impl SelectionPopup {
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
                 w!("BluefeatherSelectionPopup"),
                 w!("划词翻译浮窗"),
                 WS_POPUP,
@@ -443,6 +453,9 @@ impl SelectionPopup {
             )
             .map_err(|_| "无法创建划词浮窗。".to_string())?
         };
+        unsafe {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
         let result_box = RichEditBox::create_with_scrollbar(
             hwnd,
             201,
@@ -492,6 +505,7 @@ impl SelectionPopup {
             status_error: false,
             running: false,
             anim_start: Instant::now(),
+            fade_start: None,
             latency_badge: String::new(),
             target_code: "auto".into(),
             recent_target_languages: Vec::new(),
@@ -745,6 +759,7 @@ impl SelectionPopup {
             let mut borrow = c.borrow_mut();
             let Some(p) = borrow.as_mut() else { return };
             p.reset_state();
+            p.stop_fade_in();
             p.selection = text;
             p.source_hwnd = source_hwnd;
             p.anchor = POINT { x, y };
@@ -774,6 +789,7 @@ impl SelectionPopup {
         POPUP_INST.with(|c| {
             let mut borrow = c.borrow_mut();
             let Some(p) = borrow.as_mut() else { return };
+            let was_card = p.mode == PopupMode::Card;
             p.stop_anim();
             p.stop_badge_hide_timer();
             p.hide_tooltip();
@@ -811,6 +827,9 @@ impl SelectionPopup {
             p.result_box.set_plain(status);
             p.result_box.set_visible(true);
             p.orig_box.set_visible(false);
+            if !was_card {
+                p.start_fade_in();
+            }
             p.start_anim();
             p.place_window();
             p.repaint();
@@ -960,13 +979,13 @@ impl SelectionPopup {
                 p.sync_editors();
                 if p.mode != PopupMode::Hidden {
                     let is_badge = p.mode == PopupMode::Badge;
-                    decorate_window(p.hwnd, palette.dark, None, None, !is_badge, false);
+                    decorate_window(p.hwnd, palette.dark, None, None, false, false);
                     set_window_border_color(
                         p.hwnd,
                         if is_badge {
                             None
                         } else {
-                            Some(palette.border_accent)
+                            Some(palette.border)
                         },
                     );
                     p.repaint();
@@ -1015,6 +1034,7 @@ impl PopupInner {
 
     fn reset_state(&mut self) {
         self.stop_anim();
+        self.stop_fade_in();
         self.stop_badge_hide_timer();
         self.hide_tooltip();
         self.mode = PopupMode::Hidden;
@@ -1109,6 +1129,29 @@ impl PopupInner {
         unsafe {
             let _ = KillTimer(self.hwnd, TIMER_ANIM);
         }
+    }
+
+    fn set_alpha(&self, alpha: u8) {
+        unsafe {
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        }
+    }
+
+    fn start_fade_in(&mut self) {
+        self.fade_start = Some(Instant::now());
+        self.set_alpha(48);
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_FADE, 16, None);
+        }
+    }
+
+    fn stop_fade_in(&mut self) {
+        if self.fade_start.take().is_some() {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_FADE);
+            }
+        }
+        self.set_alpha(255);
     }
 
     fn start_badge_hide_timer(&self, ms: u32) {
@@ -1215,7 +1258,7 @@ impl PopupInner {
             }
         });
         decorate_window(tip_hwnd, self.palette.dark, None, None, true, false);
-        set_window_border_color(tip_hwnd, Some(self.palette.border_accent));
+        set_window_border_color(tip_hwnd, Some(self.palette.border));
         unsafe {
             let _ = SetWindowPos(
                 tip_hwnd,
@@ -1394,13 +1437,13 @@ impl PopupInner {
         let h = (bounds.bottom - bounds.top).max(1);
         let is_badge = self.mode == PopupMode::Badge;
         let apply_chrome = || {
-            decorate_window(self.hwnd, self.palette.dark, None, None, !is_badge, false);
+            decorate_window(self.hwnd, self.palette.dark, None, None, false, false);
             set_window_border_color(
                 self.hwnd,
                 if is_badge {
                     None
                 } else {
-                    Some(self.palette.border_accent)
+                    Some(self.palette.border)
                 },
             );
         };
@@ -1582,7 +1625,9 @@ impl PopupInner {
 
             c.clear(pal.card);
             let head_h = 38.0 * sc;
-            // Header surface (`#F5F8FD` / `#232B3A`)
+            let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+            let hairline_alpha = if pal.dark { 0.065 } else { 0.06 };
+            // Clean neutral Apple header bar
             c.fill_rect(
                 D2D_RECT_F {
                     left: 0.0,
@@ -1590,10 +1635,10 @@ impl PopupInner {
                     right: w,
                     bottom: head_h,
                 },
-                pal.subtle,
+                pal.header,
                 1.0,
             );
-            c.draw_line(0.0, head_h, w, head_h, pal.border, 1.0, 1.0);
+            c.draw_line(0.0, head_h, w, head_h, hairline_rgb, hairline_alpha, 1.0);
 
             // Animated cobalt progress sweep during OCR/loading/streaming
             if running {
@@ -1637,7 +1682,7 @@ impl PopupInner {
                 close_r,
                 "",
                 Some(IconKind::Close),
-                BtnStyle::Ghost,
+                BtnStyle::Borderless,
                 hover == Some(PopupHit::Close),
                 pressed == Some(PopupHit::Close),
                 false,
@@ -1662,7 +1707,7 @@ impl PopupInner {
                 copy_r,
                 if copied { "已复制" } else { "" },
                 if copied { None } else { Some(IconKind::Copy) },
-                if copied { BtnStyle::SoftAccent } else { BtnStyle::Ghost },
+                if copied { BtnStyle::SoftAccent } else { BtnStyle::Borderless },
                 hover == Some(PopupHit::Copy),
                 pressed == Some(PopupHit::Copy),
                 !has_result,
@@ -1690,7 +1735,7 @@ impl PopupInner {
                 if show_original {
                     BtnStyle::SoftAccent
                 } else {
-                    BtnStyle::Ghost
+                    BtnStyle::Borderless
                 },
                 hover == Some(PopupHit::Original),
                 pressed == Some(PopupHit::Original),
@@ -1719,7 +1764,7 @@ impl PopupInner {
                 if pinned {
                     BtnStyle::SoftAccent
                 } else {
-                    BtnStyle::Ghost
+                    BtnStyle::Borderless
                 },
                 hover == Some(PopupHit::Pin),
                 pressed == Some(PopupHit::Pin),
@@ -1773,7 +1818,7 @@ impl PopupInner {
                     back_r,
                     "",
                     Some(IconKind::Back),
-                    BtnStyle::Ghost,
+                    BtnStyle::Borderless,
                     hover == Some(PopupHit::WordCardBack),
                     pressed == Some(PopupHit::WordCardBack),
                     false,
@@ -1820,7 +1865,7 @@ impl PopupInner {
                         pal.card_result,
                         1.0,
                     );
-                    c.draw_line(0.0, b_bot, w, b_bot, pal.border, 1.0, 1.0);
+                    c.draw_line(0.0, b_bot, w, b_bot, hairline_rgb, hairline_alpha, 1.0);
 
                     // Row 1: Headword + optional `→ lemma` on left; `读词` + optional level pill on right
                     let r1_top = b_top + 6.0 * sc;
@@ -1914,7 +1959,7 @@ impl PopupInner {
                             ex_r,
                             "读例句",
                             Some(IconKind::Speaker),
-                            BtnStyle::Ghost,
+                            BtnStyle::Borderless,
                             hover == Some(PopupHit::WordSpeakExample),
                             pressed == Some(PopupHit::WordSpeakExample),
                             false,
@@ -2015,7 +2060,7 @@ impl PopupInner {
             let fy = h - foot_h;
             if drill_h > 0.0 && !wc_chips.is_empty() {
                 let d_top = fy - drill_h;
-                c.draw_line(12.0 * sc, d_top, w - 12.0 * sc, d_top, pal.border, 0.75, 1.0);
+                c.draw_line(12.0 * sc, d_top, w - 12.0 * sc, d_top, hairline_rgb, hairline_alpha, 1.0);
                 let ch = 22.0 * sc;
                 let cy = d_top + (drill_h - ch) * 0.5;
                 let mut dx = 12.0 * sc;
@@ -2063,7 +2108,7 @@ impl PopupInner {
             }
 
             if running || !status.is_empty() {
-                c.draw_line(0.0, fy, w, fy, pal.border, 1.0, 1.0);
+                c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
                 let mut text_right = w - 12.0 * sc;
                 if running {
                     let cw = 64.0 * sc;
@@ -2107,7 +2152,7 @@ impl PopupInner {
                     false,
                 );
             } else if has_result {
-                c.draw_line(0.0, fy, w, fy, pal.border, 1.0, 1.0);
+                c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
                 let chip_h = 24.0 * sc;
                 let cy = fy + (foot_h - chip_h) * 0.5;
                 let eligible = if is_wc {
@@ -2143,7 +2188,7 @@ impl PopupInner {
                         if spec.active {
                             BtnStyle::SoftAccent
                         } else {
-                            BtnStyle::Secondary
+                            BtnStyle::Borderless
                         },
                         hover == Some(spec.id),
                         pressed == Some(spec.id),
@@ -2163,7 +2208,7 @@ impl PopupInner {
                         more_r,
                         "",
                         Some(IconKind::MoreHoriz),
-                        BtnStyle::Secondary,
+                        BtnStyle::Borderless,
                         hover == Some(PopupHit::MoreMenu),
                         pressed == Some(PopupHit::MoreMenu),
                         false,
@@ -2190,7 +2235,7 @@ impl PopupInner {
                         10.5 * sc,
                         1,
                         2,
-                        pal.accent_text,
+                        pal.muted,
                         false,
                     );
                 }
@@ -2274,20 +2319,31 @@ impl PopupInner {
                 }
             }
 
-            // Crisp outer 1px border
+            // Crisp Apple neutral outer rim + subtle Dark specular top highlight
             let card_bounds = D2D_RECT_F {
-                left: 0.0,
-                top: 0.0,
-                right: w,
-                bottom: h,
+                left: 0.5,
+                top: 0.5,
+                right: (w - 0.5).max(1.0),
+                bottom: (h - 0.5).max(1.0),
             };
             c.stroke_round_rect(
                 card_bounds,
                 8.0 * sc,
-                pal.border_accent,
+                if pal.dark { 0xFFFFFF } else { 0x000000 },
+                if pal.dark { 0.12 } else { 0.09 },
                 1.0,
-                1.2,
             );
+            if pal.dark && w > 24.0 * sc {
+                c.draw_line(
+                    8.0 * sc,
+                    0.8,
+                    w - 8.0 * sc,
+                    0.8,
+                    0xFFFFFF,
+                    0.09,
+                    1.0,
+                );
+            }
         });
 
         self.res_scroll_track = next_res_track;
@@ -2344,6 +2400,28 @@ unsafe extern "system" fn popup_wnd_proc(
             }
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_FADE {
+                POPUP_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(p) = b.as_mut() {
+                            if let Some(start) = p.fade_start {
+                                let t = (start.elapsed().as_secs_f32() / POPUP_FADE_SECS)
+                                    .clamp(0.0, 1.0);
+                                if t >= 1.0 {
+                                    p.stop_fade_in();
+                                } else {
+                                    let eased = 1.0 - (1.0 - t).powi(3);
+                                    let alpha = (48.0 + 207.0 * eased).round() as u8;
+                                    p.set_alpha(alpha);
+                                }
+                            } else {
+                                p.stop_fade_in();
+                            }
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_ANIM {
                 POPUP_INST.with(|c| {
                     if let Ok(b) = c.try_borrow() {

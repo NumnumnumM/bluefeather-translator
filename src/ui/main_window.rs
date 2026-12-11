@@ -13,24 +13,30 @@ use crate::core::prompt::{TranslationTone, POLISH_CHOICES, TONE_CHOICES};
 use crate::core::updater::UPDATE_MIRROR_PRESETS;
 use crate::core::{APP_VERSION, COMPONENTS, CONTACT_EMAIL, PRODUCT_NAME};
 use crate::platform::speech::SPEECH_RATES;
-use crate::platform::theme::{decorate_window, monitor_at, rgb_to_colorref, scale_px, window_dpi};
-use crate::ui::d2d::{BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
+use crate::platform::theme::{
+    decorate_window, monitor_at, rgb_to_colorref, scale_px, set_window_border_color, window_dpi,
+};
+use crate::ui::d2d::{BtnStyle, Canvas, CaptionBtnKind, D2dSurface, HitBox, IconKind};
 use crate::ui::dialogs::short_mirror_label;
-use crate::ui::palette::Palette;
+use crate::ui::palette::{blend_rgb, Palette};
 use crate::ui::richedit::RichEditBox;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Dwm::DwmExtendFrameIntoClientArea;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect,
     RedrawWindow, ScreenToClient, SetBkColor, SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ,
     PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
     VK_CONTROL, VK_ESCAPE, VK_RETURN,
@@ -39,18 +45,19 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DeferWindowPos, DestroyMenu, EndDeferWindowPos, GetClientRect, GetSystemMetrics,
-    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, KillTimer,
-    LoadCursorW, LoadImageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, ES_AUTOHSCROLL,
-    ES_PASSWORD, HICON, HMENU, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, TPM_LEFTALIGN,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, LoadCursorW, LoadImageW, RegisterClassExW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+    TrackPopupMenuEx, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, HTCAPTION, HTCLIENT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, NCCALCSIZE_PARAMS, SM_CXICON,
+    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, TPM_LEFTALIGN,
     TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
 pub const WM_APP_EVENT: u32 = WM_APP + 1;
@@ -63,7 +70,11 @@ const EN_KILLFOCUS: u16 = 0x0200;
 const EN_CHANGE: u16 = 0x0300;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const TIMER_MAIN_TOOLTIP: usize = 2001;
+const TIMER_MAIN_ANIM: usize = 2002;
 const TOOLTIP_DELAY_MS: u32 = 400;
+const ANIM_TICK_MS: u32 = 16;
+const HOVER_FADE_SECS: f32 = 0.12;
+const TOGGLE_SLIDE_SECS: f32 = 0.16;
 
 const FONT_CHOICES: &[(&str, &str)] = &[
     ("默认（随应用）", ""),
@@ -176,8 +187,11 @@ pub enum MainAction {
     Timer(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MainHit {
+    WinMinBtn,
+    WinMaxBtn,
+    WinCloseBtn,
     LangPicker,
     TonePicker,
     AvailableUpdateBadge,
@@ -332,6 +346,10 @@ struct MainInner {
     hits: Vec<HitBox<MainHit>>,
     hover: Option<MainHit>,
     pressed: Option<MainHit>,
+    hover_t: HashMap<MainHit, f32>,
+    toggle_t: HashMap<MainHit, f32>,
+    anim_running: bool,
+    last_anim_tick: Option<Instant>,
     tooltip_ready: bool,
     scroll_drag: Option<(MainHit, D2D_RECT_F)>,
     src_scroll_track: Option<D2D_RECT_F>,
@@ -429,9 +447,26 @@ impl MainWindow {
             Some(initial.palette.header),
             Some(initial.palette.ink),
             false,
-            true,
+            false,
         );
+        set_window_border_color(hwnd, Some(initial.palette.border));
         unsafe {
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 1,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
             DragAcceptFiles(hwnd, true);
         }
 
@@ -511,6 +546,10 @@ impl MainWindow {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            hover_t: HashMap::new(),
+            toggle_t: HashMap::new(),
+            anim_running: false,
+            last_anim_tick: None,
             tooltip_ready: false,
             scroll_drag: None,
             src_scroll_track: None,
@@ -520,6 +559,7 @@ impl MainWindow {
             settings_scroll_track: None,
             on_action: Some(Box::new(on_action)),
         };
+        inner.seed_toggle_targets();
         inner.sync_cloud_edits();
         inner.layout();
         MAIN_INST.with(|c| *c.borrow_mut() = Some(inner));
@@ -614,7 +654,9 @@ impl MainWindow {
             if let Ok(mut b) = c.try_borrow_mut() {
                 if let Some(m) = b.as_mut() {
                     m.clear_tooltip();
+                    m.stop_anim();
                     m.hover = None;
+                    m.hover_t.clear();
                     m.surface.discard();
                 }
             }
@@ -677,6 +719,7 @@ impl MainWindow {
                 let prev_backend = m.state.model_settings.backend.clone();
                 let prev_cloud = m.state.model_settings.cloud.clone();
                 let prev_status_empty = m.state.status_text.is_empty();
+                let prev_toggles = toggle_targets(&m.state);
                 f(&mut m.state);
 
                 if m.state.palette.dark != prev_dark {
@@ -686,8 +729,9 @@ impl MainWindow {
                         Some(m.state.palette.header),
                         Some(m.state.palette.ink),
                         false,
-                        true,
+                        false,
                     );
+                    set_window_border_color(m.hwnd, Some(m.state.palette.border));
                     unsafe {
                         let _ = DeleteObject(HGDIOBJ(m.edit_brush.0));
                         m.edit_brush =
@@ -711,10 +755,17 @@ impl MainWindow {
                 {
                     m.clear_tooltip();
                     m.hover = None;
+                    m.hover_t.clear();
+                    if m.state.settings_open != prev_open || m.state.section != prev_sec {
+                        m.seed_toggle_targets();
+                    }
                     m.settings_scroll_y = 0.0;
                     m.layout();
                 } else if m.state.status_text.is_empty() != prev_status_empty {
                     m.layout();
+                }
+                if toggle_targets(&m.state) != prev_toggles {
+                    m.ensure_anim_running();
                 }
                 m.repaint();
             }
@@ -803,6 +854,91 @@ impl MainInner {
             let _ = KillTimer(self.hwnd, TIMER_MAIN_TOOLTIP);
         }
         self.tooltip_ready = false;
+    }
+
+    fn seed_toggle_targets(&mut self) {
+        self.toggle_t.clear();
+        for (id, on) in toggle_targets(&self.state) {
+            self.toggle_t.insert(id, if on { 1.0 } else { 0.0 });
+        }
+    }
+
+    fn ensure_anim_running(&mut self) {
+        if let Some(h) = self.hover {
+            self.hover_t.entry(h).or_insert(0.0);
+        }
+        if !self.anim_running {
+            self.anim_running = true;
+            self.last_anim_tick = Some(Instant::now());
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_MAIN_ANIM, ANIM_TICK_MS, None);
+            }
+        }
+    }
+
+    fn stop_anim(&mut self) {
+        if self.anim_running {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_MAIN_ANIM);
+            }
+            self.anim_running = false;
+        }
+        self.last_anim_tick = None;
+    }
+
+    fn step_animations(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .last_anim_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.016)
+            .clamp(0.004, 0.05);
+        self.last_anim_tick = Some(now);
+
+        let mut any_moving = false;
+        let hover_step = dt / HOVER_FADE_SECS;
+        if let Some(h) = self.hover {
+            self.hover_t.entry(h).or_insert(0.0);
+        }
+        let mut stale: Vec<MainHit> = Vec::new();
+        for (&id, val) in self.hover_t.iter_mut() {
+            let target = if self.hover == Some(id) { 1.0 } else { 0.0 };
+            if (*val - target).abs() <= hover_step {
+                *val = target;
+                if target == 0.0 {
+                    stale.push(id);
+                }
+            } else if *val < target {
+                *val = (*val + hover_step).min(1.0);
+                any_moving = true;
+            } else {
+                *val = (*val - hover_step).max(0.0);
+                any_moving = true;
+            }
+        }
+        for id in stale {
+            self.hover_t.remove(&id);
+        }
+
+        let toggle_step = dt / TOGGLE_SLIDE_SECS;
+        for (id, on) in toggle_targets(&self.state) {
+            let target = if on { 1.0 } else { 0.0 };
+            let val = self.toggle_t.entry(id).or_insert(target);
+            if (*val - target).abs() <= toggle_step {
+                *val = target;
+            } else if *val < target {
+                *val = (*val + toggle_step).min(1.0);
+                any_moving = true;
+            } else {
+                *val = (*val - toggle_step).max(0.0);
+                any_moving = true;
+            }
+        }
+
+        if !any_moving {
+            self.stop_anim();
+        }
+        self.repaint();
     }
 
     fn arm_tooltip_for_hover(&mut self) {
@@ -968,6 +1104,7 @@ impl MainInner {
         let dpi = self.dpi;
         let hover = self.hover;
         let pressed = self.pressed;
+        let is_maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
         let tooltip_ready = self.tooltip_ready;
         let cloud_key_visible = self.cloud_key_visible;
         let focused_cloud_edit = self.focused_cloud_edit;
@@ -991,13 +1128,27 @@ impl MainInner {
         }
         let set_scroll_y = self.settings_scroll_y;
         let set_max_scroll = self.settings_max_scroll;
+        let hover_t = &self.hover_t;
+        let toggle_t = &self.toggle_t;
         let st = &self.state;
         let pal = st.palette;
 
         self.surface.paint_hdc(hdc, |c: &mut Canvas<'_>| {
             c.clear(pal.canvas);
             if !st.settings_open {
-                paint_translation_view(c, w, h, sc, dpi, st, hover, pressed, &mut new_hits);
+                paint_translation_view(
+                    c,
+                    w,
+                    h,
+                    sc,
+                    dpi,
+                    st,
+                    hover,
+                    pressed,
+                    hover_t,
+                    is_maximized,
+                    &mut new_hits,
+                );
                 let topbar_h = 52.0 * sc;
                 let footer_h = 54.0 * sc;
                 let status_h = if st.status_text.is_empty() { 0.0 } else { 24.0 * sc };
@@ -1065,6 +1216,9 @@ impl MainInner {
                     st,
                     hover,
                     pressed,
+                    hover_t,
+                    toggle_t,
+                    is_maximized,
                     set_scroll_y,
                     focused_cloud_edit,
                     cloud_key_visible,
@@ -1190,8 +1344,118 @@ fn show_popup_menu_hwnd(hwnd: HWND, anchor: D2D_RECT_F, items: &[(String, bool)]
     }
 }
 
+fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 6] {
+    [
+        (MainHit::TogglePopup, st.preferences.popup_enabled),
+        (
+            MainHit::ToggleAutoWordCard,
+            st.preferences.auto_word_card_on_single_word,
+        ),
+        (MainHit::ToggleStartup, st.startup_enabled),
+        (MainHit::ToggleHistory, st.preferences.history_enabled),
+        (MainHit::ToggleCache, st.preferences.cache_enabled),
+        (MainHit::ToggleAutoUpdate, st.preferences.auto_check_updates),
+    ]
+}
+
+fn hover_fade(hover_t: &HashMap<MainHit, f32>, hover: Option<MainHit>, id: MainHit) -> f32 {
+    hover_t
+        .get(&id)
+        .copied()
+        .unwrap_or(if hover == Some(id) { 1.0 } else { 0.0 })
+}
+
+fn toggle_eased(toggle_t: &HashMap<MainHit, f32>, id: MainHit, on: bool) -> f32 {
+    let u = toggle_t
+        .get(&id)
+        .copied()
+        .unwrap_or(if on { 1.0 } else { 0.0 })
+        .clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_caption_buttons(
+    c: &Canvas<'_>,
+    w: f32,
+    top_y: f32,
+    sc: f32,
+    is_maximized: bool,
+    hover: Option<MainHit>,
+    pressed: Option<MainHit>,
+    hover_t: &HashMap<MainHit, f32>,
+    pal: &Palette,
+    hits: &mut Vec<HitBox<MainHit>>,
+) -> f32 {
+    let bw = 34.0 * sc;
+    let bh = 28.0 * sc;
+    let gap = 2.0 * sc;
+    let close_r = D2D_RECT_F {
+        left: w - 10.0 * sc - bw,
+        top: top_y,
+        right: w - 10.0 * sc,
+        bottom: top_y + bh,
+    };
+    let max_r = D2D_RECT_F {
+        left: close_r.left - gap - bw,
+        top: top_y,
+        right: close_r.left - gap,
+        bottom: top_y + bh,
+    };
+    let min_r = D2D_RECT_F {
+        left: max_r.left - gap - bw,
+        top: top_y,
+        right: max_r.left - gap,
+        bottom: top_y + bh,
+    };
+    c.draw_caption_button(
+        min_r,
+        CaptionBtnKind::Minimize,
+        hover_fade(hover_t, hover, MainHit::WinMinBtn),
+        pressed == Some(MainHit::WinMinBtn),
+        sc,
+        pal,
+    );
+    c.draw_caption_button(
+        max_r,
+        if is_maximized {
+            CaptionBtnKind::Restore
+        } else {
+            CaptionBtnKind::Maximize
+        },
+        hover_fade(hover_t, hover, MainHit::WinMaxBtn),
+        pressed == Some(MainHit::WinMaxBtn),
+        sc,
+        pal,
+    );
+    c.draw_caption_button(
+        close_r,
+        CaptionBtnKind::Close,
+        hover_fade(hover_t, hover, MainHit::WinCloseBtn),
+        pressed == Some(MainHit::WinCloseBtn),
+        sc,
+        pal,
+    );
+    hits.push(HitBox {
+        id: MainHit::WinMinBtn,
+        rect: min_r,
+        enabled: true,
+    });
+    hits.push(HitBox {
+        id: MainHit::WinMaxBtn,
+        rect: max_r,
+        enabled: true,
+    });
+    hits.push(HitBox {
+        id: MainHit::WinCloseBtn,
+        rect: close_r,
+        enabled: true,
+    });
+    min_r.left
+}
+
 // ---------------------------------------------------------------------------
-// 方案 A · 晴空流体 — Main Translation View Painting
+// Apple Craft · Main Translation View Painting (Unified Titlebar + Borderless)
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -1204,14 +1468,19 @@ fn paint_translation_view(
     st: &MainViewState,
     hover: Option<MainHit>,
     pressed: Option<MainHit>,
+    hover_t: &HashMap<MainHit, f32>,
+    is_maximized: bool,
     hits: &mut Vec<HitBox<MainHit>>,
 ) {
     let pal = st.palette;
     let topbar_h = 52.0 * sc;
     let footer_h = 54.0 * sc;
     let status_h = if st.status_text.is_empty() { 0.0 } else { 24.0 * sc };
+    let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+    let hairline_alpha = if pal.dark { 0.065 } else { 0.06 };
+    let ht = |id: MainHit| hover_fade(hover_t, hover, id);
 
-    // 1. Unified 52px Topbar
+    // 1. Unified 52px Single-Row Titlebar + Toolbar
     c.fill_rect(
         D2D_RECT_F {
             left: 0.0,
@@ -1222,53 +1491,61 @@ fn paint_translation_view(
         pal.header,
         1.0,
     );
-    c.draw_line(0.0, topbar_h, w, topbar_h, pal.border, 1.0, 1.0);
+    c.draw_line(0.0, topbar_h, w, topbar_h, hairline_rgb, hairline_alpha, 1.0);
 
-    // Brand icon + title
-    let logo_sz = 24.0 * sc;
+    // Brand feather emblem (clean macOS/Apple craft: icon only, no duplicate titlebar text)
+    let logo_sz = 26.0 * sc;
     let logo_r = D2D_RECT_F {
-        left: 18.0 * sc,
+        left: 16.0 * sc,
         top: (topbar_h - logo_sz) * 0.5,
-        right: 18.0 * sc + logo_sz,
+        right: 16.0 * sc + logo_sz,
         bottom: (topbar_h + logo_sz) * 0.5,
     };
     c.draw_brand_logo(logo_r);
-    c.draw_text(
-        PRODUCT_NAME,
-        D2D_RECT_F {
-            left: logo_r.right + 9.0 * sc,
-            top: 0.0,
-            right: logo_r.right + 82.0 * sc,
-            bottom: topbar_h,
-        },
-        14.0 * sc,
-        2,
-        0,
-        pal.ink,
-        false,
+    let div_x = logo_r.right + 12.0 * sc;
+    c.draw_line(
+        div_x,
+        16.0 * sc,
+        div_x,
+        topbar_h - 16.0 * sc,
+        hairline_rgb,
+        0.09,
+        1.0,
     );
-    let div_x = logo_r.right + 82.0 * sc;
-    c.draw_line(div_x, 16.0 * sc, div_x, topbar_h - 16.0 * sc, pal.border, 1.0, 1.0);
 
-    // Language selector pill: `自动检测 ⇄ 简体中文 ▾`
+    // Language selector pill: `自动检测 → 简体中文 ▾`
     let lang_label = language_label(&st.target_code).unwrap_or("简体中文");
     let lang_txt = format!("自动检测  →  {lang_label}");
-    let lang_w = ((lang_txt.chars().count() as f32) * 9.5 + 48.0).clamp(150.0, 235.0) * sc;
+    let lang_w = ((lang_txt.chars().count() as f32) * 9.5 + 46.0).clamp(146.0, 224.0) * sc;
     let lang_r = D2D_RECT_F {
         left: div_x + 12.0 * sc,
         top: (topbar_h - 30.0 * sc) * 0.5,
         right: div_x + 12.0 * sc + lang_w,
         bottom: (topbar_h + 30.0 * sc) * 0.5,
     };
+    let lang_ht = ht(MainHit::LangPicker);
     let lang_bg = if pressed == Some(MainHit::LangPicker) {
         pal.pressed
-    } else if hover == Some(MainHit::LangPicker) {
-        pal.hover
     } else {
-        pal.card
+        blend_rgb(pal.card, pal.hover, lang_ht)
     };
+    if !pal.dark {
+        let sh = D2D_RECT_F {
+            left: lang_r.left,
+            top: lang_r.top + 1.0 * sc,
+            right: lang_r.right,
+            bottom: lang_r.bottom + 1.5 * sc,
+        };
+        c.fill_round_rect(sh, 9.0 * sc, 0x000000, 0.04);
+    }
     c.fill_round_rect(lang_r, 9.0 * sc, lang_bg, 1.0);
-    c.stroke_round_rect(lang_r, 9.0 * sc, pal.border, 1.0, 1.0);
+    c.stroke_round_rect(
+        lang_r,
+        9.0 * sc,
+        if pal.dark { 0xFFFFFF } else { 0x000000 },
+        if pal.dark { 0.09 } else { 0.075 },
+        1.0,
+    );
     c.draw_text(
         &lang_txt,
         D2D_RECT_F {
@@ -1310,19 +1587,36 @@ fn paint_translation_view(
         right: lang_r.right + 8.0 * sc + tone_w,
         bottom: (topbar_h + 30.0 * sc) * 0.5,
     };
+    let tone_ht = ht(MainHit::TonePicker);
     let tone_bg = if pressed == Some(MainHit::TonePicker) {
         pal.pressed
-    } else if hover == Some(MainHit::TonePicker) {
-        if tone_active { pal.accent_soft } else { pal.hover }
     } else if tone_active {
-        pal.accent_soft
+        blend_rgb(pal.accent_soft, pal.hover, tone_ht * 0.5)
     } else {
-        pal.card
+        blend_rgb(pal.card, pal.hover, tone_ht)
     };
-    let tone_border = if tone_active { pal.border_accent } else { pal.border };
     let tone_fg = if tone_active { pal.accent_text } else { pal.ink };
+    if !pal.dark && !tone_active {
+        let sh = D2D_RECT_F {
+            left: tone_r.left,
+            top: tone_r.top + 1.0 * sc,
+            right: tone_r.right,
+            bottom: tone_r.bottom + 1.5 * sc,
+        };
+        c.fill_round_rect(sh, 9.0 * sc, 0x000000, 0.04);
+    }
     c.fill_round_rect(tone_r, 9.0 * sc, tone_bg, 1.0);
-    c.stroke_round_rect(tone_r, 9.0 * sc, tone_border, 1.0, 1.0);
+    if tone_active {
+        c.stroke_round_rect(tone_r, 9.0 * sc, pal.border_accent, 0.7, 1.0);
+    } else {
+        c.stroke_round_rect(
+            tone_r,
+            9.0 * sc,
+            if pal.dark { 0xFFFFFF } else { 0x000000 },
+            if pal.dark { 0.09 } else { 0.075 },
+            1.0,
+        );
+    }
     c.draw_text(
         tone_txt,
         D2D_RECT_F {
@@ -1353,21 +1647,44 @@ fn paint_translation_view(
         enabled: true,
     });
 
-    // Right side of Topbar: Settings, History, Engine Status Pill
-    let ico_sz = 32.0 * sc;
+    // Right side of Unified Titlebar: integrated `— □ ×` + hairline + borderless icons + Engine Pill
+    let cap_left = paint_caption_buttons(
+        c,
+        w,
+        12.0 * sc,
+        sc,
+        is_maximized,
+        hover,
+        pressed,
+        hover_t,
+        &pal,
+        hits,
+    );
+    let cap_div_x = cap_left - 8.0 * sc;
+    c.draw_line(
+        cap_div_x,
+        17.0 * sc,
+        cap_div_x,
+        topbar_h - 17.0 * sc,
+        hairline_rgb,
+        0.10,
+        1.0,
+    );
+
+    let ico_sz = 30.0 * sc;
     let ico_y = (topbar_h - ico_sz) * 0.5;
     let set_r = D2D_RECT_F {
-        left: w - 18.0 * sc - ico_sz,
+        left: cap_div_x - 8.0 * sc - ico_sz,
         top: ico_y,
-        right: w - 18.0 * sc,
+        right: cap_div_x - 8.0 * sc,
         bottom: ico_y + ico_sz,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         set_r,
         "",
         Some(IconKind::Settings),
-        BtnStyle::Ghost,
-        hover == Some(MainHit::SettingsBtn),
+        BtnStyle::Borderless,
+        ht(MainHit::SettingsBtn),
         pressed == Some(MainHit::SettingsBtn),
         false,
         dpi,
@@ -1377,7 +1694,7 @@ fn paint_translation_view(
         c.fill_circle(
             set_r.right - 6.0 * sc,
             set_r.top + 6.0 * sc,
-            3.5 * sc,
+            3.3 * sc,
             pal.accent,
             1.0,
         );
@@ -1389,17 +1706,17 @@ fn paint_translation_view(
     });
 
     let hist_r = D2D_RECT_F {
-        left: set_r.left - 6.0 * sc - ico_sz,
+        left: set_r.left - 4.0 * sc - ico_sz,
         top: ico_y,
-        right: set_r.left - 6.0 * sc,
+        right: set_r.left - 4.0 * sc,
         bottom: ico_y + ico_sz,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         hist_r,
         "",
         Some(IconKind::History),
-        BtnStyle::Ghost,
-        hover == Some(MainHit::HistoryBtn),
+        BtnStyle::Borderless,
+        ht(MainHit::HistoryBtn),
         pressed == Some(MainHit::HistoryBtn),
         false,
         dpi,
@@ -1412,17 +1729,17 @@ fn paint_translation_view(
     });
 
     let vocab_r = D2D_RECT_F {
-        left: hist_r.left - 6.0 * sc - ico_sz,
+        left: hist_r.left - 4.0 * sc - ico_sz,
         top: ico_y,
-        right: hist_r.left - 6.0 * sc,
+        right: hist_r.left - 4.0 * sc,
         bottom: ico_y + ico_sz,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         vocab_r,
         "",
         Some(IconKind::Book),
-        BtnStyle::Ghost,
-        hover == Some(MainHit::VocabBtn),
+        BtnStyle::Borderless,
+        ht(MainHit::VocabBtn),
         pressed == Some(MainHit::VocabBtn),
         false,
         dpi,
@@ -1439,19 +1756,19 @@ fn paint_translation_view(
     if let Some(ref ver) = st.available_update {
         let upd_lbl = format!("新版 v{ver}");
         let upd_w = ((upd_lbl.chars().count() as f32) * 8.2 + 24.0).clamp(76.0, 114.0) * sc;
-        if right_edge - upd_w - 8.0 * sc - 130.0 * sc > tone_r.right + 10.0 * sc {
+        if right_edge - upd_w - 8.0 * sc - 120.0 * sc > tone_r.right + 10.0 * sc {
             let upd_r = D2D_RECT_F {
                 left: right_edge - upd_w,
                 top: (topbar_h - 28.0 * sc) * 0.5,
                 right: right_edge,
                 bottom: (topbar_h + 28.0 * sc) * 0.5,
             };
-            c.draw_pill_button(
+            c.draw_pill_button_fade(
                 upd_r,
                 &upd_lbl,
                 None,
                 BtnStyle::SoftAccent,
-                hover == Some(MainHit::AvailableUpdateBadge),
+                ht(MainHit::AvailableUpdateBadge),
                 pressed == Some(MainHit::AvailableUpdateBadge),
                 false,
                 dpi,
@@ -1466,25 +1783,39 @@ fn paint_translation_view(
         }
     }
 
-    // Engine Status Pill with live colored indicator dot
-    let eng_w = ((st.model_pill_label.chars().count() as f32) * 8.2 + 54.0).clamp(130.0, 235.0) * sc;
+    // Engine Status Pill: crisp neutral capsule with luminous live status dot
+    let eng_w = ((st.model_pill_label.chars().count() as f32) * 8.0 + 52.0).clamp(124.0, 232.0) * sc;
     let eng_r = D2D_RECT_F {
         left: (right_edge - eng_w).max(tone_r.right + 10.0 * sc),
         top: (topbar_h - 30.0 * sc) * 0.5,
         right: right_edge,
         bottom: (topbar_h + 30.0 * sc) * 0.5,
     };
-    if eng_r.right - eng_r.left > 90.0 * sc {
+    if eng_r.right - eng_r.left > 86.0 * sc {
+        let eng_ht = ht(MainHit::EnginePill);
         let eng_bg = if pressed == Some(MainHit::EnginePill) {
             pal.pressed
-        } else if hover == Some(MainHit::EnginePill) {
-            pal.accent_soft
         } else {
-            pal.card
+            blend_rgb(pal.card, pal.hover, eng_ht)
         };
         let rad = (eng_r.bottom - eng_r.top) * 0.5;
+        if !pal.dark {
+            let sh = D2D_RECT_F {
+                left: eng_r.left,
+                top: eng_r.top + 1.0 * sc,
+                right: eng_r.right,
+                bottom: eng_r.bottom + 1.5 * sc,
+            };
+            c.fill_round_rect(sh, rad, 0x000000, 0.04);
+        }
         c.fill_round_rect(eng_r, rad, eng_bg, 1.0);
-        c.stroke_round_rect(eng_r, rad, pal.border_accent, 1.0, 1.0);
+        c.stroke_round_rect(
+            eng_r,
+            rad,
+            if pal.dark { 0xFFFFFF } else { 0x000000 },
+            if pal.dark { 0.09 } else { 0.075 },
+            1.0,
+        );
         let dot_color = match st.model_state.as_str() {
             "ready" | "cloud" => pal.success,
             "missing" | "failed" => pal.error,
@@ -1492,8 +1823,8 @@ fn paint_translation_view(
         };
         let dot_cx = eng_r.left + 14.0 * sc;
         let dot_cy = (eng_r.top + eng_r.bottom) * 0.5;
-        c.fill_circle(dot_cx, dot_cy, 6.0 * sc, dot_color, 0.18);
-        c.fill_circle(dot_cx, dot_cy, 3.3 * sc, dot_color, 1.0);
+        c.fill_circle(dot_cx, dot_cy, 6.0 * sc, dot_color, 0.20);
+        c.fill_circle(dot_cx, dot_cy, 3.2 * sc, dot_color, 1.0);
         c.draw_text(
             &st.model_pill_label,
             D2D_RECT_F {
@@ -1505,7 +1836,7 @@ fn paint_translation_view(
             12.0 * sc,
             1,
             0,
-            pal.accent_text,
+            pal.ink,
             false,
         );
         c.draw_icon(
@@ -1516,7 +1847,7 @@ fn paint_translation_view(
                 right: eng_r.right - 7.0 * sc,
                 bottom: eng_r.bottom - 8.0 * sc,
             },
-            pal.accent_text,
+            pal.muted,
         );
         hits.push(HitBox {
             id: MainHit::EnginePill,
@@ -1525,14 +1856,14 @@ fn paint_translation_view(
         });
     }
 
-    // 2. Dual Floating Cards Workspace
+    // 2. Dual Floating Cards Workspace (Apple 14px radius, equal neutral elevation)
     let pad_x = 18.0 * sc;
     let pad_y = 14.0 * sc;
     let gap = 14.0 * sc;
     let card_top = topbar_h + pad_y;
     let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 96.0 * sc);
     let card_w = ((w - pad_x * 2.0 - gap) * 0.5).max(200.0 * sc);
-    let card_rad = 12.0 * sc;
+    let card_rad = 14.0 * sc;
     let head_h = 38.0 * sc;
     let foot_h = 30.0 * sc;
 
@@ -1549,8 +1880,8 @@ fn paint_translation_view(
         left_card.top + head_h,
         left_card.right - 14.0 * sc,
         left_card.top + head_h,
-        pal.border,
-        0.55,
+        hairline_rgb,
+        hairline_alpha,
         1.0,
     );
     c.draw_text(
@@ -1568,21 +1899,21 @@ fn paint_translation_view(
         false,
     );
 
-    // Source header micro-buttons: `润色 ▾` + `清空` + `校正原文` + `朗读` icon
+    // Source header borderless micro-buttons: `润色 ▾` + `清空` + `校正原文` + `朗读` icon
     let mb_h = 24.0 * sc;
     let mb_y = left_card.top + (head_h - mb_h) * 0.5;
     let spk_src_r = D2D_RECT_F {
-        left: left_card.right - 14.0 * sc - 26.0 * sc,
+        left: left_card.right - 12.0 * sc - 26.0 * sc,
         top: mb_y,
-        right: left_card.right - 14.0 * sc,
+        right: left_card.right - 12.0 * sc,
         bottom: mb_y + mb_h,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         spk_src_r,
         "",
         Some(IconKind::Speaker),
-        BtnStyle::Secondary,
-        hover == Some(MainHit::SpeakSourceBtn),
+        BtnStyle::Borderless,
+        ht(MainHit::SpeakSourceBtn),
         pressed == Some(MainHit::SpeakSourceBtn),
         st.source_chars == 0,
         dpi,
@@ -1595,19 +1926,19 @@ fn paint_translation_view(
     });
 
     let narrow_card = card_w < 335.0 * sc;
-    let edit_w = if narrow_card { 58.0 * sc } else { 84.0 * sc };
+    let edit_w = if narrow_card { 56.0 * sc } else { 80.0 * sc };
     let edit_src_r = D2D_RECT_F {
-        left: spk_src_r.left - 5.0 * sc - edit_w,
+        left: spk_src_r.left - 3.0 * sc - edit_w,
         top: mb_y,
-        right: spk_src_r.left - 5.0 * sc,
+        right: spk_src_r.left - 3.0 * sc,
         bottom: mb_y + mb_h,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         edit_src_r,
         if narrow_card { "校正" } else { "校正原文" },
         Some(IconKind::Wand),
-        BtnStyle::Secondary,
-        hover == Some(MainHit::EditSourceBtn),
+        BtnStyle::Borderless,
+        ht(MainHit::EditSourceBtn),
         pressed == Some(MainHit::EditSourceBtn),
         false,
         dpi,
@@ -1620,17 +1951,17 @@ fn paint_translation_view(
     });
 
     let clear_src_r = D2D_RECT_F {
-        left: edit_src_r.left - 5.0 * sc - 44.0 * sc,
+        left: edit_src_r.left - 3.0 * sc - 42.0 * sc,
         top: mb_y,
-        right: edit_src_r.left - 5.0 * sc,
+        right: edit_src_r.left - 3.0 * sc,
         bottom: mb_y + mb_h,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         clear_src_r,
         "清空",
         None,
-        BtnStyle::Secondary,
-        hover == Some(MainHit::ClearSourceBtn),
+        BtnStyle::Borderless,
+        ht(MainHit::ClearSourceBtn),
         pressed == Some(MainHit::ClearSourceBtn),
         st.source_chars == 0,
         dpi,
@@ -1643,22 +1974,18 @@ fn paint_translation_view(
     });
 
     let polish_r = D2D_RECT_F {
-        left: clear_src_r.left - 5.0 * sc - 62.0 * sc,
+        left: clear_src_r.left - 3.0 * sc - 58.0 * sc,
         top: mb_y,
-        right: clear_src_r.left - 5.0 * sc,
+        right: clear_src_r.left - 3.0 * sc,
         bottom: mb_y + mb_h,
     };
     if polish_r.left >= left_card.left + 52.0 * sc {
-        c.draw_pill_button(
+        c.draw_pill_button_fade(
             polish_r,
             "润色 ▾",
             None,
-            if st.source_chars > 0 {
-                BtnStyle::SoftAccent
-            } else {
-                BtnStyle::Secondary
-            },
-            hover == Some(MainHit::PolishBtn),
+            BtnStyle::Borderless,
+            ht(MainHit::PolishBtn),
             pressed == Some(MainHit::PolishBtn),
             st.source_chars == 0,
             dpi,
@@ -1677,8 +2004,8 @@ fn paint_translation_view(
         left_card.bottom - foot_h,
         left_card.right - 14.0 * sc,
         left_card.bottom - foot_h,
-        pal.border,
-        0.55,
+        hairline_rgb,
+        hairline_alpha,
         1.0,
     );
     let src_meta = if st.glossary_hits > 0 {
@@ -1732,21 +2059,21 @@ fn paint_translation_view(
         );
     }
 
-    // Right Card: Translation (`译文`)
+    // Right Card: Translation (`译文`) — equal Apple neutral elevation
     let right_card = D2D_RECT_F {
         left: left_card.right + gap,
         top: card_top,
         right: w - pad_x,
         bottom: card_bot,
     };
-    c.draw_card(right_card, card_rad, pal.card_result, pal.border_accent, pal.dark);
+    c.draw_card(right_card, card_rad, pal.card_result, pal.border, pal.dark);
     c.draw_line(
         right_card.left + 14.0 * sc,
         right_card.top + head_h,
         right_card.right - 14.0 * sc,
         right_card.top + head_h,
-        pal.border,
-        0.55,
+        hairline_rgb,
+        hairline_alpha,
         1.0,
     );
     c.draw_text(
@@ -1763,20 +2090,24 @@ fn paint_translation_view(
         pal.muted,
         false,
     );
-    // Result header micro-buttons: `互换` + `回译` + `收藏` + `复制`
-    let copy_w = if st.copied_feedback { 66.0 * sc } else { 60.0 * sc };
+    // Result header borderless micro-buttons: `互换` + `回译` + `收藏` + `复制`
+    let copy_w = if st.copied_feedback { 66.0 * sc } else { 58.0 * sc };
     let copy_r = D2D_RECT_F {
-        left: right_card.right - 14.0 * sc - copy_w,
+        left: right_card.right - 12.0 * sc - copy_w,
         top: mb_y,
-        right: right_card.right - 14.0 * sc,
+        right: right_card.right - 12.0 * sc,
         bottom: mb_y + mb_h,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         copy_r,
         if st.copied_feedback { "已复制" } else { "复制" },
         Some(IconKind::Copy),
-        BtnStyle::SoftAccent,
-        hover == Some(MainHit::CopyBtn),
+        if st.copied_feedback {
+            BtnStyle::SoftAccent
+        } else {
+            BtnStyle::Borderless
+        },
+        ht(MainHit::CopyBtn),
         pressed == Some(MainHit::CopyBtn),
         !st.has_result,
         dpi,
@@ -1789,12 +2120,12 @@ fn paint_translation_view(
     });
 
     let fav_r = D2D_RECT_F {
-        left: copy_r.left - 5.0 * sc - 58.0 * sc,
+        left: copy_r.left - 3.0 * sc - 56.0 * sc,
         top: mb_y,
-        right: copy_r.left - 5.0 * sc,
+        right: copy_r.left - 3.0 * sc,
         bottom: mb_y + mb_h,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         fav_r,
         if st.is_favourite { "已藏" } else { "收藏" },
         Some(if st.is_favourite {
@@ -1805,9 +2136,9 @@ fn paint_translation_view(
         if st.is_favourite {
             BtnStyle::SoftAccent
         } else {
-            BtnStyle::Secondary
+            BtnStyle::Borderless
         },
-        hover == Some(MainHit::FavBtn),
+        ht(MainHit::FavBtn),
         pressed == Some(MainHit::FavBtn),
         !st.has_result,
         dpi,
@@ -1821,18 +2152,18 @@ fn paint_translation_view(
 
     let mut leftmost_res_btn = fav_r.left;
     let back_tr_r = D2D_RECT_F {
-        left: fav_r.left - 5.0 * sc - 44.0 * sc,
+        left: fav_r.left - 3.0 * sc - 42.0 * sc,
         top: mb_y,
-        right: fav_r.left - 5.0 * sc,
+        right: fav_r.left - 3.0 * sc,
         bottom: mb_y + mb_h,
     };
     if back_tr_r.left >= right_card.left + 52.0 * sc {
-        c.draw_pill_button(
+        c.draw_pill_button_fade(
             back_tr_r,
             "回译",
             None,
-            BtnStyle::Secondary,
-            hover == Some(MainHit::BackTranslateBtn),
+            BtnStyle::Borderless,
+            ht(MainHit::BackTranslateBtn),
             pressed == Some(MainHit::BackTranslateBtn),
             !st.has_result,
             dpi,
@@ -1846,18 +2177,18 @@ fn paint_translation_view(
         leftmost_res_btn = back_tr_r.left;
 
         let swap_r = D2D_RECT_F {
-            left: back_tr_r.left - 5.0 * sc - 44.0 * sc,
+            left: back_tr_r.left - 3.0 * sc - 42.0 * sc,
             top: mb_y,
-            right: back_tr_r.left - 5.0 * sc,
+            right: back_tr_r.left - 3.0 * sc,
             bottom: mb_y + mb_h,
         };
         if swap_r.left >= right_card.left + 52.0 * sc {
-            c.draw_pill_button(
+            c.draw_pill_button_fade(
                 swap_r,
                 "互换",
                 None,
-                BtnStyle::Secondary,
-                hover == Some(MainHit::SwapBtn),
+                BtnStyle::Borderless,
+                ht(MainHit::SwapBtn),
                 pressed == Some(MainHit::SwapBtn),
                 !st.has_result,
                 dpi,
@@ -1910,8 +2241,8 @@ fn paint_translation_view(
         right_card.bottom - foot_h,
         right_card.right - 14.0 * sc,
         right_card.bottom - foot_h,
-        pal.border,
-        0.55,
+        hairline_rgb,
+        hairline_alpha,
         1.0,
     );
     c.draw_text(
@@ -1970,7 +2301,7 @@ fn paint_translation_view(
         );
     }
 
-    // 4. Footer Action Bar
+    // 4. Clean Borderless Footer Action Strip
     let fy = h - footer_h;
     c.fill_rect(
         D2D_RECT_F {
@@ -1979,17 +2310,17 @@ fn paint_translation_view(
             right: w,
             bottom: h,
         },
-        pal.header,
+        pal.canvas,
         1.0,
     );
-    c.draw_line(0.0, fy, w, fy, pal.border, 1.0, 1.0);
+    c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
 
     let bh = 32.0 * sc;
     let by = fy + (footer_h - bh) * 0.5;
     let mut lx = pad_x;
 
-    // Primary Right Action: `翻译 Ctrl + Enter` (+ `取消翻译` when running)
-    let tr_w = 130.0 * sc;
+    // Primary Right Action: `翻译  Ctrl+Enter` (+ `取消翻译` when running)
+    let tr_w = 132.0 * sc;
     let tr_r = D2D_RECT_F {
         left: w - pad_x - tr_w,
         top: by,
@@ -2004,12 +2335,12 @@ fn paint_translation_view(
             right: tr_r.left - 8.0 * sc,
             bottom: by + bh,
         };
-        c.draw_pill_button(
+        c.draw_pill_button_fade(
             can_r,
             "取消翻译",
             None,
             BtnStyle::Secondary,
-            hover == Some(MainHit::CancelBtn),
+            ht(MainHit::CancelBtn),
             pressed == Some(MainHit::CancelBtn),
             false,
             dpi,
@@ -2023,42 +2354,20 @@ fn paint_translation_view(
         right_limit = can_r.left - 8.0 * sc;
     }
 
-    let ocr_r = D2D_RECT_F {
-        left: lx,
-        top: by,
-        right: lx + 104.0 * sc,
-        bottom: by + bh,
-    };
-    c.draw_pill_button(
-        ocr_r,
-        "截屏翻译",
-        Some(IconKind::Screenshot),
-        BtnStyle::SoftAccent,
-        hover == Some(MainHit::ScreenshotBtn),
-        pressed == Some(MainHit::ScreenshotBtn),
-        false,
-        dpi,
-        &pal,
-    );
-    hits.push(HitBox {
-        id: MainHit::ScreenshotBtn,
-        rect: ocr_r,
-        enabled: true,
-    });
-    lx = ocr_r.right + 6.0 * sc;
-
+    // Left borderless utility tools (hover reveals crisp Apple rounded pill)
     for (id, label, icon, enabled, bw_log) in [
-        (MainHit::DocTranslateBtn, "文档/图片", IconKind::Type, true, 98.0f32),
-        (MainHit::AlignedBtn, "段落对照", IconKind::Columns, st.has_segments, 94.0),
-        (MainHit::WordCardBtn, "生词卡", IconKind::Book, st.source_chars > 0, 80.0),
+        (MainHit::ScreenshotBtn, "截屏翻译", IconKind::Screenshot, true, 96.0f32),
+        (MainHit::DocTranslateBtn, "文档/图片", IconKind::Type, true, 94.0),
+        (MainHit::AlignedBtn, "段落对照", IconKind::Columns, st.has_segments, 90.0),
+        (MainHit::WordCardBtn, "生词卡", IconKind::Book, st.source_chars > 0, 76.0),
         (
             MainHit::CompareBtn,
             "精翻复核",
             IconKind::Zap,
             st.has_result && st.source_chars > 0,
-            94.0,
+            90.0,
         ),
-        (MainHit::SpeakBtn, "朗读", IconKind::Speaker, st.has_result, 68.0),
+        (MainHit::SpeakBtn, "朗读", IconKind::Speaker, st.has_result, 64.0),
     ] {
         let bw = bw_log * sc;
         let br = D2D_RECT_F {
@@ -2068,12 +2377,12 @@ fn paint_translation_view(
             bottom: by + bh,
         };
         if br.right <= right_limit {
-            c.draw_pill_button(
+            c.draw_pill_button_fade(
                 br,
                 label,
                 Some(icon),
-                BtnStyle::Secondary,
-                hover == Some(id),
+                BtnStyle::Borderless,
+                ht(id),
                 pressed == Some(id),
                 !enabled,
                 dpi,
@@ -2084,23 +2393,23 @@ fn paint_translation_view(
                 rect: br,
                 enabled,
             });
-            lx = br.right + 6.0 * sc;
+            lx = br.right + 4.0 * sc;
         }
     }
 
     let stop_r = D2D_RECT_F {
         left: lx,
         top: by,
-        right: lx + 48.0 * sc,
+        right: lx + 46.0 * sc,
         bottom: by + bh,
     };
     if stop_r.right <= right_limit {
-        c.draw_pill_button(
+        c.draw_pill_button_fade(
             stop_r,
             "停止",
             None,
-            BtnStyle::Ghost,
-            hover == Some(MainHit::StopSpeakBtn),
+            BtnStyle::Borderless,
+            ht(MainHit::StopSpeakBtn),
             pressed == Some(MainHit::StopSpeakBtn),
             false,
             dpi,
@@ -2113,12 +2422,12 @@ fn paint_translation_view(
         });
     }
 
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         tr_r,
         "翻译  Ctrl+Enter",
         None,
         BtnStyle::Primary,
-        hover == Some(MainHit::TranslateBtn),
+        ht(MainHit::TranslateBtn),
         pressed == Some(MainHit::TranslateBtn),
         false,
         dpi,
@@ -2161,6 +2470,9 @@ fn paint_settings_view(
     st: &MainViewState,
     hover: Option<MainHit>,
     pressed: Option<MainHit>,
+    hover_t: &HashMap<MainHit, f32>,
+    toggle_t: &HashMap<MainHit, f32>,
+    is_maximized: bool,
     scroll_y: f32,
     focused_cloud_edit: Option<usize>,
     cloud_key_visible: bool,
@@ -2168,6 +2480,11 @@ fn paint_settings_view(
 ) {
     let pal = st.palette;
     let rail_w = 192.0 * sc;
+    let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+    let hairline_alpha = if pal.dark { 0.065 } else { 0.06 };
+    let card_rad = 14.0 * sc;
+    let ht = |id: MainHit| hover_fade(hover_t, hover, id);
+    let tt = |id: MainHit, on: bool| toggle_eased(toggle_t, id, on);
 
     // Left Navigation Rail
     c.fill_rect(
@@ -2180,20 +2497,20 @@ fn paint_settings_view(
         pal.header,
         1.0,
     );
-    c.draw_line(rail_w, 0.0, rail_w, h, pal.border, 1.0, 1.0);
+    c.draw_line(rail_w, 0.0, rail_w, h, hairline_rgb, hairline_alpha, 1.0);
 
     let back_r = D2D_RECT_F {
         left: 12.0 * sc,
-        top: 14.0 * sc,
+        top: 12.0 * sc,
         right: rail_w - 12.0 * sc,
-        bottom: 48.0 * sc,
+        bottom: 44.0 * sc,
     };
-    c.draw_pill_button(
+    c.draw_pill_button_fade(
         back_r,
         "返回翻译",
         Some(IconKind::Back),
-        BtnStyle::Ghost,
-        hover == Some(MainHit::BackBtn),
+        BtnStyle::Borderless,
+        ht(MainHit::BackBtn),
         pressed == Some(MainHit::BackBtn),
         false,
         dpi,
@@ -2204,14 +2521,14 @@ fn paint_settings_view(
         rect: back_r,
         enabled: true,
     });
-    c.draw_line(18.0 * sc, 56.0 * sc, rail_w - 18.0 * sc, 56.0 * sc, pal.border, 1.0, 1.0);
+    c.draw_line(18.0 * sc, 54.0 * sc, rail_w - 18.0 * sc, 54.0 * sc, hairline_rgb, hairline_alpha, 1.0);
     c.draw_text(
         "设置",
         D2D_RECT_F {
             left: 20.0 * sc,
-            top: 66.0 * sc,
+            top: 64.0 * sc,
             right: rail_w - 16.0 * sc,
-            bottom: 94.0 * sc,
+            bottom: 92.0 * sc,
         },
         17.0 * sc,
         2,
@@ -2227,7 +2544,7 @@ fn paint_settings_view(
         (SettingsSection::Data, MainHit::NavData, "记录与资源", IconKind::History),
         (SettingsSection::About, MainHit::NavAbout, "关于", IconKind::Info),
     ];
-    let mut ny = 104.0 * sc;
+    let mut ny = 102.0 * sc;
     for (sec, hit_id, label, icon) in sections {
         let nr = D2D_RECT_F {
             left: 12.0 * sc,
@@ -2238,14 +2555,14 @@ fn paint_settings_view(
         let style = if st.section == sec {
             BtnStyle::NavSelected
         } else {
-            BtnStyle::Ghost
+            BtnStyle::Borderless
         };
-        c.draw_pill_button(
+        c.draw_pill_button_fade(
             nr,
             label,
             Some(icon),
             style,
-            hover == Some(hit_id),
+            ht(hit_id),
             pressed == Some(hit_id),
             false,
             dpi,
@@ -2275,13 +2592,13 @@ fn paint_settings_view(
         right: rail_w - 12.0 * sc,
         bottom: h - 14.0 * sc,
     };
-    c.draw_line(18.0 * sc, exit_r.top - 8.0 * sc, rail_w - 18.0 * sc, exit_r.top - 8.0 * sc, pal.border, 1.0, 1.0);
-    c.draw_pill_button(
+    c.draw_line(18.0 * sc, exit_r.top - 8.0 * sc, rail_w - 18.0 * sc, exit_r.top - 8.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+    c.draw_pill_button_fade(
         exit_r,
         "退出应用",
         Some(IconKind::Exit),
-        BtnStyle::Ghost,
-        hover == Some(MainHit::ExitBtn),
+        BtnStyle::Borderless,
+        ht(MainHit::ExitBtn),
         pressed == Some(MainHit::ExitBtn),
         false,
         dpi,
@@ -2293,9 +2610,24 @@ fn paint_settings_view(
         enabled: true,
     });
 
+    // Top-right integrated Win11 Caption Buttons (pinned in same spot as Translation view)
+    let cap_left = paint_caption_buttons(
+        c,
+        w,
+        12.0 * sc,
+        sc,
+        is_maximized,
+        hover,
+        pressed,
+        hover_t,
+        &pal,
+        hits,
+    );
+
     // Right Content Area
     let cx = rail_w + 26.0 * sc;
     let cw = (w - cx - 26.0 * sc).min(740.0 * sc).max(320.0 * sc);
+    let title_right = (cx + cw).min(cap_left - 12.0 * sc);
     let (title, subtitle) = match st.section {
         SettingsSection::Model => ("模型与提示词", "选择本地 GGUF 模型或云端 OpenAI 接口，管理配置、提示词与术语表。"),
         SettingsSection::Display => ("显示与排版", "适用于主窗口和译文浮窗，修改后即时生效。"),
@@ -2307,9 +2639,9 @@ fn paint_settings_view(
         title,
         D2D_RECT_F {
             left: cx,
-            top: 18.0 * sc,
-            right: cx + cw,
-            bottom: 48.0 * sc,
+            top: 16.0 * sc,
+            right: title_right,
+            bottom: 46.0 * sc,
         },
         21.0 * sc,
         2,
@@ -2321,9 +2653,9 @@ fn paint_settings_view(
         subtitle,
         D2D_RECT_F {
             left: cx,
-            top: 48.0 * sc,
+            top: 47.0 * sc,
             right: cx + cw,
-            bottom: 68.0 * sc,
+            bottom: 67.0 * sc,
         },
         12.0 * sc,
         0,
@@ -2331,7 +2663,7 @@ fn paint_settings_view(
         pal.muted,
         false,
     );
-    c.draw_line(cx, 74.0 * sc, cx + cw, 74.0 * sc, pal.border, 1.0, 1.0);
+    c.draw_line(cx, 74.0 * sc, cx + cw, 74.0 * sc, hairline_rgb, hairline_alpha, 1.0);
 
     let scroll_top = 75.0 * sc;
     let sy = -scroll_y * sc;
@@ -2352,7 +2684,7 @@ fn paint_settings_view(
                 right: cx + cw,
                 bottom: 154.0 * sc + sy,
             };
-            c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
             c.draw_text(
                 "翻译配置",
                 D2D_RECT_F {
@@ -2374,10 +2706,10 @@ fn paint_settings_view(
             let sav_r = D2D_RECT_F { left: ren_r.left - 6.0 * sc - 68.0 * sc, top: py, right: ren_r.left - 6.0 * sc, bottom: py + ph };
             let pk_r = D2D_RECT_F { left: c1.left + 16.0 * sc, top: py, right: (sav_r.left - 10.0 * sc).max(c1.left + 140.0 * sc), bottom: py + ph };
 
-            c.draw_pill_button(pk_r, &format!("{}  ▾", st.active_profile), None, BtnStyle::Secondary, hover == Some(MainHit::ProfilePicker), pressed == Some(MainHit::ProfilePicker), false, dpi, &pal);
-            c.draw_pill_button(sav_r, "另存为", None, BtnStyle::Secondary, hover == Some(MainHit::ProfileSaveAs), pressed == Some(MainHit::ProfileSaveAs), false, dpi, &pal);
-            c.draw_pill_button(ren_r, "重命名", None, BtnStyle::Secondary, hover == Some(MainHit::ProfileRename), pressed == Some(MainHit::ProfileRename), false, dpi, &pal);
-            c.draw_pill_button(del_r, "删除", None, BtnStyle::Secondary, hover == Some(MainHit::ProfileDelete), pressed == Some(MainHit::ProfileDelete), st.profiles.len() <= 1, dpi, &pal);
+            c.draw_pill_button_fade(pk_r, &format!("{}  ▾", st.active_profile), None, BtnStyle::Secondary, ht(MainHit::ProfilePicker), pressed == Some(MainHit::ProfilePicker), false, dpi, &pal);
+            c.draw_pill_button_fade(sav_r, "另存为", None, BtnStyle::Secondary, ht(MainHit::ProfileSaveAs), pressed == Some(MainHit::ProfileSaveAs), false, dpi, &pal);
+            c.draw_pill_button_fade(ren_r, "重命名", None, BtnStyle::Secondary, ht(MainHit::ProfileRename), pressed == Some(MainHit::ProfileRename), false, dpi, &pal);
+            c.draw_pill_button_fade(del_r, "删除", None, BtnStyle::Secondary, ht(MainHit::ProfileDelete), pressed == Some(MainHit::ProfileDelete), st.profiles.len() <= 1, dpi, &pal);
             hits.push(HitBox { id: MainHit::ProfilePicker, rect: pk_r, enabled: true });
             hits.push(HitBox { id: MainHit::ProfileSaveAs, rect: sav_r, enabled: true });
             hits.push(HitBox { id: MainHit::ProfileRename, rect: ren_r, enabled: true });
@@ -2391,7 +2723,7 @@ fn paint_settings_view(
                 right: cx + cw,
                 bottom: (if is_cloud { 446.0 } else { 378.0 }) * sc + sy,
             };
-            c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             c.draw_text(
                 "模型来源",
                 D2D_RECT_F { left: c2.left + 16.0 * sc, top: c2.top + 10.0 * sc, right: c2.right - 16.0 * sc, bottom: c2.top + 32.0 * sc },
@@ -2408,11 +2740,11 @@ fn paint_settings_view(
                 right: c2.left + 320.0 * sc,
                 bottom: c2.top + 70.0 * sc,
             };
-            c.fill_round_rect(seg_shell, 8.0 * sc, pal.subtle, 1.0);
+            c.fill_round_rect(seg_shell, 9.0 * sc, pal.subtle, 1.0);
             let seg_l = D2D_RECT_F { left: seg_shell.left + 3.0 * sc, top: seg_shell.top + 3.0 * sc, right: (seg_shell.left + seg_shell.right) * 0.5 - 1.5 * sc, bottom: seg_shell.bottom - 3.0 * sc };
             let seg_r = D2D_RECT_F { left: (seg_shell.left + seg_shell.right) * 0.5 + 1.5 * sc, top: seg_shell.top + 3.0 * sc, right: seg_shell.right - 3.0 * sc, bottom: seg_shell.bottom - 3.0 * sc };
-            c.draw_pill_button(seg_l, "本地模型 (GGUF)", None, if !is_cloud { BtnStyle::Primary } else { BtnStyle::Ghost }, hover == Some(MainHit::SegLocal), pressed == Some(MainHit::SegLocal), false, dpi, &pal);
-            c.draw_pill_button(seg_r, "云端 API (OpenAI)", None, if is_cloud { BtnStyle::Primary } else { BtnStyle::Ghost }, hover == Some(MainHit::SegCloud), pressed == Some(MainHit::SegCloud), false, dpi, &pal);
+            c.draw_pill_button_fade(seg_l, "本地模型 (GGUF)", None, if !is_cloud { BtnStyle::Primary } else { BtnStyle::Borderless }, ht(MainHit::SegLocal), pressed == Some(MainHit::SegLocal), false, dpi, &pal);
+            c.draw_pill_button_fade(seg_r, "云端 API (OpenAI)", None, if is_cloud { BtnStyle::Primary } else { BtnStyle::Borderless }, ht(MainHit::SegCloud), pressed == Some(MainHit::SegCloud), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::SegLocal, rect: seg_l, enabled: true });
             hits.push(HitBox { id: MainHit::SegCloud, rect: seg_r, enabled: true });
 
@@ -2429,8 +2761,8 @@ fn paint_settings_view(
                 let br_btn = D2D_RECT_F { left: c2.right - 16.0 * sc - 84.0 * sc, top: y1, right: c2.right - 16.0 * sc, bottom: y1 + 28.0 * sc };
                 let mgr_btn = D2D_RECT_F { left: br_btn.left - 6.0 * sc - 88.0 * sc, top: y1, right: br_btn.left - 6.0 * sc, bottom: y1 + 28.0 * sc };
                 c.draw_text(&mp_label, D2D_RECT_F { left: c2.left + 104.0 * sc, top: y1, right: mgr_btn.left - 10.0 * sc, bottom: y1 + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
-                c.draw_pill_button(mgr_btn, "模型管理…", None, BtnStyle::SoftAccent, hover == Some(MainHit::ManageModels), pressed == Some(MainHit::ManageModels), false, dpi, &pal);
-                c.draw_pill_button(br_btn, "浏览模型…", None, BtnStyle::Secondary, hover == Some(MainHit::BrowseModel), pressed == Some(MainHit::BrowseModel), false, dpi, &pal);
+                c.draw_pill_button_fade(mgr_btn, "模型管理…", None, BtnStyle::SoftAccent, ht(MainHit::ManageModels), pressed == Some(MainHit::ManageModels), false, dpi, &pal);
+                c.draw_pill_button_fade(br_btn, "浏览模型…", None, BtnStyle::Secondary, ht(MainHit::BrowseModel), pressed == Some(MainHit::BrowseModel), false, dpi, &pal);
                 hits.push(HitBox { id: MainHit::ManageModels, rect: mgr_btn, enabled: true });
                 hits.push(HitBox { id: MainHit::BrowseModel, rect: br_btn, enabled: true });
 
@@ -2439,8 +2771,8 @@ fn paint_settings_view(
                 let da = D2D_RECT_F { left: c2.left + 104.0 * sc, top: y2, right: c2.left + 236.0 * sc, bottom: y2 + 28.0 * sc };
                 let dc = D2D_RECT_F { left: da.right + 8.0 * sc, top: y2, right: da.right + 108.0 * sc, bottom: y2 + 28.0 * sc };
                 let is_cpu = st.inference_device == "cpu";
-                c.draw_pill_button(da, "自动（GPU 优先）", None, if !is_cpu { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, hover == Some(MainHit::DevAuto), pressed == Some(MainHit::DevAuto), false, dpi, &pal);
-                c.draw_pill_button(dc, "仅 CPU", None, if is_cpu { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, hover == Some(MainHit::DevCpu), pressed == Some(MainHit::DevCpu), false, dpi, &pal);
+                c.draw_pill_button_fade(da, "自动（GPU 优先）", None, if !is_cpu { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(MainHit::DevAuto), pressed == Some(MainHit::DevAuto), false, dpi, &pal);
+                c.draw_pill_button_fade(dc, "仅 CPU", None, if is_cpu { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(MainHit::DevCpu), pressed == Some(MainHit::DevCpu), false, dpi, &pal);
                 hits.push(HitBox { id: MainHit::DevAuto, rect: da, enabled: true });
                 hits.push(HitBox { id: MainHit::DevCpu, rect: dc, enabled: true });
 
@@ -2450,8 +2782,8 @@ fn paint_settings_view(
                 let ul = D2D_RECT_F { left: c2.right - 16.0 * sc - 78.0 * sc, top: y3, right: c2.right - 16.0 * sc, bottom: y3 + 28.0 * sc };
                 let ld = D2D_RECT_F { left: ul.left - 8.0 * sc - 96.0 * sc, top: y3, right: ul.left - 8.0 * sc, bottom: y3 + 28.0 * sc };
                 let ld_label = if st.model_state == "ready" { "重新加载" } else { "加载模型" };
-                c.draw_pill_button(ld, ld_label, Some(IconKind::Reload), BtnStyle::SoftAccent, hover == Some(MainHit::ModelLoadBtn), pressed == Some(MainHit::ModelLoadBtn), st.model_state == "loading", dpi, &pal);
-                c.draw_pill_button(ul, "卸载释放", None, BtnStyle::Secondary, hover == Some(MainHit::ModelUnloadBtn), pressed == Some(MainHit::ModelUnloadBtn), st.model_state != "ready", dpi, &pal);
+                c.draw_pill_button_fade(ld, ld_label, Some(IconKind::Reload), BtnStyle::SoftAccent, ht(MainHit::ModelLoadBtn), pressed == Some(MainHit::ModelLoadBtn), st.model_state == "loading", dpi, &pal);
+                c.draw_pill_button_fade(ul, "卸载释放", None, BtnStyle::Secondary, ht(MainHit::ModelUnloadBtn), pressed == Some(MainHit::ModelUnloadBtn), st.model_state != "ready", dpi, &pal);
                 hits.push(HitBox { id: MainHit::ModelLoadBtn, rect: ld, enabled: st.model_state != "loading" });
                 hits.push(HitBox { id: MainHit::ModelUnloadBtn, rect: ul, enabled: st.model_state == "ready" });
             } else {
@@ -2478,23 +2810,23 @@ fn paint_settings_view(
                     right: preset_r.right + 96.0 * sc,
                     bottom: py_row + 28.0 * sc,
                 };
-                c.draw_pill_button(
+                c.draw_pill_button_fade(
                     preset_r,
                     "常用服务商 ▾",
                     None,
                     BtnStyle::SoftAccent,
-                    hover == Some(MainHit::CloudPresetBtn),
+                    ht(MainHit::CloudPresetBtn),
                     pressed == Some(MainHit::CloudPresetBtn),
                     false,
                     dpi,
                     &pal,
                 );
-                c.draw_pill_button(
+                c.draw_pill_button_fade(
                     fetch_r,
                     if st.cloud_fetching_models { "拉取中…" } else { "拉取模型" },
                     None,
                     BtnStyle::Secondary,
-                    hover == Some(MainHit::CloudFetchModelsBtn),
+                    ht(MainHit::CloudFetchModelsBtn),
                     pressed == Some(MainHit::CloudFetchModelsBtn),
                     st.cloud_fetching_models,
                     dpi,
@@ -2519,7 +2851,7 @@ fn paint_settings_view(
                     );
                 }
 
-                // Cloud fields labels + Fluent rounded input shells (native HWND edits placed by layout())
+                // Cloud fields labels + Apple rounded input shells (native HWND edits placed by layout())
                 let labels = ["API 地址", "模型名称", "API 密钥"];
                 for (i, lbl) in labels.iter().enumerate() {
                     let y = c2.top + (120.0 + (i as f32) * 38.0) * sc;
@@ -2552,7 +2884,7 @@ fn paint_settings_view(
                             right: shell.right - 2.0 * sc,
                             bottom: shell.bottom - 2.0 * sc,
                         };
-                        c.draw_pill_button(
+                        c.draw_pill_button_fade(
                             eye_r,
                             "",
                             Some(if cloud_key_visible {
@@ -2560,8 +2892,8 @@ fn paint_settings_view(
                             } else {
                                 IconKind::Eye
                             }),
-                            BtnStyle::Ghost,
-                            hover == Some(MainHit::CloudKeyEyeBtn),
+                            BtnStyle::Borderless,
+                            ht(MainHit::CloudKeyEyeBtn),
                             pressed == Some(MainHit::CloudKeyEyeBtn),
                             false,
                             dpi,
@@ -2577,8 +2909,8 @@ fn paint_settings_view(
                 let by = c2.bottom - 42.0 * sc;
                 let sv = D2D_RECT_F { left: c2.right - 16.0 * sc - 96.0 * sc, top: by, right: c2.right - 16.0 * sc, bottom: by + 28.0 * sc };
                 let ts = D2D_RECT_F { left: sv.left - 8.0 * sc - 92.0 * sc, top: by, right: sv.left - 8.0 * sc, bottom: by + 28.0 * sc };
-                c.draw_pill_button(ts, if st.cloud_testing { "测试中…" } else { "测试连接" }, None, BtnStyle::Secondary, hover == Some(MainHit::CloudTestBtn), pressed == Some(MainHit::CloudTestBtn), st.cloud_testing, dpi, &pal);
-                c.draw_pill_button(sv, "保存配置", None, BtnStyle::Primary, hover == Some(MainHit::CloudSaveBtn), pressed == Some(MainHit::CloudSaveBtn), false, dpi, &pal);
+                c.draw_pill_button_fade(ts, if st.cloud_testing { "测试中…" } else { "测试连接" }, None, BtnStyle::Secondary, ht(MainHit::CloudTestBtn), pressed == Some(MainHit::CloudTestBtn), st.cloud_testing, dpi, &pal);
+                c.draw_pill_button_fade(sv, "保存配置", None, BtnStyle::Primary, ht(MainHit::CloudSaveBtn), pressed == Some(MainHit::CloudSaveBtn), false, dpi, &pal);
                 hits.push(HitBox { id: MainHit::CloudTestBtn, rect: ts, enabled: !st.cloud_testing });
                 hits.push(HitBox { id: MainHit::CloudSaveBtn, rect: sv, enabled: true });
 
@@ -2598,7 +2930,7 @@ fn paint_settings_view(
             // Card 3: Prompt & Glossary
             let c3_top = c2.bottom + 12.0 * sc;
             let c3 = D2D_RECT_F { left: cx, top: c3_top, right: cx + cw, bottom: c3_top + 66.0 * sc };
-            c.draw_card(c3, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(c3, card_rad, pal.card, pal.border, pal.dark);
             let p_desc = if st.model_settings.prompt_template.is_some() {
                 "提示词：已自定义"
             } else {
@@ -2620,8 +2952,8 @@ fn paint_settings_view(
             );
             let gl_r = D2D_RECT_F { left: c3.right - 16.0 * sc - 88.0 * sc, top: c3.top + 19.0 * sc, right: c3.right - 16.0 * sc, bottom: c3.top + 47.0 * sc };
             let pr_r = D2D_RECT_F { left: gl_r.left - 8.0 * sc - 98.0 * sc, top: c3.top + 19.0 * sc, right: gl_r.left - 8.0 * sc, bottom: c3.top + 47.0 * sc };
-            c.draw_pill_button(pr_r, "编辑提示词", None, BtnStyle::Secondary, hover == Some(MainHit::EditPromptBtn), pressed == Some(MainHit::EditPromptBtn), false, dpi, &pal);
-            c.draw_pill_button(gl_r, "术语表…", None, BtnStyle::Secondary, hover == Some(MainHit::EditGlossaryBtn), pressed == Some(MainHit::EditGlossaryBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(pr_r, "编辑提示词", None, BtnStyle::Secondary, ht(MainHit::EditPromptBtn), pressed == Some(MainHit::EditPromptBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(gl_r, "术语表…", None, BtnStyle::Secondary, ht(MainHit::EditGlossaryBtn), pressed == Some(MainHit::EditGlossaryBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::EditPromptBtn, rect: pr_r, enabled: true });
             hits.push(HitBox { id: MainHit::EditGlossaryBtn, rect: gl_r, enabled: true });
         }
@@ -2629,7 +2961,7 @@ fn paint_settings_view(
         SettingsSection::Display => {
             let split = (cw * 0.58).max(276.0 * sc).min((cw - 140.0 * sc).max(240.0 * sc));
             let left = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + split, bottom: 404.0 * sc + sy };
-            c.draw_card(left, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(left, card_rad, pal.card, pal.border, pal.dark);
 
             // Row 1: Font Family
             let r1y = left.top + 16.0 * sc;
@@ -2640,36 +2972,36 @@ fn paint_settings_view(
                 .map(|(l, _)| *l)
                 .unwrap_or("默认（随应用）");
             let fp_r = D2D_RECT_F { left: left.right - 16.0 * sc - 170.0 * sc, top: r1y, right: left.right - 16.0 * sc, bottom: r1y + 28.0 * sc };
-            c.draw_pill_button(fp_r, &format!("{fam_label} ▾"), None, BtnStyle::Secondary, hover == Some(MainHit::FontPicker), pressed == Some(MainHit::FontPicker), false, dpi, &pal);
+            c.draw_pill_button_fade(fp_r, &format!("{fam_label} ▾"), None, BtnStyle::Secondary, ht(MainHit::FontPicker), pressed == Some(MainHit::FontPicker), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::FontPicker, rect: fp_r, enabled: true });
 
             // Row 2: Font Size
             let r2y = r1y + 52.0 * sc;
-            c.draw_line(left.left + 16.0 * sc, r2y - 12.0 * sc, left.right - 16.0 * sc, r2y - 12.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_line(left.left + 16.0 * sc, r2y - 12.0 * sc, left.right - 16.0 * sc, r2y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             c.draw_text("译文字号", D2D_RECT_F { left: left.left + 16.0 * sc, top: r2y, right: left.left + 120.0 * sc, bottom: r2y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
             let fp = D2D_RECT_F { left: left.right - 16.0 * sc - 30.0 * sc, top: r2y, right: left.right - 16.0 * sc, bottom: r2y + 28.0 * sc };
             let fm = D2D_RECT_F { left: fp.left - 66.0 * sc - 30.0 * sc, top: r2y, right: fp.left - 66.0 * sc, bottom: r2y + 28.0 * sc };
-            c.draw_pill_button(fm, "−", None, BtnStyle::Secondary, hover == Some(MainHit::FontSizeMinus), pressed == Some(MainHit::FontSizeMinus), st.display.font_size <= MIN_FONT_SIZE, dpi, &pal);
+            c.draw_pill_button_fade(fm, "−", None, BtnStyle::Secondary, ht(MainHit::FontSizeMinus), pressed == Some(MainHit::FontSizeMinus), st.display.font_size <= MIN_FONT_SIZE, dpi, &pal);
             c.draw_text(&format!("{} pt", st.display.font_size), D2D_RECT_F { left: fm.right, top: r2y, right: fp.left, bottom: r2y + 28.0 * sc }, 12.5 * sc, 1, 1, pal.ink, false);
-            c.draw_pill_button(fp, "+", None, BtnStyle::Secondary, hover == Some(MainHit::FontSizePlus), pressed == Some(MainHit::FontSizePlus), st.display.font_size >= MAX_FONT_SIZE, dpi, &pal);
+            c.draw_pill_button_fade(fp, "+", None, BtnStyle::Secondary, ht(MainHit::FontSizePlus), pressed == Some(MainHit::FontSizePlus), st.display.font_size >= MAX_FONT_SIZE, dpi, &pal);
             hits.push(HitBox { id: MainHit::FontSizeMinus, rect: fm, enabled: st.display.font_size > MIN_FONT_SIZE });
             hits.push(HitBox { id: MainHit::FontSizePlus, rect: fp, enabled: st.display.font_size < MAX_FONT_SIZE });
 
             // Row 3: Spacing
             let r3y = r2y + 52.0 * sc;
-            c.draw_line(left.left + 16.0 * sc, r3y - 12.0 * sc, left.right - 16.0 * sc, r3y - 12.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_line(left.left + 16.0 * sc, r3y - 12.0 * sc, left.right - 16.0 * sc, r3y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             c.draw_text("译文间距", D2D_RECT_F { left: left.left + 16.0 * sc, top: r3y, right: left.left + 120.0 * sc, bottom: r3y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
             let sp_p = D2D_RECT_F { left: left.right - 16.0 * sc - 30.0 * sc, top: r3y, right: left.right - 16.0 * sc, bottom: r3y + 28.0 * sc };
             let sp_m = D2D_RECT_F { left: sp_p.left - 66.0 * sc - 30.0 * sc, top: r3y, right: sp_p.left - 66.0 * sc, bottom: r3y + 28.0 * sc };
-            c.draw_pill_button(sp_m, "−", None, BtnStyle::Secondary, hover == Some(MainHit::SpacingMinus), pressed == Some(MainHit::SpacingMinus), st.display.spacing <= MIN_SPACING, dpi, &pal);
+            c.draw_pill_button_fade(sp_m, "−", None, BtnStyle::Secondary, ht(MainHit::SpacingMinus), pressed == Some(MainHit::SpacingMinus), st.display.spacing <= MIN_SPACING, dpi, &pal);
             c.draw_text(&format!("{} px", st.display.spacing), D2D_RECT_F { left: sp_m.right, top: r3y, right: sp_p.left, bottom: r3y + 28.0 * sc }, 12.5 * sc, 1, 1, pal.ink, false);
-            c.draw_pill_button(sp_p, "+", None, BtnStyle::Secondary, hover == Some(MainHit::SpacingPlus), pressed == Some(MainHit::SpacingPlus), st.display.spacing >= MAX_SPACING, dpi, &pal);
+            c.draw_pill_button_fade(sp_p, "+", None, BtnStyle::Secondary, ht(MainHit::SpacingPlus), pressed == Some(MainHit::SpacingPlus), st.display.spacing >= MAX_SPACING, dpi, &pal);
             hits.push(HitBox { id: MainHit::SpacingMinus, rect: sp_m, enabled: st.display.spacing > MIN_SPACING });
             hits.push(HitBox { id: MainHit::SpacingPlus, rect: sp_p, enabled: st.display.spacing < MAX_SPACING });
 
             // Row 4: Hover button size
             let r4y = r3y + 54.0 * sc;
-            c.draw_line(left.left + 16.0 * sc, r4y - 12.0 * sc, left.right - 16.0 * sc, r4y - 12.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_line(left.left + 16.0 * sc, r4y - 12.0 * sc, left.right - 16.0 * sc, r4y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             c.draw_text("划词按钮大小", D2D_RECT_F { left: left.left + 16.0 * sc, top: r4y, right: left.left + 120.0 * sc, bottom: r4y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
             let mut bx = left.right - 16.0 * sc - 138.0 * sc;
             for (hit, key, lbl) in [
@@ -2679,14 +3011,14 @@ fn paint_settings_view(
             ] {
                 let br = D2D_RECT_F { left: bx, top: r4y, right: bx + 42.0 * sc, bottom: r4y + 28.0 * sc };
                 let on = st.display.button_size == key;
-                c.draw_pill_button(br, lbl, None, if on { BtnStyle::Primary } else { BtnStyle::Secondary }, hover == Some(hit), pressed == Some(hit), false, dpi, &pal);
+                c.draw_pill_button_fade(br, lbl, None, if on { BtnStyle::Primary } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: br, enabled: true });
                 bx += 48.0 * sc;
             }
 
             // Row 5: Manual Theme Mode (`跟随系统` / `浅色` / `深色`)
             let r5y = r4y + 54.0 * sc;
-            c.draw_line(left.left + 16.0 * sc, r5y - 12.0 * sc, left.right - 16.0 * sc, r5y - 12.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_line(left.left + 16.0 * sc, r5y - 12.0 * sc, left.right - 16.0 * sc, r5y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             c.draw_text("界面主题", D2D_RECT_F { left: left.left + 16.0 * sc, top: r5y, right: left.left + 84.0 * sc, bottom: r5y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
             let mut tx = left.right - 16.0 * sc - 166.0 * sc;
             for (hit, key, lbl, bw) in [
@@ -2696,18 +3028,18 @@ fn paint_settings_view(
             ] {
                 let tr = D2D_RECT_F { left: tx, top: r5y, right: tx + bw, bottom: r5y + 28.0 * sc };
                 let on = st.preferences.theme_mode == key;
-                c.draw_pill_button(tr, lbl, None, if on { BtnStyle::Primary } else { BtnStyle::Secondary }, hover == Some(hit), pressed == Some(hit), false, dpi, &pal);
+                c.draw_pill_button_fade(tr, lbl, None, if on { BtnStyle::Primary } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: tr, enabled: true });
                 tx += bw + 5.0 * sc;
             }
 
             // Right Live Preview Card
             let prev = D2D_RECT_F { left: left.right + 16.0 * sc, top: 88.0 * sc + sy, right: cx + cw, bottom: 404.0 * sc + sy };
-            c.draw_card(prev, 12.0 * sc, pal.card, pal.border_accent, pal.dark);
+            c.draw_card(prev, card_rad, pal.card, pal.border, pal.dark);
             c.draw_text("实时预览", D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.top + 12.0 * sc, right: prev.right - 16.0 * sc, bottom: prev.top + 34.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
             let sample_box = D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.top + 44.0 * sc, right: prev.right - 16.0 * sc, bottom: prev.bottom - 78.0 * sc };
-            c.fill_round_rect(sample_box, 8.0 * sc, pal.subtle, 1.0);
-            c.stroke_round_rect(sample_box, 8.0 * sc, pal.border, 1.0, 1.0);
+            c.fill_round_rect(sample_box, 10.0 * sc, pal.subtle, 1.0);
+            c.stroke_round_rect(sample_box, 10.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             let sample_sz = (st.display.font_size as f32 * (96.0 / 72.0)).clamp(10.0, 24.0) * sc;
             c.draw_text(
                 "好的想法始于一个问题。\n每天留一点时间核对译文，细节会更清楚。",
@@ -2731,44 +3063,44 @@ fn paint_settings_view(
 
         SettingsSection::Interaction => {
             let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 184.0 * sc + sy };
-            c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
             c.draw_text("快捷键与应用规则", D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 12.0 * sc, right: c1.right - 120.0 * sc, bottom: c1.top + 34.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
             let sum1 = format!("划词  {}    ·    截屏  {}", st.interaction.selection.label(), st.interaction.screenshot.label());
             let sum2 = format!("原地替换  {}    ·    截屏识字  {}", st.interaction.replace_selection.label(), st.interaction.ocr_only.label());
             c.draw_text(&sum1, D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 38.0 * sc, right: c1.right - 120.0 * sc, bottom: c1.top + 58.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
             c.draw_text(&sum2, D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 60.0 * sc, right: c1.right - 120.0 * sc, bottom: c1.top + 80.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
             let eb = D2D_RECT_F { left: c1.right - 16.0 * sc - 88.0 * sc, top: c1.top + 32.0 * sc, right: c1.right - 16.0 * sc, bottom: c1.top + 62.0 * sc };
-            c.draw_pill_button(eb, "编辑规则", None, BtnStyle::Secondary, hover == Some(MainHit::EditRulesBtn), pressed == Some(MainHit::EditRulesBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(eb, "编辑规则", None, BtnStyle::Secondary, ht(MainHit::EditRulesBtn), pressed == Some(MainHit::EditRulesBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::EditRulesBtn, rect: eb, enabled: true });
 
             let c2 = D2D_RECT_F { left: cx, top: 198.0 * sc + sy, right: cx + cw, bottom: 392.0 * sc + sy };
-            c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
-            draw_toggle_row(c, c2.left, c2.right, c2.top + 14.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", st.preferences.popup_enabled, MainHit::TogglePopup, sc, &pal, hits);
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 66.0 * sc, c2.right - 16.0 * sc, c2.top + 66.0 * sc, pal.border, 0.7, 1.0);
-            draw_toggle_row(c, c2.left, c2.right, c2.top + 78.0 * sc, "划词直出词卡", "选中单个词时直接展示结构化词卡释义（免再点击词卡）。", st.preferences.auto_word_card_on_single_word, MainHit::ToggleAutoWordCard, sc, &pal, hits);
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 130.0 * sc, c2.right - 16.0 * sc, c2.top + 130.0 * sc, pal.border, 0.7, 1.0);
-            draw_toggle_row(c, c2.left, c2.right, c2.top + 142.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", st.startup_enabled, MainHit::ToggleStartup, sc, &pal, hits);
+            c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
+            draw_toggle_row(c, c2.left, c2.right, c2.top + 14.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", tt(MainHit::TogglePopup, st.preferences.popup_enabled), MainHit::TogglePopup, sc, &pal, hits);
+            c.draw_line(c2.left + 16.0 * sc, c2.top + 66.0 * sc, c2.right - 16.0 * sc, c2.top + 66.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            draw_toggle_row(c, c2.left, c2.right, c2.top + 78.0 * sc, "划词直出词卡", "选中单个词时直接展示结构化词卡释义（免再点击词卡）。", tt(MainHit::ToggleAutoWordCard, st.preferences.auto_word_card_on_single_word), MainHit::ToggleAutoWordCard, sc, &pal, hits);
+            c.draw_line(c2.left + 16.0 * sc, c2.top + 130.0 * sc, c2.right - 16.0 * sc, c2.top + 130.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            draw_toggle_row(c, c2.left, c2.right, c2.top + 142.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", tt(MainHit::ToggleStartup, st.startup_enabled), MainHit::ToggleStartup, sc, &pal, hits);
             c.draw_text("关闭主窗口后，蓝羽翻译会继续在系统通知区域常驻运行。", D2D_RECT_F { left: cx, top: c2.bottom + 12.0 * sc, right: cx + cw, bottom: c2.bottom + 34.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
         }
 
         SettingsSection::Data => {
             let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 254.0 * sc + sy };
-            c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
-            draw_toggle_row(c, c1.left, c1.right, c1.top + 12.0 * sc, "自动保存历史", "在本机 SQLite 保存原文与译文，可搜索、收藏和导出。", st.preferences.history_enabled, MainHit::ToggleHistory, sc, &pal, hits);
-            c.draw_line(c1.left + 16.0 * sc, c1.top + 62.0 * sc, c1.right - 16.0 * sc, c1.top + 62.0 * sc, pal.border, 0.7, 1.0);
-            draw_toggle_row(c, c1.left, c1.right, c1.top + 72.0 * sc, "复用翻译缓存", "相同内容与配置再次翻译时，毫秒级直接返回已有译文。", st.preferences.cache_enabled, MainHit::ToggleCache, sc, &pal, hits);
+            c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
+            draw_toggle_row(c, c1.left, c1.right, c1.top + 12.0 * sc, "自动保存历史", "在本机 SQLite 保存原文与译文，可搜索、收藏和导出。", tt(MainHit::ToggleHistory, st.preferences.history_enabled), MainHit::ToggleHistory, sc, &pal, hits);
+            c.draw_line(c1.left + 16.0 * sc, c1.top + 62.0 * sc, c1.right - 16.0 * sc, c1.top + 62.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            draw_toggle_row(c, c1.left, c1.right, c1.top + 72.0 * sc, "复用翻译缓存", "相同内容与配置再次翻译时，毫秒级直接返回已有译文。", tt(MainHit::ToggleCache, st.preferences.cache_enabled), MainHit::ToggleCache, sc, &pal, hits);
             let hb = D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.bottom - 38.0 * sc, right: c1.left + 114.0 * sc, bottom: c1.bottom - 12.0 * sc };
             let vb = D2D_RECT_F { left: hb.right + 8.0 * sc, top: hb.top, right: hb.right + 106.0 * sc, bottom: hb.bottom };
             let cb = D2D_RECT_F { left: vb.right + 8.0 * sc, top: hb.top, right: vb.right + 96.0 * sc, bottom: hb.bottom };
-            c.draw_pill_button(hb, "历史与收藏", None, BtnStyle::Secondary, hover == Some(MainHit::OpenHistoryBtn), pressed == Some(MainHit::OpenHistoryBtn), false, dpi, &pal);
-            c.draw_pill_button(vb, "生词本复习", None, BtnStyle::SoftAccent, hover == Some(MainHit::OpenVocabBtn), pressed == Some(MainHit::OpenVocabBtn), false, dpi, &pal);
-            c.draw_pill_button(cb, "清空缓存", None, BtnStyle::Secondary, hover == Some(MainHit::ClearCacheBtn), pressed == Some(MainHit::ClearCacheBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(hb, "历史与收藏", None, BtnStyle::Secondary, ht(MainHit::OpenHistoryBtn), pressed == Some(MainHit::OpenHistoryBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(vb, "生词本复习", None, BtnStyle::SoftAccent, ht(MainHit::OpenVocabBtn), pressed == Some(MainHit::OpenVocabBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(cb, "清空缓存", None, BtnStyle::Secondary, ht(MainHit::ClearCacheBtn), pressed == Some(MainHit::ClearCacheBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::OpenHistoryBtn, rect: hb, enabled: true });
             hits.push(HitBox { id: MainHit::OpenVocabBtn, rect: vb, enabled: true });
             hits.push(HitBox { id: MainHit::ClearCacheBtn, rect: cb, enabled: true });
 
             let c2 = D2D_RECT_F { left: cx, top: 266.0 * sc + sy, right: cx + cw, bottom: 502.0 * sc + sy };
-            c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             let y1 = c2.top + 12.0 * sc;
             c.draw_text("空闲释放本地模型", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y1, right: c2.right - 160.0 * sc, bottom: y1 + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
             c.draw_text("无操作达到时长后自动卸载释放显存与内存。", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y1 + 22.0 * sc, right: c2.right - 160.0 * sc, bottom: y1 + 40.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
@@ -2778,10 +3110,10 @@ fn paint_settings_view(
                 format!("{} 分钟 ▾", st.preferences.idle_minutes)
             };
             let id_r = D2D_RECT_F { left: c2.right - 16.0 * sc - 110.0 * sc, top: y1 + 6.0 * sc, right: c2.right - 16.0 * sc, bottom: y1 + 34.0 * sc };
-            c.draw_pill_button(id_r, &idle_lbl, None, BtnStyle::Secondary, hover == Some(MainHit::IdlePicker), pressed == Some(MainHit::IdlePicker), false, dpi, &pal);
+            c.draw_pill_button_fade(id_r, &idle_lbl, None, BtnStyle::Secondary, ht(MainHit::IdlePicker), pressed == Some(MainHit::IdlePicker), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::IdlePicker, rect: id_r, enabled: true });
 
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 64.0 * sc, c2.right - 16.0 * sc, c2.top + 64.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_line(c2.left + 16.0 * sc, c2.top + 64.0 * sc, c2.right - 16.0 * sc, c2.top + 64.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             let y2 = c2.top + 76.0 * sc;
             c.draw_text("截屏 OCR 引擎", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y2, right: c2.left + 148.0 * sc, bottom: y2 + 28.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
             let mut ex = c2.right - 16.0 * sc - 300.0 * sc;
@@ -2792,12 +3124,12 @@ fn paint_settings_view(
             ] {
                 let r = D2D_RECT_F { left: ex, top: y2, right: ex + bw, bottom: y2 + 28.0 * sc };
                 let on = st.preferences.ocr_engine == key;
-                c.draw_pill_button(r, lbl, None, if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, hover == Some(hit), pressed == Some(hit), false, dpi, &pal);
+                c.draw_pill_button_fade(r, lbl, None, if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: r, enabled: true });
                 ex += bw + 6.0 * sc;
             }
 
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 120.0 * sc, c2.right - 16.0 * sc, c2.top + 120.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_line(c2.left + 16.0 * sc, c2.top + 120.0 * sc, c2.right - 16.0 * sc, c2.top + 120.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             let y3 = c2.top + 132.0 * sc;
             c.draw_text("截屏 OCR 识别布局", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y3, right: c2.left + 180.0 * sc, bottom: y3 + 28.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
             let mut ox = c2.right - 16.0 * sc - 234.0 * sc;
@@ -2808,12 +3140,12 @@ fn paint_settings_view(
             ] {
                 let r = D2D_RECT_F { left: ox, top: y3, right: ox + 74.0 * sc, bottom: y3 + 28.0 * sc };
                 let on = st.preferences.ocr_layout == key;
-                c.draw_pill_button(r, lbl, None, if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, hover == Some(hit), pressed == Some(hit), false, dpi, &pal);
+                c.draw_pill_button_fade(r, lbl, None, if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: r, enabled: true });
                 ox += 80.0 * sc;
             }
 
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 176.0 * sc, c2.right - 16.0 * sc, c2.top + 176.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_line(c2.left + 16.0 * sc, c2.top + 176.0 * sc, c2.right - 16.0 * sc, c2.top + 176.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             let y4 = c2.top + 188.0 * sc;
             c.draw_text("朗读语速", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y4, right: c2.left + 140.0 * sc, bottom: y4 + 28.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
             let mut sx_rate = c2.right - 16.0 * sc - (58.0 * 4.0 + 6.0 * 3.0) * sc;
@@ -2821,12 +3153,12 @@ fn paint_settings_view(
                 let short_lbl = code.replace('x', "×");
                 let r = D2D_RECT_F { left: sx_rate, top: y4, right: sx_rate + 58.0 * sc, bottom: y4 + 28.0 * sc };
                 let on = st.preferences.speech_rate == code;
-                c.draw_pill_button(
+                c.draw_pill_button_fade(
                     r,
                     &short_lbl,
                     None,
                     if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary },
-                    hover == Some(MainHit::SpeechRate(idx)),
+                    ht(MainHit::SpeechRate(idx)),
                     pressed == Some(MainHit::SpeechRate(idx)),
                     false,
                     dpi,
@@ -2839,7 +3171,7 @@ fn paint_settings_view(
 
         SettingsSection::About => {
             let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 164.0 * sc + sy };
-            c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
             c.draw_brand_logo(D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 18.0 * sc, right: c1.left + 56.0 * sc, bottom: c1.top + 58.0 * sc });
             let em_r = D2D_RECT_F { left: c1.right - 16.0 * sc - 84.0 * sc, top: c1.top + 24.0 * sc, right: c1.right - 16.0 * sc, bottom: c1.top + 52.0 * sc };
             let upd_btn_w = if st.available_update.is_some() { 96.0 * sc } else { 84.0 * sc };
@@ -2857,14 +3189,14 @@ fn paint_settings_view(
             } else {
                 ("检查更新".to_string(), BtnStyle::SoftAccent)
             };
-            c.draw_pill_button(upd_r, &upd_lbl, None, upd_style, hover == Some(MainHit::CheckUpdateBtn), pressed == Some(MainHit::CheckUpdateBtn), st.checking_update, dpi, &pal);
-            c.draw_pill_button(em_r, "复制邮箱", None, BtnStyle::Secondary, hover == Some(MainHit::CopyEmailBtn), pressed == Some(MainHit::CopyEmailBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(upd_r, &upd_lbl, None, upd_style, ht(MainHit::CheckUpdateBtn), pressed == Some(MainHit::CheckUpdateBtn), st.checking_update, dpi, &pal);
+            c.draw_pill_button_fade(em_r, "复制邮箱", None, BtnStyle::Secondary, ht(MainHit::CopyEmailBtn), pressed == Some(MainHit::CopyEmailBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::CheckUpdateBtn, rect: upd_r, enabled: !st.checking_update });
             hits.push(HitBox { id: MainHit::CopyEmailBtn, rect: em_r, enabled: true });
 
             // Online Update Preferences Card
             let c_upd = D2D_RECT_F { left: cx, top: 176.0 * sc + sy, right: cx + cw, bottom: 298.0 * sc + sy };
-            c.draw_card(c_upd, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(c_upd, card_rad, pal.card, pal.border, pal.dark);
             draw_toggle_row(
                 c,
                 c_upd.left,
@@ -2872,40 +3204,40 @@ fn paint_settings_view(
                 c_upd.top + 12.0 * sc,
                 "启动时自动检查更新",
                 "后台静默检测新版本（每日最多一次），支持应用内极速热更新。",
-                st.preferences.auto_check_updates,
+                tt(MainHit::ToggleAutoUpdate, st.preferences.auto_check_updates),
                 MainHit::ToggleAutoUpdate,
                 sc,
                 &pal,
                 hits,
             );
-            c.draw_line(c_upd.left + 16.0 * sc, c_upd.top + 62.0 * sc, c_upd.right - 16.0 * sc, c_upd.top + 62.0 * sc, pal.border, 0.7, 1.0);
+            c.draw_line(c_upd.left + 16.0 * sc, c_upd.top + 62.0 * sc, c_upd.right - 16.0 * sc, c_upd.top + 62.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             let ym = c_upd.top + 72.0 * sc;
             c.draw_text("更新下载源", D2D_RECT_F { left: c_upd.left + 16.0 * sc, top: ym, right: c_upd.right - 186.0 * sc, bottom: ym + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
             c.draw_text("GitHub 下载慢时可切换加速镜像或填写自定义 HTTPS 代理。", D2D_RECT_F { left: c_upd.left + 16.0 * sc, top: ym + 22.0 * sc, right: c_upd.right - 186.0 * sc, bottom: ym + 40.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
             let mir_lbl = format!("{} ▾", short_mirror_label(&st.preferences.update_mirror));
             let mir_r = D2D_RECT_F { left: c_upd.right - 16.0 * sc - 156.0 * sc, top: ym + 6.0 * sc, right: c_upd.right - 16.0 * sc, bottom: ym + 34.0 * sc };
-            c.draw_pill_button(mir_r, &mir_lbl, None, BtnStyle::Secondary, hover == Some(MainHit::MirrorPicker), pressed == Some(MainHit::MirrorPicker), false, dpi, &pal);
+            c.draw_pill_button_fade(mir_r, &mir_lbl, None, BtnStyle::Secondary, ht(MainHit::MirrorPicker), pressed == Some(MainHit::MirrorPicker), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::MirrorPicker, rect: mir_r, enabled: true });
 
             let c2 = D2D_RECT_F { left: cx, top: 310.0 * sc + sy, right: cx + cw, bottom: 310.0 * sc + sy + (COMPONENTS.len() as f32) * 48.0 * sc + 12.0 * sc };
-            c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             for (i, &(role, name, lic, _url)) in COMPONENTS.iter().enumerate() {
                 let ry = c2.top + 6.0 * sc + (i as f32) * 48.0 * sc;
                 if i > 0 {
-                    c.draw_line(c2.left + 16.0 * sc, ry, c2.right - 16.0 * sc, ry, pal.border, 0.6, 1.0);
+                    c.draw_line(c2.left + 16.0 * sc, ry, c2.right - 16.0 * sc, ry, hairline_rgb, hairline_alpha, 1.0);
                 }
                 c.draw_text(name, D2D_RECT_F { left: c2.left + 16.0 * sc, top: ry + 4.0 * sc, right: c2.right - 110.0 * sc, bottom: ry + 24.0 * sc }, 12.0 * sc, 2, 0, pal.ink, false);
                 c.draw_text(&format!("{role} · {lic}"), D2D_RECT_F { left: c2.left + 16.0 * sc, top: ry + 24.0 * sc, right: c2.right - 110.0 * sc, bottom: ry + 42.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
                 let sr = D2D_RECT_F { left: c2.right - 16.0 * sc - 78.0 * sc, top: ry + 11.0 * sc, right: c2.right - 16.0 * sc, bottom: ry + 37.0 * sc };
-                c.draw_pill_button(sr, "查看来源", None, BtnStyle::Secondary, hover == Some(MainHit::CompSource(i)), pressed == Some(MainHit::CompSource(i)), false, dpi, &pal);
+                c.draw_pill_button_fade(sr, "查看来源", None, BtnStyle::Secondary, ht(MainHit::CompSource(i)), pressed == Some(MainHit::CompSource(i)), false, dpi, &pal);
                 hits.push(HitBox { id: MainHit::CompSource(i), rect: sr, enabled: true });
             }
 
             let fy = c2.bottom + 12.0 * sc;
             let l1 = D2D_RECT_F { left: cx, top: fy, right: cx + 92.0 * sc, bottom: fy + 28.0 * sc };
             let l2 = D2D_RECT_F { left: l1.right + 8.0 * sc, top: fy, right: l1.right + 100.0 * sc, bottom: fy + 28.0 * sc };
-            c.draw_pill_button(l1, "组件许可", None, BtnStyle::Secondary, hover == Some(MainHit::OpenLicensesBtn), pressed == Some(MainHit::OpenLicensesBtn), false, dpi, &pal);
-            c.draw_pill_button(l2, "OCR 许可", None, BtnStyle::Secondary, hover == Some(MainHit::OpenOcrLicensesBtn), pressed == Some(MainHit::OpenOcrLicensesBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(l1, "组件许可", None, BtnStyle::Secondary, ht(MainHit::OpenLicensesBtn), pressed == Some(MainHit::OpenLicensesBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(l2, "OCR 许可", None, BtnStyle::Secondary, ht(MainHit::OpenOcrLicensesBtn), pressed == Some(MainHit::OpenOcrLicensesBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::OpenLicensesBtn, rect: l1, enabled: true });
             hits.push(HitBox { id: MainHit::OpenOcrLicensesBtn, rect: l2, enabled: true });
         }
@@ -2939,7 +3271,7 @@ fn draw_toggle_row(
     top: f32,
     title: &str,
     desc: &str,
-    on: bool,
+    progress: f32,
     hit_id: MainHit,
     sc: f32,
     pal: &Palette,
@@ -2979,7 +3311,7 @@ fn draw_toggle_row(
         right: right - 16.0 * sc,
         bottom: top + 30.0 * sc,
     };
-    c.draw_toggle(tr, on, pal);
+    c.draw_toggle_progress(tr, progress, pal);
     hits.push(HitBox {
         id: hit_id,
         rect: tr,
@@ -2998,11 +3330,76 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                let dpi = window_dpi(hwnd);
+                let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+                let fx = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + pad;
+                let fy = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + pad;
+                params.rgrc[0].left += fx;
+                params.rgrc[0].right -= fx;
+                params.rgrc[0].bottom -= fy;
+                if IsZoomed(hwnd).as_bool() {
+                    params.rgrc[0].top += fy;
+                }
+                return LRESULT(0);
+            }
+        }
+        WM_NCHITTEST => {
+            let def = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if def.0 != HTCLIENT as isize {
+                return def;
+            }
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let dpi = window_dpi(hwnd);
+            if !IsZoomed(hwnd).as_bool() {
+                let top_edge = scale_px(6, dpi);
+                let corner_x = scale_px(10, dpi);
+                if pt.y >= 0 && pt.y < top_edge {
+                    if pt.x < corner_x {
+                        return LRESULT(HTTOPLEFT as isize);
+                    }
+                    if pt.x >= rc.right - corner_x {
+                        return LRESULT(HTTOPRIGHT as isize);
+                    }
+                    return LRESULT(HTTOP as isize);
+                }
+            }
+            let drag_band_h = scale_px(52, dpi);
+            if pt.y >= 0 && pt.y < drag_band_h {
+                let on_interactive = MAIN_INST.with(|c| {
+                    c.try_borrow().ok().is_some_and(|b| {
+                        b.as_ref()
+                            .is_some_and(|m| m.hit_test(pt.x as f32, pt.y as f32).is_some())
+                    })
+                });
+                if !on_interactive {
+                    return LRESULT(HTCAPTION as isize);
+                }
+            }
+            return LRESULT(HTCLIENT as isize);
+        }
         WM_APP_EVENT => {
             dispatch_main_action(MainAction::DrainAppEvents);
             return LRESULT(0);
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_MAIN_ANIM {
+                MAIN_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(m) = b.as_mut() {
+                            m.step_animations();
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_MAIN_TOOLTIP {
                 MAIN_INST.with(|c| {
                     if let Ok(mut b) = c.try_borrow_mut() {
@@ -3218,15 +3615,18 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_SETCURSOR => {
-            let is_btn = MAIN_INST.with(|c| {
-                c.try_borrow()
-                    .ok()
-                    .is_some_and(|b| b.as_ref().is_some_and(|m| m.hover.is_some()))
-            });
-            if is_btn {
-                if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
-                    SetCursor(cur);
-                    return LRESULT(1);
+            let hit_code = (lparam.0 & 0xFFFF) as u32;
+            if hit_code == HTCLIENT {
+                let is_btn = MAIN_INST.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .is_some_and(|b| b.as_ref().is_some_and(|m| m.hover.is_some()))
+                });
+                if is_btn {
+                    if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                        SetCursor(cur);
+                        return LRESULT(1);
+                    }
                 }
             }
         }
@@ -3265,6 +3665,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if next != m.hover {
                             m.hover = next;
                             m.arm_tooltip_for_hover();
+                            m.ensure_anim_running();
                             m.repaint();
                         }
                     }
@@ -3284,9 +3685,13 @@ unsafe extern "system" fn main_wnd_proc(
             MAIN_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
-                        let had_visual = m.hover.is_some() || m.tooltip_ready;
+                        let had_visual =
+                            m.hover.is_some() || m.tooltip_ready || !m.hover_t.is_empty();
                         m.clear_tooltip();
                         m.hover = None;
+                        if !m.hover_t.is_empty() {
+                            m.ensure_anim_running();
+                        }
                         if had_visual {
                             m.repaint();
                         }
@@ -3457,6 +3862,14 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
         }
         let anchor = hit_box.unwrap().rect;
         match hit.unwrap() {
+            MainHit::WinMinBtn => unsafe {
+                let _ = ShowWindow(m.hwnd, SW_MINIMIZE);
+            },
+            MainHit::WinMaxBtn => unsafe {
+                let zoomed = IsZoomed(m.hwnd).as_bool();
+                let _ = ShowWindow(m.hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+            },
+            MainHit::WinCloseBtn => act = Some(MainAction::HideToTray),
             MainHit::LangPicker => {
                 let (items, codes) = build_main_lang_menu(
                     &m.state.recent_target_languages,
@@ -3499,6 +3912,8 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::SettingsBtn => {
                 m.clear_tooltip();
                 m.hover = None;
+                m.hover_t.clear();
+                m.seed_toggle_targets();
                 m.state.settings_open = true;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -3506,6 +3921,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::BackBtn => {
                 m.clear_tooltip();
                 m.hover = None;
+                m.hover_t.clear();
                 m.state.settings_open = false;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -3513,6 +3929,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::NavModel => {
                 m.clear_tooltip();
                 m.hover = None;
+                m.hover_t.clear();
                 m.state.section = SettingsSection::Model;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -3520,6 +3937,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::NavDisplay => {
                 m.clear_tooltip();
                 m.hover = None;
+                m.hover_t.clear();
                 m.state.section = SettingsSection::Display;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -3527,6 +3945,8 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::NavInteraction => {
                 m.clear_tooltip();
                 m.hover = None;
+                m.hover_t.clear();
+                m.seed_toggle_targets();
                 m.state.section = SettingsSection::Interaction;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -3534,6 +3954,8 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::NavData => {
                 m.clear_tooltip();
                 m.hover = None;
+                m.hover_t.clear();
+                m.seed_toggle_targets();
                 m.state.section = SettingsSection::Data;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -3541,6 +3963,8 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::NavAbout => {
                 m.clear_tooltip();
                 m.hover = None;
+                m.hover_t.clear();
+                m.seed_toggle_targets();
                 m.state.section = SettingsSection::About;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -3869,6 +4293,9 @@ fn main_hit_tooltip(
     cloud_key_visible: bool,
 ) -> Option<&'static str> {
     match hit {
+        MainHit::WinMinBtn => Some("最小化"),
+        MainHit::WinMaxBtn => Some("最大化 / 还原"),
+        MainHit::WinCloseBtn => Some("隐藏到托盘"),
         MainHit::LangPicker => Some("切换目标语言"),
         MainHit::TonePicker => Some("切换译文风格"),
         MainHit::AvailableUpdateBadge => Some("发现新版本，点击查看更新日志并在线升级"),
@@ -4031,10 +4458,19 @@ mod tests {
             glossary: Glossary::default(),
             startup_enabled: false,
         };
+        assert_eq!(main_hit_tooltip(MainHit::WinMinBtn, &st, false), Some("最小化"));
+        assert_eq!(main_hit_tooltip(MainHit::WinMaxBtn, &st, false), Some("最大化 / 还原"));
+        assert_eq!(main_hit_tooltip(MainHit::WinCloseBtn, &st, false), Some("隐藏到托盘"));
         assert_eq!(main_hit_tooltip(MainHit::VocabBtn, &st, false), Some("生词本闪卡复习"));
         assert_eq!(main_hit_tooltip(MainHit::HistoryBtn, &st, false), Some("历史与收藏"));
         assert_eq!(main_hit_tooltip(MainHit::SettingsBtn, &st, false), Some("设置"));
         assert_eq!(main_hit_tooltip(MainHit::CloudKeyEyeBtn, &st, false), Some("显示 API 密钥"));
         assert_eq!(main_hit_tooltip(MainHit::CloudKeyEyeBtn, &st, true), Some("隐藏 API 密钥"));
+
+        let mut map = HashMap::new();
+        assert_eq!(toggle_eased(&map, MainHit::TogglePopup, true), 1.0);
+        assert_eq!(toggle_eased(&map, MainHit::TogglePopup, false), 0.0);
+        map.insert(MainHit::TogglePopup, 0.5);
+        assert!((toggle_eased(&map, MainHit::TogglePopup, false) - 0.5).abs() < 1e-5);
     }
 }
