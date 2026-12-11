@@ -211,6 +211,20 @@ impl Drop for D2dSurface {
     }
 }
 
+/// Choose an offscreen DIB capacity `(alloc_w, alloc_h)` using 128px high-water-mark
+/// buckets so smooth 60 FPS resize animations reuse the existing DIB section instead of
+/// reallocating GDI bitmaps on every incremental pixel change.
+pub fn bucketed_backbuffer_size(w: i32, h: i32, cur_w: i32, cur_h: i32) -> (i32, i32) {
+    let w = w.max(1);
+    let h = h.max(1);
+    if cur_w >= w && cur_h >= h && cur_w <= w + 384 && cur_h <= h + 384 {
+        return (cur_w, cur_h);
+    }
+    let next_w = ((w + 127) & !127).max(128);
+    let next_h = ((h + 127) & !127).max(128);
+    (next_w, next_h)
+}
+
 impl D2dSurface {
     pub fn new(hwnd: HWND) -> Self {
         Self {
@@ -229,13 +243,13 @@ impl D2dSurface {
         self.brush = None;
         self.target = None;
         unsafe {
-            if !self.mem_bmp.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                self.mem_bmp = HBITMAP::default();
-            }
             if !self.mem_dc.0.is_null() {
                 let _ = DeleteDC(self.mem_dc);
                 self.mem_dc = HDC::default();
+            }
+            if !self.mem_bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                self.mem_bmp = HBITMAP::default();
             }
         }
         self.buf_w = 0;
@@ -280,15 +294,15 @@ impl D2dSurface {
     }
 
     fn ensure_backbuffer(&mut self, hdc: HDC, w: i32, h: i32) -> bool {
-        if !self.mem_dc.0.is_null() && !self.mem_bmp.0.is_null() && self.buf_w == w && self.buf_h == h
+        let (alloc_w, alloc_h) = bucketed_backbuffer_size(w, h, self.buf_w, self.buf_h);
+        if !self.mem_dc.0.is_null()
+            && !self.mem_bmp.0.is_null()
+            && self.buf_w == alloc_w
+            && self.buf_h == alloc_h
         {
             return true;
         }
         unsafe {
-            if !self.mem_bmp.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                self.mem_bmp = HBITMAP::default();
-            }
             if self.mem_dc.0.is_null() {
                 self.mem_dc = CreateCompatibleDC(hdc);
                 if self.mem_dc.0.is_null() {
@@ -298,8 +312,8 @@ impl D2dSurface {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h,
+                    biWidth: alloc_w,
+                    biHeight: -alloc_h,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -311,9 +325,12 @@ impl D2dSurface {
             match CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
                 Ok(bmp) => {
                     SelectObject(self.mem_dc, HGDIOBJ(bmp.0));
+                    if !self.mem_bmp.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                    }
                     self.mem_bmp = bmp;
-                    self.buf_w = w;
-                    self.buf_h = h;
+                    self.buf_w = alloc_w;
+                    self.buf_h = alloc_h;
                     true
                 }
                 Err(_) => false,
@@ -1717,5 +1734,29 @@ mod tests {
         assert!((r.bottom - (bottom_anchor.top - 6.0 * sc)).abs() < 0.01);
         assert!(r.top >= bounds.top + 6.0 * sc - 0.01);
         assert!(r.bottom <= bounds.bottom - 6.0 * sc + 0.01);
+    }
+
+    #[test]
+    fn bucketed_backbuffer_avoids_realloc_during_incremental_height_glide() {
+        let mut bw = 0;
+        let mut bh = 0;
+        let mut reallocs = 0;
+        // Simulate 140px -> 360px smooth 60fps elongation in +3px increments
+        for h in (140..=360).step_by(3) {
+            let (nw, nh) = bucketed_backbuffer_size(436, h, bw, bh);
+            if (nw, nh) != (bw, bh) {
+                reallocs += 1;
+                bw = nw;
+                bh = nh;
+            }
+            assert!(bw >= 436 && bh >= h);
+        }
+        assert!(
+            reallocs <= 2,
+            "incremental height glide should trigger at most 2 bucket allocations, got {reallocs}"
+        );
+        // Oversized buffer (> 384px slack) shrinks cleanly to reclaim memory
+        let (sw, sh) = bucketed_backbuffer_size(436, 120, 512, 896);
+        assert_eq!((sw, sh), (512, 128));
     }
 }

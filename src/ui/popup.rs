@@ -29,8 +29,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, ScreenToClient, UpdateWindow, HDC,
-    PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, RedrawWindow, ScreenToClient,
+    UpdateWindow, HDC, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -39,15 +39,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetWindowRect, IsWindow, KillTimer, LoadCursorW,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, IDC_SIZENWSE, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_TOPALIGN, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenuEx, GWL_EXSTYLE, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENWSE,
+    LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -60,6 +60,117 @@ const BADGE_IDLE_INITIAL_MS: u32 = 4500;
 const BADGE_IDLE_LEAVE_MS: u32 = 2500;
 const TOOLTIP_DELAY_MS: u32 = 400;
 const POPUP_FADE_SECS: f32 = 0.11;
+
+/// Natural angular frequency (rad/s) for critically damped popup height/width elongation.
+/// Settles ~98% in ~240ms with silky ease-in/out acceleration and mathematically zero overshoot.
+const BOUNDS_SPRING_OMEGA: f32 = 22.0;
+
+#[derive(Debug, Clone, Copy)]
+struct SpringAxis {
+    pos: f32,
+    vel: f32,
+}
+
+impl SpringAxis {
+    fn new(pos: f32) -> Self {
+        Self { pos, vel: 0.0 }
+    }
+
+    /// Exact analytical step of a critically damped spring (`x'' + 2ω x' + ω² (x - target) = 0`)
+    /// with forward velocity clamping so arbitrary mid-flight retargeting never overshoots.
+    fn step(&mut self, target: f32, dt: f32, omega: f32) -> bool {
+        let d0 = self.pos - target;
+        if d0.abs() < 0.35 && self.vel.abs() < 2.5 {
+            self.pos = target;
+            self.vel = 0.0;
+            return false;
+        }
+        let max_v = omega * d0.abs();
+        let v0 = if d0 < 0.0 {
+            self.vel.clamp(0.0, max_v)
+        } else {
+            self.vel.clamp(-max_v, 0.0)
+        };
+        let exp = (-omega * dt).exp();
+        let c = v0 + omega * d0;
+        let d1 = (d0 + c * dt) * exp;
+        let v1 = (v0 - omega * c * dt) * exp;
+        if d1.abs() < 0.35 && v1.abs() < 2.5 {
+            self.pos = target;
+            self.vel = 0.0;
+            return false;
+        }
+        self.pos = target + d1;
+        self.vel = v1;
+        true
+    }
+}
+
+/// Critically damped spring animating `(left, top, width, height)` in float space so
+/// window elongation never suffers integer stair-stepping or ±1px height jitter.
+#[derive(Debug, Clone, Copy)]
+struct SpringBounds {
+    left: SpringAxis,
+    top: SpringAxis,
+    width: SpringAxis,
+    height: SpringAxis,
+}
+
+impl SpringBounds {
+    fn from_rect(r: RECT) -> Self {
+        Self {
+            left: SpringAxis::new(r.left as f32),
+            top: SpringAxis::new(r.top as f32),
+            width: SpringAxis::new((r.right - r.left).max(1) as f32),
+            height: SpringAxis::new((r.bottom - r.top).max(1) as f32),
+        }
+    }
+
+    fn current_rect(&self) -> RECT {
+        let l = self.left.pos.round() as i32;
+        let t = self.top.pos.round() as i32;
+        let w = self.width.pos.round().max(1.0) as i32;
+        let h = self.height.pos.round().max(1.0) as i32;
+        RECT {
+            left: l,
+            top: t,
+            right: l + w,
+            bottom: t + h,
+        }
+    }
+
+    fn step_toward(&mut self, target: RECT, dt: f32, omega: f32) -> (RECT, bool) {
+        let tw = (target.right - target.left).max(1) as f32;
+        let th = (target.bottom - target.top).max(1) as f32;
+        let m_l = self.left.step(target.left as f32, dt, omega);
+        let m_t = self.top.step(target.top as f32, dt, omega);
+        let m_w = self.width.step(tw, dt, omega);
+        let m_h = self.height.step(th, dt, omega);
+        let moving = m_l || m_t || m_w || m_h;
+        let rect = if moving {
+            self.current_rect()
+        } else {
+            target
+        };
+        (rect, moving)
+    }
+}
+
+/// Commit parent Direct2D canvas + child RichEdit synchronously in one message turn
+/// so DWM never composites a half-resized frame with an unpainted bottom edge.
+/// Must be called ONLY after any `POPUP_INST` borrow has been dropped.
+fn sync_redraw_popup(hwnd: HWND) {
+    unsafe {
+        if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+            let _ = RedrawWindow(
+                hwnd,
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+        }
+    }
+}
 
 /// Default logical width (at 96 DPI) of a standard translation SelectionPopup card.
 pub const POPUP_CARD_BASE_W: i32 = 436;
@@ -171,8 +282,10 @@ struct PopupInner {
     revealer: StreamRevealer,
     last_anim_tick: Option<Instant>,
     anim_running: bool,
-    anim_bounds: Option<RECT>,
+    anim_spring: Option<SpringBounds>,
+    last_applied_bounds: Option<RECT>,
     target_bounds: Option<RECT>,
+    bounds_gliding: bool,
     drag_kind: Option<(PopupHit, POINT, RECT)>,
     res_scroll_track: Option<D2D_RECT_F>,
     orig_scroll_track: Option<D2D_RECT_F>,
@@ -447,10 +560,10 @@ impl SelectionPopup {
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("BluefeatherSelectionPopup"),
                 w!("划词翻译浮窗"),
-                WS_POPUP,
+                WS_POPUP | WS_CLIPCHILDREN,
                 mon.work.left,
                 mon.work.top,
                 init_sz,
@@ -462,9 +575,6 @@ impl SelectionPopup {
             )
             .map_err(|_| "无法创建划词浮窗。".to_string())?
         };
-        unsafe {
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-        }
         let result_box = RichEditBox::create_with_scrollbar(
             hwnd,
             201,
@@ -536,8 +646,10 @@ impl SelectionPopup {
             revealer: StreamRevealer::new(),
             last_anim_tick: None,
             anim_running: false,
-            anim_bounds: None,
+            anim_spring: None,
+            last_applied_bounds: None,
             target_bounds: None,
+            bounds_gliding: false,
             drag_kind: None,
             res_scroll_track: None,
             orig_scroll_track: None,
@@ -694,7 +806,7 @@ impl SelectionPopup {
     }
 
     pub fn set_word_card_mode(&self, enabled: bool, can_back: bool) {
-        POPUP_INST.with(|c| {
+        let should_redraw = POPUP_INST.with(|c| {
             if let Ok(mut b) = c.try_borrow_mut() {
                 if let Some(p) = b.as_mut() {
                     p.is_word_card = enabled;
@@ -714,11 +826,15 @@ impl SelectionPopup {
                     p.result_box.set_compact_spacing(enabled);
                     if p.mode == PopupMode::Card {
                         p.place_window();
-                        p.repaint();
+                        return true;
                     }
                 }
             }
+            false
         });
+        if should_redraw {
+            sync_redraw_popup(self.hwnd);
+        }
     }
 
     pub fn set_word_card_can_back(&self, can_back: bool) {
@@ -735,7 +851,7 @@ impl SelectionPopup {
     }
 
     pub fn set_word_card_deep_loading(&self, loading: bool, status: &str) {
-        POPUP_INST.with(|c| {
+        let should_redraw = POPUP_INST.with(|c| {
             if let Ok(mut b) = c.try_borrow_mut() {
                 if let Some(p) = b.as_mut() {
                     p.word_card_deep_loading = loading;
@@ -754,10 +870,14 @@ impl SelectionPopup {
                         }
                     }
                     p.place_window();
-                    p.repaint();
+                    return true;
                 }
             }
+            false
         });
+        if should_redraw {
+            sync_redraw_popup(self.hwnd);
+        }
     }
 
     pub fn anchor(&self) -> POINT {
@@ -769,11 +889,13 @@ impl SelectionPopup {
     }
 
     pub fn offer_badge(&self, text: RichText, source_hwnd: isize, x: i32, y: i32) {
-        POPUP_INST.with(|c| {
+        let should_redraw = POPUP_INST.with(|c| {
             let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else { return };
+            let Some(p) = borrow.as_mut() else {
+                return false;
+            };
             p.reset_state();
-            p.stop_fade_in();
+            let _ = p.stop_fade_in();
             p.selection = text;
             p.source_hwnd = source_hwnd;
             p.anchor = POINT { x, y };
@@ -783,9 +905,12 @@ impl SelectionPopup {
             p.result_box.set_visible(false);
             p.orig_box.set_visible(false);
             p.place_window();
-            p.repaint();
             p.start_badge_hide_timer(BADGE_IDLE_INITIAL_MS);
+            true
         });
+        if should_redraw {
+            sync_redraw_popup(self.hwnd);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -800,9 +925,11 @@ impl SelectionPopup {
         is_screenshot: bool,
         dismiss_on_focus_loss: bool,
     ) {
-        POPUP_INST.with(|c| {
+        let should_redraw = POPUP_INST.with(|c| {
             let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else { return };
+            let Some(p) = borrow.as_mut() else {
+                return false;
+            };
             let was_card = p.mode == PopupMode::Card;
             p.stop_anim();
             p.stop_badge_hide_timer();
@@ -837,8 +964,10 @@ impl SelectionPopup {
             p.manual_bounds = None;
             p.revealer.reset();
             p.result_box.clear_fade();
-            p.anim_bounds = None;
+            p.anim_spring = None;
+            p.last_applied_bounds = None;
             p.target_bounds = None;
+            p.bounds_gliding = false;
             p.result_box.set_compact_spacing(false);
             p.sync_editors();
             p.result_box.set_text_color(p.palette.muted);
@@ -850,8 +979,11 @@ impl SelectionPopup {
             }
             p.start_anim();
             p.place_window();
-            p.repaint();
+            true
         });
+        if should_redraw {
+            sync_redraw_popup(self.hwnd);
+        }
     }
 
     pub fn update_waiting(&self, status: &str) {
@@ -890,8 +1022,10 @@ impl SelectionPopup {
                 p.result_box.set_text_color(p.palette.ink);
             }
             p.revealer.push_partial(&formatted);
+            let follow_bottom = !p.auto_fit_without_scroll();
             if let Some(first_slice) = p.revealer.advance(0.016) {
-                p.result_box.set_rich_text_animated(&first_slice, 0.0, true);
+                p.result_box
+                    .set_rich_text_animated(&first_slice, 0.0, follow_bottom);
             }
             p.update_stream_target_bounds();
             p.start_anim();
@@ -907,20 +1041,23 @@ impl SelectionPopup {
         has_segments: bool,
         heading_override: Option<&str>,
     ) {
-        POPUP_INST.with(|c| {
+        let should_sync_redraw = POPUP_INST.with(|c| {
             let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else { return };
+            let Some(p) = borrow.as_mut() else {
+                return false;
+            };
             let was_streaming = p.revealer.is_active();
             p.running = false;
             p.word_card_deep_loading = false;
-            p.anim_bounds = None;
-            p.target_bounds = None;
             if let Some(h) = heading_override {
                 p.heading = h.to_string();
             }
             if error {
                 p.revealer.reset();
                 p.result_box.clear_fade();
+                p.anim_spring = None;
+                p.target_bounds = None;
+                p.bounds_gliding = false;
                 p.stop_anim();
                 if p.result.text.is_empty() {
                     p.status.clear();
@@ -930,6 +1067,8 @@ impl SelectionPopup {
                     p.status = result.text.clone();
                     p.status_error = true;
                 }
+                p.place_window();
+                true
             } else {
                 p.status.clear();
                 p.status_error = false;
@@ -957,27 +1096,63 @@ impl SelectionPopup {
                 p.revealer.finish(&formatted);
                 let stagger = if was_streaming { 14.0 } else { 10.0 };
                 p.result_box.set_rich_text_animated(&formatted, stagger, false);
-                if p.result_box.has_active_fade() {
-                    p.start_anim();
+
+                if was_streaming && p.manual_bounds.is_none() && p.anim_spring.is_some() {
+                    // Seamlessly glide any remaining height/footer delta (e.g. +6px action footer
+                    // or trailing line wrap) instead of snapping abruptly when streaming completes.
+                    let final_target = p.compute_card_bounds();
+                    p.target_bounds = Some(final_target);
+                    let cur = p
+                        .last_applied_bounds
+                        .unwrap_or_else(|| p.anim_spring.unwrap().current_rect());
+                    let cur_w = (cur.right - cur.left).max(1);
+                    let cur_h = (cur.bottom - cur.top).max(1);
+                    p.layout_children_opts(cur_w, cur_h, true);
+                    if cur != final_target {
+                        p.bounds_gliding = true;
+                        p.start_anim();
+                    } else {
+                        p.bounds_gliding = false;
+                        if p.result_box.has_active_fade() {
+                            p.start_anim();
+                        } else {
+                            p.stop_anim();
+                        }
+                    }
+                    true
                 } else {
-                    p.stop_anim();
+                    p.anim_spring = None;
+                    p.target_bounds = None;
+                    p.bounds_gliding = false;
+                    if p.result_box.has_active_fade() {
+                        p.start_anim();
+                    } else {
+                        p.stop_anim();
+                    }
+                    p.place_window();
+                    true
                 }
             }
-            p.place_window();
-            p.repaint();
         });
+        if should_sync_redraw {
+            sync_redraw_popup(self.hwnd);
+        }
     }
 
     pub fn set_cancelled(&self) {
-        POPUP_INST.with(|c| {
+        let should_redraw = POPUP_INST.with(|c| {
             let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else { return };
+            let Some(p) = borrow.as_mut() else {
+                return false;
+            };
             p.stop_anim();
             p.running = false;
             p.revealer.reset();
             p.result_box.clear_fade();
-            p.anim_bounds = None;
+            p.anim_spring = None;
+            p.last_applied_bounds = None;
             p.target_bounds = None;
+            p.bounds_gliding = false;
             if p.result.text.is_empty() {
                 p.status.clear();
                 p.result_box.set_text_color(p.palette.muted);
@@ -987,8 +1162,11 @@ impl SelectionPopup {
                 p.status_error = false;
             }
             p.place_window();
-            p.repaint();
+            true
         });
+        if should_redraw {
+            sync_redraw_popup(self.hwnd);
+        }
     }
 
     pub fn set_copied_feedback(&self, active: bool) {
@@ -1042,17 +1220,21 @@ impl SelectionPopup {
     }
 
     pub fn set_display(&self, display: DisplaySettings) {
-        POPUP_INST.with(|c| {
+        let should_redraw = POPUP_INST.with(|c| {
             if let Some(p) = c.borrow_mut().as_mut() {
                 p.hide_tooltip();
                 p.display = display;
                 p.sync_editors();
                 if p.mode != PopupMode::Hidden {
                     p.place_window();
-                    p.repaint();
+                    return true;
                 }
             }
+            false
         });
+        if should_redraw {
+            sync_redraw_popup(self.hwnd);
+        }
     }
 
     pub fn dismiss(&self) {
@@ -1081,7 +1263,7 @@ impl PopupInner {
 
     fn reset_state(&mut self) {
         self.stop_anim();
-        self.stop_fade_in();
+        let _ = self.stop_fade_in();
         self.stop_badge_hide_timer();
         self.hide_tooltip();
         self.mode = PopupMode::Hidden;
@@ -1093,8 +1275,10 @@ impl PopupInner {
         self.auto_orig_box_h = 0;
         self.revealer.reset();
         self.result_box.clear_fade();
-        self.anim_bounds = None;
+        self.anim_spring = None;
+        self.last_applied_bounds = None;
         self.target_bounds = None;
+        self.bounds_gliding = false;
         self.drag_kind = None;
         self.overflow_chips.clear();
         self.hover = None;
@@ -1194,19 +1378,22 @@ impl PopupInner {
         self.last_anim_tick = None;
     }
 
-    fn step_anim(&mut self) {
+    fn step_anim(&mut self) -> bool {
         let now = Instant::now();
-        let dt = self
+        let raw_dt = self
             .last_anim_tick
             .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(0.016)
-            .clamp(0.004, 0.05);
+            .unwrap_or(0.016);
+        let dt = raw_dt.clamp(0.004, 0.05);
+        let bounds_dt = raw_dt.clamp(0.004, 0.50);
         self.last_anim_tick = Some(now);
 
         let mut revealed_more = false;
         if self.revealer.has_pending() {
+            let follow_bottom = !self.auto_fit_without_scroll();
             if let Some(next_slice) = self.revealer.advance(dt) {
-                self.result_box.set_rich_text_animated(&next_slice, 0.0, true);
+                self.result_box
+                    .set_rich_text_animated(&next_slice, 0.0, follow_bottom);
                 revealed_more = true;
             }
         }
@@ -1216,42 +1403,43 @@ impl PopupInner {
 
         let fading = self.result_box.tick_fade();
         let mut bounds_moving = false;
-        if self.mode == PopupMode::Card && self.running && self.manual_bounds.is_none() {
-            if let (Some(cur), Some(tgt)) = (self.anim_bounds, self.target_bounds) {
-                let lerp_f = 1.0 - (-18.0 * dt).exp();
-                let step = |a: i32, b: i32| -> i32 {
-                    let diff = b - a;
-                    if diff.abs() <= 1 {
-                        b
-                    } else {
-                        let delta = (diff as f32 * lerp_f).round() as i32;
-                        if delta == 0 {
-                            a + diff.signum()
-                        } else {
-                            a + delta
-                        }
-                    }
-                };
-                let next = RECT {
-                    left: step(cur.left, tgt.left),
-                    top: step(cur.top, tgt.top),
-                    right: step(cur.right, tgt.right),
-                    bottom: step(cur.bottom, tgt.bottom),
-                };
-                if next != cur {
-                    self.anim_bounds = Some(next);
-                    self.apply_animated_card_bounds(next);
-                }
-                if next != tgt {
-                    bounds_moving = true;
-                }
+        let mut bounds_applied = false;
+        if self.mode == PopupMode::Card && self.manual_bounds.is_none() {
+            if let (Some(mut spring), Some(tgt)) = (self.anim_spring, self.target_bounds) {
+                let (next_rect, moving) = spring.step_toward(tgt, bounds_dt, BOUNDS_SPRING_OMEGA);
+                self.anim_spring = Some(spring);
+                bounds_moving = moving;
+                self.bounds_gliding = moving;
+                bounds_applied = self.apply_animated_card_bounds(next_rect);
+            } else {
+                self.bounds_gliding = false;
             }
+        } else {
+            self.bounds_gliding = false;
         }
 
-        if self.running || revealed_more || bounds_moving {
+        if !bounds_applied && (self.running || revealed_more || bounds_moving) {
             self.repaint();
-        } else if !fading && !self.revealer.has_pending() {
+        } else if !self.running && !fading && !self.revealer.has_pending() && !bounds_moving {
             self.stop_anim();
+        }
+        bounds_applied
+    }
+
+    fn set_layered_style(&self, enable: bool) -> bool {
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            let layered = WS_EX_LAYERED.0 as isize;
+            let has = (ex & layered) != 0;
+            if enable && !has {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | layered);
+                false
+            } else if !enable && has {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !layered);
+                IsWindowVisible(self.hwnd).as_bool()
+            } else {
+                false
+            }
         }
     }
 
@@ -1262,6 +1450,7 @@ impl PopupInner {
     }
 
     fn start_fade_in(&mut self) {
+        let _ = self.set_layered_style(true);
         self.fade_start = Some(Instant::now());
         self.set_alpha(48);
         unsafe {
@@ -1269,13 +1458,21 @@ impl PopupInner {
         }
     }
 
-    fn stop_fade_in(&mut self) {
+    fn stop_fade_in(&mut self) -> bool {
         if self.fade_start.take().is_some() {
             unsafe {
                 let _ = KillTimer(self.hwnd, TIMER_FADE);
             }
         }
-        self.set_alpha(255);
+        let is_layered = unsafe {
+            (GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) & (WS_EX_LAYERED.0 as isize)) != 0
+        };
+        if is_layered {
+            self.set_alpha(255);
+            self.set_layered_style(false)
+        } else {
+            false
+        }
     }
 
     fn start_badge_hide_timer(&self, ms: u32) {
@@ -1531,13 +1728,33 @@ impl PopupInner {
         }
     }
 
+    fn max_popup_height_px(&self) -> i32 {
+        let work = self.monitor.work;
+        let gap = self.px(10);
+        (work.bottom - work.top - gap * 2).max(self.px(180))
+    }
+
+    fn auto_fit_without_scroll(&self) -> bool {
+        if self.mode != PopupMode::Card || self.manual_bounds.is_some() {
+            return false;
+        }
+        let max_h = self.max_popup_height_px();
+        match self.target_bounds {
+            Some(tgt) => (tgt.bottom - tgt.top) < max_h - self.px(4),
+            None => true,
+        }
+    }
+
     fn update_stream_target_bounds(&mut self) {
         if self.mode != PopupMode::Card || self.manual_bounds.is_some() {
             return;
         }
         let mut next = self.compute_card_bounds();
         // Prevent downward height twitching mid-stream; card expands smoothly as text flows.
-        if let Some(prev) = self.target_bounds.or(self.anim_bounds) {
+        let prev_ref = self
+            .target_bounds
+            .or_else(|| self.anim_spring.map(|s| s.current_rect()));
+        if let Some(prev) = prev_ref {
             let prev_w = prev.right - prev.left;
             let prev_h = prev.bottom - prev.top;
             let next_w = (next.right - next.left).max(prev_w);
@@ -1557,23 +1774,35 @@ impl PopupInner {
                 bottom: y + next_h,
             };
         }
-        if self.anim_bounds.is_none() {
+        if self.anim_spring.is_none() {
             let mut rc = RECT::default();
-            if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_ok()
+            let seed = if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_ok()
                 && rc.right > rc.left
                 && rc.bottom > rc.top
             {
-                self.anim_bounds = Some(rc);
+                rc
             } else {
-                self.anim_bounds = Some(next);
-            }
+                next
+            };
+            self.anim_spring = Some(SpringBounds::from_rect(seed));
+            self.last_applied_bounds = Some(seed);
         }
         self.target_bounds = Some(next);
     }
 
-    fn apply_animated_card_bounds(&mut self, bounds: RECT) {
+    fn apply_animated_card_bounds(&mut self, bounds: RECT) -> bool {
+        if self.last_applied_bounds == Some(bounds) {
+            return false;
+        }
+        // Never resize a WS_EX_LAYERED window with child HWNDs (causes DWM redirection
+        // surface reallocation flicker). If elongation starts before the 110ms fade-in
+        // finishes, promote cleanly to a native hardware-composited HWND first.
+        if self.fade_start.is_some() {
+            let _ = self.stop_fade_in();
+        }
         let w = (bounds.right - bounds.left).max(1);
         let h = (bounds.bottom - bounds.top).max(1);
+        self.last_applied_bounds = Some(bounds);
         {
             let _placing = PlacingGuard::enter();
             unsafe {
@@ -1589,7 +1818,8 @@ impl PopupInner {
             }
         }
         self.surface.resize(w as u32, h as u32);
-        self.layout_children(w, h);
+        self.layout_children_opts(w, h, true);
+        true
     }
 
     fn place_window(&mut self) {
@@ -1607,17 +1837,21 @@ impl PopupInner {
                     y = self.anchor.y - sz - gap;
                 }
                 y = y.clamp(work.top + gap, (work.bottom - sz - gap).max(work.top));
-                RECT {
+                let b = RECT {
                     left: x,
                     top: y,
                     right: x + sz,
                     bottom: y + sz,
-                }
+                };
+                self.last_applied_bounds = Some(b);
+                b
             }
             PopupMode::Card => {
                 let b = self.compute_card_bounds();
-                self.anim_bounds = Some(b);
+                self.anim_spring = Some(SpringBounds::from_rect(b));
                 self.target_bounds = Some(b);
+                self.last_applied_bounds = Some(b);
+                self.bounds_gliding = false;
                 b
             }
         };
@@ -1657,7 +1891,7 @@ impl PopupInner {
             apply_chrome();
         }
         self.surface.resize(w as u32, h as u32);
-        self.layout_children(w, h);
+        self.layout_children_opts(w, h, true);
         if self.mode == PopupMode::Card && self.manual_bounds.is_none() {
             if self.result_box.scroll_state().is_none() {
                 self.result_box.scroll_to_top();
@@ -1669,6 +1903,10 @@ impl PopupInner {
     }
 
     fn layout_children(&mut self, w: i32, h: i32) {
+        self.layout_children_opts(w, h, false);
+    }
+
+    fn layout_children_opts(&mut self, w: i32, h: i32, silent_redraw: bool) {
         if self.mode != PopupMode::Card {
             self.result_box.set_visible(false);
             self.orig_box.set_visible(false);
@@ -1697,28 +1935,37 @@ impl PopupInner {
                 (avail / 3).clamp(self.px(44), self.px(220))
             };
             let res_bottom = (bottom - orig_box_h - self.px(36)).max(top + self.px(24));
-            self.result_box.reposition_noactivate(RECT {
-                left: pad_x,
-                top,
-                right: w - pad_x,
-                bottom: res_bottom,
-            });
+            let _ = self.result_box.reposition_noactivate_opts(
+                RECT {
+                    left: pad_x,
+                    top,
+                    right: w - pad_x,
+                    bottom: res_bottom,
+                },
+                silent_redraw,
+            );
             self.result_box.set_visible(true);
             let orig_top = res_bottom + self.px(30);
-            self.orig_box.reposition_noactivate(RECT {
-                left: pad_x + self.px(8),
-                top: orig_top,
-                right: w - pad_x - self.px(8),
-                bottom: (bottom - self.px(6)).max(orig_top + self.px(20)),
-            });
+            let _ = self.orig_box.reposition_noactivate_opts(
+                RECT {
+                    left: pad_x + self.px(8),
+                    top: orig_top,
+                    right: w - pad_x - self.px(8),
+                    bottom: (bottom - self.px(6)).max(orig_top + self.px(20)),
+                },
+                silent_redraw,
+            );
             self.orig_box.set_visible(true);
         } else {
-            self.result_box.reposition_noactivate(RECT {
-                left: pad_x,
-                top,
-                right: w - pad_x,
-                bottom,
-            });
+            let _ = self.result_box.reposition_noactivate_opts(
+                RECT {
+                    left: pad_x,
+                    top,
+                    right: w - pad_x,
+                    bottom,
+                },
+                silent_redraw,
+            );
             self.result_box.set_visible(true);
             self.orig_box.set_visible(false);
         }
@@ -1763,7 +2010,11 @@ impl PopupInner {
         let latency = self.latency_badge.clone();
         let dpi = self.dpi;
 
-        let res_scroll = self.result_box.scroll_state();
+        let res_scroll = if self.bounds_gliding && self.auto_fit_without_scroll() {
+            None
+        } else {
+            self.result_box.scroll_state()
+        };
         let orig_scroll = if show_original && has_sel {
             self.orig_box.scroll_state()
         } else {
@@ -2590,35 +2841,43 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_FADE {
-                POPUP_INST.with(|c| {
+                let needs_sync_redraw = POPUP_INST.with(|c| {
                     if let Ok(mut b) = c.try_borrow_mut() {
                         if let Some(p) = b.as_mut() {
                             if let Some(start) = p.fade_start {
                                 let t = (start.elapsed().as_secs_f32() / POPUP_FADE_SECS)
                                     .clamp(0.0, 1.0);
                                 if t >= 1.0 {
-                                    p.stop_fade_in();
+                                    return p.stop_fade_in();
                                 } else {
                                     let eased = 1.0 - (1.0 - t).powi(3);
                                     let alpha = (48.0 + 207.0 * eased).round() as u8;
                                     p.set_alpha(alpha);
                                 }
                             } else {
-                                p.stop_fade_in();
+                                return p.stop_fade_in();
                             }
                         }
                     }
+                    false
                 });
+                if needs_sync_redraw {
+                    sync_redraw_popup(hwnd);
+                }
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_ANIM {
-                POPUP_INST.with(|c| {
+                let needs_sync_redraw = POPUP_INST.with(|c| {
                     if let Ok(mut b) = c.try_borrow_mut() {
                         if let Some(p) = b.as_mut() {
-                            p.step_anim();
+                            return p.step_anim();
                         }
                     }
+                    false
                 });
+                if needs_sync_redraw {
+                    sync_redraw_popup(hwnd);
+                }
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_BADGE_HIDE {
@@ -2717,7 +2976,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 PENDING_DPI_DISCARD.with(|f| f.set(true));
                 return LRESULT(0);
             }
-            POPUP_INST.with(|c| {
+            let should_sync_redraw = POPUP_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(p) = b.as_mut() {
                         p.hide_tooltip();
@@ -2729,7 +2988,7 @@ unsafe extern "system" fn popup_wnd_proc(
                                 p.monitor = monitor_at(p.anchor.x, p.anchor.y);
                                 p.dpi = new_dpi;
                                 p.place_window();
-                                p.repaint();
+                                return true;
                             }
                             PopupMode::Card => {
                                 let cx = (suggested.left + suggested.right) / 2;
@@ -2740,15 +2999,22 @@ unsafe extern "system" fn popup_wnd_proc(
                                     p.manual_bounds = Some(suggested);
                                 }
                                 p.place_window();
-                                p.repaint();
+                                return true;
                             }
                         }
                     }
                 }
+                false
             });
+            if should_sync_redraw {
+                sync_redraw_popup(hwnd);
+            }
             return LRESULT(0);
         }
         WM_SIZE => {
+            if PLACING_POPUP.with(|f| f.get()) {
+                return LRESULT(0);
+            }
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
             POPUP_INST.with(|c| {
@@ -2778,14 +3044,20 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            POPUP_INST.with(|c| {
+            let painted = POPUP_INST.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(p) = b.as_mut() {
                         p.paint(hdc);
+                        return true;
                     }
                 }
+                false
             });
             let _ = EndPaint(hwnd, &ps);
+            if !painted {
+                // Never silently validate an unpainted surface if a reentrant borrow ever occurs
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             return LRESULT(0);
         }
         WM_SETCURSOR => {
@@ -2815,11 +3087,13 @@ unsafe extern "system" fn popup_wnd_proc(
             };
             let _ = TrackMouseEvent(&mut tme);
 
-            POPUP_INST.with(|c| {
+            let should_sync_redraw = POPUP_INST.with(|c| {
                 let Ok(mut borrow) = c.try_borrow_mut() else {
-                    return;
+                    return false;
                 };
-                let Some(p) = borrow.as_mut() else { return };
+                let Some(p) = borrow.as_mut() else {
+                    return false;
+                };
                 if let Some((kind, start_pt, orig_rc)) = p.drag_kind {
                     p.hide_tooltip();
                     if matches!(kind, PopupHit::ResultScroll | PopupHit::OrigScroll) {
@@ -2838,7 +3112,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             }
                             p.repaint();
                         }
-                        return;
+                        return false;
                     }
                     let mut cur = POINT::default();
                     let _ = GetCursorPos(&mut cur);
@@ -2903,8 +3177,7 @@ unsafe extern "system" fn popup_wnd_proc(
                         p.manual_bounds = Some(next);
                     }
                     p.place_window();
-                    p.repaint();
-                    return;
+                    return true;
                 }
                 let next_hover = p.hit_test(x, y);
                 if next_hover != p.hover {
@@ -2929,7 +3202,11 @@ unsafe extern "system" fn popup_wnd_proc(
                     }
                     p.repaint();
                 }
+                false
             });
+            if should_sync_redraw {
+                sync_redraw_popup(hwnd);
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -3009,7 +3286,7 @@ unsafe extern "system" fn popup_wnd_proc(
             let mut pending_lang_menu: Option<(D2D_RECT_F, String, Vec<String>)> = None;
             let mut pending_more_menu: Option<(D2D_RECT_F, Vec<PopupHit>, bool, bool, bool)> = None;
             let mut pending_polish_menu: Option<D2D_RECT_F> = None;
-
+            let mut sync_redraw_lbuttonup = false;
             POPUP_INST.with(|c| {
                 let Ok(mut borrow) = c.try_borrow_mut() else {
                     return;
@@ -3055,7 +3332,7 @@ unsafe extern "system" fn popup_wnd_proc(
                                     p.orig_box.set_rich_text(&formatted);
                                 }
                                 p.place_window();
-                                p.repaint();
+                                sync_redraw_lbuttonup = true;
                             }
                         }
                         PopupHit::Copy => action = Some(PopupAction::Copy),
@@ -3129,6 +3406,9 @@ unsafe extern "system" fn popup_wnd_proc(
                     p.repaint();
                 }
             });
+            if sync_redraw_lbuttonup {
+                sync_redraw_popup(hwnd);
+            }
 
             if let Some((anchor, cur_code, recent)) = pending_lang_menu {
                 let picked = show_target_lang_menu(hwnd, anchor, &cur_code, &recent);
@@ -4341,6 +4621,234 @@ mod tests {
         });
         assert!(!fade_after, "all fade cohorts must settle cleanly to full ink");
         assert!(!timer_after, "TIMER_ANIM must auto-stop at 0% idle CPU once fade settles");
+
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump();
+    }
+
+    #[test]
+    fn spring_bounds_glides_smoothly_without_overshoot_and_retargets_cleanly() {
+        let start = RECT {
+            left: 200,
+            top: 200,
+            right: 636,
+            bottom: 350,
+        };
+        let target_line2 = RECT {
+            left: 200,
+            top: 200,
+            right: 636,
+            bottom: 384,
+        };
+        let target_line3 = RECT {
+            left: 200,
+            top: 180,
+            right: 636,
+            bottom: 416,
+        };
+        let mut spring = SpringBounds::from_rect(start);
+        let mut heights = vec![start.bottom - start.top];
+
+        // 5 frames toward line 2 -> smooth ease-in (first step smaller than peak step) & no overshoot
+        for _ in 0..5 {
+            let (r, moving) = spring.step_toward(target_line2, 0.016, BOUNDS_SPRING_OMEGA);
+            assert!(moving);
+            let h = r.bottom - r.top;
+            assert!(h >= *heights.last().unwrap(), "height must not dip mid-growth");
+            assert!(h <= target_line2.bottom - target_line2.top, "must not overshoot line 2");
+            heights.push(h);
+        }
+        let first_delta = heights[1] - heights[0];
+        let peak_delta = heights.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+        assert!(
+            peak_delta >= first_delta && first_delta > 0,
+            "critically damped spring should accelerate smoothly: deltas={:?}",
+            heights.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>()
+        );
+
+        // Retarget mid-flight to line 3 (including upward top shift near screen bottom) ->
+        // strictly monotonic height growth, zero overshoot, settles cleanly within 45 frames
+        let final_h = target_line3.bottom - target_line3.top;
+        let mut settled = false;
+        let mut last_r = spring.current_rect();
+        for _ in 0..45 {
+            let (r, moving) = spring.step_toward(target_line3, 0.016, BOUNDS_SPRING_OMEGA);
+            let h = r.bottom - r.top;
+            assert!(h >= last_r.bottom - last_r.top, "retarget must stay monotonic");
+            assert!(h <= final_h, "retarget must never overshoot: h={h}, target={final_h}");
+            last_r = r;
+            if !moving {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "spring must settle cleanly within ~720ms");
+        assert_eq!(last_r, target_line3);
+    }
+
+    #[test]
+    fn selection_popup_elongates_without_flicker_scroll_bounce_layered_style_or_width_drift() {
+        use windows::Win32::UI::Controls::RichEdit::EM_GETSCROLLPOS;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, GetWindowLongPtrW, GetWindowRect, PeekMessageW,
+            TranslateMessage, GWL_EXSTYLE, GWL_STYLE, MSG, PM_REMOVE, WS_CLIPCHILDREN,
+            WS_EX_LAYERED,
+        };
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        let popup = SelectionPopup::create(
+            Palette::for_dark(true),
+            DisplaySettings::default(),
+            |_| {},
+        )
+        .expect("create popup");
+        let hwnd = popup.hwnd();
+
+        // 1. WS_CLIPCHILDREN must be enabled so parent D2D paints never wipe child RichEdit pixels,
+        //    and WS_EX_LAYERED must NOT be enabled permanently on creation.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        let ex_init = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        assert_ne!(
+            style & (WS_CLIPCHILDREN.0 as isize),
+            0,
+            "SelectionPopup must carry WS_CLIPCHILDREN to prevent child text flicker"
+        );
+        assert_eq!(
+            ex_init & (WS_EX_LAYERED.0 as isize),
+            0,
+            "SelectionPopup should only enable WS_EX_LAYERED transiently during fade-in"
+        );
+
+        popup.start_card(
+            RichText::plain("Multi-line elongation smoothness verification"),
+            0,
+            180,
+            180,
+            "划词翻译",
+            "正在翻译…",
+            false,
+            false,
+        );
+        pump();
+
+        let rect_now = || unsafe {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rc);
+            rc
+        };
+        let initial_rc = rect_now();
+        let initial_h = initial_rc.bottom - initial_rc.top;
+
+        // Stream a multi-line paragraph that wraps across 4+ lines
+        let multi = "这是一段用于验证划词翻译窗口在流式输出自动换行拉长时，能够保持零闪烁、无滚动条跳动、无分层表面撕裂，并以苹果式临界阻尼弹簧丝滑伸展的多行测试译文。\n第二段继续追加多行文本以确认高度连续平滑增长且首行始终稳固不动。";
+        popup.update_progress(&RichText::plain(multi), "正在生成译文…");
+        pump();
+
+        let mut observed_heights = vec![initial_h];
+        let mut saw_intermediate_height = false;
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            unsafe {
+                SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
+            }
+            pump();
+
+            let r = rect_now();
+            let h = r.bottom - r.top;
+            let prev_h = *observed_heights.last().unwrap();
+            assert!(
+                h >= prev_h,
+                "streaming elongation height regressed: prev={prev_h}, cur={h}"
+            );
+            if h > initial_h {
+                // Once elongating, WS_EX_LAYERED must have been stripped for tear-free DWM resizing
+                let ex_now = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+                assert_eq!(
+                    ex_now & (WS_EX_LAYERED.0 as isize),
+                    0,
+                    "WS_EX_LAYERED must be cleared before/during animated elongation"
+                );
+            }
+            // Verify result_box stays pinned at scroll y == 0 (no vertical line-1 bounce)
+            // and never drifts wider than the popup window during measurement probes.
+            POPUP_INST.with(|c| {
+                let b = c.borrow();
+                let p = b.as_ref().unwrap();
+                let mut sp = POINT::default();
+                unsafe {
+                    SendMessageW(
+                        p.result_box.hwnd,
+                        EM_GETSCROLLPOS,
+                        WPARAM(0),
+                        LPARAM(&mut sp as *mut POINT as isize),
+                    );
+                }
+                assert_eq!(
+                    sp.y, 0,
+                    "result_box must stay pinned at scroll y=0 while auto-expanding (got y={})",
+                    sp.y
+                );
+                let mut rb_rc = RECT::default();
+                unsafe {
+                    let _ = GetWindowRect(p.result_box.hwnd, &mut rb_rc);
+                }
+                assert!(
+                    (rb_rc.right - rb_rc.left) < (r.right - r.left),
+                    "result_box width ({}) must never exceed popup width ({})",
+                    rb_rc.right - rb_rc.left,
+                    r.right - r.left
+                );
+                if let Some(tgt) = p.target_bounds {
+                    if h > initial_h && h < (tgt.bottom - tgt.top) {
+                        saw_intermediate_height = true;
+                    }
+                }
+            });
+            observed_heights.push(h);
+        }
+
+        let grown_h = *observed_heights.last().unwrap();
+        assert!(
+            grown_h > initial_h + 40,
+            "expected multi-line streaming popup to elongate substantially: initial={initial_h}, grown={grown_h}"
+        );
+        assert!(
+            saw_intermediate_height,
+            "expected smooth intermediate spring heights during elongation, got {:?}",
+            observed_heights
+        );
+
+        // Complete seamlessly glides into final settled height and stops TIMER_ANIM cleanly
+        popup.complete(&RichText::plain(multi), false, "320 ms", false, None);
+        pump();
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
+            SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
+        }
+        pump();
+        let (gliding_after, timer_after, ex_final) = POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            (
+                p.bounds_gliding,
+                p.anim_running,
+                unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) },
+            )
+        });
+        assert!(!gliding_after, "spring glide must finish cleanly after completion");
+        assert!(!timer_after, "TIMER_ANIM must auto-stop at 0% idle CPU");
+        assert_eq!(ex_final & (WS_EX_LAYERED.0 as isize), 0);
 
         popup.dismiss();
         unsafe {

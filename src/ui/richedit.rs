@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::UI::Controls::RichEdit::{
     CFE_BOLD, CFE_ITALIC, CFE_UNDERLINE, CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE,
@@ -27,12 +27,12 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, GetClientRect, GetParent, MoveWindow, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY,
-    ES_WANTRETURN, GWLP_WNDPROC, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYUP,
-    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETREDRAW, WM_SIZE, WM_VSCROLL, WNDPROC,
-    WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    CallWindowProcW, CreateWindowExW, GetClientRect, GetParent, GetWindowRect, IsWindowVisible,
+    MoveWindow, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_READONLY, ES_WANTRETURN, GWLP_WNDPROC, HMENU, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_SETREDRAW, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 static MSFTEDIT: OnceLock<()> = OnceLock::new();
@@ -195,7 +195,13 @@ unsafe extern "system" fn richedit_subclass_proc(
             }
             return LRESULT(0);
         }
-        WM_KEYUP | WM_LBUTTONUP | WM_VSCROLL | WM_SIZE => {
+        WM_ERASEBKGND => {
+            // MSFTEDIT.DLL paints 100% of its update region with EM_SETBKGNDCOLOR inside
+            // its offscreen-buffered WM_PAINT; skipping the GDI erase pass eliminates
+            // white/background flashes when the control elongates during streaming.
+            return LRESULT(1);
+        }
+        WM_KEYUP | WM_LBUTTONUP | WM_VSCROLL => {
             let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
             if let Ok(parent) = GetParent(hwnd) {
                 if !parent.0.is_null() {
@@ -612,7 +618,9 @@ impl RichEditBox {
             let _ = GetClientRect(self.hwnd, &mut cur_rc);
             let cur_w = cur_rc.right - cur_rc.left;
             let cur_h = (cur_rc.bottom - cur_rc.top).max(32);
-            if cur_w != target_w {
+            let resized_for_probe = cur_w != target_w;
+            if resized_for_probe {
+                SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0));
                 let _ = SetWindowPos(
                     self.hwnd,
                     HWND::default(),
@@ -632,35 +640,50 @@ impl RichEditBox {
 
             let dpi = window_dpi(self.hwnd) as f32;
             let pad_bottom = ((dpi / 96.0) * 6.0).round() as i32;
-            if let Some(rh) = req_h {
-                return Some((rh + pad_bottom).max(16));
-            }
-
-            // Fallback: `EM_POSFROMCHAR(len) - EM_POSFROMCHAR(0) + single_line_h`
-            let mut p0 = POINT::default();
-            let mut p1 = POINT::default();
-            SendMessageW(
-                self.hwnd,
-                EM_POSFROMCHAR,
-                WPARAM(&mut p0 as *mut POINT as usize),
-                LPARAM(0),
-            );
-            SendMessageW(
-                self.hwnd,
-                EM_POSFROMCHAR,
-                WPARAM(&mut p1 as *mut POINT as usize),
-                LPARAM(len),
-            );
-            let line_h =
-                ((self.font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.45).ceil() as i32
-                    + self.spacing_px
-                    + 4;
-            if p1.y >= p0.y {
-                Some((p1.y - p0.y + line_h + pad_bottom).max(16))
+            let measured = if let Some(rh) = req_h {
+                Some((rh + pad_bottom).max(16))
             } else {
-                let lines = SendMessageW(self.hwnd, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32;
-                Some((lines.max(1) * line_h + pad_bottom).max(16))
+                // Fallback: `EM_POSFROMCHAR(len) - EM_POSFROMCHAR(0) + single_line_h`
+                let mut p0 = POINT::default();
+                let mut p1 = POINT::default();
+                SendMessageW(
+                    self.hwnd,
+                    EM_POSFROMCHAR,
+                    WPARAM(&mut p0 as *mut POINT as usize),
+                    LPARAM(0),
+                );
+                SendMessageW(
+                    self.hwnd,
+                    EM_POSFROMCHAR,
+                    WPARAM(&mut p1 as *mut POINT as usize),
+                    LPARAM(len),
+                );
+                let line_h =
+                    ((self.font_pt.clamp(6, 36) as f32 * dpi / 72.0) * 1.45).ceil() as i32
+                        + self.spacing_px
+                        + 4;
+                if p1.y >= p0.y {
+                    Some((p1.y - p0.y + line_h + pad_bottom).max(16))
+                } else {
+                    let lines =
+                        SendMessageW(self.hwnd, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32;
+                    Some((lines.max(1) * line_h + pad_bottom).max(16))
+                }
+            };
+
+            if resized_for_probe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    cur_w.max(1),
+                    cur_h,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+                );
+                SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
             }
+            measured
         }
     }
 
@@ -715,7 +738,9 @@ impl RichEditBox {
 
     pub fn set_visible(&self, visible: bool) {
         unsafe {
-            let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            if IsWindowVisible(self.hwnd).as_bool() != visible {
+                let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+            }
         }
     }
 
@@ -1464,17 +1489,50 @@ impl RichEditBox {
     }
 
     pub fn reposition_noactivate(&self, r: RECT) {
+        let _ = self.reposition_noactivate_opts(r, false);
+    }
+
+    /// Reposition without activating, skipping redundant `SetWindowPos` calls when the
+    /// child already occupies `r`. Pass `no_redraw = true` when the parent will commit
+    /// both parent + child in one synchronous `RedrawWindow(..., RDW_UPDATENOW | RDW_ALLCHILDREN)`.
+    pub fn reposition_noactivate_opts(&self, r: RECT, no_redraw: bool) -> bool {
+        let target_w = (r.right - r.left).max(1);
+        let target_h = (r.bottom - r.top).max(1);
         unsafe {
+            if let Ok(parent) = GetParent(self.hwnd) {
+                if !parent.0.is_null() {
+                    let mut cur = RECT::default();
+                    if GetWindowRect(self.hwnd, &mut cur).is_ok() {
+                        let mut tl = POINT {
+                            x: cur.left,
+                            y: cur.top,
+                        };
+                        let _ = ScreenToClient(parent, &mut tl);
+                        if tl.x == r.left
+                            && tl.y == r.top
+                            && (cur.right - cur.left) == target_w
+                            && (cur.bottom - cur.top) == target_h
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            let mut flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if no_redraw {
+                flags |= SWP_NOREDRAW;
+            }
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND::default(),
                 r.left,
                 r.top,
-                (r.right - r.left).max(1),
-                (r.bottom - r.top).max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                target_w,
+                target_h,
+                flags,
             );
         }
+        true
     }
 }
 
