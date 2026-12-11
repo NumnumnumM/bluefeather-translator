@@ -61,20 +61,20 @@ impl VocabReviewModel {
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
 
-        let card_left = px(20);
-        let card_right = cw - px(20);
-        let card_top = px(72);
-        let card_bot = ch - px(90);
+        let card_left = px(24);
+        let card_right = cw - px(24);
+        let card_top = px(78);
+        let card_bot = ch - px(96);
 
-        let area_left = card_left + px(18);
-        let area_right = card_right - px(18);
-        let area_top = card_top + px(132);
-        let area_bot = card_bot - px(16);
+        let area_left = card_left + px(22);
+        let area_right = card_right - px(22);
+        let area_top = card_top + px(144);
+        let area_bot = card_bot - px(20);
 
-        let bx = area_left + px(12);
-        let by = area_top + px(10);
-        let bw = (area_right - area_left - px(28)).max(120);
-        let bh = (area_bot - area_top - px(20)).max(60);
+        let bx = area_left + px(18);
+        let by = area_top + px(14);
+        let bw = (area_right - area_left - px(36)).max(120);
+        let bh = (area_bot - area_top - px(28)).max(60);
         self.def_box.set_bounds(bx, by, bw, bh);
     }
 
@@ -260,16 +260,20 @@ impl FluentDialogModel for VocabReviewModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
+        let pad_x = 24.0 * sc;
+        let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+        let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
+
         // --- Header: Title + Mastery Counter Pill + 3-Way Segmented Filter ---
         c.draw_text(
             "生词本闪卡复习",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 14.0 * sc,
-                right: 150.0 * sc,
-                bottom: 44.0 * sc,
+                left: pad_x,
+                top: 16.0 * sc,
+                right: 162.0 * sc,
+                bottom: 46.0 * sc,
             },
-            16.0 * sc,
+            16.5 * sc,
             2,
             0,
             pal.ink,
@@ -288,10 +292,10 @@ impl FluentDialogModel for VocabReviewModel {
             pal.accent_text
         };
         let counter_r = D2D_RECT_F {
-            left: 156.0 * sc,
-            top: 18.0 * sc,
-            right: 286.0 * sc,
-            bottom: 41.0 * sc,
+            left: 166.0 * sc,
+            top: 20.0 * sc,
+            right: 298.0 * sc,
+            bottom: 43.0 * sc,
         };
         c.fill_round_rect(counter_r, 11.5 * sc, counter_bg, 1.0);
         c.draw_text(
@@ -305,15 +309,15 @@ impl FluentDialogModel for VocabReviewModel {
         );
 
         // 3-way filter pills
-        let seg_w = 240.0 * sc;
+        let seg_w = 244.0 * sc;
         let seg_r = D2D_RECT_F {
-            left: w - 20.0 * sc - seg_w,
-            top: 14.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 44.0 * sc,
+            left: w - pad_x - seg_w,
+            top: 15.0 * sc,
+            right: w - pad_x,
+            bottom: 47.0 * sc,
         };
-        c.fill_round_rect(seg_r, 15.0 * sc, pal.subtle, 1.0);
-        c.stroke_round_rect(seg_r, 15.0 * sc, pal.border, 1.0, 1.0);
+        c.fill_round_rect(seg_r, 16.0 * sc, pal.subtle, 1.0);
+        c.stroke_round_rect(seg_r, 16.0 * sc, pal.border, 1.0, 1.0);
 
         let filters = [
             (ID_FILTER_UNMASTERED, VocabFilter::Unmastered, "待掌握"),
@@ -333,11 +337,11 @@ impl FluentDialogModel for VocabReviewModel {
             let is_hov = hover == Some(*fid);
             let is_prs = pressed == Some(*fid);
             if active {
-                c.fill_round_rect(pr, 12.0 * sc, pal.accent, 1.0);
+                c.fill_round_rect(pr, 13.0 * sc, pal.accent, 1.0);
             } else if is_prs {
-                c.fill_round_rect(pr, 12.0 * sc, pal.pressed, 1.0);
+                c.fill_round_rect(pr, 13.0 * sc, pal.pressed, 1.0);
             } else if is_hov {
-                c.fill_round_rect(pr, 12.0 * sc, pal.hover, 1.0);
+                c.fill_round_rect(pr, 13.0 * sc, pal.hover, 1.0);
             }
             c.draw_text(
                 label,
@@ -357,10 +361,10 @@ impl FluentDialogModel for VocabReviewModel {
 
         // Mastery progress bar
         let prog_r = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 54.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 60.0 * sc,
+            left: pad_x,
+            top: 58.0 * sc,
+            right: w - pad_x,
+            bottom: 64.0 * sc,
         };
         c.fill_round_rect(prog_r, 3.0 * sc, pal.subtle, 1.0);
         if self.total_count > 0 && self.mastered_count > 0 {
@@ -381,16 +385,14 @@ impl FluentDialogModel for VocabReviewModel {
 
         // --- Center Elevated Fluent Flashcard ---
         let card_r = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 72.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: h - 90.0 * sc,
+            left: pad_x,
+            top: 78.0 * sc,
+            right: w - pad_x,
+            bottom: h - 96.0 * sc,
         };
         let cur_mastered = self.current_card().is_some_and(|c| c.mastered);
         let card_border = if cur_mastered {
             pal.success
-        } else if self.current_card().is_some() {
-            pal.border_accent
         } else {
             pal.border
         };
@@ -398,13 +400,13 @@ impl FluentDialogModel for VocabReviewModel {
 
         if let Some(card) = self.cards.get(self.index).cloned() {
             // Top meta strip inside card
-            let meta_y = card_r.top + 14.0 * sc;
+            let meta_y = card_r.top + 18.0 * sc;
             let meta_h = 24.0 * sc;
             let lang_lbl = language_label(&card.target).unwrap_or(&card.target);
             let lang_r = D2D_RECT_F {
-                left: card_r.left + 18.0 * sc,
+                left: card_r.left + 22.0 * sc,
                 top: meta_y,
-                right: card_r.left + 106.0 * sc,
+                right: card_r.left + 110.0 * sc,
                 bottom: meta_y + meta_h,
             };
             c.fill_round_rect(lang_r, 12.0 * sc, pal.subtle, 1.0);
@@ -440,16 +442,16 @@ impl FluentDialogModel for VocabReviewModel {
             };
             let right_lim = if self.revealed {
                 let hide_r = D2D_RECT_F {
-                    left: card_r.right - 18.0 * sc - 76.0 * sc,
+                    left: card_r.right - 22.0 * sc - 76.0 * sc,
                     top: meta_y,
-                    right: card_r.right - 18.0 * sc,
+                    right: card_r.right - 22.0 * sc,
                     bottom: meta_y + meta_h,
                 };
                 c.draw_pill_button(
                     hide_r,
                     "隐藏释义",
                     None,
-                    BtnStyle::Ghost,
+                    BtnStyle::Borderless,
                     hover == Some(ID_REVEAL),
                     pressed == Some(ID_REVEAL),
                     false,
@@ -463,7 +465,7 @@ impl FluentDialogModel for VocabReviewModel {
                 });
                 hide_r.left - 8.0 * sc
             } else {
-                card_r.right - 18.0 * sc
+                card_r.right - 22.0 * sc
             };
             c.draw_text(
                 &pos_txt,
@@ -497,16 +499,16 @@ impl FluentDialogModel for VocabReviewModel {
                 16.0 * sc
             };
             let word_bot = if has_meta {
-                card_r.top + 88.0 * sc
+                card_r.top + 96.0 * sc
             } else {
-                card_r.top + 114.0 * sc
+                card_r.top + 122.0 * sc
             };
             c.draw_text(
                 &word_clean,
                 D2D_RECT_F {
-                    left: card_r.left + 24.0 * sc,
-                    top: card_r.top + 42.0 * sc,
-                    right: card_r.right - 24.0 * sc,
+                    left: card_r.left + 26.0 * sc,
+                    top: card_r.top + 48.0 * sc,
+                    right: card_r.right - 26.0 * sc,
                     bottom: word_bot,
                 },
                 word_sz,
@@ -517,7 +519,7 @@ impl FluentDialogModel for VocabReviewModel {
             );
 
             if has_meta {
-                let row_y = card_r.top + 92.0 * sc;
+                let row_y = card_r.top + 100.0 * sc;
                 let row_h = 22.0 * sc;
                 let pos_tags = parsed.unique_pos_tags();
                 let mut total_w = 0.0f32;
@@ -614,21 +616,21 @@ impl FluentDialogModel for VocabReviewModel {
             }
 
             c.draw_line(
-                card_r.left + 20.0 * sc,
-                card_r.top + 122.0 * sc,
-                card_r.right - 20.0 * sc,
-                card_r.top + 122.0 * sc,
-                pal.border,
-                0.7,
+                card_r.left + 22.0 * sc,
+                card_r.top + 132.0 * sc,
+                card_r.right - 22.0 * sc,
+                card_r.top + 132.0 * sc,
+                hairline_rgb,
+                hairline_alpha,
                 1.0,
             );
 
             // Definition panel: masked prompt OR revealed RichEdit with Fluent overlay scrollbar
             let def_area = D2D_RECT_F {
-                left: card_r.left + 18.0 * sc,
-                top: card_r.top + 132.0 * sc,
-                right: card_r.right - 18.0 * sc,
-                bottom: card_r.bottom - 16.0 * sc,
+                left: card_r.left + 22.0 * sc,
+                top: card_r.top + 144.0 * sc,
+                right: card_r.right - 22.0 * sc,
+                bottom: card_r.bottom - 20.0 * sc,
             };
 
             if !self.revealed {
@@ -772,10 +774,10 @@ impl FluentDialogModel for VocabReviewModel {
         c.draw_text(
             &self.status,
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: h - 82.0 * sc,
-                right: w - 20.0 * sc,
-                bottom: h - 60.0 * sc,
+                left: pad_x,
+                top: h - 86.0 * sc,
+                right: w - pad_x,
+                bottom: h - 64.0 * sc,
             },
             11.0 * sc,
             0,
@@ -796,40 +798,40 @@ impl FluentDialogModel for VocabReviewModel {
         let has_any_vocab = self.total_count > 0 || !self.cards.is_empty();
 
         let b_prev = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: pad_x,
             top: by,
-            right: 20.0 * sc + 72.0 * sc,
+            right: pad_x + 72.0 * sc,
             bottom: by + bh,
         };
         let b_speak = D2D_RECT_F {
-            left: b_prev.right + 8.0 * sc,
+            left: b_prev.right + 10.0 * sc,
             top: by,
-            right: b_prev.right + 8.0 * sc + 76.0 * sc,
+            right: b_prev.right + 10.0 * sc + 78.0 * sc,
             bottom: by + bh,
         };
         let b_master = D2D_RECT_F {
-            left: b_speak.right + 8.0 * sc,
+            left: b_speak.right + 10.0 * sc,
             top: by,
-            right: b_speak.right + 8.0 * sc + 118.0 * sc,
+            right: b_speak.right + 10.0 * sc + 120.0 * sc,
             bottom: by + bh,
         };
         let b_next = D2D_RECT_F {
-            left: b_master.right + 8.0 * sc,
+            left: b_master.right + 10.0 * sc,
             top: by,
-            right: b_master.right + 8.0 * sc + 72.0 * sc,
+            right: b_master.right + 10.0 * sc + 72.0 * sc,
             bottom: by + bh,
         };
 
         let b_done = D2D_RECT_F {
-            left: w - 20.0 * sc - 76.0 * sc,
+            left: w - pad_x - 78.0 * sc,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - pad_x,
             bottom: by + bh,
         };
         let b_anki = D2D_RECT_F {
-            left: b_done.left - 8.0 * sc - 134.0 * sc,
+            left: b_done.left - 10.0 * sc - 138.0 * sc,
             top: by,
-            right: b_done.left - 8.0 * sc,
+            right: b_done.left - 10.0 * sc,
             bottom: by + bh,
         };
 
@@ -1051,8 +1053,8 @@ pub fn open_vocab_review_dialog<F>(
     run_fluent_dialog(
         owner,
         "生词本闪卡复习",
-        740,
-        540,
+        760,
+        584,
         palette,
         move |hwnd, dpi, _font| {
             let mut def_box = RichEditBox::create_with_scrollbar(

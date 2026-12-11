@@ -32,8 +32,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_LINE_SPACING_METHOD_UNIFORM,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
@@ -660,6 +660,33 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Measure the exact rendered DirectWrite advance width of a single-line string.
+    pub fn measure_text_width(&self, text: &str, size_px: f32, weight: u8) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let key = TextKey {
+            size_tenths: (size_px * 10.0).round().max(80.0) as u16,
+            weight,
+            align: 0,
+            wrap: false,
+        };
+        let fmt = self.format(key);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            if let Ok(layout) = factories()
+                .dwrite
+                .CreateTextLayout(&wide, &fmt, 4096.0, 256.0)
+            {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut m).is_ok() {
+                    return m.width.max(0.0);
+                }
+            }
+        }
+        (text.chars().count() as f32) * size_px * 0.72
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text(
         &mut self,
@@ -1261,7 +1288,7 @@ impl<'a> Canvas<'a> {
         let ht = if disabled { 0.0 } else { hover_t.clamp(0.0, 1.0) };
         let radius = match style {
             BtnStyle::Pill | BtnStyle::EnginePill => (r.bottom - r.top) * 0.5,
-            BtnStyle::Borderless | BtnStyle::Ghost => 7.5 * sc,
+            BtnStyle::Borderless | BtnStyle::Ghost | BtnStyle::NavIdle => 7.5 * sc,
             _ => 8.5 * sc,
         };
         let fg = if disabled {
@@ -1273,7 +1300,7 @@ impl<'a> Canvas<'a> {
                     pal.accent_text
                 }
                 BtnStyle::Secondary | BtnStyle::Pill => pal.ink,
-                BtnStyle::Borderless => {
+                BtnStyle::Borderless | BtnStyle::NavIdle => {
                     if pressed || ht > 0.2 {
                         blend_rgb(pal.muted, pal.ink, if pressed { 1.0 } else { ht })
                     } else {
@@ -1291,7 +1318,7 @@ impl<'a> Canvas<'a> {
         };
 
         if disabled {
-            if !matches!(style, BtnStyle::Ghost | BtnStyle::Borderless) {
+            if !matches!(style, BtnStyle::Ghost | BtnStyle::Borderless | BtnStyle::NavIdle) {
                 self.fill_round_rect(r, radius, pal.disabled, 1.0);
                 self.stroke_round_rect(
                     r,
@@ -1390,7 +1417,7 @@ impl<'a> Canvas<'a> {
                         1.0,
                     );
                 }
-                BtnStyle::Borderless | BtnStyle::Ghost => {
+                BtnStyle::Borderless | BtnStyle::Ghost | BtnStyle::NavIdle => {
                     if pressed {
                         self.fill_round_rect(
                             r,
@@ -1432,7 +1459,19 @@ impl<'a> Canvas<'a> {
         }
         let mut text_rect = r;
         if let Some(ic) = icon {
-            let ix = r.left + pad_x;
+            let weight = if matches!(style, BtnStyle::Primary | BtnStyle::NavSelected | BtnStyle::EnginePill) {
+                1
+            } else {
+                0
+            };
+            let is_nav = matches!(style, BtnStyle::NavSelected | BtnStyle::NavIdle);
+            let ix = if is_nav {
+                r.left + 12.0 * sc
+            } else {
+                let tw = self.measure_text_width(label, font_sz, weight);
+                let group_w = icon_sz + gap_x + tw;
+                ((r.left + r.right - group_w) * 0.5).max(r.left + pad_x * 0.55)
+            };
             let iy = (r.top + r.bottom - icon_sz) * 0.5;
             self.draw_icon(
                 ic,
@@ -1445,11 +1484,10 @@ impl<'a> Canvas<'a> {
                 fg,
             );
             text_rect.left = ix + icon_sz + gap_x;
-            text_rect.right -= pad_x * 0.7;
-            let weight = if matches!(style, BtnStyle::Primary | BtnStyle::NavSelected | BtnStyle::EnginePill) {
-                1
+            text_rect.right = if is_nav {
+                (r.right - pad_x * 0.7).max(text_rect.left + 8.0)
             } else {
-                0
+                (r.right - 3.0 * sc).max(text_rect.left + 8.0)
             };
             self.draw_text(label, text_rect, font_sz, weight, 0, fg, false);
         } else {
@@ -1610,6 +1648,7 @@ pub enum BtnStyle {
     EnginePill,
     Borderless,
     Ghost,
+    NavIdle,
     NavSelected,
 }
 

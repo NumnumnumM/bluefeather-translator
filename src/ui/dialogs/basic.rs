@@ -40,9 +40,9 @@ impl ProfileNameModel {
             SendMessageW(self.edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = MoveWindow(
                 self.edit,
-                px(28),
-                px(52),
-                (cw - px(56)).max(120),
+                px(36),
+                px(58),
+                (cw - px(72)).max(120),
                 px(20),
                 true,
             );
@@ -80,22 +80,22 @@ impl FluentDialogModel for ProfileNameModel {
         c.draw_text(
             &self.title,
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 14.0 * sc,
-                right: w - 20.0 * sc,
-                bottom: 36.0 * sc,
+                left: 24.0 * sc,
+                top: 18.0 * sc,
+                right: w - 24.0 * sc,
+                bottom: 42.0 * sc,
             },
-            14.0 * sc,
+            15.0 * sc,
             2,
             0,
             pal.ink,
             false,
         );
         let inp_r = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 44.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 78.0 * sc,
+            left: 24.0 * sc,
+            top: 50.0 * sc,
+            right: w - 24.0 * sc,
+            bottom: 86.0 * sc,
         };
         draw_input_shell(c, inp_r, sc, &pal);
 
@@ -103,10 +103,10 @@ impl FluentDialogModel for ProfileNameModel {
             c.draw_text(
                 &self.error,
                 D2D_RECT_F {
-                    left: 20.0 * sc,
-                    top: 84.0 * sc,
-                    right: w - 20.0 * sc,
-                    bottom: 102.0 * sc,
+                    left: 24.0 * sc,
+                    top: 94.0 * sc,
+                    right: w - 24.0 * sc,
+                    bottom: 112.0 * sc,
                 },
                 11.5 * sc,
                 0,
@@ -116,18 +116,18 @@ impl FluentDialogModel for ProfileNameModel {
             );
         }
 
-        let by = h - 46.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
         let ok_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 84.0 * sc,
+            left: w - 24.0 * sc - 88.0 * sc,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - 24.0 * sc,
             bottom: by + bh,
         };
         let cancel_r = D2D_RECT_F {
-            left: ok_r.left - 8.0 * sc - 76.0 * sc,
+            left: ok_r.left - 10.0 * sc - 78.0 * sc,
             top: by,
-            right: ok_r.left - 8.0 * sc,
+            right: ok_r.left - 10.0 * sc,
             bottom: by + bh,
         };
         c.draw_pill_button(
@@ -184,7 +184,7 @@ pub fn open_profile_name_dialog(
     let init_s = initial.to_string();
     let heading = format!("{title}（请输入配置名称）");
 
-    run_fluent_dialog(owner, title, 400, 195, palette, move |hwnd, dpi, font| {
+    run_fluent_dialog(owner, title, 432, 214, palette, move |hwnd, dpi, font| {
         let px = |v| scale_px(v, dpi);
         let mut rc = RECT::default();
         unsafe {
@@ -194,9 +194,9 @@ pub fn open_profile_name_dialog(
         let edit = create_fluent_edit(
             hwnd,
             &init_s,
-            px(28),
-            px(52),
-            (cw - px(56)).max(120),
+            px(36),
+            px(58),
+            (cw - px(72)).max(120),
             px(20),
             11,
             font,
@@ -236,10 +236,10 @@ impl PromptModel {
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
         self.editor.set_bounds(
-            px(34),
-            px(110),
-            (cw - px(68)).max(120),
-            (ch - px(198)).max(80),
+            px(42),
+            px(122),
+            (cw - px(84)).max(120),
+            (ch - px(216)).max(80),
         );
     }
 }
@@ -260,12 +260,12 @@ impl FluentDialogModel for PromptModel {
         c.draw_text(
             "自定义翻译提示词模板",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 14.0 * sc,
-                right: w - 20.0 * sc,
-                bottom: 38.0 * sc,
+                left: 24.0 * sc,
+                top: 18.0 * sc,
+                right: w - 24.0 * sc,
+                bottom: 42.0 * sc,
             },
-            15.5 * sc,
+            16.0 * sc,
             2,
             0,
             pal.ink,
@@ -274,10 +274,10 @@ impl FluentDialogModel for PromptModel {
         c.draw_text(
             "模板须包含 {text} 和 {target_language}，字面花括号请写作 {{ 和 }}。",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 38.0 * sc,
-                right: w - 20.0 * sc,
-                bottom: 56.0 * sc,
+                left: 24.0 * sc,
+                top: 44.0 * sc,
+                right: w - 24.0 * sc,
+                bottom: 62.0 * sc,
             },
             11.5 * sc,
             0,
@@ -286,18 +286,18 @@ impl FluentDialogModel for PromptModel {
             false,
         );
 
-        let chip_y = 64.0 * sc;
-        let chip_h = 24.0 * sc;
+        let chip_y = 70.0 * sc;
+        let chip_h = 26.0 * sc;
         let c1 = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: 24.0 * sc,
             top: chip_y,
-            right: 20.0 * sc + 132.0 * sc,
+            right: 24.0 * sc + 136.0 * sc,
             bottom: chip_y + chip_h,
         };
         let c2 = D2D_RECT_F {
-            left: c1.right + 8.0 * sc,
+            left: c1.right + 10.0 * sc,
             top: chip_y,
-            right: c1.right + 8.0 * sc + 78.0 * sc,
+            right: c1.right + 10.0 * sc + 80.0 * sc,
             bottom: chip_y + chip_h,
         };
         c.draw_pill_button(
@@ -326,19 +326,19 @@ impl FluentDialogModel for PromptModel {
         hits.push(HitBox { id: 11, rect: c2, enabled: true });
 
         let card = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 98.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: h - 76.0 * sc,
+            left: 24.0 * sc,
+            top: 108.0 * sc,
+            right: w - 24.0 * sc,
+            bottom: h - 80.0 * sc,
         };
-        c.draw_card(card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(card, 12.0 * sc, pal.card, pal.border, pal.dark);
 
         if let Some(ss) = self.editor.scroll_state() {
             let tr = D2D_RECT_F {
                 left: card.right - 12.0 * sc,
-                top: card.top + 10.0 * sc,
-                right: card.right - 2.0 * sc,
-                bottom: card.bottom - 10.0 * sc,
+                top: card.top + 12.0 * sc,
+                right: card.right - 3.0 * sc,
+                bottom: card.bottom - 12.0 * sc,
             };
             self.scroll_track = Some(tr);
             c.draw_fluent_scrollbar(tr, ss.ratio_top, ss.ratio_size, false, false, sc, &pal);
@@ -350,9 +350,9 @@ impl FluentDialogModel for PromptModel {
             c.draw_text(
                 &self.error,
                 D2D_RECT_F {
-                    left: 20.0 * sc,
+                    left: 24.0 * sc,
                     top: card.bottom + 6.0 * sc,
-                    right: w - 20.0 * sc,
+                    right: w - 24.0 * sc,
                     bottom: card.bottom + 24.0 * sc,
                 },
                 11.5 * sc,
@@ -363,24 +363,24 @@ impl FluentDialogModel for PromptModel {
             );
         }
 
-        let by = h - 46.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
         let reset_r = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: 24.0 * sc,
             top: by,
-            right: 20.0 * sc + 114.0 * sc,
+            right: 24.0 * sc + 120.0 * sc,
             bottom: by + bh,
         };
         let save_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 96.0 * sc,
+            left: w - 24.0 * sc - 100.0 * sc,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - 24.0 * sc,
             bottom: by + bh,
         };
         let cancel_r = D2D_RECT_F {
-            left: save_r.left - 8.0 * sc - 78.0 * sc,
+            left: save_r.left - 10.0 * sc - 78.0 * sc,
             top: by,
-            right: save_r.left - 8.0 * sc,
+            right: save_r.left - 10.0 * sc,
             bottom: by + bh,
         };
         c.draw_pill_button(
@@ -499,7 +499,7 @@ pub fn open_prompt_dialog(
     let out = Rc::clone(&result);
     let init = current.unwrap_or(DEFAULT_PROMPT_TEMPLATE).to_string();
 
-    run_fluent_dialog(owner, "翻译提示词模板", 600, 410, palette, move |hwnd, dpi, _font| {
+    run_fluent_dialog(owner, "翻译提示词模板", 640, 450, palette, move |hwnd, dpi, _font| {
         let mut editor = RichEditBox::create_with_scrollbar(
             hwnd,
             12,
@@ -550,10 +550,10 @@ impl SourceEditorModel {
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
         self.editor.set_bounds(
-            px(34),
-            px(78),
-            (cw - px(68)).max(120),
-            (ch - px(166)).max(100),
+            px(42),
+            px(88),
+            (cw - px(84)).max(120),
+            (ch - px(182)).max(100),
         );
     }
 }
@@ -574,12 +574,12 @@ impl FluentDialogModel for SourceEditorModel {
         c.draw_text(
             "校正原文",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 14.0 * sc,
-                right: w - 20.0 * sc,
-                bottom: 38.0 * sc,
+                left: 24.0 * sc,
+                top: 18.0 * sc,
+                right: w - 24.0 * sc,
+                bottom: 42.0 * sc,
             },
-            15.5 * sc,
+            16.0 * sc,
             2,
             0,
             pal.ink,
@@ -588,10 +588,10 @@ impl FluentDialogModel for SourceEditorModel {
         c.draw_text(
             "修改 OCR 识别或选中的文字后重新翻译，支持一键合并 PDF 软折行。",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 38.0 * sc,
-                right: w - 20.0 * sc,
-                bottom: 56.0 * sc,
+                left: 24.0 * sc,
+                top: 44.0 * sc,
+                right: w - 24.0 * sc,
+                bottom: 62.0 * sc,
             },
             11.5 * sc,
             0,
@@ -601,18 +601,18 @@ impl FluentDialogModel for SourceEditorModel {
         );
 
         let card = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 66.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: h - 76.0 * sc,
+            left: 24.0 * sc,
+            top: 74.0 * sc,
+            right: w - 24.0 * sc,
+            bottom: h - 80.0 * sc,
         };
-        c.draw_card(card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(card, 12.0 * sc, pal.card, pal.border, pal.dark);
         if let Some(ss) = self.editor.scroll_state() {
             let tr = D2D_RECT_F {
                 left: card.right - 12.0 * sc,
-                top: card.top + 10.0 * sc,
-                right: card.right - 2.0 * sc,
-                bottom: card.bottom - 10.0 * sc,
+                top: card.top + 12.0 * sc,
+                right: card.right - 3.0 * sc,
+                bottom: card.bottom - 12.0 * sc,
             };
             self.scroll_track = Some(tr);
             c.draw_fluent_scrollbar(tr, ss.ratio_top, ss.ratio_size, false, false, sc, &pal);
@@ -624,9 +624,9 @@ impl FluentDialogModel for SourceEditorModel {
             c.draw_text(
                 &self.error,
                 D2D_RECT_F {
-                    left: 20.0 * sc,
+                    left: 24.0 * sc,
                     top: card.bottom + 6.0 * sc,
-                    right: w - 20.0 * sc,
+                    right: w - 24.0 * sc,
                     bottom: card.bottom + 24.0 * sc,
                 },
                 11.5 * sc,
@@ -637,24 +637,24 @@ impl FluentDialogModel for SourceEditorModel {
             );
         }
 
-        let by = h - 46.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
         let merge_r = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: 24.0 * sc,
             top: by,
-            right: 20.0 * sc + 108.0 * sc,
+            right: 24.0 * sc + 112.0 * sc,
             bottom: by + bh,
         };
         let ok_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 96.0 * sc,
+            left: w - 24.0 * sc - 100.0 * sc,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - 24.0 * sc,
             bottom: by + bh,
         };
         let cancel_r = D2D_RECT_F {
-            left: ok_r.left - 8.0 * sc - 78.0 * sc,
+            left: ok_r.left - 10.0 * sc - 78.0 * sc,
             top: by,
-            right: ok_r.left - 8.0 * sc,
+            right: ok_r.left - 10.0 * sc,
             bottom: by + bh,
         };
         c.draw_pill_button(
@@ -751,7 +751,7 @@ pub fn open_source_editor(owner: HWND, initial: &str, palette: Palette) -> Optio
     let out = Rc::clone(&result);
     let init = initial.replace("\r\n", "\n");
 
-    run_fluent_dialog(owner, "校正原文", 660, 470, palette, move |hwnd, dpi, _font| {
+    run_fluent_dialog(owner, "校正原文", 680, 490, palette, move |hwnd, dpi, _font| {
         let mut editor = RichEditBox::create_with_scrollbar(
             hwnd,
             12,

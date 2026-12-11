@@ -20,9 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, MoveWindow, SendMessageW, EN_CHANGE, WM_SETFONT,
 };
 
-const DIALOG_W: i32 = 480;
-const DIALOG_H: i32 = 440;
-const ROW_H_LOGICAL: f32 = 34.0;
+const DIALOG_W: i32 = 500;
+const DIALOG_H: i32 = 486;
+const ROW_H_LOGICAL: f32 = 36.0;
 
 const EDIT_SEARCH_ID: u16 = 41;
 const ID_OK: u32 = 1;
@@ -150,16 +150,16 @@ impl ModelPickerModel {
             );
             let _ = MoveWindow(
                 self.ed_search,
-                px(46),
-                px(46),
-                (cw - px(94)).max(120),
+                px(54),
+                px(54),
+                (cw - px(108)).max(120),
                 px(20),
                 true,
             );
             let sc = dpi as f32 / 96.0;
             self.last_sc = sc;
             self.last_row_h = ROW_H_LOGICAL * sc;
-            self.last_vis_h = ((ch as f32) - 54.0 * sc - 80.0 * sc - 10.0 * sc).max(self.last_row_h);
+            self.last_vis_h = ((ch as f32) - 62.0 * sc - 94.0 * sc - 16.0 * sc).max(self.last_row_h);
             self.recompute_scroll_bounds();
         }
     }
@@ -296,7 +296,7 @@ impl FluentDialogModel for ModelPickerModel {
         hits: &mut Vec<HitBox<u32>>,
     ) {
         self.last_sc = sc;
-        let pad_x = 18.0 * sc;
+        let pad_x = 22.0 * sc;
 
         // 1. Header: Title + live count pill
         let badge_txt = if self.query.trim().is_empty() {
@@ -304,22 +304,22 @@ impl FluentDialogModel for ModelPickerModel {
         } else {
             format!("匹配 {} / {}", self.filtered.len(), self.models.len())
         };
-        let badge_w = ((badge_txt.chars().count() as f32) * 8.4 + 24.0).clamp(68.0, 152.0) * sc;
+        let badge_w = ((badge_txt.chars().count() as f32) * 8.4 + 26.0).clamp(72.0, 156.0) * sc;
         let badge_r = D2D_RECT_F {
             left: w - pad_x - badge_w,
-            top: 12.0 * sc,
+            top: 15.0 * sc,
             right: w - pad_x,
-            bottom: 34.0 * sc,
+            bottom: 37.0 * sc,
         };
         c.draw_text(
             "选择云端模型",
             D2D_RECT_F {
                 left: pad_x,
-                top: 10.0 * sc,
-                right: (badge_r.left - 10.0 * sc).max(pad_x + 80.0 * sc),
-                bottom: 34.0 * sc,
+                top: 14.0 * sc,
+                right: (badge_r.left - 12.0 * sc).max(pad_x + 80.0 * sc),
+                bottom: 38.0 * sc,
             },
-            15.0 * sc,
+            15.5 * sc,
             2,
             0,
             pal.ink,
@@ -331,14 +331,14 @@ impl FluentDialogModel for ModelPickerModel {
         // 2. Real-time search shell (houses native borderless EDIT)
         let search_r = D2D_RECT_F {
             left: pad_x,
-            top: 40.0 * sc,
+            top: 46.0 * sc,
             right: w - pad_x,
-            bottom: 72.0 * sc,
+            bottom: 82.0 * sc,
         };
         draw_input_shell(c, search_r, sc, &pal);
 
         // Subtle Direct2D vector magnifying glass inside left of search shell
-        let mag_cx = search_r.left + 15.0 * sc;
+        let mag_cx = search_r.left + 16.0 * sc;
         let mag_cy = (search_r.top + search_r.bottom) * 0.5 - 1.0 * sc;
         c.stroke_circle(mag_cx, mag_cy, 4.5 * sc, pal.muted, 0.85, 1.5 * sc);
         c.draw_line(
@@ -354,17 +354,17 @@ impl FluentDialogModel for ModelPickerModel {
         // Clear query icon button when query is non-empty
         if !self.query.is_empty() {
             let clear_r = D2D_RECT_F {
-                left: search_r.right - 26.0 * sc,
-                top: search_r.top + 6.0 * sc,
+                left: search_r.right - 28.0 * sc,
+                top: search_r.top + 7.0 * sc,
                 right: search_r.right - 6.0 * sc,
-                bottom: search_r.bottom - 6.0 * sc,
+                bottom: search_r.bottom - 7.0 * sc,
             };
             if pressed == Some(ID_CLEAR_QUERY) {
-                c.fill_round_rect(clear_r, 10.0 * sc, pal.pressed, 1.0);
+                c.fill_round_rect(clear_r, 11.0 * sc, pal.pressed, 1.0);
             } else if hover == Some(ID_CLEAR_QUERY) {
-                c.fill_round_rect(clear_r, 10.0 * sc, pal.hover, 1.0);
+                c.fill_round_rect(clear_r, 11.0 * sc, pal.hover, 1.0);
             }
-            let ic_pad = 4.5 * sc;
+            let ic_pad = 5.0 * sc;
             c.draw_icon(
                 IconKind::Close,
                 D2D_RECT_F {
@@ -389,14 +389,14 @@ impl FluentDialogModel for ModelPickerModel {
         // 3. Scrollable Model List Card
         let list_card = D2D_RECT_F {
             left: pad_x,
-            top: 80.0 * sc,
+            top: 94.0 * sc,
             right: w - pad_x,
-            bottom: (h - 54.0 * sc).max(160.0 * sc),
+            bottom: (h - 62.0 * sc).max(180.0 * sc),
         };
-        c.draw_card(list_card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(list_card, 12.0 * sc, pal.card, pal.border, pal.dark);
 
-        let body_top = list_card.top + 5.0 * sc;
-        let body_bot = list_card.bottom - 5.0 * sc;
+        let body_top = list_card.top + 8.0 * sc;
+        let body_bot = list_card.bottom - 8.0 * sc;
         let vis_h = (body_bot - body_top).max(1.0);
         let row_h = ROW_H_LOGICAL * sc;
         let total_h = (self.filtered.len() as f32) * row_h;
@@ -417,12 +417,12 @@ impl FluentDialogModel for ModelPickerModel {
 
         let has_scrollbar = max_scroll > 1.0;
         let body = D2D_RECT_F {
-            left: list_card.left + 6.0 * sc,
+            left: list_card.left + 8.0 * sc,
             top: body_top,
             right: if has_scrollbar {
-                list_card.right - 15.0 * sc
+                list_card.right - 16.0 * sc
             } else {
-                list_card.right - 6.0 * sc
+                list_card.right - 8.0 * sc
             },
             bottom: body_bot,
         };
@@ -582,23 +582,23 @@ impl FluentDialogModel for ModelPickerModel {
         }
 
         // 4. Footer: subtle keyboard hint + Cancel & Primary confirm buttons
-        let by = h - 44.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 48.0 * sc;
+        let bh = 34.0 * sc;
         let has_sel = self
             .selected
             .and_then(|vi| self.filtered.get(vi))
             .is_some();
 
         let ok_r = D2D_RECT_F {
-            left: w - pad_x - 102.0 * sc,
+            left: w - pad_x - 106.0 * sc,
             top: by,
             right: w - pad_x,
             bottom: by + bh,
         };
         let cancel_r = D2D_RECT_F {
-            left: ok_r.left - 8.0 * sc - 72.0 * sc,
+            left: ok_r.left - 10.0 * sc - 76.0 * sc,
             top: by,
-            right: ok_r.left - 8.0 * sc,
+            right: ok_r.left - 10.0 * sc,
             bottom: by + bh,
         };
 
@@ -825,9 +825,9 @@ pub fn open_cloud_model_picker_dialog(
             let ed_search = create_fluent_edit(
                 hwnd,
                 "",
-                px(46),
-                px(46),
-                (cw - px(94)).max(120),
+                px(54),
+                px(54),
+                (cw - px(108)).max(120),
                 px(20),
                 EDIT_SEARCH_ID as usize,
                 font,
@@ -843,7 +843,7 @@ pub fn open_cloud_model_picker_dialog(
             let sc = dpi as f32 / 96.0;
             let row_h = ROW_H_LOGICAL * sc;
             let ch = (rc.bottom - rc.top).max(px(240)) as f32;
-            let vis_h = (ch - 54.0 * sc - 80.0 * sc - 10.0 * sc).max(row_h);
+            let vis_h = (ch - 62.0 * sc - 94.0 * sc - 16.0 * sc).max(row_h);
             let total_h = (filtered.len() as f32) * row_h;
             let max_scroll = (total_h - vis_h).max(0.0);
 

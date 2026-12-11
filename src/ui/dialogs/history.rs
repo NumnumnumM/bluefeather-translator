@@ -59,29 +59,29 @@ impl HistoryModel {
         }
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
-        let q_right = (cw - px(342)).max(px(200));
+        let q_right = (cw - px(356)).max(px(220));
         unsafe {
             SendMessageW(self.ed_query, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = MoveWindow(
                 self.ed_query,
-                px(26),
-                px(48),
-                (q_right - px(34)).max(120),
+                px(36),
+                px(55),
+                (q_right - px(48)).max(120),
                 px(20),
                 true,
             );
         }
-        let gap = px(12);
-        let pw = (cw - px(36) - gap) / 2;
-        let p_top = px(318);
-        let p_bot = ch - px(76);
-        let ph = (p_bot - p_top - px(42)).max(64);
+        let gap = px(16);
+        let pw = (cw - px(48) - gap) / 2;
+        let p_top = px(336);
+        let p_bot = ch - px(84);
+        let ph = (p_bot - p_top - px(58)).max(64);
         self.orig_box
-            .set_bounds(px(30), p_top + px(34), (pw - px(26)).max(100), ph);
+            .set_bounds(px(40), p_top + px(46), (pw - px(32)).max(100), ph);
         self.tr_box.set_bounds(
-            px(18) + pw + gap + px(12),
-            p_top + px(34),
-            (cw - (px(18) + pw + gap) - px(44)).max(100),
+            px(24) + pw + gap + px(16),
+            p_top + px(46),
+            (cw - (px(24) + pw + gap) - px(56)).max(100),
             ph,
         );
     }
@@ -159,28 +159,32 @@ impl FluentDialogModel for HistoryModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
+        let pad_x = 24.0 * sc;
+        let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+        let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
+
         c.draw_text(
             &format!("历史与收藏（最多保留 {MAX_HISTORY} 条，收藏优先）"),
             D2D_RECT_F {
-                left: 18.0 * sc,
-                top: 12.0 * sc,
-                right: w - 18.0 * sc,
-                bottom: 34.0 * sc,
+                left: pad_x,
+                top: 16.0 * sc,
+                right: w - pad_x,
+                bottom: 40.0 * sc,
             },
-            14.5 * sc,
+            15.5 * sc,
             2,
             0,
             pal.ink,
             false,
         );
 
-        let bar_y = 42.0 * sc;
-        let bar_h = 32.0 * sc;
-        let q_right = (w - 342.0 * sc).max(200.0 * sc);
+        let bar_y = 48.0 * sc;
+        let bar_h = 34.0 * sc;
+        let q_right = (w - 356.0 * sc).max(220.0 * sc);
         draw_input_shell(
             c,
             D2D_RECT_F {
-                left: 18.0 * sc,
+                left: pad_x,
                 top: bar_y,
                 right: q_right,
                 bottom: bar_y + bar_h,
@@ -189,21 +193,21 @@ impl FluentDialogModel for HistoryModel {
             &pal,
         );
         let search_r = D2D_RECT_F {
-            left: q_right + 8.0 * sc,
+            left: q_right + 10.0 * sc,
             top: bar_y,
-            right: q_right + 72.0 * sc,
+            right: q_right + 76.0 * sc,
             bottom: bar_y + bar_h,
         };
         let kind_r = D2D_RECT_F {
-            left: search_r.right + 8.0 * sc,
+            left: search_r.right + 10.0 * sc,
             top: bar_y,
-            right: search_r.right + 114.0 * sc,
+            right: search_r.right + 122.0 * sc,
             bottom: bar_y + bar_h,
         };
         let fav_r = D2D_RECT_F {
-            left: kind_r.right + 8.0 * sc,
+            left: kind_r.right + 10.0 * sc,
             top: bar_y,
-            right: w - 18.0 * sc,
+            right: w - pad_x,
             bottom: bar_y + bar_h,
         };
         c.draw_pill_button(search_r, "搜索", None, BtnStyle::Secondary, hover == Some(22), pressed == Some(22), false, dpi, &pal);
@@ -232,16 +236,16 @@ impl FluentDialogModel for HistoryModel {
         hits.push(HitBox { id: 24, rect: fav_r, enabled: true });
 
         let list_card = D2D_RECT_F {
-            left: 18.0 * sc,
-            top: 84.0 * sc,
-            right: w - 18.0 * sc,
-            bottom: 306.0 * sc,
+            left: pad_x,
+            top: 94.0 * sc,
+            right: w - pad_x,
+            bottom: 322.0 * sc,
         };
-        c.draw_card(list_card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(list_card, 12.0 * sc, pal.card, pal.border, pal.dark);
         let body = D2D_RECT_F {
             left: list_card.left + 8.0 * sc,
             top: list_card.top + 8.0 * sc,
-            right: list_card.right - 14.0 * sc,
+            right: list_card.right - 16.0 * sc,
             bottom: list_card.bottom - 8.0 * sc,
         };
         self.list_rect = body;
@@ -251,37 +255,38 @@ impl FluentDialogModel for HistoryModel {
             self.list_track = None;
             c.draw_text("暂无匹配的历史记录", body, 12.0 * sc, 0, 1, pal.muted, false);
         } else {
-            let row_h = 34.0 * sc;
+            let row_h = 36.0 * sc;
             let total_h = (self.records.len() as f32) * row_h;
             let vis_h = (body.bottom - body.top).max(1.0);
             let max_scroll = (total_h - vis_h).max(0.0);
             self.max_scroll = max_scroll;
             self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
 
+            c.push_clip(body);
             for (i, r) in self.records.iter().enumerate() {
                 let ry = body.top + (i as f32) * row_h - self.scroll_px;
-                if ry + row_h < body.top || ry > body.bottom {
+                if ry >= body.bottom {
+                    break;
+                }
+                if ry + row_h <= body.top {
                     continue;
                 }
                 let row = D2D_RECT_F {
                     left: body.left,
-                    top: ry.max(body.top) + 1.5 * sc,
+                    top: ry + 1.5 * sc,
                     right: body.right,
-                    bottom: (ry + row_h).min(body.bottom) - 1.5 * sc,
+                    bottom: ry + row_h - 1.5 * sc,
                 };
-                if row.bottom - row.top < 14.0 * sc {
-                    continue;
-                }
                 let id = 300 + i as u32;
                 let is_sel = self.selected == Some(i);
                 if is_sel {
-                    c.fill_round_rect(row, 7.0 * sc, pal.accent_soft, 1.0);
-                    c.stroke_round_rect(row, 7.0 * sc, pal.border_accent, 0.85, 1.0);
+                    c.fill_round_rect(row, 8.0 * sc, pal.accent_soft, 1.0);
+                    c.stroke_round_rect(row, 8.0 * sc, pal.border_accent, 0.85, 1.0);
                 } else if hover == Some(id) {
-                    c.fill_round_rect(row, 7.0 * sc, pal.hover, 1.0);
+                    c.fill_round_rect(row, 8.0 * sc, pal.hover, 1.0);
                 }
 
-                let star_x = row.left + 10.0 * sc;
+                let star_x = row.left + 12.0 * sc;
                 if r.favourite {
                     c.draw_icon(
                         IconKind::StarFilled,
@@ -307,11 +312,11 @@ impl FluentDialogModel for HistoryModel {
                 let lang = language_label(&r.target).unwrap_or(&r.target);
                 let lang_pill = D2D_RECT_F {
                     left: star_x + 112.0 * sc,
-                    top: row.top + (row.bottom - row.top - 20.0 * sc) * 0.5,
-                    right: star_x + 184.0 * sc,
-                    bottom: row.bottom - (row.bottom - row.top - 20.0 * sc) * 0.5,
+                    top: row.top + (row.bottom - row.top - 22.0 * sc) * 0.5,
+                    right: star_x + 186.0 * sc,
+                    bottom: row.bottom - (row.bottom - row.top - 22.0 * sc) * 0.5,
                 };
-                c.fill_round_rect(lang_pill, 10.0 * sc, pal.subtle, 1.0);
+                c.fill_round_rect(lang_pill, 11.0 * sc, pal.subtle, 1.0);
                 c.draw_text(lang, lang_pill, 10.5 * sc, 0, 1, pal.muted, false);
 
                 let flat = r.source.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -324,9 +329,9 @@ impl FluentDialogModel for HistoryModel {
                 c.draw_text(
                     &short,
                     D2D_RECT_F {
-                        left: lang_pill.right + 12.0 * sc,
+                        left: lang_pill.right + 14.0 * sc,
                         top: row.top,
-                        right: (row.right - right_tag_w - 8.0 * sc).max(lang_pill.right + 60.0 * sc),
+                        right: (row.right - right_tag_w - 10.0 * sc).max(lang_pill.right + 60.0 * sc),
                         bottom: row.bottom,
                     },
                     12.0 * sc,
@@ -337,12 +342,12 @@ impl FluentDialogModel for HistoryModel {
                 );
                 if r.kind == "word_card" || r.kind == "word" {
                     let badge = D2D_RECT_F {
-                        left: row.right - 64.0 * sc,
-                        top: row.top + (row.bottom - row.top - 20.0 * sc) * 0.5,
+                        left: row.right - 66.0 * sc,
+                        top: row.top + (row.bottom - row.top - 22.0 * sc) * 0.5,
                         right: row.right - 10.0 * sc,
-                        bottom: row.bottom - (row.bottom - row.top - 20.0 * sc) * 0.5,
+                        bottom: row.bottom - (row.bottom - row.top - 22.0 * sc) * 0.5,
                     };
-                    c.fill_round_rect(badge, 10.0 * sc, pal.accent_soft, 1.0);
+                    c.fill_round_rect(badge, 11.0 * sc, pal.accent_soft, 1.0);
                     c.draw_text("生词卡", badge, 10.0 * sc, 1, 1, pal.accent_text, false);
                 } else if !r.model_label.is_empty() {
                     c.draw_text(
@@ -350,7 +355,7 @@ impl FluentDialogModel for HistoryModel {
                         D2D_RECT_F {
                             left: row.right - right_tag_w,
                             top: row.top,
-                            right: row.right - 10.0 * sc,
+                            right: row.right - 12.0 * sc,
                             bottom: row.bottom,
                         },
                         10.5 * sc,
@@ -360,12 +365,21 @@ impl FluentDialogModel for HistoryModel {
                         false,
                     );
                 }
-                hits.push(HitBox { id, rect: row, enabled: true });
+                let hit_r = D2D_RECT_F {
+                    left: row.left,
+                    top: row.top.max(body.top),
+                    right: row.right,
+                    bottom: row.bottom.min(body.bottom),
+                };
+                if hit_r.bottom > hit_r.top + 2.0 {
+                    hits.push(HitBox { id, rect: hit_r, enabled: true });
+                }
             }
+            c.pop_clip();
 
             if max_scroll > 1.0 {
                 let tr = D2D_RECT_F {
-                    left: list_card.right - 11.0 * sc,
+                    left: list_card.right - 12.0 * sc,
                     top: body.top,
                     right: list_card.right - 3.0 * sc,
                     bottom: body.bottom,
@@ -385,22 +399,22 @@ impl FluentDialogModel for HistoryModel {
             }
         }
 
-        let gap = 12.0 * sc;
-        let pw = (w - 36.0 * sc - gap) * 0.5;
-        let p_top = 318.0 * sc;
-        let p_bot = h - 76.0 * sc;
-        let left_p = D2D_RECT_F { left: 18.0 * sc, top: p_top, right: 18.0 * sc + pw, bottom: p_bot };
-        let right_p = D2D_RECT_F { left: left_p.right + gap, top: p_top, right: w - 18.0 * sc, bottom: p_bot };
+        let gap = 16.0 * sc;
+        let pw = (w - pad_x * 2.0 - gap) * 0.5;
+        let p_top = 336.0 * sc;
+        let p_bot = h - 84.0 * sc;
+        let left_p = D2D_RECT_F { left: pad_x, top: p_top, right: pad_x + pw, bottom: p_bot };
+        let right_p = D2D_RECT_F { left: left_p.right + gap, top: p_top, right: w - pad_x, bottom: p_bot };
 
-        c.draw_card(left_p, 11.0 * sc, pal.card, pal.border, pal.dark);
-        c.draw_text("原文预览", D2D_RECT_F { left: left_p.left + 12.0 * sc, top: left_p.top + 6.0 * sc, right: left_p.right - 12.0 * sc, bottom: left_p.top + 26.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
-        c.draw_line(left_p.left + 10.0 * sc, left_p.top + 28.0 * sc, left_p.right - 10.0 * sc, left_p.top + 28.0 * sc, pal.border, 0.5, 1.0);
+        c.draw_card(left_p, 12.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_text("原文预览", D2D_RECT_F { left: left_p.left + 16.0 * sc, top: left_p.top + 8.0 * sc, right: left_p.right - 16.0 * sc, bottom: left_p.top + 30.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
+        c.draw_line(left_p.left + 14.0 * sc, left_p.top + 36.0 * sc, left_p.right - 14.0 * sc, left_p.top + 36.0 * sc, hairline_rgb, hairline_alpha, 1.0);
         if let Some(ss) = self.orig_box.scroll_state() {
             let tr = D2D_RECT_F {
-                left: left_p.right - 10.0 * sc,
-                top: left_p.top + 32.0 * sc,
-                right: left_p.right - 2.0 * sc,
-                bottom: left_p.bottom - 8.0 * sc,
+                left: left_p.right - 11.0 * sc,
+                top: left_p.top + 42.0 * sc,
+                right: left_p.right - 3.0 * sc,
+                bottom: left_p.bottom - 10.0 * sc,
             };
             self.orig_track = Some(tr);
             c.draw_fluent_scrollbar(
@@ -416,15 +430,15 @@ impl FluentDialogModel for HistoryModel {
             self.orig_track = None;
         }
 
-        c.draw_card(right_p, 11.0 * sc, pal.card_result, pal.border_accent, pal.dark);
-        c.draw_text("译文预览", D2D_RECT_F { left: right_p.left + 12.0 * sc, top: right_p.top + 6.0 * sc, right: right_p.right - 12.0 * sc, bottom: right_p.top + 26.0 * sc }, 11.5 * sc, 1, 0, pal.accent_text, false);
-        c.draw_line(right_p.left + 10.0 * sc, right_p.top + 28.0 * sc, right_p.right - 10.0 * sc, right_p.top + 28.0 * sc, pal.border, 0.5, 1.0);
+        c.draw_card(right_p, 12.0 * sc, pal.card_result, pal.border, pal.dark);
+        c.draw_text("译文预览", D2D_RECT_F { left: right_p.left + 16.0 * sc, top: right_p.top + 8.0 * sc, right: right_p.right - 16.0 * sc, bottom: right_p.top + 30.0 * sc }, 11.5 * sc, 1, 0, pal.accent_text, false);
+        c.draw_line(right_p.left + 14.0 * sc, right_p.top + 36.0 * sc, right_p.right - 14.0 * sc, right_p.top + 36.0 * sc, hairline_rgb, hairline_alpha, 1.0);
         if let Some(ss) = self.tr_box.scroll_state() {
             let tr = D2D_RECT_F {
-                left: right_p.right - 10.0 * sc,
-                top: right_p.top + 32.0 * sc,
-                right: right_p.right - 2.0 * sc,
-                bottom: right_p.bottom - 8.0 * sc,
+                left: right_p.right - 11.0 * sc,
+                top: right_p.top + 42.0 * sc,
+                right: right_p.right - 3.0 * sc,
+                bottom: right_p.bottom - 10.0 * sc,
             };
             self.tr_track = Some(tr);
             c.draw_fluent_scrollbar(
@@ -442,7 +456,7 @@ impl FluentDialogModel for HistoryModel {
 
         c.draw_text(
             &self.status,
-            D2D_RECT_F { left: 18.0 * sc, top: p_bot + 5.0 * sc, right: w - 18.0 * sc, bottom: p_bot + 23.0 * sc },
+            D2D_RECT_F { left: pad_x, top: p_bot + 8.0 * sc, right: w - pad_x, bottom: p_bot + 26.0 * sc },
             11.0 * sc,
             0,
             0,
@@ -450,15 +464,15 @@ impl FluentDialogModel for HistoryModel {
             false,
         );
 
-        let by = h - 46.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
         let has_sel = self.selected.is_some();
-        let b_fav = D2D_RECT_F { left: 18.0 * sc, top: by, right: 18.0 * sc + 106.0 * sc, bottom: by + bh };
-        let b_del = D2D_RECT_F { left: b_fav.right + 8.0 * sc, top: by, right: b_fav.right + 8.0 * sc + 68.0 * sc, bottom: by + bh };
-        let b_clr = D2D_RECT_F { left: b_del.right + 8.0 * sc, top: by, right: b_del.right + 8.0 * sc + 86.0 * sc, bottom: by + bh };
-        let b_open = D2D_RECT_F { left: w - 18.0 * sc - 96.0 * sc, top: by, right: w - 18.0 * sc, bottom: by + bh };
-        let b_exp = D2D_RECT_F { left: b_open.left - 8.0 * sc - 80.0 * sc, top: by, right: b_open.left - 8.0 * sc, bottom: by + bh };
-        let b_anki = D2D_RECT_F { left: b_exp.left - 8.0 * sc - 104.0 * sc, top: by, right: b_exp.left - 8.0 * sc, bottom: by + bh };
+        let b_fav = D2D_RECT_F { left: pad_x, top: by, right: pad_x + 108.0 * sc, bottom: by + bh };
+        let b_del = D2D_RECT_F { left: b_fav.right + 10.0 * sc, top: by, right: b_fav.right + 10.0 * sc + 70.0 * sc, bottom: by + bh };
+        let b_clr = D2D_RECT_F { left: b_del.right + 10.0 * sc, top: by, right: b_del.right + 10.0 * sc + 88.0 * sc, bottom: by + bh };
+        let b_open = D2D_RECT_F { left: w - pad_x - 98.0 * sc, top: by, right: w - pad_x, bottom: by + bh };
+        let b_exp = D2D_RECT_F { left: b_open.left - 10.0 * sc - 82.0 * sc, top: by, right: b_open.left - 10.0 * sc, bottom: by + bh };
+        let b_anki = D2D_RECT_F { left: b_exp.left - 10.0 * sc - 108.0 * sc, top: by, right: b_exp.left - 10.0 * sc, bottom: by + bh };
 
         c.draw_pill_button(b_fav, "收藏 / 取消", Some(IconKind::Star), BtnStyle::Secondary, hover == Some(30), pressed == Some(30), !has_sel, dpi, &pal);
         c.draw_pill_button(b_del, "删除", None, BtnStyle::Secondary, hover == Some(31), pressed == Some(31), !has_sel, dpi, &pal);
@@ -651,20 +665,20 @@ pub fn open_history_dialog(
     let out = Rc::clone(&reuse);
     let store_bg = Arc::clone(store);
 
-    run_fluent_dialog(owner, "历史与收藏", 860, 610, palette, move |hwnd, dpi, font| {
+    run_fluent_dialog(owner, "历史与收藏", 880, 640, palette, move |hwnd, dpi, font| {
         let px = |v| scale_px(v, dpi);
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
         }
         let cw = rc.right - rc.left;
-        let q_right = (cw - px(342)).max(px(200));
+        let q_right = (cw - px(356)).max(px(220));
         let ed_query = create_fluent_edit(
             hwnd,
             "",
-            px(26),
-            px(48),
-            (q_right - px(34)).max(120),
+            px(36),
+            px(55),
+            (q_right - px(48)).max(120),
             px(20),
             21,
             font,

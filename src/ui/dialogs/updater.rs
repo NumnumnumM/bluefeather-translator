@@ -119,10 +119,10 @@ impl UpdateDialogModel {
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
         self.notes_view.set_bounds(
-            px(32),
-            px(108),
-            (cw - px(72)).max(120),
-            (ch - px(242)).max(80),
+            px(42),
+            px(124),
+            (cw - px(84)).max(120),
+            (ch - px(270)).max(80),
         );
     }
 
@@ -319,32 +319,35 @@ impl FluentDialogModel for UpdateDialogModel {
         hits: &mut Vec<HitBox<u32>>,
     ) {
         let downloading = self.is_downloading();
+        let pad_x = 24.0 * sc;
+        let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+        let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
 
         // 1. Header: Brand tile + Version title + Mode pill
         let badge_r = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 16.0 * sc,
-            right: 60.0 * sc,
-            bottom: 56.0 * sc,
+            left: pad_x,
+            top: 18.0 * sc,
+            right: pad_x + 40.0 * sc,
+            bottom: 58.0 * sc,
         };
         c.draw_brand_logo(badge_r);
 
-        let mode_w = 154.0 * sc;
+        let mode_w = 158.0 * sc;
         let mode_r = D2D_RECT_F {
-            left: w - 20.0 * sc - mode_w,
-            top: 22.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 48.0 * sc,
+            left: w - pad_x - mode_w,
+            top: 23.0 * sc,
+            right: w - pad_x,
+            bottom: 51.0 * sc,
         };
-        let title_right = mode_r.left - 10.0 * sc;
+        let title_right = mode_r.left - 12.0 * sc;
 
         c.draw_text(
             &format!("发现新版本 v{}", self.info.version),
             D2D_RECT_F {
-                left: 72.0 * sc,
-                top: 14.0 * sc,
+                left: 78.0 * sc,
+                top: 16.0 * sc,
                 right: title_right,
-                bottom: 38.0 * sc,
+                bottom: 40.0 * sc,
             },
             16.0 * sc,
             2,
@@ -360,10 +363,10 @@ impl FluentDialogModel for UpdateDialogModel {
                 self.mirror_short_label()
             ),
             D2D_RECT_F {
-                left: 72.0 * sc,
-                top: 39.0 * sc,
+                left: 78.0 * sc,
+                top: 41.0 * sc,
                 right: title_right,
-                bottom: 57.0 * sc,
+                bottom: 59.0 * sc,
             },
             11.5 * sc,
             0,
@@ -399,19 +402,19 @@ impl FluentDialogModel for UpdateDialogModel {
 
         // 2. Release Notes Card + Embedded RichEdit + Overlay Scrollbar
         let card = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 68.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: h - 126.0 * sc,
+            left: pad_x,
+            top: 74.0 * sc,
+            right: w - pad_x,
+            bottom: h - 134.0 * sc,
         };
-        c.draw_card(card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(card, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
             "更新日志",
             D2D_RECT_F {
-                left: card.left + 14.0 * sc,
-                top: card.top + 8.0 * sc,
-                right: card.left + 140.0 * sc,
-                bottom: card.top + 28.0 * sc,
+                left: card.left + 18.0 * sc,
+                top: card.top + 9.0 * sc,
+                right: card.left + 146.0 * sc,
+                bottom: card.top + 31.0 * sc,
             },
             11.5 * sc,
             1,
@@ -422,10 +425,10 @@ impl FluentDialogModel for UpdateDialogModel {
         c.draw_text(
             &self.info.tag,
             D2D_RECT_F {
-                left: card.right - 120.0 * sc,
-                top: card.top + 8.0 * sc,
-                right: card.right - 14.0 * sc,
-                bottom: card.top + 28.0 * sc,
+                left: card.right - 124.0 * sc,
+                top: card.top + 9.0 * sc,
+                right: card.right - 18.0 * sc,
+                bottom: card.top + 31.0 * sc,
             },
             11.0 * sc,
             0,
@@ -434,21 +437,21 @@ impl FluentDialogModel for UpdateDialogModel {
             false,
         );
         c.draw_line(
-            card.left + 12.0 * sc,
-            card.top + 32.0 * sc,
-            card.right - 12.0 * sc,
-            card.top + 32.0 * sc,
-            pal.border,
-            0.85,
+            card.left + 16.0 * sc,
+            card.top + 38.0 * sc,
+            card.right - 16.0 * sc,
+            card.top + 38.0 * sc,
+            hairline_rgb,
+            hairline_alpha,
             1.0,
         );
 
         if let Some(ss) = self.notes_view.scroll_state() {
             let tr = D2D_RECT_F {
                 left: card.right - 12.0 * sc,
-                top: card.top + 38.0 * sc,
-                right: card.right - 2.0 * sc,
-                bottom: card.bottom - 10.0 * sc,
+                top: card.top + 46.0 * sc,
+                right: card.right - 3.0 * sc,
+                bottom: card.bottom - 12.0 * sc,
             };
             self.scroll_track = Some(tr);
             c.draw_fluent_scrollbar(tr, ss.ratio_top, ss.ratio_size, false, false, sc, &pal);
@@ -458,10 +461,10 @@ impl FluentDialogModel for UpdateDialogModel {
 
         // 3. Status / Progress Strip
         let strip = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: h - 116.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: h - 58.0 * sc,
+            left: pad_x,
+            top: h - 122.0 * sc,
+            right: w - pad_x,
+            bottom: h - 62.0 * sc,
         };
         let strip_border = match self.phase {
             DownloadPhase::Error(_) => pal.error,
@@ -646,33 +649,33 @@ impl FluentDialogModel for UpdateDialogModel {
         }
 
         // 4. Footer Buttons
-        let by = h - 46.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
 
         let skip_r = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: pad_x,
             top: by,
-            right: 20.0 * sc + 88.0 * sc,
+            right: pad_x + 90.0 * sc,
             bottom: by + bh,
         };
         let browser_r = D2D_RECT_F {
-            left: skip_r.right + 8.0 * sc,
+            left: skip_r.right + 10.0 * sc,
             top: by,
-            right: skip_r.right + 8.0 * sc + 94.0 * sc,
+            right: skip_r.right + 10.0 * sc + 96.0 * sc,
             bottom: by + bh,
         };
 
-        let primary_w = 104.0 * sc;
+        let primary_w = 108.0 * sc;
         let primary_r = D2D_RECT_F {
-            left: w - 20.0 * sc - primary_w,
+            left: w - pad_x - primary_w,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - pad_x,
             bottom: by + bh,
         };
         let secondary_r = D2D_RECT_F {
-            left: primary_r.left - 8.0 * sc - 88.0 * sc,
+            left: primary_r.left - 10.0 * sc - 90.0 * sc,
             top: by,
-            right: primary_r.left - 8.0 * sc,
+            right: primary_r.left - 10.0 * sc,
             bottom: by + bh,
         };
 
@@ -680,7 +683,7 @@ impl FluentDialogModel for UpdateDialogModel {
             skip_r,
             "跳过此版本",
             None,
-            BtnStyle::Ghost,
+            BtnStyle::Borderless,
             !downloading && hover == Some(HIT_SKIP_VERSION),
             !downloading && pressed == Some(HIT_SKIP_VERSION),
             downloading,
@@ -960,7 +963,7 @@ pub fn open_update_dialog(
     let mirror_s = mirror.to_string();
     let title = format!("蓝羽翻译 · 发现新版本 v{}", info.version);
 
-    run_fluent_dialog(owner, &title, 560, 492, palette, move |hwnd, dpi, _font| {
+    run_fluent_dialog(owner, &title, 584, 524, palette, move |hwnd, dpi, _font| {
         let mut notes_view = RichEditBox::create_with_scrollbar(
             hwnd,
             21,
@@ -1025,9 +1028,9 @@ impl CustomMirrorModel {
             SendMessageW(self.edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = MoveWindow(
                 self.edit,
-                px(28),
-                px(72),
-                (cw - px(56)).max(120),
+                px(36),
+                px(76),
+                (cw - px(72)).max(120),
                 px(20),
                 true,
             );
@@ -1062,15 +1065,16 @@ impl FluentDialogModel for CustomMirrorModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
+        let pad_x = 24.0 * sc;
         c.draw_text(
             "自定义更新下载镜像",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 14.0 * sc,
-                right: w - 20.0 * sc,
-                bottom: 36.0 * sc,
+                left: pad_x,
+                top: 18.0 * sc,
+                right: w - pad_x,
+                bottom: 40.0 * sc,
             },
-            14.5 * sc,
+            15.0 * sc,
             2,
             0,
             pal.ink,
@@ -1079,10 +1083,10 @@ impl FluentDialogModel for CustomMirrorModel {
         c.draw_text(
             "输入 HTTPS 代理前缀（如 https://gh-proxy.com/），留空则直连 GitHub。",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 38.0 * sc,
-                right: w - 20.0 * sc,
-                bottom: 56.0 * sc,
+                left: pad_x,
+                top: 42.0 * sc,
+                right: w - pad_x,
+                bottom: 60.0 * sc,
             },
             11.5 * sc,
             0,
@@ -1091,10 +1095,10 @@ impl FluentDialogModel for CustomMirrorModel {
             false,
         );
         let inp_r = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 64.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 98.0 * sc,
+            left: pad_x,
+            top: 68.0 * sc,
+            right: w - pad_x,
+            bottom: 104.0 * sc,
         };
         draw_input_shell(c, inp_r, sc, &pal);
 
@@ -1102,10 +1106,10 @@ impl FluentDialogModel for CustomMirrorModel {
             c.draw_text(
                 &self.error,
                 D2D_RECT_F {
-                    left: 20.0 * sc,
-                    top: 104.0 * sc,
-                    right: w - 20.0 * sc,
-                    bottom: 142.0 * sc,
+                    left: pad_x,
+                    top: 112.0 * sc,
+                    right: w - pad_x,
+                    bottom: 150.0 * sc,
                 },
                 11.0 * sc,
                 0,
@@ -1115,18 +1119,18 @@ impl FluentDialogModel for CustomMirrorModel {
             );
         }
 
-        let by = h - 46.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
         let ok_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 84.0 * sc,
+            left: w - pad_x - 88.0 * sc,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - pad_x,
             bottom: by + bh,
         };
         let cancel_r = D2D_RECT_F {
-            left: ok_r.left - 8.0 * sc - 76.0 * sc,
+            left: ok_r.left - 10.0 * sc - 78.0 * sc,
             top: by,
-            right: ok_r.left - 8.0 * sc,
+            right: ok_r.left - 10.0 * sc,
             bottom: by + bh,
         };
         c.draw_pill_button(
@@ -1193,8 +1197,8 @@ pub fn open_update_mirror_dialog(
     run_fluent_dialog(
         owner,
         "自定义更新镜像",
-        450,
-        215,
+        470,
+        236,
         palette,
         move |hwnd, dpi, font| {
             let px = |v| scale_px(v, dpi);
@@ -1206,9 +1210,9 @@ pub fn open_update_mirror_dialog(
             let edit = create_fluent_edit(
                 hwnd,
                 &init_s,
-                px(28),
-                px(72),
-                (cw - px(56)).max(120),
+                px(36),
+                px(76),
+                (cw - px(72)).max(120),
                 px(20),
                 22,
                 font,
@@ -1270,8 +1274,10 @@ impl FluentDialogModel for UpdateStatusModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
-        let footer_h = 56.0 * sc;
+        let footer_h = 58.0 * sc;
         let fy = h - footer_h;
+        let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+        let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
 
         match &self.kind {
             UpdateStatusKind::UpToDate => {
@@ -1423,20 +1429,20 @@ impl FluentDialogModel for UpdateStatusModel {
 
                 // Clean detail panel for exact error reason
                 let detail = D2D_RECT_F {
-                    left: 22.0 * sc,
+                    left: 24.0 * sc,
                     top: 112.0 * sc,
-                    right: w - 22.0 * sc,
-                    bottom: fy - 40.0 * sc,
+                    right: w - 24.0 * sc,
+                    bottom: fy - 42.0 * sc,
                 };
-                c.fill_round_rect(detail, 10.0 * sc, pal.card, 1.0);
-                c.stroke_round_rect(detail, 10.0 * sc, pal.border, 1.0, 1.0);
+                c.fill_round_rect(detail, 12.0 * sc, pal.card, 1.0);
+                c.stroke_round_rect(detail, 12.0 * sc, pal.border, 1.0, 1.0);
                 c.draw_text(
                     err_msg,
                     D2D_RECT_F {
-                        left: detail.left + 14.0 * sc,
-                        top: detail.top + 10.0 * sc,
-                        right: detail.right - 14.0 * sc,
-                        bottom: detail.bottom - 10.0 * sc,
+                        left: detail.left + 16.0 * sc,
+                        top: detail.top + 12.0 * sc,
+                        right: detail.right - 16.0 * sc,
+                        bottom: detail.bottom - 12.0 * sc,
                     },
                     12.0 * sc,
                     0,
@@ -1448,10 +1454,10 @@ impl FluentDialogModel for UpdateStatusModel {
                 c.draw_text(
                     "提示：网络波动时可在「关于 → 更新下载源」切换加速镜像或稍后重试。",
                     D2D_RECT_F {
-                        left: 22.0 * sc,
-                        top: fy - 32.0 * sc,
-                        right: w - 22.0 * sc,
-                        bottom: fy - 8.0 * sc,
+                        left: 24.0 * sc,
+                        top: fy - 34.0 * sc,
+                        right: w - 24.0 * sc,
+                        bottom: fy - 10.0 * sc,
                     },
                     11.0 * sc,
                     0,
@@ -1473,14 +1479,14 @@ impl FluentDialogModel for UpdateStatusModel {
             pal.header,
             1.0,
         );
-        c.draw_line(0.0, fy, w, fy, pal.border, 0.75, 1.0);
+        c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
 
-        let bh = 32.0 * sc;
+        let bh = 34.0 * sc;
         let by = fy + (footer_h - bh) * 0.5;
         let rel_r = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: 24.0 * sc,
             top: by,
-            right: 20.0 * sc + 102.0 * sc,
+            right: 24.0 * sc + 104.0 * sc,
             bottom: by + bh,
         };
         c.draw_pill_button(
@@ -1503,9 +1509,9 @@ impl FluentDialogModel for UpdateStatusModel {
         match self.kind {
             UpdateStatusKind::UpToDate => {
                 let ok_r = D2D_RECT_F {
-                    left: w - 20.0 * sc - 88.0 * sc,
+                    left: w - 24.0 * sc - 90.0 * sc,
                     top: by,
-                    right: w - 20.0 * sc,
+                    right: w - 24.0 * sc,
                     bottom: by + bh,
                 };
                 c.draw_pill_button(
@@ -1527,15 +1533,15 @@ impl FluentDialogModel for UpdateStatusModel {
             }
             UpdateStatusKind::CheckFailed(_) => {
                 let ok_r = D2D_RECT_F {
-                    left: w - 20.0 * sc - 78.0 * sc,
+                    left: w - 24.0 * sc - 80.0 * sc,
                     top: by,
-                    right: w - 20.0 * sc,
+                    right: w - 24.0 * sc,
                     bottom: by + bh,
                 };
                 let retry_r = D2D_RECT_F {
-                    left: ok_r.left - 8.0 * sc - 88.0 * sc,
+                    left: ok_r.left - 10.0 * sc - 90.0 * sc,
                     top: by,
-                    right: ok_r.left - 8.0 * sc,
+                    right: ok_r.left - 10.0 * sc,
                     bottom: by + bh,
                 };
                 c.draw_pill_button(

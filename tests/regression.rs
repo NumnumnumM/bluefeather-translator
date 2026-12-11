@@ -1677,7 +1677,7 @@ fn selection_popup_first_show_and_cross_dpi_badge_size_stays_exact() {
         for mon in monitors.iter().rev().chain(monitors.iter()) {
             let ax = (mon.work.left + mon.work.right) / 2;
             let ay = (mon.work.top + mon.work.bottom) / 2;
-            let expected_w = scale_px(420, mon.dpi)
+            let expected_w = scale_px(bluefeather_translator::ui::popup::POPUP_CARD_BASE_W, mon.dpi)
                 .min((mon.work.right - mon.work.left - scale_px(32, mon.dpi)).max(scale_px(280, mon.dpi)));
             popup.start_card(
                 RichText::plain("Cross card"),

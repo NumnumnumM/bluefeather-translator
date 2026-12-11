@@ -129,25 +129,27 @@ impl FluentDialogModel for ModelManagerModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
+        let pad_x = 24.0 * sc;
+
         c.draw_text(
             "本地模型管理（GGUF）",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 14.0 * sc,
-                right: w - 140.0 * sc,
-                bottom: 38.0 * sc,
+                left: pad_x,
+                top: 18.0 * sc,
+                right: w - 150.0 * sc,
+                bottom: 44.0 * sc,
             },
-            15.5 * sc,
+            16.0 * sc,
             2,
             0,
             pal.ink,
             false,
         );
         let dir_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 110.0 * sc,
-            top: 14.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 40.0 * sc,
+            left: w - pad_x - 114.0 * sc,
+            top: 15.0 * sc,
+            right: w - pad_x,
+            bottom: 45.0 * sc,
         };
         c.draw_pill_button(
             dir_r,
@@ -166,33 +168,33 @@ impl FluentDialogModel for ModelManagerModel {
             enabled: true,
         });
 
-        let mut y = 52.0 * sc;
+        let mut y = 58.0 * sc;
         // Official Hy-MT2 Catalog Cards
         for (i, cat) in MODEL_CATALOG.iter().enumerate() {
             let card = D2D_RECT_F {
-                left: 20.0 * sc,
+                left: pad_x,
                 top: y,
-                right: w - 20.0 * sc,
-                bottom: y + 96.0 * sc,
+                right: w - pad_x,
+                bottom: y + 108.0 * sc,
             };
             let local = self.find_local(cat.file_name).cloned();
             let active = local.as_ref().is_some_and(|m| self.is_active(&m.path));
             c.draw_card(
                 card,
-                11.0 * sc,
+                12.0 * sc,
                 pal.card,
-                if active { pal.border_accent } else { pal.border },
+                pal.border,
                 pal.dark,
             );
             c.draw_text(
                 cat.display_name,
                 D2D_RECT_F {
-                    left: card.left + 16.0 * sc,
-                    top: card.top + 12.0 * sc,
-                    right: card.right - 220.0 * sc,
-                    bottom: card.top + 34.0 * sc,
+                    left: card.left + 18.0 * sc,
+                    top: card.top + 16.0 * sc,
+                    right: card.right - 224.0 * sc,
+                    bottom: card.top + 38.0 * sc,
                 },
-                13.5 * sc,
+                14.0 * sc,
                 2,
                 0,
                 pal.ink,
@@ -201,10 +203,10 @@ impl FluentDialogModel for ModelManagerModel {
             c.draw_text(
                 cat.description,
                 D2D_RECT_F {
-                    left: card.left + 16.0 * sc,
-                    top: card.top + 36.0 * sc,
-                    right: card.right - 210.0 * sc,
-                    bottom: card.top + 56.0 * sc,
+                    left: card.left + 18.0 * sc,
+                    top: card.top + 42.0 * sc,
+                    right: card.right - 216.0 * sc,
+                    bottom: card.top + 62.0 * sc,
                 },
                 11.5 * sc,
                 0,
@@ -224,10 +226,10 @@ impl FluentDialogModel for ModelManagerModel {
                     let tot = job.total.load(Ordering::Relaxed).max(1);
                     let frac = (dl as f32 / tot as f32).clamp(0.0, 1.0);
                     let bar = D2D_RECT_F {
-                        left: card.left + 16.0 * sc,
-                        top: card.top + 66.0 * sc,
-                        right: card.right - 130.0 * sc,
-                        bottom: card.top + 74.0 * sc,
+                        left: card.left + 18.0 * sc,
+                        top: card.top + 76.0 * sc,
+                        right: card.right - 134.0 * sc,
+                        bottom: card.top + 84.0 * sc,
                     };
                     c.fill_round_rect(bar, 4.0 * sc, pal.subtle, 1.0);
                     let fill = D2D_RECT_F {
@@ -245,10 +247,10 @@ impl FluentDialogModel for ModelManagerModel {
                             frac * 100.0
                         ),
                         D2D_RECT_F {
-                            left: card.right - 124.0 * sc,
-                            top: card.top + 58.0 * sc,
-                            right: card.right - 16.0 * sc,
-                            bottom: card.top + 82.0 * sc,
+                            left: card.right - 128.0 * sc,
+                            top: card.top + 68.0 * sc,
+                            right: card.right - 18.0 * sc,
+                            bottom: card.top + 92.0 * sc,
                         },
                         11.0 * sc,
                         1,
@@ -258,10 +260,10 @@ impl FluentDialogModel for ModelManagerModel {
                     );
                 }
                 let cancel_dl = D2D_RECT_F {
-                    left: card.right - 16.0 * sc - 96.0 * sc,
-                    top: card.top + 16.0 * sc,
-                    right: card.right - 16.0 * sc,
-                    bottom: card.top + 44.0 * sc,
+                    left: card.right - 18.0 * sc - 98.0 * sc,
+                    top: card.top + 20.0 * sc,
+                    right: card.right - 18.0 * sc,
+                    bottom: card.top + 50.0 * sc,
                 };
                 c.draw_pill_button(
                     cancel_dl,
@@ -281,10 +283,10 @@ impl FluentDialogModel for ModelManagerModel {
                 });
             } else if let Some(ref m) = local {
                 let badge = D2D_RECT_F {
-                    left: card.left + 16.0 * sc,
-                    top: card.top + 62.0 * sc,
-                    right: card.left + 260.0 * sc,
-                    bottom: card.top + 84.0 * sc,
+                    left: card.left + 18.0 * sc,
+                    top: card.top + 72.0 * sc,
+                    right: card.left + 280.0 * sc,
+                    bottom: card.top + 94.0 * sc,
                 };
                 c.draw_text(
                     &format!(
@@ -293,23 +295,23 @@ impl FluentDialogModel for ModelManagerModel {
                         format_size_human(m.size_bytes)
                     ),
                     badge,
-                    11.0 * sc,
+                    11.2 * sc,
                     1,
                     0,
                     if active { pal.success } else { pal.accent_text },
                     false,
                 );
                 let del_r = D2D_RECT_F {
-                    left: card.right - 16.0 * sc - 68.0 * sc,
-                    top: card.top + 24.0 * sc,
-                    right: card.right - 16.0 * sc,
-                    bottom: card.top + 54.0 * sc,
+                    left: card.right - 18.0 * sc - 70.0 * sc,
+                    top: card.top + 38.0 * sc,
+                    right: card.right - 18.0 * sc,
+                    bottom: card.top + 70.0 * sc,
                 };
                 let use_r = D2D_RECT_F {
-                    left: del_r.left - 8.0 * sc - 88.0 * sc,
-                    top: card.top + 24.0 * sc,
-                    right: del_r.left - 8.0 * sc,
-                    bottom: card.top + 54.0 * sc,
+                    left: del_r.left - 10.0 * sc - 92.0 * sc,
+                    top: card.top + 38.0 * sc,
+                    right: del_r.left - 10.0 * sc,
+                    bottom: card.top + 70.0 * sc,
                 };
                 c.draw_pill_button(
                     use_r,
@@ -349,10 +351,10 @@ impl FluentDialogModel for ModelManagerModel {
                 });
             } else {
                 let dl_r = D2D_RECT_F {
-                    left: card.right - 16.0 * sc - 108.0 * sc,
-                    top: card.top + 28.0 * sc,
-                    right: card.right - 16.0 * sc,
-                    bottom: card.top + 58.0 * sc,
+                    left: card.right - 18.0 * sc - 112.0 * sc,
+                    top: card.top + 38.0 * sc,
+                    right: card.right - 18.0 * sc,
+                    bottom: card.top + 70.0 * sc,
                 };
                 c.draw_pill_button(
                     dl_r,
@@ -373,19 +375,19 @@ impl FluentDialogModel for ModelManagerModel {
                 c.draw_text(
                     "未下载 · 支持 HTTP 断点续传",
                     D2D_RECT_F {
-                        left: card.left + 16.0 * sc,
-                        top: card.top + 62.0 * sc,
-                        right: card.left + 260.0 * sc,
-                        bottom: card.top + 84.0 * sc,
+                        left: card.left + 18.0 * sc,
+                        top: card.top + 72.0 * sc,
+                        right: card.left + 280.0 * sc,
+                        bottom: card.top + 94.0 * sc,
                     },
-                    11.0 * sc,
+                    11.2 * sc,
                     0,
                     0,
                     pal.muted,
                     false,
                 );
             }
-            y += 108.0 * sc;
+            y += 122.0 * sc;
         }
 
         // Custom / extra local GGUF summary card
@@ -395,21 +397,21 @@ impl FluentDialogModel for ModelManagerModel {
             .filter(|m| m.catalog_id.is_none())
             .collect();
         let extra_card = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: pad_x,
             top: y,
-            right: w - 20.0 * sc,
-            bottom: (h - 76.0 * sc).max(y + 76.0 * sc),
+            right: w - pad_x,
+            bottom: (h - 80.0 * sc).max(y + 88.0 * sc),
         };
-        c.draw_card(extra_card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(extra_card, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
             &format!("其他本地 GGUF 模型（{} 个）", extras.len()),
             D2D_RECT_F {
-                left: extra_card.left + 16.0 * sc,
-                top: extra_card.top + 10.0 * sc,
-                right: extra_card.right - 16.0 * sc,
-                bottom: extra_card.top + 30.0 * sc,
+                left: extra_card.left + 18.0 * sc,
+                top: extra_card.top + 14.0 * sc,
+                right: extra_card.right - 18.0 * sc,
+                bottom: extra_card.top + 34.0 * sc,
             },
-            12.5 * sc,
+            13.0 * sc,
             2,
             0,
             pal.ink,
@@ -419,10 +421,10 @@ impl FluentDialogModel for ModelManagerModel {
             c.draw_text(
                 "将任意兼容 llama.cpp 的 .gguf 文件放入模型目录，即可在此直接切换。",
                 D2D_RECT_F {
-                    left: extra_card.left + 16.0 * sc,
-                    top: extra_card.top + 36.0 * sc,
-                    right: extra_card.right - 16.0 * sc,
-                    bottom: extra_card.bottom - 10.0 * sc,
+                    left: extra_card.left + 18.0 * sc,
+                    top: extra_card.top + 42.0 * sc,
+                    right: extra_card.right - 18.0 * sc,
+                    bottom: extra_card.bottom - 14.0 * sc,
                 },
                 11.5 * sc,
                 0,
@@ -432,18 +434,18 @@ impl FluentDialogModel for ModelManagerModel {
             );
         } else {
             for (k, m) in extras.iter().take(3).enumerate() {
-                let ry = extra_card.top + 36.0 * sc + (k as f32) * 32.0 * sc;
-                if ry + 26.0 * sc > extra_card.bottom {
+                let ry = extra_card.top + 42.0 * sc + (k as f32) * 34.0 * sc;
+                if ry + 28.0 * sc > extra_card.bottom - 8.0 * sc {
                     break;
                 }
                 let active = self.is_active(&m.path);
                 c.draw_text(
                     &format!("{}  ({})", m.file_name, format_size_human(m.size_bytes)),
                     D2D_RECT_F {
-                        left: extra_card.left + 16.0 * sc,
+                        left: extra_card.left + 18.0 * sc,
                         top: ry,
-                        right: extra_card.right - 106.0 * sc,
-                        bottom: ry + 26.0 * sc,
+                        right: extra_card.right - 110.0 * sc,
+                        bottom: ry + 28.0 * sc,
                     },
                     11.5 * sc,
                     if active { 2 } else { 0 },
@@ -452,10 +454,10 @@ impl FluentDialogModel for ModelManagerModel {
                     false,
                 );
                 let btn = D2D_RECT_F {
-                    left: extra_card.right - 16.0 * sc - 82.0 * sc,
+                    left: extra_card.right - 18.0 * sc - 84.0 * sc,
                     top: ry,
-                    right: extra_card.right - 16.0 * sc,
-                    bottom: ry + 26.0 * sc,
+                    right: extra_card.right - 18.0 * sc,
+                    bottom: ry + 28.0 * sc,
                 };
                 let bid = 400 + k as u32;
                 c.draw_pill_button(
@@ -486,10 +488,10 @@ impl FluentDialogModel for ModelManagerModel {
             c.draw_text(
                 &self.status,
                 D2D_RECT_F {
-                    left: 20.0 * sc,
-                    top: h - 66.0 * sc,
-                    right: w - 120.0 * sc,
-                    bottom: h - 48.0 * sc,
+                    left: pad_x,
+                    top: h - 70.0 * sc,
+                    right: w - 130.0 * sc,
+                    bottom: h - 52.0 * sc,
                 },
                 11.0 * sc,
                 0,
@@ -503,10 +505,10 @@ impl FluentDialogModel for ModelManagerModel {
             );
         }
         let close_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 86.0 * sc,
-            top: h - 44.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: h - 12.0 * sc,
+            left: w - pad_x - 90.0 * sc,
+            top: h - 50.0 * sc,
+            right: w - pad_x,
+            bottom: h - 16.0 * sc,
         };
         c.draw_pill_button(
             close_r,
@@ -653,7 +655,7 @@ pub fn open_model_manager_dialog(
     let dir = app_dir.to_path_buf();
     let active = active_model_path.map(PathBuf::from);
 
-    run_fluent_dialog(owner, "本地模型管理", 660, 470, palette, move |_hwnd, _dpi, _font| {
+    run_fluent_dialog(owner, "本地模型管理", 680, 524, palette, move |_hwnd, _dpi, _font| {
         let mut model = ModelManagerModel {
             app_dir: dir,
             active_path: active,

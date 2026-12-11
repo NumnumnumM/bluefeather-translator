@@ -46,26 +46,26 @@ impl GlossaryModel {
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
             let cw = rc.right - rc.left;
-            let cw_in = (cw - px(72)).max(200);
+            let cw_in = (cw - px(84)).max(200);
             let f_w1 = (cw_in as f32 * 0.34).floor() as i32;
             let f_w2 = (cw_in as f32 * 0.34).floor() as i32;
-            let f_x1 = px(36);
-            let f_x2 = f_x1 + f_w1 + px(10);
+            let f_x1 = px(42);
+            let f_x2 = f_x1 + f_w1 + px(12);
             SendMessageW(self.ed_src, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             SendMessageW(self.ed_tr, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
             let _ = MoveWindow(
                 self.ed_src,
-                f_x1 + px(8),
-                px(292),
-                (f_w1 - px(16)).max(60),
+                f_x1 + px(12),
+                px(313),
+                (f_w1 - px(24)).max(60),
                 px(20),
                 true,
             );
             let _ = MoveWindow(
                 self.ed_tr,
-                f_x2 + px(8),
-                px(292),
-                (f_w2 - px(16)).max(60),
+                f_x2 + px(12),
+                px(313),
+                (f_w2 - px(24)).max(60),
                 px(20),
                 true,
             );
@@ -139,15 +139,19 @@ impl FluentDialogModel for GlossaryModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
+        let pad_x = 24.0 * sc;
+        let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+        let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
+
         c.draw_text(
             "术语表与代码保护",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 14.0 * sc,
-                right: w - 160.0 * sc,
-                bottom: 38.0 * sc,
+                left: pad_x,
+                top: 18.0 * sc,
+                right: w - 170.0 * sc,
+                bottom: 42.0 * sc,
             },
-            15.5 * sc,
+            16.0 * sc,
             2,
             0,
             pal.ink,
@@ -155,48 +159,39 @@ impl FluentDialogModel for GlossaryModel {
         );
         let badge_txt = format!("共 {} 条 · 上限 {MAX_ENTRIES}", self.entries.len());
         let badge_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 134.0 * sc,
-            top: 16.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 38.0 * sc,
+            left: w - pad_x - 138.0 * sc,
+            top: 19.0 * sc,
+            right: w - pad_x,
+            bottom: 41.0 * sc,
         };
         c.fill_round_rect(badge_r, 11.0 * sc, pal.accent_soft, 1.0);
         c.draw_text(&badge_txt, badge_r, 11.0 * sc, 1, 1, pal.accent_text, false);
 
         // Card 1: Entries Table/List
         let c1 = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 48.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 242.0 * sc,
+            left: pad_x,
+            top: 54.0 * sc,
+            right: w - pad_x,
+            bottom: 254.0 * sc,
         };
-        c.draw_card(c1, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
 
-        c.fill_rect(
-            D2D_RECT_F {
-                left: c1.left + 1.0,
-                top: c1.top + 1.0,
-                right: c1.right - 1.0,
-                bottom: c1.top + 30.0 * sc,
-            },
-            pal.subtle,
-            1.0,
-        );
+        let hdr_h = 36.0 * sc;
         c.draw_line(
-            c1.left + 1.0,
-            c1.top + 30.0 * sc,
-            c1.right - 1.0,
-            c1.top + 30.0 * sc,
-            pal.border,
-            0.7,
+            c1.left + 16.0 * sc,
+            c1.top + hdr_h,
+            c1.right - 16.0 * sc,
+            c1.top + hdr_h,
+            hairline_rgb,
+            hairline_alpha,
             1.0,
         );
-        let col1_x = c1.left + 16.0 * sc;
+        let col1_x = c1.left + 18.0 * sc;
         let col2_x = c1.left + (c1.right - c1.left) * 0.42;
-        let col3_x = c1.right - 118.0 * sc;
+        let col3_x = c1.right - 122.0 * sc;
         c.draw_text(
             "原文词语",
-            D2D_RECT_F { left: col1_x, top: c1.top, right: col2_x - 8.0 * sc, bottom: c1.top + 30.0 * sc },
+            D2D_RECT_F { left: col1_x, top: c1.top + 2.0 * sc, right: col2_x - 10.0 * sc, bottom: c1.top + hdr_h },
             11.5 * sc,
             1,
             0,
@@ -205,7 +200,7 @@ impl FluentDialogModel for GlossaryModel {
         );
         c.draw_text(
             "固定译法（留空保留原文）",
-            D2D_RECT_F { left: col2_x, top: c1.top, right: col3_x - 8.0 * sc, bottom: c1.top + 30.0 * sc },
+            D2D_RECT_F { left: col2_x, top: c1.top + 2.0 * sc, right: col3_x - 10.0 * sc, bottom: c1.top + hdr_h },
             11.5 * sc,
             1,
             0,
@@ -214,7 +209,7 @@ impl FluentDialogModel for GlossaryModel {
         );
         c.draw_text(
             "目标语言",
-            D2D_RECT_F { left: col3_x, top: c1.top, right: c1.right - 16.0 * sc, bottom: c1.top + 30.0 * sc },
+            D2D_RECT_F { left: col3_x, top: c1.top + 2.0 * sc, right: c1.right - 18.0 * sc, bottom: c1.top + hdr_h },
             11.5 * sc,
             1,
             0,
@@ -223,10 +218,10 @@ impl FluentDialogModel for GlossaryModel {
         );
 
         let body = D2D_RECT_F {
-            left: c1.left + 6.0 * sc,
-            top: c1.top + 34.0 * sc,
-            right: c1.right - 14.0 * sc,
-            bottom: c1.bottom - 6.0 * sc,
+            left: c1.left + 8.0 * sc,
+            top: c1.top + hdr_h + 6.0 * sc,
+            right: c1.right - 16.0 * sc,
+            bottom: c1.bottom - 8.0 * sc,
         };
         self.list_rect = body;
 
@@ -243,34 +238,35 @@ impl FluentDialogModel for GlossaryModel {
                 false,
             );
         } else {
-            let row_h = 34.0 * sc;
+            let row_h = 36.0 * sc;
             let total_h = (self.entries.len() as f32) * row_h;
             let vis_h = (body.bottom - body.top).max(1.0);
             let max_scroll = (total_h - vis_h).max(0.0);
             self.max_scroll = max_scroll;
             self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
 
+            c.push_clip(body);
             for (i, e) in self.entries.iter().enumerate() {
                 let ry = body.top + (i as f32) * row_h - self.scroll_px;
-                if ry + row_h < body.top || ry > body.bottom {
+                if ry >= body.bottom {
+                    break;
+                }
+                if ry + row_h <= body.top {
                     continue;
                 }
                 let r = D2D_RECT_F {
                     left: body.left,
-                    top: ry.max(body.top) + 1.5 * sc,
+                    top: ry + 1.5 * sc,
                     right: body.right,
-                    bottom: (ry + row_h).min(body.bottom) - 1.5 * sc,
+                    bottom: ry + row_h - 1.5 * sc,
                 };
-                if r.bottom - r.top < 14.0 * sc {
-                    continue;
-                }
                 let id = 200 + i as u32;
                 let is_sel = self.editing == Some(i);
                 if is_sel {
-                    c.fill_round_rect(r, 7.0 * sc, pal.accent_soft, 1.0);
-                    c.stroke_round_rect(r, 7.0 * sc, pal.border_accent, 0.85, 1.0);
+                    c.fill_round_rect(r, 8.0 * sc, pal.accent_soft, 1.0);
+                    c.stroke_round_rect(r, 8.0 * sc, pal.border_accent, 0.85, 1.0);
                 } else if hover == Some(id) {
-                    c.fill_round_rect(r, 7.0 * sc, pal.hover, 1.0);
+                    c.fill_round_rect(r, 8.0 * sc, pal.hover, 1.0);
                 }
                 c.draw_text(
                     &e.source,
@@ -302,18 +298,27 @@ impl FluentDialogModel for GlossaryModel {
                 };
                 let pill = D2D_RECT_F {
                     left: col3_x,
-                    top: r.top + (r.bottom - r.top - 20.0 * sc) * 0.5,
-                    right: (col3_x + 86.0 * sc).min(r.right - 4.0 * sc),
-                    bottom: r.bottom - (r.bottom - r.top - 20.0 * sc) * 0.5,
+                    top: r.top + (r.bottom - r.top - 22.0 * sc) * 0.5,
+                    right: (col3_x + 88.0 * sc).min(r.right - 6.0 * sc),
+                    bottom: r.bottom - (r.bottom - r.top - 22.0 * sc) * 0.5,
                 };
-                c.fill_round_rect(pill, 10.0 * sc, pal.subtle, 1.0);
+                c.fill_round_rect(pill, 11.0 * sc, pal.subtle, 1.0);
                 c.draw_text(lang_lbl, pill, 10.5 * sc, 0, 1, pal.muted, false);
-                hits.push(HitBox { id, rect: r, enabled: true });
+                let hit_r = D2D_RECT_F {
+                    left: r.left,
+                    top: r.top.max(body.top),
+                    right: r.right,
+                    bottom: r.bottom.min(body.bottom),
+                };
+                if hit_r.bottom > hit_r.top + 2.0 {
+                    hits.push(HitBox { id, rect: hit_r, enabled: true });
+                }
             }
+            c.pop_clip();
 
             if max_scroll > 1.0 {
                 let tr = D2D_RECT_F {
-                    left: c1.right - 11.0 * sc,
+                    left: c1.right - 12.0 * sc,
                     top: body.top,
                     right: c1.right - 3.0 * sc,
                     bottom: body.bottom,
@@ -335,31 +340,31 @@ impl FluentDialogModel for GlossaryModel {
 
         // Card 2: Entry Editor Form
         let c2 = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 254.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 374.0 * sc,
+            left: pad_x,
+            top: 268.0 * sc,
+            right: w - pad_x,
+            bottom: 400.0 * sc,
         };
-        c.draw_card(c2, 11.0 * sc, pal.card, pal.border, pal.dark);
-        let cw_in = c2.right - c2.left - 32.0 * sc;
+        c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
+        let cw_in = c2.right - c2.left - 36.0 * sc;
         let f_w1 = (cw_in * 0.34).floor();
         let f_w2 = (cw_in * 0.34).floor();
-        let f_x1 = c2.left + 16.0 * sc;
-        let f_x2 = f_x1 + f_w1 + 10.0 * sc;
-        let f_x3 = f_x2 + f_w2 + 10.0 * sc;
+        let f_x1 = c2.left + 18.0 * sc;
+        let f_x2 = f_x1 + f_w1 + 12.0 * sc;
+        let f_x3 = f_x2 + f_w2 + 12.0 * sc;
 
-        c.draw_text("原文", D2D_RECT_F { left: f_x1, top: c2.top + 10.0 * sc, right: f_x1 + f_w1, bottom: c2.top + 28.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
-        c.draw_text("固定译法（留空保留原文）", D2D_RECT_F { left: f_x2, top: c2.top + 10.0 * sc, right: f_x2 + f_w2, bottom: c2.top + 28.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
-        c.draw_text("目标语言", D2D_RECT_F { left: f_x3, top: c2.top + 10.0 * sc, right: c2.right - 16.0 * sc, bottom: c2.top + 28.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
+        c.draw_text("原文", D2D_RECT_F { left: f_x1, top: c2.top + 14.0 * sc, right: f_x1 + f_w1, bottom: c2.top + 32.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
+        c.draw_text("固定译法（留空保留原文）", D2D_RECT_F { left: f_x2, top: c2.top + 14.0 * sc, right: f_x2 + f_w2, bottom: c2.top + 32.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
+        c.draw_text("目标语言", D2D_RECT_F { left: f_x3, top: c2.top + 14.0 * sc, right: c2.right - 18.0 * sc, bottom: c2.top + 32.0 * sc }, 11.5 * sc, 1, 0, pal.muted, false);
 
-        draw_input_shell(c, D2D_RECT_F { left: f_x1, top: c2.top + 32.0 * sc, right: f_x1 + f_w1, bottom: c2.top + 64.0 * sc }, sc, &pal);
-        draw_input_shell(c, D2D_RECT_F { left: f_x2, top: c2.top + 32.0 * sc, right: f_x2 + f_w2, bottom: c2.top + 64.0 * sc }, sc, &pal);
+        draw_input_shell(c, D2D_RECT_F { left: f_x1, top: c2.top + 38.0 * sc, right: f_x1 + f_w1, bottom: c2.top + 72.0 * sc }, sc, &pal);
+        draw_input_shell(c, D2D_RECT_F { left: f_x2, top: c2.top + 38.0 * sc, right: f_x2 + f_w2, bottom: c2.top + 72.0 * sc }, sc, &pal);
 
         let lang_r = D2D_RECT_F {
             left: f_x3,
-            top: c2.top + 32.0 * sc,
-            right: c2.right - 16.0 * sc,
-            bottom: c2.top + 64.0 * sc,
+            top: c2.top + 38.0 * sc,
+            right: c2.right - 18.0 * sc,
+            bottom: c2.top + 72.0 * sc,
         };
         let lang_label = self
             .lang_choices
@@ -369,11 +374,11 @@ impl FluentDialogModel for GlossaryModel {
         draw_dropdown_pill(c, lang_r, lang_label, hover == Some(23), pressed == Some(23), sc, &pal);
         hits.push(HitBox { id: 23, rect: lang_r, enabled: true });
 
-        let act_y = c2.top + 76.0 * sc;
-        let act_h = 30.0 * sc;
-        let b_new = D2D_RECT_F { left: f_x1, top: act_y, right: f_x1 + 72.0 * sc, bottom: act_y + act_h };
-        let b_add = D2D_RECT_F { left: b_new.right + 8.0 * sc, top: act_y, right: b_new.right + 8.0 * sc + 102.0 * sc, bottom: act_y + act_h };
-        let b_del = D2D_RECT_F { left: b_add.right + 8.0 * sc, top: act_y, right: b_add.right + 8.0 * sc + 88.0 * sc, bottom: act_y + act_h };
+        let act_y = c2.top + 84.0 * sc;
+        let act_h = 32.0 * sc;
+        let b_new = D2D_RECT_F { left: f_x1, top: act_y, right: f_x1 + 74.0 * sc, bottom: act_y + act_h };
+        let b_add = D2D_RECT_F { left: b_new.right + 10.0 * sc, top: act_y, right: b_new.right + 10.0 * sc + 104.0 * sc, bottom: act_y + act_h };
+        let b_del = D2D_RECT_F { left: b_add.right + 10.0 * sc, top: act_y, right: b_add.right + 10.0 * sc + 90.0 * sc, bottom: act_y + act_h };
 
         c.draw_pill_button(b_new, "新建", None, BtnStyle::Secondary, hover == Some(30), pressed == Some(30), false, dpi, &pal);
         c.draw_pill_button(
@@ -394,16 +399,16 @@ impl FluentDialogModel for GlossaryModel {
 
         // Card 3: Code & Literal Auto-Protection Toggle
         let c3 = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 386.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 442.0 * sc,
+            left: pad_x,
+            top: 414.0 * sc,
+            right: w - pad_x,
+            bottom: 484.0 * sc,
         };
-        c.draw_card(c3, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(c3, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
             "自动保留代码与技术标识",
-            D2D_RECT_F { left: c3.left + 16.0 * sc, top: c3.top + 8.0 * sc, right: c3.right - 76.0 * sc, bottom: c3.top + 28.0 * sc },
-            12.5 * sc,
+            D2D_RECT_F { left: c3.left + 18.0 * sc, top: c3.top + 14.0 * sc, right: c3.right - 80.0 * sc, bottom: c3.top + 34.0 * sc },
+            13.0 * sc,
             2,
             0,
             pal.ink,
@@ -411,18 +416,18 @@ impl FluentDialogModel for GlossaryModel {
         );
         c.draw_text(
             "翻译时自动保护行内代码、命令、路径、URL、文件名和 --flags",
-            D2D_RECT_F { left: c3.left + 16.0 * sc, top: c3.top + 29.0 * sc, right: c3.right - 76.0 * sc, bottom: c3.top + 46.0 * sc },
-            11.0 * sc,
+            D2D_RECT_F { left: c3.left + 18.0 * sc, top: c3.top + 37.0 * sc, right: c3.right - 80.0 * sc, bottom: c3.top + 56.0 * sc },
+            11.2 * sc,
             0,
             0,
             pal.muted,
             false,
         );
         let tog_r = D2D_RECT_F {
-            left: c3.right - 16.0 * sc - 40.0 * sc,
-            top: c3.top + 18.0 * sc,
-            right: c3.right - 16.0 * sc,
-            bottom: c3.top + 38.0 * sc,
+            left: c3.right - 18.0 * sc - 42.0 * sc,
+            top: c3.top + 25.0 * sc,
+            right: c3.right - 18.0 * sc,
+            bottom: c3.top + 45.0 * sc,
         };
         c.draw_toggle(tog_r, self.protect_literals, &pal);
         hits.push(HitBox { id: 24, rect: tog_r, enabled: true });
@@ -431,10 +436,10 @@ impl FluentDialogModel for GlossaryModel {
             c.draw_text(
                 &self.notice,
                 D2D_RECT_F {
-                    left: 20.0 * sc,
-                    top: c3.bottom + 6.0 * sc,
-                    right: w - 20.0 * sc,
-                    bottom: c3.bottom + 24.0 * sc,
+                    left: pad_x,
+                    top: c3.bottom + 8.0 * sc,
+                    right: w - pad_x,
+                    bottom: c3.bottom + 26.0 * sc,
                 },
                 11.5 * sc,
                 0,
@@ -449,30 +454,30 @@ impl FluentDialogModel for GlossaryModel {
         }
 
         // Footer: Left [导入…] [导出…] | Right [取消] [保存术语表]
-        let by = h - 46.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
         let imp_r = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: pad_x,
             top: by,
-            right: 20.0 * sc + 78.0 * sc,
+            right: pad_x + 80.0 * sc,
             bottom: by + bh,
         };
         let exp_r = D2D_RECT_F {
-            left: imp_r.right + 8.0 * sc,
+            left: imp_r.right + 10.0 * sc,
             top: by,
-            right: imp_r.right + 8.0 * sc + 78.0 * sc,
+            right: imp_r.right + 10.0 * sc + 80.0 * sc,
             bottom: by + bh,
         };
         let save_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 102.0 * sc,
+            left: w - pad_x - 106.0 * sc,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - pad_x,
             bottom: by + bh,
         };
         let cancel_r = D2D_RECT_F {
-            left: save_r.left - 8.0 * sc - 78.0 * sc,
+            left: save_r.left - 10.0 * sc - 78.0 * sc,
             top: by,
-            right: save_r.left - 8.0 * sc,
+            right: save_r.left - 10.0 * sc,
             bottom: by + bh,
         };
         c.draw_pill_button(imp_r, "导入…", None, BtnStyle::Secondary, hover == Some(33), pressed == Some(33), false, dpi, &pal);
@@ -708,25 +713,25 @@ pub fn open_glossary_dialog(
         }
     }
 
-    run_fluent_dialog(owner, "术语表", 640, 566, palette, move |hwnd, dpi, font| {
+    run_fluent_dialog(owner, "术语表", 700, 616, palette, move |hwnd, dpi, font| {
         let px = |v| scale_px(v, dpi);
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
         }
         let cw = rc.right - rc.left;
-        let cw_in = (cw - px(72)).max(200);
+        let cw_in = (cw - px(84)).max(200);
         let f_w1 = (cw_in as f32 * 0.34).floor() as i32;
         let f_w2 = (cw_in as f32 * 0.34).floor() as i32;
-        let f_x1 = px(36);
-        let f_x2 = f_x1 + f_w1 + px(10);
+        let f_x1 = px(42);
+        let f_x2 = f_x1 + f_w1 + px(12);
 
         let ed_src = create_fluent_edit(
             hwnd,
             "",
-            f_x1 + px(8),
-            px(292),
-            (f_w1 - px(16)).max(60),
+            f_x1 + px(12),
+            px(313),
+            (f_w1 - px(24)).max(60),
             px(20),
             21,
             font,
@@ -734,9 +739,9 @@ pub fn open_glossary_dialog(
         let ed_tr = create_fluent_edit(
             hwnd,
             "",
-            f_x2 + px(8),
-            px(292),
-            (f_w2 - px(16)).max(60),
+            f_x2 + px(12),
+            px(313),
+            (f_w2 - px(24)).max(60),
             px(20),
             22,
             font,

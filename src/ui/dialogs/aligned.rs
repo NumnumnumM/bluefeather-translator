@@ -41,17 +41,17 @@ impl AlignedModel {
         }
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
-        let pad = px(16);
-        let rx = pad + px(230) + px(14);
-        let rw = (cw - rx - pad - px(28)).max(160);
-        let half_h = ((ch - pad * 2 - px(14)) / 2).max(px(120));
+        let pad = px(22);
+        let rx = pad + px(240) + px(16);
+        let rw = (cw - rx - pad - px(36)).max(160);
+        let half_h = ((ch - pad * 2 - px(16)) / 2).max(px(120));
         self.orig_box
-            .set_bounds(rx + px(14), pad + px(40), rw, (half_h - px(52)).max(48));
+            .set_bounds(rx + px(18), pad + px(52), rw, (half_h - px(66)).max(48));
         self.tr_box.set_bounds(
-            rx + px(14),
-            pad + half_h + px(14) + px(40),
+            rx + px(18),
+            pad + half_h + px(16) + px(52),
             rw,
-            (ch - (pad + half_h + px(14)) - pad - px(52)).max(48),
+            (ch - (pad + half_h + px(16)) - pad - px(66)).max(48),
         );
     }
 
@@ -96,22 +96,26 @@ impl FluentDialogModel for AlignedModel {
         _pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
-        let pad = 16.0 * sc;
-        let list_w = 230.0 * sc;
+        let pad = 22.0 * sc;
+        let gap = 16.0 * sc;
+        let list_w = 240.0 * sc;
+        let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+        let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
+
         let left_card = D2D_RECT_F {
             left: pad,
             top: pad,
             right: pad + list_w,
             bottom: h - pad,
         };
-        c.draw_card(left_card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(left_card, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
             &format!("段落目录（共 {} 段）", self.segments.len()),
             D2D_RECT_F {
-                left: left_card.left + 14.0 * sc,
+                left: left_card.left + 16.0 * sc,
                 top: left_card.top + 10.0 * sc,
-                right: left_card.right - 14.0 * sc,
-                bottom: left_card.top + 32.0 * sc,
+                right: left_card.right - 16.0 * sc,
+                bottom: left_card.top + 34.0 * sc,
             },
             12.5 * sc,
             2,
@@ -120,20 +124,20 @@ impl FluentDialogModel for AlignedModel {
             false,
         );
         c.draw_line(
-            left_card.left + 12.0 * sc,
-            left_card.top + 36.0 * sc,
-            left_card.right - 12.0 * sc,
-            left_card.top + 36.0 * sc,
-            pal.border,
-            0.55,
+            left_card.left + 14.0 * sc,
+            left_card.top + 40.0 * sc,
+            left_card.right - 14.0 * sc,
+            left_card.top + 40.0 * sc,
+            hairline_rgb,
+            hairline_alpha,
             1.0,
         );
 
         let body = D2D_RECT_F {
             left: left_card.left + 8.0 * sc,
-            top: left_card.top + 42.0 * sc,
-            right: left_card.right - 14.0 * sc,
-            bottom: left_card.bottom - 10.0 * sc,
+            top: left_card.top + 48.0 * sc,
+            right: left_card.right - 16.0 * sc,
+            bottom: left_card.bottom - 8.0 * sc,
         };
         self.list_rect = body;
         let row_h = 36.0 * sc;
@@ -143,27 +147,28 @@ impl FluentDialogModel for AlignedModel {
         self.max_scroll = max_scroll;
         self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
 
+        c.push_clip(body);
         for (i, (src, _)) in self.segments.iter().enumerate() {
             let ry = body.top + (i as f32) * row_h - self.scroll_px;
-            if ry + row_h < body.top || ry > body.bottom {
+            if ry >= body.bottom {
+                break;
+            }
+            if ry + row_h <= body.top {
                 continue;
             }
             let r = D2D_RECT_F {
                 left: body.left,
-                top: ry.max(body.top) + 2.0 * sc,
+                top: ry + 2.0 * sc,
                 right: body.right,
-                bottom: (ry + row_h).min(body.bottom) - 2.0 * sc,
+                bottom: ry + row_h - 2.0 * sc,
             };
-            if r.bottom - r.top < 14.0 * sc {
-                continue;
-            }
             let id = 100 + i as u32;
             let is_sel = i == self.selected;
             if is_sel {
-                c.fill_round_rect(r, 7.0 * sc, pal.accent_soft, 1.0);
-                c.stroke_round_rect(r, 7.0 * sc, pal.border_accent, 0.85, 1.0);
+                c.fill_round_rect(r, 8.0 * sc, pal.accent_soft, 1.0);
+                c.stroke_round_rect(r, 8.0 * sc, pal.border_accent, 0.85, 1.0);
             } else if hover == Some(id) {
-                c.fill_round_rect(r, 7.0 * sc, pal.hover, 1.0);
+                c.fill_round_rect(r, 8.0 * sc, pal.hover, 1.0);
             }
             let flat = src.text.split_whitespace().collect::<Vec<_>>().join(" ");
             let preview = if flat.chars().count() > 22 {
@@ -174,9 +179,9 @@ impl FluentDialogModel for AlignedModel {
             c.draw_text(
                 &format!("{}. {}", i + 1, preview),
                 D2D_RECT_F {
-                    left: r.left + 10.0 * sc,
+                    left: r.left + 12.0 * sc,
                     top: r.top,
-                    right: r.right - 8.0 * sc,
+                    right: r.right - 10.0 * sc,
                     bottom: r.bottom,
                 },
                 12.0 * sc,
@@ -185,12 +190,21 @@ impl FluentDialogModel for AlignedModel {
                 if is_sel { pal.accent_text } else { pal.ink },
                 false,
             );
-            hits.push(HitBox { id, rect: r, enabled: true });
+            let hit_r = D2D_RECT_F {
+                left: r.left,
+                top: r.top.max(body.top),
+                right: r.right,
+                bottom: r.bottom.min(body.bottom),
+            };
+            if hit_r.bottom > hit_r.top + 2.0 {
+                hits.push(HitBox { id, rect: hit_r, enabled: true });
+            }
         }
+        c.pop_clip();
 
         if max_scroll > 1.0 {
             let tr = D2D_RECT_F {
-                left: left_card.right - 11.0 * sc,
+                left: left_card.right - 12.0 * sc,
                 top: body.top,
                 right: left_card.right - 3.0 * sc,
                 bottom: body.bottom,
@@ -209,8 +223,8 @@ impl FluentDialogModel for AlignedModel {
             self.list_track = None;
         }
 
-        let rx = left_card.right + 14.0 * sc;
-        let half_h = ((h - pad * 2.0 - 14.0 * sc) * 0.5).max(120.0 * sc);
+        let rx = left_card.right + gap;
+        let half_h = ((h - pad * 2.0 - gap) * 0.5).max(120.0 * sc);
         let top_card = D2D_RECT_F {
             left: rx,
             top: pad,
@@ -219,18 +233,18 @@ impl FluentDialogModel for AlignedModel {
         };
         let bot_card = D2D_RECT_F {
             left: rx,
-            top: top_card.bottom + 14.0 * sc,
+            top: top_card.bottom + gap,
             right: w - pad,
             bottom: h - pad,
         };
-        c.draw_card(top_card, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(top_card, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
             "原文",
             D2D_RECT_F {
-                left: top_card.left + 14.0 * sc,
-                top: top_card.top + 8.0 * sc,
-                right: top_card.right - 14.0 * sc,
-                bottom: top_card.top + 30.0 * sc,
+                left: top_card.left + 18.0 * sc,
+                top: top_card.top + 10.0 * sc,
+                right: top_card.right - 18.0 * sc,
+                bottom: top_card.top + 34.0 * sc,
             },
             12.5 * sc,
             1,
@@ -239,20 +253,20 @@ impl FluentDialogModel for AlignedModel {
             false,
         );
         c.draw_line(
-            top_card.left + 12.0 * sc,
-            top_card.top + 34.0 * sc,
-            top_card.right - 12.0 * sc,
-            top_card.top + 34.0 * sc,
-            pal.border,
-            0.55,
+            top_card.left + 16.0 * sc,
+            top_card.top + 40.0 * sc,
+            top_card.right - 16.0 * sc,
+            top_card.top + 40.0 * sc,
+            hairline_rgb,
+            hairline_alpha,
             1.0,
         );
         if let Some(ss) = self.orig_box.scroll_state() {
             let tr = D2D_RECT_F {
                 left: top_card.right - 11.0 * sc,
-                top: top_card.top + 40.0 * sc,
+                top: top_card.top + 48.0 * sc,
                 right: top_card.right - 3.0 * sc,
-                bottom: top_card.bottom - 10.0 * sc,
+                bottom: top_card.bottom - 12.0 * sc,
             };
             self.orig_track = Some(tr);
             c.draw_fluent_scrollbar(
@@ -268,14 +282,14 @@ impl FluentDialogModel for AlignedModel {
             self.orig_track = None;
         }
 
-        c.draw_card(bot_card, 11.0 * sc, pal.card_result, pal.border_accent, pal.dark);
+        c.draw_card(bot_card, 12.0 * sc, pal.card_result, pal.border, pal.dark);
         c.draw_text(
             "译文",
             D2D_RECT_F {
-                left: bot_card.left + 14.0 * sc,
-                top: bot_card.top + 8.0 * sc,
-                right: bot_card.right - 14.0 * sc,
-                bottom: bot_card.top + 30.0 * sc,
+                left: bot_card.left + 18.0 * sc,
+                top: bot_card.top + 10.0 * sc,
+                right: bot_card.right - 18.0 * sc,
+                bottom: bot_card.top + 34.0 * sc,
             },
             12.5 * sc,
             1,
@@ -284,20 +298,20 @@ impl FluentDialogModel for AlignedModel {
             false,
         );
         c.draw_line(
-            bot_card.left + 12.0 * sc,
-            bot_card.top + 34.0 * sc,
-            bot_card.right - 12.0 * sc,
-            bot_card.top + 34.0 * sc,
-            pal.border,
-            0.55,
+            bot_card.left + 16.0 * sc,
+            bot_card.top + 40.0 * sc,
+            bot_card.right - 16.0 * sc,
+            bot_card.top + 40.0 * sc,
+            hairline_rgb,
+            hairline_alpha,
             1.0,
         );
         if let Some(ss) = self.tr_box.scroll_state() {
             let tr = D2D_RECT_F {
                 left: bot_card.right - 11.0 * sc,
-                top: bot_card.top + 40.0 * sc,
+                top: bot_card.top + 48.0 * sc,
                 right: bot_card.right - 3.0 * sc,
-                bottom: bot_card.bottom - 10.0 * sc,
+                bottom: bot_card.bottom - 12.0 * sc,
             };
             self.tr_track = Some(tr);
             c.draw_fluent_scrollbar(
@@ -378,7 +392,7 @@ pub fn open_aligned_reading(owner: HWND, segments: &[(RichText, RichText)], pale
     let segs = segments.to_vec();
     let title = format!("段落对照 · 共 {} 段", segs.len());
 
-    run_fluent_dialog(owner, &title, 860, 560, palette, move |hwnd, dpi, _font| {
+    run_fluent_dialog(owner, &title, 880, 588, palette, move |hwnd, dpi, _font| {
         let mut orig_box = RichEditBox::create_with_scrollbar(
             hwnd,
             21,

@@ -110,27 +110,27 @@ impl CompareModel {
         let ch = rc.bottom - rc.top;
 
         if self.source_expanded {
-            let sx = px(32);
-            let sy = px(54 + 36);
-            let sw = (cw - px(74)).max(160);
-            let sh = px(68);
+            let sx = px(42);
+            let sy = px(62 + 48);
+            let sw = (cw - px(84)).max(160);
+            let sh = px(64);
             self.source_box.set_bounds(sx, sy, sw, sh);
         }
 
         let body_top = if self.source_expanded {
-            px(176)
+            px(198)
         } else {
-            px(100)
+            px(114)
         };
-        let body_bot = ch - px(68);
-        let gap = px(14);
-        let card_w = ((cw - px(40) - gap) / 2).max(180);
-        let box_y = body_top + px(42);
-        let box_h = (body_bot - box_y - px(10)).max(80);
-        let left_x = px(20) + px(12);
-        let right_x = px(20) + card_w + gap + px(12);
-        let left_w = (card_w - px(28)).max(120);
-        let right_w = (cw - px(20) - right_x - px(16)).max(120);
+        let body_bot = ch - px(74);
+        let gap = px(16);
+        let card_w = ((cw - px(48) - gap) / 2).max(180);
+        let box_y = body_top + px(52);
+        let box_h = (body_bot - box_y - px(14)).max(80);
+        let left_x = px(24) + px(18);
+        let right_x = px(24) + card_w + gap + px(18);
+        let left_w = (card_w - px(36)).max(120);
+        let right_w = (cw - px(24) - right_x - px(18)).max(120);
 
         self.primary_box.set_bounds(left_x, box_y, left_w, box_h);
         self.review_box.set_bounds(right_x, box_y, right_w, box_h);
@@ -217,29 +217,33 @@ impl FluentDialogModel for CompareModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
+        let pad_x = 24.0 * sc;
+        let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+        let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
+
         // --- Header Strip: Title + Profile Selector + Rerun Button ---
         let rerun_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 98.0 * sc,
-            top: 12.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 44.0 * sc,
+            left: w - pad_x - 102.0 * sc,
+            top: 16.0 * sc,
+            right: w - pad_x,
+            bottom: 50.0 * sc,
         };
-        let prof_w = 274.0 * sc;
+        let prof_w = 280.0 * sc;
         let prof_r = D2D_RECT_F {
-            left: (rerun_r.left - 10.0 * sc - prof_w).max(210.0 * sc),
-            top: 12.0 * sc,
+            left: (rerun_r.left - 10.0 * sc - prof_w).max(216.0 * sc),
+            top: 16.0 * sc,
             right: rerun_r.left - 10.0 * sc,
-            bottom: 44.0 * sc,
+            bottom: 50.0 * sc,
         };
         c.draw_text(
             "多引擎精翻复核对照",
             D2D_RECT_F {
-                left: 20.0 * sc,
-                top: 12.0 * sc,
-                right: (prof_r.left - 12.0 * sc).max(160.0 * sc),
-                bottom: 44.0 * sc,
+                left: pad_x,
+                top: 16.0 * sc,
+                right: (prof_r.left - 14.0 * sc).max(160.0 * sc),
+                bottom: 50.0 * sc,
             },
-            15.5 * sc,
+            16.0 * sc,
             2,
             0,
             pal.ink,
@@ -285,33 +289,33 @@ impl FluentDialogModel for CompareModel {
 
         // --- Compact Collapsible Source Preview Strip ---
         let src_h = if self.source_expanded {
-            112.0 * sc
+            124.0 * sc
         } else {
-            36.0 * sc
+            40.0 * sc
         };
         let src_card = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 54.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 54.0 * sc + src_h,
+            left: pad_x,
+            top: 62.0 * sc,
+            right: w - pad_x,
+            bottom: 62.0 * sc + src_h,
         };
         self.source_card = src_card;
-        c.draw_card(src_card, 10.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(src_card, 12.0 * sc, pal.card, pal.border, pal.dark);
 
         let tag_r = D2D_RECT_F {
-            left: src_card.left + 12.0 * sc,
-            top: src_card.top + 7.0 * sc,
-            right: src_card.left + 54.0 * sc,
-            bottom: src_card.top + 29.0 * sc,
+            left: src_card.left + 16.0 * sc,
+            top: src_card.top + 9.0 * sc,
+            right: src_card.left + 58.0 * sc,
+            bottom: src_card.top + 31.0 * sc,
         };
-        c.fill_round_rect(tag_r, 10.0 * sc, pal.subtle, 1.0);
+        c.fill_round_rect(tag_r, 11.0 * sc, pal.subtle, 1.0);
         c.draw_text("原文", tag_r, 11.0 * sc, 1, 1, pal.muted, false);
 
         let toggle_r = D2D_RECT_F {
-            left: src_card.right - 10.0 * sc - 88.0 * sc,
-            top: src_card.top + 5.0 * sc,
-            right: src_card.right - 10.0 * sc,
-            bottom: src_card.top + 31.0 * sc,
+            left: src_card.right - 12.0 * sc - 90.0 * sc,
+            top: src_card.top + 7.0 * sc,
+            right: src_card.right - 12.0 * sc,
+            bottom: src_card.top + 33.0 * sc,
         };
         c.draw_pill_button(
             toggle_r,
@@ -321,7 +325,7 @@ impl FluentDialogModel for CompareModel {
                 "展开原文 ▾"
             },
             None,
-            BtnStyle::Ghost,
+            BtnStyle::Borderless,
             hover == Some(ID_TOGGLE_SOURCE),
             pressed == Some(ID_TOGGLE_SOURCE),
             false,
@@ -339,9 +343,9 @@ impl FluentDialogModel for CompareModel {
             c.draw_text(
                 &self.source_flat,
                 D2D_RECT_F {
-                    left: tag_r.right + 10.0 * sc,
+                    left: tag_r.right + 12.0 * sc,
                     top: src_card.top + 4.0 * sc,
-                    right: toggle_r.left - 10.0 * sc,
+                    right: toggle_r.left - 12.0 * sc,
                     bottom: src_card.bottom - 4.0 * sc,
                 },
                 11.5 * sc,
@@ -354,10 +358,10 @@ impl FluentDialogModel for CompareModel {
             c.draw_text(
                 &format!("共 {} 字", self.source_chars),
                 D2D_RECT_F {
-                    left: tag_r.right + 10.0 * sc,
-                    top: src_card.top + 7.0 * sc,
-                    right: toggle_r.left - 10.0 * sc,
-                    bottom: src_card.top + 29.0 * sc,
+                    left: tag_r.right + 12.0 * sc,
+                    top: src_card.top + 9.0 * sc,
+                    right: toggle_r.left - 12.0 * sc,
+                    bottom: src_card.top + 31.0 * sc,
                 },
                 11.0 * sc,
                 0,
@@ -366,20 +370,20 @@ impl FluentDialogModel for CompareModel {
                 false,
             );
             c.draw_line(
-                src_card.left + 12.0 * sc,
-                src_card.top + 33.0 * sc,
-                src_card.right - 12.0 * sc,
-                src_card.top + 33.0 * sc,
-                pal.border,
-                0.55,
+                src_card.left + 16.0 * sc,
+                src_card.top + 38.0 * sc,
+                src_card.right - 16.0 * sc,
+                src_card.top + 38.0 * sc,
+                hairline_rgb,
+                hairline_alpha,
                 1.0,
             );
             if let Some(ss) = self.source_box.scroll_state() {
                 let tr = D2D_RECT_F {
-                    left: src_card.right - 10.0 * sc,
-                    top: src_card.top + 36.0 * sc,
-                    right: src_card.right - 2.0 * sc,
-                    bottom: src_card.bottom - 8.0 * sc,
+                    left: src_card.right - 11.0 * sc,
+                    top: src_card.top + 44.0 * sc,
+                    right: src_card.right - 3.0 * sc,
+                    bottom: src_card.bottom - 10.0 * sc,
                 };
                 self.source_track = Some(tr);
                 c.draw_fluent_scrollbar(
@@ -398,37 +402,37 @@ impl FluentDialogModel for CompareModel {
 
         // --- Side-by-Side Dual Fluent Cards ---
         let body_top = if self.source_expanded {
-            176.0 * sc
+            198.0 * sc
         } else {
-            100.0 * sc
+            114.0 * sc
         };
-        let body_bot = h - 68.0 * sc;
-        let gap = 14.0 * sc;
-        let card_w = (w - 40.0 * sc - gap) * 0.5;
+        let body_bot = h - 74.0 * sc;
+        let gap = 16.0 * sc;
+        let card_w = (w - pad_x * 2.0 - gap) * 0.5;
         let left_card = D2D_RECT_F {
-            left: 20.0 * sc,
+            left: pad_x,
             top: body_top,
-            right: 20.0 * sc + card_w,
+            right: pad_x + card_w,
             bottom: body_bot,
         };
         let right_card = D2D_RECT_F {
             left: left_card.right + gap,
             top: body_top,
-            right: w - 20.0 * sc,
+            right: w - pad_x,
             bottom: body_bot,
         };
         self.left_card = left_card;
         self.right_card = right_card;
 
         // Left card: Primary translation
-        c.draw_card(left_card, 12.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(left_card, 14.0 * sc, pal.card, pal.border, pal.dark);
         let p_badge = D2D_RECT_F {
-            left: left_card.right - 12.0 * sc - 62.0 * sc,
-            top: left_card.top + 8.0 * sc,
-            right: left_card.right - 12.0 * sc,
-            bottom: left_card.top + 30.0 * sc,
+            left: left_card.right - 16.0 * sc - 64.0 * sc,
+            top: left_card.top + 9.0 * sc,
+            right: left_card.right - 16.0 * sc,
+            bottom: left_card.top + 31.0 * sc,
         };
-        c.fill_round_rect(p_badge, 10.0 * sc, pal.subtle, 1.0);
+        c.fill_round_rect(p_badge, 11.0 * sc, pal.subtle, 1.0);
         c.draw_text(
             &format!("{} 字", self.primary_chars),
             p_badge,
@@ -441,10 +445,10 @@ impl FluentDialogModel for CompareModel {
         c.draw_text(
             &format!("主译文 · {}", self.primary_label),
             D2D_RECT_F {
-                left: left_card.left + 14.0 * sc,
-                top: left_card.top + 7.0 * sc,
-                right: p_badge.left - 8.0 * sc,
-                bottom: left_card.top + 31.0 * sc,
+                left: left_card.left + 18.0 * sc,
+                top: left_card.top + 8.0 * sc,
+                right: p_badge.left - 10.0 * sc,
+                bottom: left_card.top + 34.0 * sc,
             },
             12.5 * sc,
             1,
@@ -453,20 +457,20 @@ impl FluentDialogModel for CompareModel {
             false,
         );
         c.draw_line(
-            left_card.left + 12.0 * sc,
-            left_card.top + 36.0 * sc,
-            left_card.right - 12.0 * sc,
-            left_card.top + 36.0 * sc,
-            pal.border,
-            0.55,
+            left_card.left + 16.0 * sc,
+            left_card.top + 40.0 * sc,
+            left_card.right - 16.0 * sc,
+            left_card.top + 40.0 * sc,
+            hairline_rgb,
+            hairline_alpha,
             1.0,
         );
         if let Some(ss) = self.primary_box.scroll_state() {
             let tr = D2D_RECT_F {
-                left: left_card.right - 10.0 * sc,
-                top: left_card.top + 42.0 * sc,
-                right: left_card.right - 2.0 * sc,
-                bottom: left_card.bottom - 10.0 * sc,
+                left: left_card.right - 11.0 * sc,
+                top: left_card.top + 48.0 * sc,
+                right: left_card.right - 3.0 * sc,
+                bottom: left_card.bottom - 12.0 * sc,
             };
             self.primary_track = Some(tr);
             c.draw_fluent_scrollbar(
@@ -486,9 +490,9 @@ impl FluentDialogModel for CompareModel {
         let review_border = if self.error_msg.is_some() {
             pal.error
         } else {
-            pal.border_accent
+            pal.border
         };
-        c.draw_card(right_card, 12.0 * sc, pal.card_result, review_border, pal.dark);
+        c.draw_card(right_card, 14.0 * sc, pal.card_result, review_border, pal.dark);
 
         let (lat_txt, lat_bg, lat_fg) = if self.running {
             let ms = self
@@ -515,24 +519,24 @@ impl FluentDialogModel for CompareModel {
         } else {
             ("就绪".into(), pal.subtle, pal.muted)
         };
-        let lat_w = (lat_txt.chars().count() as f32 * 8.5 + 24.0).clamp(64.0, 146.0) * sc;
+        let lat_w = (lat_txt.chars().count() as f32 * 8.5 + 24.0).clamp(64.0, 148.0) * sc;
         let lat_badge = D2D_RECT_F {
-            left: right_card.right - 12.0 * sc - lat_w,
-            top: right_card.top + 8.0 * sc,
-            right: right_card.right - 12.0 * sc,
-            bottom: right_card.top + 30.0 * sc,
+            left: right_card.right - 16.0 * sc - lat_w,
+            top: right_card.top + 9.0 * sc,
+            right: right_card.right - 16.0 * sc,
+            bottom: right_card.top + 31.0 * sc,
         };
-        c.fill_round_rect(lat_badge, 10.0 * sc, lat_bg, 1.0);
+        c.fill_round_rect(lat_badge, 11.0 * sc, lat_bg, 1.0);
         c.draw_text(&lat_txt, lat_badge, 10.5 * sc, 1, 1, lat_fg, false);
 
         let rev_name = self.current_profile().unwrap_or("未选择");
         c.draw_text(
             &format!("精翻复核 · {rev_name}"),
             D2D_RECT_F {
-                left: right_card.left + 14.0 * sc,
-                top: right_card.top + 7.0 * sc,
-                right: lat_badge.left - 8.0 * sc,
-                bottom: right_card.top + 31.0 * sc,
+                left: right_card.left + 18.0 * sc,
+                top: right_card.top + 8.0 * sc,
+                right: lat_badge.left - 10.0 * sc,
+                bottom: right_card.top + 34.0 * sc,
             },
             12.5 * sc,
             1,
@@ -541,20 +545,20 @@ impl FluentDialogModel for CompareModel {
             false,
         );
         c.draw_line(
-            right_card.left + 12.0 * sc,
-            right_card.top + 36.0 * sc,
-            right_card.right - 12.0 * sc,
-            right_card.top + 36.0 * sc,
-            pal.border,
-            0.55,
+            right_card.left + 16.0 * sc,
+            right_card.top + 40.0 * sc,
+            right_card.right - 16.0 * sc,
+            right_card.top + 40.0 * sc,
+            hairline_rgb,
+            hairline_alpha,
             1.0,
         );
         if let Some(ss) = self.review_box.scroll_state() {
             let tr = D2D_RECT_F {
-                left: right_card.right - 10.0 * sc,
-                top: right_card.top + 42.0 * sc,
-                right: right_card.right - 2.0 * sc,
-                bottom: right_card.bottom - 10.0 * sc,
+                left: right_card.right - 11.0 * sc,
+                top: right_card.top + 48.0 * sc,
+                right: right_card.right - 3.0 * sc,
+                bottom: right_card.bottom - 12.0 * sc,
             };
             self.review_track = Some(tr);
             c.draw_fluent_scrollbar(
@@ -571,36 +575,36 @@ impl FluentDialogModel for CompareModel {
         }
 
         // --- Footer Bar ---
-        let by = h - 50.0 * sc;
+        let by = h - 52.0 * sc;
         let bh = 34.0 * sc;
         let has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
         let can_adopt = has_review && !self.running;
 
         let b_close = D2D_RECT_F {
-            left: w - 20.0 * sc - 76.0 * sc,
+            left: w - pad_x - 78.0 * sc,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - pad_x,
             bottom: by + bh,
         };
         let b_adopt = D2D_RECT_F {
-            left: b_close.left - 8.0 * sc - 118.0 * sc,
+            left: b_close.left - 10.0 * sc - 122.0 * sc,
             top: by,
-            right: b_close.left - 8.0 * sc,
+            right: b_close.left - 10.0 * sc,
             bottom: by + bh,
         };
         let b_copy = D2D_RECT_F {
-            left: b_adopt.left - 8.0 * sc - 124.0 * sc,
+            left: b_adopt.left - 10.0 * sc - 128.0 * sc,
             top: by,
-            right: b_adopt.left - 8.0 * sc,
+            right: b_adopt.left - 10.0 * sc,
             bottom: by + bh,
         };
 
         c.draw_text(
             &self.status,
             D2D_RECT_F {
-                left: 20.0 * sc,
+                left: pad_x,
                 top: by,
-                right: (b_copy.left - 12.0 * sc).max(160.0 * sc),
+                right: (b_copy.left - 14.0 * sc).max(160.0 * sc),
                 bottom: by + bh,
             },
             11.5 * sc,
@@ -919,8 +923,8 @@ where
     run_fluent_dialog(
         owner,
         "多引擎精翻复核对照",
-        900,
-        600,
+        920,
+        630,
         palette,
         move |hwnd, dpi, _font| {
             let mut source_box = RichEditBox::create_with_scrollbar(

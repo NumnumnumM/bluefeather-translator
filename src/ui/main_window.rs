@@ -985,22 +985,24 @@ impl MainInner {
             } else {
                 self.px(24)
             };
-            let pad_x = self.px(18);
+            let pad_x = self.px(20);
             let pad_y = self.px(14);
-            let gap = self.px(14);
+            let gap = self.px(16);
             let card_top = topbar_h + pad_y;
-            let card_bot = (h - footer_h - status_h - pad_y).max(card_top + self.px(96));
+            let card_bot = (h - footer_h - status_h - pad_y).max(card_top + self.px(110));
             let card_w = ((w - pad_x * 2 - gap) / 2).max(self.px(200));
 
             let card_head = self.px(42);
-            let card_foot = self.px(32);
-            let inner_pad = self.px(14);
+            let card_foot = self.px(34);
+            let inner_pad_x = self.px(18);
+            let inner_pad_top = self.px(12);
+            let inner_pad_bot = self.px(8);
 
-            let left_x = pad_x + inner_pad;
-            let right_x = pad_x + card_w + gap + inner_pad;
-            let ed_top = card_top + card_head;
-            let ed_h = (card_bot - card_foot - ed_top).max(self.px(28));
-            let ed_w = (card_w - inner_pad * 2).max(self.px(80));
+            let left_x = pad_x + inner_pad_x;
+            let right_x = pad_x + card_w + gap + inner_pad_x;
+            let ed_top = card_top + card_head + inner_pad_top;
+            let ed_h = (card_bot - card_foot - inner_pad_bot - ed_top).max(self.px(28));
+            let ed_w = (card_w - inner_pad_x * 2).max(self.px(80));
 
             self.source_box.set_bounds(left_x, ed_top, ed_w, ed_h);
             self.result_box.set_bounds(right_x, ed_top, ed_w, ed_h);
@@ -1014,14 +1016,16 @@ impl MainInner {
                 && self.state.model_settings.backend == "cloud";
             if show_cloud {
                 let sc = self.dpi as f32 / 96.0;
-                let rail_w = self.px(192);
-                let content_x = rail_w + self.px(26);
-                let content_w = (w - content_x - self.px(26)).min(self.px(740)).max(self.px(320));
-                let field_x = content_x + self.px(124);
-                let field_w = (content_w - self.px(150)).max(self.px(120));
+                let rail_w = self.px(204);
+                let content_x = rail_w + self.px(28);
+                let content_w = (w - content_x - self.px(28)).min(self.px(740)).max(self.px(320));
+                let shell_left = content_x + self.px(116);
+                let field_x = shell_left + self.px(12);
+                let field_w = (content_x + content_w - self.px(18) - field_x - self.px(10))
+                    .max(self.px(100));
                 let field_h = self.px(20);
-                let clip_top = self.px(76);
-                let clip_bot = h - self.px(4);
+                let clip_top = self.px(82);
+                let clip_bot = h - self.px(6);
                 let edits = [self.cloud_url_edit, self.cloud_model_edit, self.cloud_key_edit];
                 unsafe {
                     // Atomically reposition all 3 sibling EDITs with SWP_NOCOPYBITS so moving one
@@ -1030,12 +1034,12 @@ impl MainInner {
                     let mut visible_edits = Vec::with_capacity(edits.len());
                     for (i, ed) in edits.into_iter().enumerate() {
                         let shell_top =
-                            ((164.0 + 120.0 + (i as f32) * 38.0 - self.settings_scroll_y) * sc)
+                            ((190.0 + 132.0 + (i as f32) * 44.0 - self.settings_scroll_y) * sc)
                                 .round() as i32;
-                        let shell_bot = shell_top + self.px(30);
-                        let ey = shell_top + self.px(5);
+                        let shell_bot = shell_top + self.px(34);
+                        let ey = shell_top + self.px(7);
                         let ed_w = if i == 2 {
-                            (field_w - self.px(26)).max(self.px(80))
+                            (field_w - self.px(28)).max(self.px(80))
                         } else {
                             field_w
                         };
@@ -1152,14 +1156,14 @@ impl MainInner {
                 let topbar_h = 52.0 * sc;
                 let footer_h = 54.0 * sc;
                 let status_h = if st.status_text.is_empty() { 0.0 } else { 24.0 * sc };
-                let pad_x = 18.0 * sc;
+                let pad_x = 20.0 * sc;
                 let pad_y = 14.0 * sc;
-                let gap = 14.0 * sc;
+                let gap = 16.0 * sc;
                 let card_top = topbar_h + pad_y;
-                let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 96.0 * sc);
+                let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 110.0 * sc);
                 let card_w = ((w - pad_x * 2.0 - gap) * 0.5).max(200.0 * sc);
-                let ed_top = card_top + 42.0 * sc;
-                let ed_bot = (card_bot - 32.0 * sc).max(ed_top + 24.0 * sc);
+                let ed_top = card_top + 54.0 * sc;
+                let ed_bot = (card_bot - 42.0 * sc).max(ed_top + 24.0 * sc);
                 if let Some(ss) = src_scroll {
                     let tr = D2D_RECT_F {
                         left: pad_x + card_w - 12.0 * sc,
@@ -1227,12 +1231,12 @@ impl MainInner {
                 if set_max_scroll > 1.0 {
                     let tr = D2D_RECT_F {
                         left: w - 12.0 * sc,
-                        top: 82.0 * sc,
+                        top: 88.0 * sc,
                         right: w - 2.0 * sc,
-                        bottom: (h - 10.0 * sc).max(106.0 * sc),
+                        bottom: (h - 12.0 * sc).max(112.0 * sc),
                     };
-                    let view_h = ((h / sc) - 75.0).max(60.0);
-                    let content_h = (settings_content_bottom_logical(st) - 75.0).max(view_h);
+                    let view_h = ((h / sc) - 81.0).max(60.0);
+                    let content_h = (settings_content_bottom_logical(st) - 81.0).max(view_h);
                     let ratio_size = (view_h / content_h).clamp(0.14, 0.92);
                     let ratio_top = (set_scroll_y / set_max_scroll).clamp(0.0, 1.0);
                     c.draw_fluent_scrollbar(
@@ -1272,7 +1276,7 @@ impl MainInner {
                                         | MainHit::FavBtn
                                         | MainHit::CopyBtn
                                 ) {
-                                (52.0 + 14.0 + 42.0) * sc
+                                (52.0 + 14.0 + 54.0) * sc
                             } else {
                                 h
                             };
@@ -1496,9 +1500,9 @@ fn paint_translation_view(
     // Brand feather emblem (clean macOS/Apple craft: icon only, no duplicate titlebar text)
     let logo_sz = 26.0 * sc;
     let logo_r = D2D_RECT_F {
-        left: 16.0 * sc,
+        left: 20.0 * sc,
         top: (topbar_h - logo_sz) * 0.5,
-        right: 16.0 * sc + logo_sz,
+        right: 20.0 * sc + logo_sz,
         bottom: (topbar_h + logo_sz) * 0.5,
     };
     c.draw_brand_logo(logo_r);
@@ -1856,16 +1860,16 @@ fn paint_translation_view(
         });
     }
 
-    // 2. Dual Floating Cards Workspace (Apple 14px radius, equal neutral elevation)
-    let pad_x = 18.0 * sc;
+    // 2. Dual Floating Cards Workspace (Apple 14px radius, generous 18px inner typography grid)
+    let pad_x = 20.0 * sc;
     let pad_y = 14.0 * sc;
-    let gap = 14.0 * sc;
+    let gap = 16.0 * sc;
     let card_top = topbar_h + pad_y;
-    let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 96.0 * sc);
+    let card_bot = (h - footer_h - status_h - pad_y).max(card_top + 110.0 * sc);
     let card_w = ((w - pad_x * 2.0 - gap) * 0.5).max(200.0 * sc);
     let card_rad = 14.0 * sc;
-    let head_h = 38.0 * sc;
-    let foot_h = 30.0 * sc;
+    let head_h = 42.0 * sc;
+    let foot_h = 34.0 * sc;
 
     // Left Card: Source (`原文`)
     let left_card = D2D_RECT_F {
@@ -1876,9 +1880,9 @@ fn paint_translation_view(
     };
     c.draw_card(left_card, card_rad, pal.card, pal.border, pal.dark);
     c.draw_line(
-        left_card.left + 14.0 * sc,
+        left_card.left + 18.0 * sc,
         left_card.top + head_h,
-        left_card.right - 14.0 * sc,
+        left_card.right - 18.0 * sc,
         left_card.top + head_h,
         hairline_rgb,
         hairline_alpha,
@@ -1887,9 +1891,9 @@ fn paint_translation_view(
     c.draw_text(
         "原文",
         D2D_RECT_F {
-            left: left_card.left + 16.0 * sc,
+            left: left_card.left + 18.0 * sc,
             top: left_card.top,
-            right: left_card.left + 80.0 * sc,
+            right: left_card.left + 84.0 * sc,
             bottom: left_card.top + head_h,
         },
         12.5 * sc,
@@ -1900,12 +1904,12 @@ fn paint_translation_view(
     );
 
     // Source header borderless micro-buttons: `润色 ▾` + `清空` + `校正原文` + `朗读` icon
-    let mb_h = 24.0 * sc;
+    let mb_h = 26.0 * sc;
     let mb_y = left_card.top + (head_h - mb_h) * 0.5;
     let spk_src_r = D2D_RECT_F {
-        left: left_card.right - 12.0 * sc - 26.0 * sc,
+        left: left_card.right - 14.0 * sc - 26.0 * sc,
         top: mb_y,
-        right: left_card.right - 12.0 * sc,
+        right: left_card.right - 14.0 * sc,
         bottom: mb_y + mb_h,
     };
     c.draw_pill_button_fade(
@@ -2000,9 +2004,9 @@ fn paint_translation_view(
 
     // Source card footer
     c.draw_line(
-        left_card.left + 14.0 * sc,
+        left_card.left + 18.0 * sc,
         left_card.bottom - foot_h,
-        left_card.right - 14.0 * sc,
+        left_card.right - 18.0 * sc,
         left_card.bottom - foot_h,
         hairline_rgb,
         hairline_alpha,
@@ -2016,9 +2020,9 @@ fn paint_translation_view(
     c.draw_text(
         &src_meta,
         D2D_RECT_F {
-            left: left_card.left + 16.0 * sc,
+            left: left_card.left + 18.0 * sc,
             top: left_card.bottom - foot_h,
-            right: left_card.right - 16.0 * sc,
+            right: left_card.right - 18.0 * sc,
             bottom: left_card.bottom,
         },
         11.0 * sc,
@@ -2033,7 +2037,7 @@ fn paint_translation_view(
             D2D_RECT_F {
                 left: left_card.left + 130.0 * sc,
                 top: left_card.bottom - foot_h,
-                right: left_card.right - 16.0 * sc,
+                right: left_card.right - 18.0 * sc,
                 bottom: left_card.bottom,
             },
             10.5 * sc,
@@ -2048,7 +2052,7 @@ fn paint_translation_view(
             D2D_RECT_F {
                 left: left_card.left + 120.0 * sc,
                 top: left_card.bottom - foot_h,
-                right: left_card.right - 16.0 * sc,
+                right: left_card.right - 18.0 * sc,
                 bottom: left_card.bottom,
             },
             10.5 * sc,
@@ -2068,9 +2072,9 @@ fn paint_translation_view(
     };
     c.draw_card(right_card, card_rad, pal.card_result, pal.border, pal.dark);
     c.draw_line(
-        right_card.left + 14.0 * sc,
+        right_card.left + 18.0 * sc,
         right_card.top + head_h,
-        right_card.right - 14.0 * sc,
+        right_card.right - 18.0 * sc,
         right_card.top + head_h,
         hairline_rgb,
         hairline_alpha,
@@ -2079,9 +2083,9 @@ fn paint_translation_view(
     c.draw_text(
         "译文",
         D2D_RECT_F {
-            left: right_card.left + 16.0 * sc,
+            left: right_card.left + 18.0 * sc,
             top: right_card.top,
-            right: right_card.left + 58.0 * sc,
+            right: right_card.left + 60.0 * sc,
             bottom: right_card.top + head_h,
         },
         12.5 * sc,
@@ -2093,9 +2097,9 @@ fn paint_translation_view(
     // Result header borderless micro-buttons: `互换` + `回译` + `收藏` + `复制`
     let copy_w = if st.copied_feedback { 66.0 * sc } else { 58.0 * sc };
     let copy_r = D2D_RECT_F {
-        left: right_card.right - 12.0 * sc - copy_w,
+        left: right_card.right - 14.0 * sc - copy_w,
         top: mb_y,
-        right: right_card.right - 12.0 * sc,
+        right: right_card.right - 14.0 * sc,
         bottom: mb_y + mb_h,
     };
     c.draw_pill_button_fade(
@@ -2237,9 +2241,9 @@ fn paint_translation_view(
 
     // Result card footer
     c.draw_line(
-        right_card.left + 14.0 * sc,
+        right_card.left + 18.0 * sc,
         right_card.bottom - foot_h,
-        right_card.right - 14.0 * sc,
+        right_card.right - 18.0 * sc,
         right_card.bottom - foot_h,
         hairline_rgb,
         hairline_alpha,
@@ -2248,9 +2252,9 @@ fn paint_translation_view(
     c.draw_text(
         &st.model_detail_name,
         D2D_RECT_F {
-            left: right_card.left + 16.0 * sc,
+            left: right_card.left + 18.0 * sc,
             top: right_card.bottom - foot_h,
-            right: right_card.right - 130.0 * sc,
+            right: right_card.right - 134.0 * sc,
             bottom: right_card.bottom,
         },
         11.0 * sc,
@@ -2263,9 +2267,9 @@ fn paint_translation_view(
     c.draw_text(
         &typo_meta,
         D2D_RECT_F {
-            left: right_card.right - 140.0 * sc,
+            left: right_card.right - 144.0 * sc,
             top: right_card.bottom - foot_h,
-            right: right_card.right - 16.0 * sc,
+            right: right_card.right - 18.0 * sc,
             bottom: right_card.bottom,
         },
         11.0 * sc,
@@ -2448,15 +2452,15 @@ fn settings_content_bottom_logical(st: &MainViewState) -> f32 {
     match st.section {
         SettingsSection::Model => {
             if st.model_settings.backend == "cloud" {
-                548.0
+                618.0
             } else {
-                472.0
+                530.0
             }
         }
-        SettingsSection::Display => 426.0,
-        SettingsSection::Interaction => 446.0,
-        SettingsSection::Data => 524.0,
-        SettingsSection::About => 310.0 + (COMPONENTS.len() as f32) * 48.0 + 12.0 + 12.0 + 28.0 + 22.0,
+        SettingsSection::Display => 406.0,
+        SettingsSection::Interaction => 476.0,
+        SettingsSection::Data => 578.0,
+        SettingsSection::About => 340.0 + (COMPONENTS.len() as f32) * 52.0 + 16.0 + 14.0 + 30.0 + 28.0,
     }
 }
 
@@ -2479,7 +2483,7 @@ fn paint_settings_view(
     hits: &mut Vec<HitBox<MainHit>>,
 ) {
     let pal = st.palette;
-    let rail_w = 192.0 * sc;
+    let rail_w = 204.0 * sc;
     let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
     let hairline_alpha = if pal.dark { 0.065 } else { 0.06 };
     let card_rad = 14.0 * sc;
@@ -2500,16 +2504,16 @@ fn paint_settings_view(
     c.draw_line(rail_w, 0.0, rail_w, h, hairline_rgb, hairline_alpha, 1.0);
 
     let back_r = D2D_RECT_F {
-        left: 12.0 * sc,
+        left: 14.0 * sc,
         top: 12.0 * sc,
-        right: rail_w - 12.0 * sc,
+        right: rail_w - 14.0 * sc,
         bottom: 44.0 * sc,
     };
     c.draw_pill_button_fade(
         back_r,
         "返回翻译",
         Some(IconKind::Back),
-        BtnStyle::Borderless,
+        BtnStyle::NavIdle,
         ht(MainHit::BackBtn),
         pressed == Some(MainHit::BackBtn),
         false,
@@ -2525,10 +2529,10 @@ fn paint_settings_view(
     c.draw_text(
         "设置",
         D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 64.0 * sc,
+            left: 22.0 * sc,
+            top: 66.0 * sc,
             right: rail_w - 16.0 * sc,
-            bottom: 92.0 * sc,
+            bottom: 94.0 * sc,
         },
         17.0 * sc,
         2,
@@ -2544,18 +2548,18 @@ fn paint_settings_view(
         (SettingsSection::Data, MainHit::NavData, "记录与资源", IconKind::History),
         (SettingsSection::About, MainHit::NavAbout, "关于", IconKind::Info),
     ];
-    let mut ny = 102.0 * sc;
+    let mut ny = 104.0 * sc;
     for (sec, hit_id, label, icon) in sections {
         let nr = D2D_RECT_F {
-            left: 12.0 * sc,
+            left: 14.0 * sc,
             top: ny,
-            right: rail_w - 12.0 * sc,
+            right: rail_w - 14.0 * sc,
             bottom: ny + 36.0 * sc,
         };
         let style = if st.section == sec {
             BtnStyle::NavSelected
         } else {
-            BtnStyle::Borderless
+            BtnStyle::NavIdle
         };
         c.draw_pill_button_fade(
             nr,
@@ -2582,22 +2586,22 @@ fn paint_settings_view(
             rect: nr,
             enabled: true,
         });
-        ny += 40.0 * sc;
+        ny += 41.0 * sc;
     }
 
     // Bottom Exit button
     let exit_r = D2D_RECT_F {
-        left: 12.0 * sc,
+        left: 14.0 * sc,
         top: h - 48.0 * sc,
-        right: rail_w - 12.0 * sc,
+        right: rail_w - 14.0 * sc,
         bottom: h - 14.0 * sc,
     };
-    c.draw_line(18.0 * sc, exit_r.top - 8.0 * sc, rail_w - 18.0 * sc, exit_r.top - 8.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+    c.draw_line(18.0 * sc, exit_r.top - 10.0 * sc, rail_w - 18.0 * sc, exit_r.top - 10.0 * sc, hairline_rgb, hairline_alpha, 1.0);
     c.draw_pill_button_fade(
         exit_r,
         "退出应用",
         Some(IconKind::Exit),
-        BtnStyle::Borderless,
+        BtnStyle::NavIdle,
         ht(MainHit::ExitBtn),
         pressed == Some(MainHit::ExitBtn),
         false,
@@ -2624,9 +2628,9 @@ fn paint_settings_view(
         hits,
     );
 
-    // Right Content Area
-    let cx = rail_w + 26.0 * sc;
-    let cw = (w - cx - 26.0 * sc).min(740.0 * sc).max(320.0 * sc);
+    // Right Content Area (airy 28px side margin, clean 80px header)
+    let cx = rail_w + 28.0 * sc;
+    let cw = (w - cx - 28.0 * sc).min(740.0 * sc).max(320.0 * sc);
     let title_right = (cx + cw).min(cap_left - 12.0 * sc);
     let (title, subtitle) = match st.section {
         SettingsSection::Model => ("模型与提示词", "选择本地 GGUF 模型或云端 OpenAI 接口，管理配置、提示词与术语表。"),
@@ -2639,9 +2643,9 @@ fn paint_settings_view(
         title,
         D2D_RECT_F {
             left: cx,
-            top: 16.0 * sc,
+            top: 18.0 * sc,
             right: title_right,
-            bottom: 46.0 * sc,
+            bottom: 48.0 * sc,
         },
         21.0 * sc,
         2,
@@ -2653,9 +2657,9 @@ fn paint_settings_view(
         subtitle,
         D2D_RECT_F {
             left: cx,
-            top: 47.0 * sc,
+            top: 50.0 * sc,
             right: cx + cw,
-            bottom: 67.0 * sc,
+            bottom: 70.0 * sc,
         },
         12.0 * sc,
         0,
@@ -2663,9 +2667,9 @@ fn paint_settings_view(
         pal.muted,
         false,
     );
-    c.draw_line(cx, 74.0 * sc, cx + cw, 74.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+    c.draw_line(cx, 80.0 * sc, cx + cw, 80.0 * sc, hairline_rgb, hairline_alpha, 1.0);
 
-    let scroll_top = 75.0 * sc;
+    let scroll_top = 81.0 * sc;
     let sy = -scroll_y * sc;
     let hits_before = hits.len();
     c.push_clip(D2D_RECT_F {
@@ -2677,34 +2681,34 @@ fn paint_settings_view(
 
     match st.section {
         SettingsSection::Model => {
-            // Card 1: Translation Profile
+            // Card 1: Translation Profile (generous 86px height, symmetric 18px inner padding)
             let c1 = D2D_RECT_F {
                 left: cx,
-                top: 86.0 * sc + sy,
+                top: 92.0 * sc + sy,
                 right: cx + cw,
-                bottom: 154.0 * sc + sy,
+                bottom: 176.0 * sc + sy,
             };
             c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
             c.draw_text(
                 "翻译配置",
                 D2D_RECT_F {
-                    left: c1.left + 16.0 * sc,
-                    top: c1.top + 8.0 * sc,
-                    right: c1.right - 16.0 * sc,
-                    bottom: c1.top + 28.0 * sc,
+                    left: c1.left + 18.0 * sc,
+                    top: c1.top + 14.0 * sc,
+                    right: c1.right - 18.0 * sc,
+                    bottom: c1.top + 34.0 * sc,
                 },
-                12.5 * sc,
+                13.0 * sc,
                 2,
                 0,
                 pal.ink,
                 false,
             );
-            let py = c1.top + 32.0 * sc;
-            let ph = 28.0 * sc;
-            let del_r = D2D_RECT_F { left: c1.right - 16.0 * sc - 56.0 * sc, top: py, right: c1.right - 16.0 * sc, bottom: py + ph };
-            let ren_r = D2D_RECT_F { left: del_r.left - 6.0 * sc - 62.0 * sc, top: py, right: del_r.left - 6.0 * sc, bottom: py + ph };
-            let sav_r = D2D_RECT_F { left: ren_r.left - 6.0 * sc - 68.0 * sc, top: py, right: ren_r.left - 6.0 * sc, bottom: py + ph };
-            let pk_r = D2D_RECT_F { left: c1.left + 16.0 * sc, top: py, right: (sav_r.left - 10.0 * sc).max(c1.left + 140.0 * sc), bottom: py + ph };
+            let py = c1.top + 40.0 * sc;
+            let ph = 30.0 * sc;
+            let del_r = D2D_RECT_F { left: c1.right - 18.0 * sc - 58.0 * sc, top: py, right: c1.right - 18.0 * sc, bottom: py + ph };
+            let ren_r = D2D_RECT_F { left: del_r.left - 8.0 * sc - 64.0 * sc, top: py, right: del_r.left - 8.0 * sc, bottom: py + ph };
+            let sav_r = D2D_RECT_F { left: ren_r.left - 8.0 * sc - 70.0 * sc, top: py, right: ren_r.left - 8.0 * sc, bottom: py + ph };
+            let pk_r = D2D_RECT_F { left: c1.left + 18.0 * sc, top: py, right: (sav_r.left - 12.0 * sc).max(c1.left + 140.0 * sc), bottom: py + ph };
 
             c.draw_pill_button_fade(pk_r, &format!("{}  ▾", st.active_profile), None, BtnStyle::Secondary, ht(MainHit::ProfilePicker), pressed == Some(MainHit::ProfilePicker), false, dpi, &pal);
             c.draw_pill_button_fade(sav_r, "另存为", None, BtnStyle::Secondary, ht(MainHit::ProfileSaveAs), pressed == Some(MainHit::ProfileSaveAs), false, dpi, &pal);
@@ -2719,15 +2723,15 @@ fn paint_settings_view(
             let is_cloud = st.model_settings.backend == "cloud";
             let c2 = D2D_RECT_F {
                 left: cx,
-                top: 164.0 * sc + sy,
+                top: 190.0 * sc + sy,
                 right: cx + cw,
-                bottom: (if is_cloud { 446.0 } else { 378.0 }) * sc + sy,
+                bottom: (if is_cloud { 506.0 } else { 418.0 }) * sc + sy,
             };
             c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             c.draw_text(
                 "模型来源",
-                D2D_RECT_F { left: c2.left + 16.0 * sc, top: c2.top + 10.0 * sc, right: c2.right - 16.0 * sc, bottom: c2.top + 32.0 * sc },
-                12.5 * sc,
+                D2D_RECT_F { left: c2.left + 18.0 * sc, top: c2.top + 14.0 * sc, right: c2.right - 18.0 * sc, bottom: c2.top + 36.0 * sc },
+                13.0 * sc,
                 2,
                 0,
                 pal.ink,
@@ -2735,12 +2739,12 @@ fn paint_settings_view(
             );
             // Segmented control
             let seg_shell = D2D_RECT_F {
-                left: c2.left + 16.0 * sc,
-                top: c2.top + 38.0 * sc,
-                right: c2.left + 320.0 * sc,
-                bottom: c2.top + 70.0 * sc,
+                left: c2.left + 18.0 * sc,
+                top: c2.top + 44.0 * sc,
+                right: c2.left + 328.0 * sc,
+                bottom: c2.top + 78.0 * sc,
             };
-            c.fill_round_rect(seg_shell, 9.0 * sc, pal.subtle, 1.0);
+            c.fill_round_rect(seg_shell, 9.5 * sc, pal.subtle, 1.0);
             let seg_l = D2D_RECT_F { left: seg_shell.left + 3.0 * sc, top: seg_shell.top + 3.0 * sc, right: (seg_shell.left + seg_shell.right) * 0.5 - 1.5 * sc, bottom: seg_shell.bottom - 3.0 * sc };
             let seg_r = D2D_RECT_F { left: (seg_shell.left + seg_shell.right) * 0.5 + 1.5 * sc, top: seg_shell.top + 3.0 * sc, right: seg_shell.right - 3.0 * sc, bottom: seg_shell.bottom - 3.0 * sc };
             c.draw_pill_button_fade(seg_l, "本地模型 (GGUF)", None, if !is_cloud { BtnStyle::Primary } else { BtnStyle::Borderless }, ht(MainHit::SegLocal), pressed == Some(MainHit::SegLocal), false, dpi, &pal);
@@ -2749,8 +2753,8 @@ fn paint_settings_view(
             hits.push(HitBox { id: MainHit::SegCloud, rect: seg_r, enabled: true });
 
             if !is_cloud {
-                let y1 = c2.top + 86.0 * sc;
-                c.draw_text("模型文件", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y1, right: c2.left + 96.0 * sc, bottom: y1 + 28.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
+                let y1 = c2.top + 94.0 * sc;
+                c.draw_text("模型文件", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y1, right: c2.left + 100.0 * sc, bottom: y1 + 30.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
                 let mp_label = st
                     .model_settings
                     .model_path
@@ -2758,18 +2762,18 @@ fn paint_settings_view(
                     .and_then(|p| p.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| format!("默认 ({MODEL_FILE})"));
-                let br_btn = D2D_RECT_F { left: c2.right - 16.0 * sc - 84.0 * sc, top: y1, right: c2.right - 16.0 * sc, bottom: y1 + 28.0 * sc };
-                let mgr_btn = D2D_RECT_F { left: br_btn.left - 6.0 * sc - 88.0 * sc, top: y1, right: br_btn.left - 6.0 * sc, bottom: y1 + 28.0 * sc };
-                c.draw_text(&mp_label, D2D_RECT_F { left: c2.left + 104.0 * sc, top: y1, right: mgr_btn.left - 10.0 * sc, bottom: y1 + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
+                let br_btn = D2D_RECT_F { left: c2.right - 18.0 * sc - 86.0 * sc, top: y1, right: c2.right - 18.0 * sc, bottom: y1 + 30.0 * sc };
+                let mgr_btn = D2D_RECT_F { left: br_btn.left - 8.0 * sc - 90.0 * sc, top: y1, right: br_btn.left - 8.0 * sc, bottom: y1 + 30.0 * sc };
+                c.draw_text(&mp_label, D2D_RECT_F { left: c2.left + 108.0 * sc, top: y1, right: mgr_btn.left - 12.0 * sc, bottom: y1 + 30.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
                 c.draw_pill_button_fade(mgr_btn, "模型管理…", None, BtnStyle::SoftAccent, ht(MainHit::ManageModels), pressed == Some(MainHit::ManageModels), false, dpi, &pal);
                 c.draw_pill_button_fade(br_btn, "浏览模型…", None, BtnStyle::Secondary, ht(MainHit::BrowseModel), pressed == Some(MainHit::BrowseModel), false, dpi, &pal);
                 hits.push(HitBox { id: MainHit::ManageModels, rect: mgr_btn, enabled: true });
                 hits.push(HitBox { id: MainHit::BrowseModel, rect: br_btn, enabled: true });
 
-                let y2 = y1 + 42.0 * sc;
-                c.draw_text("推理设备", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y2, right: c2.left + 96.0 * sc, bottom: y2 + 28.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
-                let da = D2D_RECT_F { left: c2.left + 104.0 * sc, top: y2, right: c2.left + 236.0 * sc, bottom: y2 + 28.0 * sc };
-                let dc = D2D_RECT_F { left: da.right + 8.0 * sc, top: y2, right: da.right + 108.0 * sc, bottom: y2 + 28.0 * sc };
+                let y2 = y1 + 44.0 * sc;
+                c.draw_text("推理设备", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y2, right: c2.left + 100.0 * sc, bottom: y2 + 30.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
+                let da = D2D_RECT_F { left: c2.left + 108.0 * sc, top: y2, right: c2.left + 244.0 * sc, bottom: y2 + 30.0 * sc };
+                let dc = D2D_RECT_F { left: da.right + 8.0 * sc, top: y2, right: da.right + 108.0 * sc, bottom: y2 + 30.0 * sc };
                 let is_cpu = st.inference_device == "cpu";
                 c.draw_pill_button_fade(da, "自动（GPU 优先）", None, if !is_cpu { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(MainHit::DevAuto), pressed == Some(MainHit::DevAuto), false, dpi, &pal);
                 c.draw_pill_button_fade(dc, "仅 CPU", None, if is_cpu { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(MainHit::DevCpu), pressed == Some(MainHit::DevCpu), false, dpi, &pal);
@@ -2778,9 +2782,9 @@ fn paint_settings_view(
 
                 let y3 = y2 + 44.0 * sc;
                 let state_desc = format!("{} · {}", st.model_detail_name, st.model_detail_device);
-                c.draw_text(&state_desc, D2D_RECT_F { left: c2.left + 16.0 * sc, top: y3, right: c2.right - 210.0 * sc, bottom: y3 + 28.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
-                let ul = D2D_RECT_F { left: c2.right - 16.0 * sc - 78.0 * sc, top: y3, right: c2.right - 16.0 * sc, bottom: y3 + 28.0 * sc };
-                let ld = D2D_RECT_F { left: ul.left - 8.0 * sc - 96.0 * sc, top: y3, right: ul.left - 8.0 * sc, bottom: y3 + 28.0 * sc };
+                c.draw_text(&state_desc, D2D_RECT_F { left: c2.left + 18.0 * sc, top: y3, right: c2.right - 216.0 * sc, bottom: y3 + 30.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
+                let ul = D2D_RECT_F { left: c2.right - 18.0 * sc - 80.0 * sc, top: y3, right: c2.right - 18.0 * sc, bottom: y3 + 30.0 * sc };
+                let ld = D2D_RECT_F { left: ul.left - 8.0 * sc - 98.0 * sc, top: y3, right: ul.left - 8.0 * sc, bottom: y3 + 30.0 * sc };
                 let ld_label = if st.model_state == "ready" { "重新加载" } else { "加载模型" };
                 c.draw_pill_button_fade(ld, ld_label, Some(IconKind::Reload), BtnStyle::SoftAccent, ht(MainHit::ModelLoadBtn), pressed == Some(MainHit::ModelLoadBtn), st.model_state == "loading", dpi, &pal);
                 c.draw_pill_button_fade(ul, "卸载释放", None, BtnStyle::Secondary, ht(MainHit::ModelUnloadBtn), pressed == Some(MainHit::ModelUnloadBtn), st.model_state != "ready", dpi, &pal);
@@ -2788,10 +2792,10 @@ fn paint_settings_view(
                 hits.push(HitBox { id: MainHit::ModelUnloadBtn, rect: ul, enabled: st.model_state == "ready" });
             } else {
                 // Provider presets & /models discovery row
-                let py_row = c2.top + 80.0 * sc;
+                let py_row = c2.top + 90.0 * sc;
                 c.draw_text(
                     "快捷预设",
-                    D2D_RECT_F { left: c2.left + 16.0 * sc, top: py_row, right: c2.left + 108.0 * sc, bottom: py_row + 28.0 * sc },
+                    D2D_RECT_F { left: c2.left + 18.0 * sc, top: py_row, right: c2.left + 110.0 * sc, bottom: py_row + 30.0 * sc },
                     12.0 * sc,
                     0,
                     0,
@@ -2799,16 +2803,16 @@ fn paint_settings_view(
                     false,
                 );
                 let preset_r = D2D_RECT_F {
-                    left: c2.left + 114.0 * sc,
+                    left: c2.left + 116.0 * sc,
                     top: py_row,
-                    right: c2.left + 228.0 * sc,
-                    bottom: py_row + 28.0 * sc,
+                    right: c2.left + 232.0 * sc,
+                    bottom: py_row + 30.0 * sc,
                 };
                 let fetch_r = D2D_RECT_F {
                     left: preset_r.right + 8.0 * sc,
                     top: py_row,
-                    right: preset_r.right + 96.0 * sc,
-                    bottom: py_row + 28.0 * sc,
+                    right: preset_r.right + 98.0 * sc,
+                    bottom: py_row + 30.0 * sc,
                 };
                 c.draw_pill_button_fade(
                     preset_r,
@@ -2834,14 +2838,14 @@ fn paint_settings_view(
                 );
                 hits.push(HitBox { id: MainHit::CloudPresetBtn, rect: preset_r, enabled: true });
                 hits.push(HitBox { id: MainHit::CloudFetchModelsBtn, rect: fetch_r, enabled: !st.cloud_fetching_models });
-                if c2.right - 16.0 * sc - (fetch_r.right + 10.0 * sc) >= 110.0 * sc {
+                if c2.right - 18.0 * sc - (fetch_r.right + 12.0 * sc) >= 110.0 * sc {
                     c.draw_text(
                         "支持 OpenAI 兼容 /models",
                         D2D_RECT_F {
-                            left: fetch_r.right + 10.0 * sc,
+                            left: fetch_r.right + 12.0 * sc,
                             top: py_row,
-                            right: c2.right - 16.0 * sc,
-                            bottom: py_row + 28.0 * sc,
+                            right: c2.right - 18.0 * sc,
+                            bottom: py_row + 30.0 * sc,
                         },
                         11.0 * sc,
                         0,
@@ -2851,13 +2855,13 @@ fn paint_settings_view(
                     );
                 }
 
-                // Cloud fields labels + Apple rounded input shells (native HWND edits placed by layout())
+                // Cloud fields labels + Apple 34px rounded input shells (native HWND edits placed with 12px inner padding)
                 let labels = ["API 地址", "模型名称", "API 密钥"];
                 for (i, lbl) in labels.iter().enumerate() {
-                    let y = c2.top + (120.0 + (i as f32) * 38.0) * sc;
+                    let y = c2.top + (132.0 + (i as f32) * 44.0) * sc;
                     c.draw_text(
                         lbl,
-                        D2D_RECT_F { left: c2.left + 16.0 * sc, top: y, right: c2.left + 108.0 * sc, bottom: y + 30.0 * sc },
+                        D2D_RECT_F { left: c2.left + 18.0 * sc, top: y, right: c2.left + 110.0 * sc, bottom: y + 34.0 * sc },
                         12.0 * sc,
                         0,
                         0,
@@ -2865,24 +2869,30 @@ fn paint_settings_view(
                         false,
                     );
                     let shell = D2D_RECT_F {
-                        left: c2.left + 114.0 * sc,
+                        left: c2.left + 116.0 * sc,
                         top: y,
-                        right: c2.right - 16.0 * sc,
-                        bottom: y + 30.0 * sc,
+                        right: c2.right - 18.0 * sc,
+                        bottom: y + 34.0 * sc,
                     };
-                    c.fill_round_rect(shell, 8.0 * sc, pal.card, 1.0);
+                    c.fill_round_rect(shell, 9.0 * sc, pal.card, 1.0);
                     if focused_cloud_edit == Some(i) {
-                        c.stroke_round_rect(shell, 8.0 * sc, pal.accent, 1.0, 1.5 * sc);
+                        c.stroke_round_rect(shell, 9.0 * sc, pal.accent, 1.0, 1.5 * sc);
                     } else {
-                        c.stroke_round_rect(shell, 8.0 * sc, pal.border, 1.0, 1.0);
+                        c.stroke_round_rect(
+                            shell,
+                            9.0 * sc,
+                            hairline_rgb,
+                            if pal.dark { 0.12 } else { 0.10 },
+                            1.0,
+                        );
                     }
                     if i == 2 {
-                        let eye_w = 26.0 * sc;
+                        let eye_w = 28.0 * sc;
                         let eye_r = D2D_RECT_F {
-                            left: shell.right - 2.0 * sc - eye_w,
-                            top: shell.top + 2.0 * sc,
-                            right: shell.right - 2.0 * sc,
-                            bottom: shell.bottom - 2.0 * sc,
+                            left: shell.right - 3.0 * sc - eye_w,
+                            top: shell.top + 3.0 * sc,
+                            right: shell.right - 3.0 * sc,
+                            bottom: shell.bottom - 3.0 * sc,
                         };
                         c.draw_pill_button_fade(
                             eye_r,
@@ -2906,9 +2916,9 @@ fn paint_settings_view(
                         });
                     }
                 }
-                let by = c2.bottom - 42.0 * sc;
-                let sv = D2D_RECT_F { left: c2.right - 16.0 * sc - 96.0 * sc, top: by, right: c2.right - 16.0 * sc, bottom: by + 28.0 * sc };
-                let ts = D2D_RECT_F { left: sv.left - 8.0 * sc - 92.0 * sc, top: by, right: sv.left - 8.0 * sc, bottom: by + 28.0 * sc };
+                let by = c2.bottom - 48.0 * sc;
+                let sv = D2D_RECT_F { left: c2.right - 18.0 * sc - 98.0 * sc, top: by, right: c2.right - 18.0 * sc, bottom: by + 32.0 * sc };
+                let ts = D2D_RECT_F { left: sv.left - 8.0 * sc - 94.0 * sc, top: by, right: sv.left - 8.0 * sc, bottom: by + 32.0 * sc };
                 c.draw_pill_button_fade(ts, if st.cloud_testing { "测试中…" } else { "测试连接" }, None, BtnStyle::Secondary, ht(MainHit::CloudTestBtn), pressed == Some(MainHit::CloudTestBtn), st.cloud_testing, dpi, &pal);
                 c.draw_pill_button_fade(sv, "保存配置", None, BtnStyle::Primary, ht(MainHit::CloudSaveBtn), pressed == Some(MainHit::CloudSaveBtn), false, dpi, &pal);
                 hits.push(HitBox { id: MainHit::CloudTestBtn, rect: ts, enabled: !st.cloud_testing });
@@ -2917,7 +2927,7 @@ fn paint_settings_view(
                 if !st.cloud_feedback.is_empty() {
                     c.draw_text(
                         &st.cloud_feedback,
-                        D2D_RECT_F { left: c2.left + 16.0 * sc, top: by, right: ts.left - 10.0 * sc, bottom: by + 28.0 * sc },
+                        D2D_RECT_F { left: c2.left + 18.0 * sc, top: by, right: ts.left - 12.0 * sc, bottom: by + 32.0 * sc },
                         11.5 * sc,
                         0,
                         0,
@@ -2928,8 +2938,8 @@ fn paint_settings_view(
             }
 
             // Card 3: Prompt & Glossary
-            let c3_top = c2.bottom + 12.0 * sc;
-            let c3 = D2D_RECT_F { left: cx, top: c3_top, right: cx + cw, bottom: c3_top + 66.0 * sc };
+            let c3_top = c2.bottom + 14.0 * sc;
+            let c3 = D2D_RECT_F { left: cx, top: c3_top, right: cx + cw, bottom: c3_top + 72.0 * sc };
             c.draw_card(c3, card_rad, pal.card, pal.border, pal.dark);
             let p_desc = if st.model_settings.prompt_template.is_some() {
                 "提示词：已自定义"
@@ -2943,15 +2953,15 @@ fn paint_settings_view(
             );
             c.draw_text(
                 &format!("{p_desc}    ·    {g_desc}"),
-                D2D_RECT_F { left: c3.left + 16.0 * sc, top: c3.top, right: c3.right - 220.0 * sc, bottom: c3.bottom },
-                12.0 * sc,
+                D2D_RECT_F { left: c3.left + 18.0 * sc, top: c3.top, right: c3.right - 224.0 * sc, bottom: c3.bottom },
+                12.5 * sc,
                 0,
                 0,
                 pal.ink,
                 false,
             );
-            let gl_r = D2D_RECT_F { left: c3.right - 16.0 * sc - 88.0 * sc, top: c3.top + 19.0 * sc, right: c3.right - 16.0 * sc, bottom: c3.top + 47.0 * sc };
-            let pr_r = D2D_RECT_F { left: gl_r.left - 8.0 * sc - 98.0 * sc, top: c3.top + 19.0 * sc, right: gl_r.left - 8.0 * sc, bottom: c3.top + 47.0 * sc };
+            let gl_r = D2D_RECT_F { left: c3.right - 18.0 * sc - 90.0 * sc, top: c3.top + 21.0 * sc, right: c3.right - 18.0 * sc, bottom: c3.top + 51.0 * sc };
+            let pr_r = D2D_RECT_F { left: gl_r.left - 8.0 * sc - 100.0 * sc, top: c3.top + 21.0 * sc, right: gl_r.left - 8.0 * sc, bottom: c3.top + 51.0 * sc };
             c.draw_pill_button_fade(pr_r, "编辑提示词", None, BtnStyle::Secondary, ht(MainHit::EditPromptBtn), pressed == Some(MainHit::EditPromptBtn), false, dpi, &pal);
             c.draw_pill_button_fade(gl_r, "术语表…", None, BtnStyle::Secondary, ht(MainHit::EditGlossaryBtn), pressed == Some(MainHit::EditGlossaryBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::EditPromptBtn, rect: pr_r, enabled: true });
@@ -2959,57 +2969,59 @@ fn paint_settings_view(
         }
 
         SettingsSection::Display => {
-            let split = (cw * 0.58).max(276.0 * sc).min((cw - 140.0 * sc).max(240.0 * sc));
-            let left = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + split, bottom: 404.0 * sc + sy };
+            // Exact symmetrical 5-row proportions (zero awkward bottom void!)
+            let split = (cw * 0.57).max(284.0 * sc).min((cw - 160.0 * sc).max(250.0 * sc));
+            let card_bot_y = 378.0 * sc + sy;
+            let left = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + split, bottom: card_bot_y };
             c.draw_card(left, card_rad, pal.card, pal.border, pal.dark);
 
             // Row 1: Font Family
-            let r1y = left.top + 16.0 * sc;
-            c.draw_text("译文字体", D2D_RECT_F { left: left.left + 16.0 * sc, top: r1y, right: left.left + 110.0 * sc, bottom: r1y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
+            let r1y = left.top + 18.0 * sc;
+            c.draw_text("译文字体", D2D_RECT_F { left: left.left + 18.0 * sc, top: r1y, right: left.left + 114.0 * sc, bottom: r1y + 30.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
             let fam_label = FONT_CHOICES
                 .iter()
                 .find(|(_, v)| *v == st.display.font_family)
                 .map(|(l, _)| *l)
                 .unwrap_or("默认（随应用）");
-            let fp_r = D2D_RECT_F { left: left.right - 16.0 * sc - 170.0 * sc, top: r1y, right: left.right - 16.0 * sc, bottom: r1y + 28.0 * sc };
+            let fp_r = D2D_RECT_F { left: left.right - 18.0 * sc - 172.0 * sc, top: r1y, right: left.right - 18.0 * sc, bottom: r1y + 30.0 * sc };
             c.draw_pill_button_fade(fp_r, &format!("{fam_label} ▾"), None, BtnStyle::Secondary, ht(MainHit::FontPicker), pressed == Some(MainHit::FontPicker), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::FontPicker, rect: fp_r, enabled: true });
 
             // Row 2: Font Size
-            let r2y = r1y + 52.0 * sc;
-            c.draw_line(left.left + 16.0 * sc, r2y - 12.0 * sc, left.right - 16.0 * sc, r2y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            c.draw_text("译文字号", D2D_RECT_F { left: left.left + 16.0 * sc, top: r2y, right: left.left + 120.0 * sc, bottom: r2y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
-            let fp = D2D_RECT_F { left: left.right - 16.0 * sc - 30.0 * sc, top: r2y, right: left.right - 16.0 * sc, bottom: r2y + 28.0 * sc };
-            let fm = D2D_RECT_F { left: fp.left - 66.0 * sc - 30.0 * sc, top: r2y, right: fp.left - 66.0 * sc, bottom: r2y + 28.0 * sc };
+            let r2y = r1y + 54.0 * sc;
+            c.draw_line(left.left + 18.0 * sc, r2y - 12.0 * sc, left.right - 18.0 * sc, r2y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            c.draw_text("译文字号", D2D_RECT_F { left: left.left + 18.0 * sc, top: r2y, right: left.left + 120.0 * sc, bottom: r2y + 30.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
+            let fp = D2D_RECT_F { left: left.right - 18.0 * sc - 30.0 * sc, top: r2y, right: left.right - 18.0 * sc, bottom: r2y + 30.0 * sc };
+            let fm = D2D_RECT_F { left: fp.left - 66.0 * sc - 30.0 * sc, top: r2y, right: fp.left - 66.0 * sc, bottom: r2y + 30.0 * sc };
             c.draw_pill_button_fade(fm, "−", None, BtnStyle::Secondary, ht(MainHit::FontSizeMinus), pressed == Some(MainHit::FontSizeMinus), st.display.font_size <= MIN_FONT_SIZE, dpi, &pal);
-            c.draw_text(&format!("{} pt", st.display.font_size), D2D_RECT_F { left: fm.right, top: r2y, right: fp.left, bottom: r2y + 28.0 * sc }, 12.5 * sc, 1, 1, pal.ink, false);
+            c.draw_text(&format!("{} pt", st.display.font_size), D2D_RECT_F { left: fm.right, top: r2y, right: fp.left, bottom: r2y + 30.0 * sc }, 12.5 * sc, 1, 1, pal.ink, false);
             c.draw_pill_button_fade(fp, "+", None, BtnStyle::Secondary, ht(MainHit::FontSizePlus), pressed == Some(MainHit::FontSizePlus), st.display.font_size >= MAX_FONT_SIZE, dpi, &pal);
             hits.push(HitBox { id: MainHit::FontSizeMinus, rect: fm, enabled: st.display.font_size > MIN_FONT_SIZE });
             hits.push(HitBox { id: MainHit::FontSizePlus, rect: fp, enabled: st.display.font_size < MAX_FONT_SIZE });
 
             // Row 3: Spacing
-            let r3y = r2y + 52.0 * sc;
-            c.draw_line(left.left + 16.0 * sc, r3y - 12.0 * sc, left.right - 16.0 * sc, r3y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            c.draw_text("译文间距", D2D_RECT_F { left: left.left + 16.0 * sc, top: r3y, right: left.left + 120.0 * sc, bottom: r3y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
-            let sp_p = D2D_RECT_F { left: left.right - 16.0 * sc - 30.0 * sc, top: r3y, right: left.right - 16.0 * sc, bottom: r3y + 28.0 * sc };
-            let sp_m = D2D_RECT_F { left: sp_p.left - 66.0 * sc - 30.0 * sc, top: r3y, right: sp_p.left - 66.0 * sc, bottom: r3y + 28.0 * sc };
+            let r3y = r2y + 54.0 * sc;
+            c.draw_line(left.left + 18.0 * sc, r3y - 12.0 * sc, left.right - 18.0 * sc, r3y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            c.draw_text("译文间距", D2D_RECT_F { left: left.left + 18.0 * sc, top: r3y, right: left.left + 120.0 * sc, bottom: r3y + 30.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
+            let sp_p = D2D_RECT_F { left: left.right - 18.0 * sc - 30.0 * sc, top: r3y, right: left.right - 18.0 * sc, bottom: r3y + 30.0 * sc };
+            let sp_m = D2D_RECT_F { left: sp_p.left - 66.0 * sc - 30.0 * sc, top: r3y, right: sp_p.left - 66.0 * sc, bottom: r3y + 30.0 * sc };
             c.draw_pill_button_fade(sp_m, "−", None, BtnStyle::Secondary, ht(MainHit::SpacingMinus), pressed == Some(MainHit::SpacingMinus), st.display.spacing <= MIN_SPACING, dpi, &pal);
-            c.draw_text(&format!("{} px", st.display.spacing), D2D_RECT_F { left: sp_m.right, top: r3y, right: sp_p.left, bottom: r3y + 28.0 * sc }, 12.5 * sc, 1, 1, pal.ink, false);
+            c.draw_text(&format!("{} px", st.display.spacing), D2D_RECT_F { left: sp_m.right, top: r3y, right: sp_p.left, bottom: r3y + 30.0 * sc }, 12.5 * sc, 1, 1, pal.ink, false);
             c.draw_pill_button_fade(sp_p, "+", None, BtnStyle::Secondary, ht(MainHit::SpacingPlus), pressed == Some(MainHit::SpacingPlus), st.display.spacing >= MAX_SPACING, dpi, &pal);
             hits.push(HitBox { id: MainHit::SpacingMinus, rect: sp_m, enabled: st.display.spacing > MIN_SPACING });
             hits.push(HitBox { id: MainHit::SpacingPlus, rect: sp_p, enabled: st.display.spacing < MAX_SPACING });
 
             // Row 4: Hover button size
             let r4y = r3y + 54.0 * sc;
-            c.draw_line(left.left + 16.0 * sc, r4y - 12.0 * sc, left.right - 16.0 * sc, r4y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            c.draw_text("划词按钮大小", D2D_RECT_F { left: left.left + 16.0 * sc, top: r4y, right: left.left + 120.0 * sc, bottom: r4y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
-            let mut bx = left.right - 16.0 * sc - 138.0 * sc;
+            c.draw_line(left.left + 18.0 * sc, r4y - 12.0 * sc, left.right - 18.0 * sc, r4y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            c.draw_text("划词按钮大小", D2D_RECT_F { left: left.left + 18.0 * sc, top: r4y, right: left.left + 120.0 * sc, bottom: r4y + 30.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
+            let mut bx = left.right - 18.0 * sc - 138.0 * sc;
             for (hit, key, lbl) in [
                 (MainHit::BtnSizeSmall, "small", "小"),
                 (MainHit::BtnSizeMedium, "medium", "中"),
                 (MainHit::BtnSizeLarge, "large", "大"),
             ] {
-                let br = D2D_RECT_F { left: bx, top: r4y, right: bx + 42.0 * sc, bottom: r4y + 28.0 * sc };
+                let br = D2D_RECT_F { left: bx, top: r4y, right: bx + 42.0 * sc, bottom: r4y + 30.0 * sc };
                 let on = st.display.button_size == key;
                 c.draw_pill_button_fade(br, lbl, None, if on { BtnStyle::Primary } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: br, enabled: true });
@@ -3018,79 +3030,80 @@ fn paint_settings_view(
 
             // Row 5: Manual Theme Mode (`跟随系统` / `浅色` / `深色`)
             let r5y = r4y + 54.0 * sc;
-            c.draw_line(left.left + 16.0 * sc, r5y - 12.0 * sc, left.right - 16.0 * sc, r5y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            c.draw_text("界面主题", D2D_RECT_F { left: left.left + 16.0 * sc, top: r5y, right: left.left + 84.0 * sc, bottom: r5y + 28.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
-            let mut tx = left.right - 16.0 * sc - 166.0 * sc;
+            c.draw_line(left.left + 18.0 * sc, r5y - 12.0 * sc, left.right - 18.0 * sc, r5y - 12.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            c.draw_text("界面主题", D2D_RECT_F { left: left.left + 18.0 * sc, top: r5y, right: left.left + 90.0 * sc, bottom: r5y + 30.0 * sc }, 12.5 * sc, 1, 0, pal.ink, false);
+            let mut tx = left.right - 18.0 * sc - 168.0 * sc;
             for (hit, key, lbl, bw) in [
                 (MainHit::ThemeSystem, "system", "跟随系统", 68.0 * sc),
-                (MainHit::ThemeLight, "light", "浅色", 44.0 * sc),
-                (MainHit::ThemeDark, "dark", "深色", 44.0 * sc),
+                (MainHit::ThemeLight, "light", "浅色", 45.0 * sc),
+                (MainHit::ThemeDark, "dark", "深色", 45.0 * sc),
             ] {
-                let tr = D2D_RECT_F { left: tx, top: r5y, right: tx + bw, bottom: r5y + 28.0 * sc };
+                let tr = D2D_RECT_F { left: tx, top: r5y, right: tx + bw, bottom: r5y + 30.0 * sc };
                 let on = st.preferences.theme_mode == key;
                 c.draw_pill_button_fade(tr, lbl, None, if on { BtnStyle::Primary } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: tr, enabled: true });
                 tx += bw + 5.0 * sc;
             }
 
-            // Right Live Preview Card
-            let prev = D2D_RECT_F { left: left.right + 16.0 * sc, top: 88.0 * sc + sy, right: cx + cw, bottom: 404.0 * sc + sy };
+            // Right Live Preview Card (symmetric height & generous 16px internal padding)
+            let prev = D2D_RECT_F { left: left.right + 16.0 * sc, top: 92.0 * sc + sy, right: cx + cw, bottom: card_bot_y };
             c.draw_card(prev, card_rad, pal.card, pal.border, pal.dark);
-            c.draw_text("实时预览", D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.top + 12.0 * sc, right: prev.right - 16.0 * sc, bottom: prev.top + 34.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
-            let sample_box = D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.top + 44.0 * sc, right: prev.right - 16.0 * sc, bottom: prev.bottom - 78.0 * sc };
+            c.draw_text("实时预览", D2D_RECT_F { left: prev.left + 18.0 * sc, top: prev.top + 16.0 * sc, right: prev.right - 18.0 * sc, bottom: prev.top + 38.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
+            let sample_box = D2D_RECT_F { left: prev.left + 18.0 * sc, top: prev.top + 48.0 * sc, right: prev.right - 18.0 * sc, bottom: prev.bottom - 72.0 * sc };
             c.fill_round_rect(sample_box, 10.0 * sc, pal.subtle, 1.0);
             c.stroke_round_rect(sample_box, 10.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             let sample_sz = (st.display.font_size as f32 * (96.0 / 72.0)).clamp(10.0, 24.0) * sc;
             c.draw_text_preview(
                 "好的想法始于一个问题。\n每天留一点时间核对译文，细节会更清楚。",
-                D2D_RECT_F { left: sample_box.left + 12.0 * sc, top: sample_box.top + 10.0 * sc, right: sample_box.right - 12.0 * sc, bottom: sample_box.bottom - 8.0 * sc },
+                D2D_RECT_F { left: sample_box.left + 16.0 * sc, top: sample_box.top + 14.0 * sc, right: sample_box.right - 16.0 * sc, bottom: sample_box.bottom - 12.0 * sc },
                 &st.display.font_family,
                 sample_sz,
                 st.display.spacing as f32 * sc,
                 pal.ink,
             );
-            c.draw_text("划词按钮预览", D2D_RECT_F { left: prev.left + 16.0 * sc, top: prev.bottom - 58.0 * sc, right: prev.right - 72.0 * sc, bottom: prev.bottom - 16.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
+            c.draw_text("划词按钮预览", D2D_RECT_F { left: prev.left + 18.0 * sc, top: prev.bottom - 56.0 * sc, right: prev.right - 72.0 * sc, bottom: prev.bottom - 16.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
             let bsz = st.display.button_px() as f32 * sc;
             let badge_r = D2D_RECT_F {
                 left: prev.right - 18.0 * sc - bsz,
-                top: prev.bottom - 37.0 * sc - bsz * 0.5,
+                top: prev.bottom - 36.0 * sc - bsz * 0.5,
                 right: prev.right - 18.0 * sc,
-                bottom: prev.bottom - 37.0 * sc + bsz * 0.5,
+                bottom: prev.bottom - 36.0 * sc + bsz * 0.5,
             };
             c.draw_brand_logo(badge_r);
         }
 
         SettingsSection::Interaction => {
-            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 184.0 * sc + sy };
+            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 196.0 * sc + sy };
             c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
-            c.draw_text("快捷键与应用规则", D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 12.0 * sc, right: c1.right - 120.0 * sc, bottom: c1.top + 34.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
+            c.draw_text("快捷键与应用规则", D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 16.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 38.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
             let sum1 = format!("划词  {}    ·    截屏  {}", st.interaction.selection.label(), st.interaction.screenshot.label());
             let sum2 = format!("原地替换  {}    ·    截屏识字  {}", st.interaction.replace_selection.label(), st.interaction.ocr_only.label());
-            c.draw_text(&sum1, D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 38.0 * sc, right: c1.right - 120.0 * sc, bottom: c1.top + 58.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
-            c.draw_text(&sum2, D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 60.0 * sc, right: c1.right - 120.0 * sc, bottom: c1.top + 80.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
-            let eb = D2D_RECT_F { left: c1.right - 16.0 * sc - 88.0 * sc, top: c1.top + 32.0 * sc, right: c1.right - 16.0 * sc, bottom: c1.top + 62.0 * sc };
+            c.draw_text(&sum1, D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 44.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 64.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
+            c.draw_text(&sum2, D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 66.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 86.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
+            let eb = D2D_RECT_F { left: c1.right - 18.0 * sc - 90.0 * sc, top: c1.top + 36.0 * sc, right: c1.right - 18.0 * sc, bottom: c1.top + 68.0 * sc };
             c.draw_pill_button_fade(eb, "编辑规则", None, BtnStyle::Secondary, ht(MainHit::EditRulesBtn), pressed == Some(MainHit::EditRulesBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::EditRulesBtn, rect: eb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 198.0 * sc + sy, right: cx + cw, bottom: 392.0 * sc + sy };
+            let c2 = D2D_RECT_F { left: cx, top: 210.0 * sc + sy, right: cx + cw, bottom: 416.0 * sc + sy };
             c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
-            draw_toggle_row(c, c2.left, c2.right, c2.top + 14.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", tt(MainHit::TogglePopup, st.preferences.popup_enabled), MainHit::TogglePopup, sc, &pal, hits);
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 66.0 * sc, c2.right - 16.0 * sc, c2.top + 66.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            draw_toggle_row(c, c2.left, c2.right, c2.top + 78.0 * sc, "划词直出词卡", "选中单个词时直接展示结构化词卡释义（免再点击词卡）。", tt(MainHit::ToggleAutoWordCard, st.preferences.auto_word_card_on_single_word), MainHit::ToggleAutoWordCard, sc, &pal, hits);
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 130.0 * sc, c2.right - 16.0 * sc, c2.top + 130.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            draw_toggle_row(c, c2.left, c2.right, c2.top + 142.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", tt(MainHit::ToggleStartup, st.startup_enabled), MainHit::ToggleStartup, sc, &pal, hits);
-            c.draw_text("关闭主窗口后，蓝羽翻译会继续在系统通知区域常驻运行。", D2D_RECT_F { left: cx, top: c2.bottom + 12.0 * sc, right: cx + cw, bottom: c2.bottom + 34.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
+            draw_toggle_row(c, c2.left, c2.right, c2.top + 16.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", tt(MainHit::TogglePopup, st.preferences.popup_enabled), MainHit::TogglePopup, sc, &pal, hits);
+            c.draw_line(c2.left + 18.0 * sc, c2.top + 70.0 * sc, c2.right - 18.0 * sc, c2.top + 70.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            draw_toggle_row(c, c2.left, c2.right, c2.top + 84.0 * sc, "划词直出词卡", "选中单个词时直接展示结构化词卡释义（免再点击词卡）。", tt(MainHit::ToggleAutoWordCard, st.preferences.auto_word_card_on_single_word), MainHit::ToggleAutoWordCard, sc, &pal, hits);
+            c.draw_line(c2.left + 18.0 * sc, c2.top + 138.0 * sc, c2.right - 18.0 * sc, c2.top + 138.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            draw_toggle_row(c, c2.left, c2.right, c2.top + 152.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", tt(MainHit::ToggleStartup, st.startup_enabled), MainHit::ToggleStartup, sc, &pal, hits);
+            c.draw_text("关闭主窗口后，蓝羽翻译会继续在系统通知区域常驻运行。", D2D_RECT_F { left: cx + 2.0 * sc, top: c2.bottom + 14.0 * sc, right: cx + cw, bottom: c2.bottom + 36.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
         }
 
         SettingsSection::Data => {
-            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 254.0 * sc + sy };
+            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 280.0 * sc + sy };
             c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
-            draw_toggle_row(c, c1.left, c1.right, c1.top + 12.0 * sc, "自动保存历史", "在本机 SQLite 保存原文与译文，可搜索、收藏和导出。", tt(MainHit::ToggleHistory, st.preferences.history_enabled), MainHit::ToggleHistory, sc, &pal, hits);
-            c.draw_line(c1.left + 16.0 * sc, c1.top + 62.0 * sc, c1.right - 16.0 * sc, c1.top + 62.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            draw_toggle_row(c, c1.left, c1.right, c1.top + 72.0 * sc, "复用翻译缓存", "相同内容与配置再次翻译时，毫秒级直接返回已有译文。", tt(MainHit::ToggleCache, st.preferences.cache_enabled), MainHit::ToggleCache, sc, &pal, hits);
-            let hb = D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.bottom - 38.0 * sc, right: c1.left + 114.0 * sc, bottom: c1.bottom - 12.0 * sc };
-            let vb = D2D_RECT_F { left: hb.right + 8.0 * sc, top: hb.top, right: hb.right + 106.0 * sc, bottom: hb.bottom };
-            let cb = D2D_RECT_F { left: vb.right + 8.0 * sc, top: hb.top, right: vb.right + 96.0 * sc, bottom: hb.bottom };
+            draw_toggle_row(c, c1.left, c1.right, c1.top + 16.0 * sc, "自动保存历史", "在本机 SQLite 保存原文与译文，可搜索、收藏和导出。", tt(MainHit::ToggleHistory, st.preferences.history_enabled), MainHit::ToggleHistory, sc, &pal, hits);
+            c.draw_line(c1.left + 18.0 * sc, c1.top + 68.0 * sc, c1.right - 18.0 * sc, c1.top + 68.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            draw_toggle_row(c, c1.left, c1.right, c1.top + 80.0 * sc, "复用翻译缓存", "相同内容与配置再次翻译时，毫秒级直接返回已有译文。", tt(MainHit::ToggleCache, st.preferences.cache_enabled), MainHit::ToggleCache, sc, &pal, hits);
+            c.draw_line(c1.left + 18.0 * sc, c1.top + 132.0 * sc, c1.right - 18.0 * sc, c1.top + 132.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let hb = D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.bottom - 44.0 * sc, right: c1.left + 118.0 * sc, bottom: c1.bottom - 14.0 * sc };
+            let vb = D2D_RECT_F { left: hb.right + 8.0 * sc, top: hb.top, right: hb.right + 108.0 * sc, bottom: hb.bottom };
+            let cb = D2D_RECT_F { left: vb.right + 8.0 * sc, top: hb.top, right: vb.right + 98.0 * sc, bottom: hb.bottom };
             c.draw_pill_button_fade(hb, "历史与收藏", None, BtnStyle::Secondary, ht(MainHit::OpenHistoryBtn), pressed == Some(MainHit::OpenHistoryBtn), false, dpi, &pal);
             c.draw_pill_button_fade(vb, "生词本复习", None, BtnStyle::SoftAccent, ht(MainHit::OpenVocabBtn), pressed == Some(MainHit::OpenVocabBtn), false, dpi, &pal);
             c.draw_pill_button_fade(cb, "清空缓存", None, BtnStyle::Secondary, ht(MainHit::ClearCacheBtn), pressed == Some(MainHit::ClearCacheBtn), false, dpi, &pal);
@@ -3098,59 +3111,59 @@ fn paint_settings_view(
             hits.push(HitBox { id: MainHit::OpenVocabBtn, rect: vb, enabled: true });
             hits.push(HitBox { id: MainHit::ClearCacheBtn, rect: cb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 266.0 * sc + sy, right: cx + cw, bottom: 502.0 * sc + sy };
+            let c2 = D2D_RECT_F { left: cx, top: 294.0 * sc + sy, right: cx + cw, bottom: 548.0 * sc + sy };
             c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
-            let y1 = c2.top + 12.0 * sc;
-            c.draw_text("空闲释放本地模型", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y1, right: c2.right - 160.0 * sc, bottom: y1 + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
-            c.draw_text("无操作达到时长后自动卸载释放显存与内存。", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y1 + 22.0 * sc, right: c2.right - 160.0 * sc, bottom: y1 + 40.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
+            let y1 = c2.top + 16.0 * sc;
+            c.draw_text("空闲释放本地模型", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y1, right: c2.right - 160.0 * sc, bottom: y1 + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            c.draw_text("无操作达到时长后自动卸载释放显存与内存。", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y1 + 22.0 * sc, right: c2.right - 160.0 * sc, bottom: y1 + 40.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
             let idle_lbl = if st.preferences.idle_minutes == 0 {
                 "始终保留 ▾".to_string()
             } else {
                 format!("{} 分钟 ▾", st.preferences.idle_minutes)
             };
-            let id_r = D2D_RECT_F { left: c2.right - 16.0 * sc - 110.0 * sc, top: y1 + 6.0 * sc, right: c2.right - 16.0 * sc, bottom: y1 + 34.0 * sc };
+            let id_r = D2D_RECT_F { left: c2.right - 18.0 * sc - 112.0 * sc, top: y1 + 6.0 * sc, right: c2.right - 18.0 * sc, bottom: y1 + 36.0 * sc };
             c.draw_pill_button_fade(id_r, &idle_lbl, None, BtnStyle::Secondary, ht(MainHit::IdlePicker), pressed == Some(MainHit::IdlePicker), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::IdlePicker, rect: id_r, enabled: true });
 
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 64.0 * sc, c2.right - 16.0 * sc, c2.top + 64.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            let y2 = c2.top + 76.0 * sc;
-            c.draw_text("截屏 OCR 引擎", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y2, right: c2.left + 148.0 * sc, bottom: y2 + 28.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
-            let mut ex = c2.right - 16.0 * sc - 300.0 * sc;
+            c.draw_line(c2.left + 18.0 * sc, c2.top + 70.0 * sc, c2.right - 18.0 * sc, c2.top + 70.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let y2 = c2.top + 84.0 * sc;
+            c.draw_text("截屏 OCR 引擎", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y2, right: c2.left + 150.0 * sc, bottom: y2 + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            let mut ex = c2.right - 18.0 * sc - 300.0 * sc;
             for (hit, key, lbl, bw) in [
                 (MainHit::OcrEngAuto, "auto", "自动（系统优先）", 116.0 * sc),
                 (MainHit::OcrEngWinrt, "winrt", "Windows OCR", 96.0 * sc),
                 (MainHit::OcrEngTesseract, "tesseract", "Tesseract", 76.0 * sc),
             ] {
-                let r = D2D_RECT_F { left: ex, top: y2, right: ex + bw, bottom: y2 + 28.0 * sc };
+                let r = D2D_RECT_F { left: ex, top: y2, right: ex + bw, bottom: y2 + 30.0 * sc };
                 let on = st.preferences.ocr_engine == key;
                 c.draw_pill_button_fade(r, lbl, None, if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: r, enabled: true });
                 ex += bw + 6.0 * sc;
             }
 
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 120.0 * sc, c2.right - 16.0 * sc, c2.top + 120.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            let y3 = c2.top + 132.0 * sc;
-            c.draw_text("截屏 OCR 识别布局", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y3, right: c2.left + 180.0 * sc, bottom: y3 + 28.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
-            let mut ox = c2.right - 16.0 * sc - 234.0 * sc;
+            c.draw_line(c2.left + 18.0 * sc, c2.top + 130.0 * sc, c2.right - 18.0 * sc, c2.top + 130.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let y3 = c2.top + 144.0 * sc;
+            c.draw_text("截屏 OCR 识别布局", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y3, right: c2.left + 180.0 * sc, bottom: y3 + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            let mut ox = c2.right - 18.0 * sc - 234.0 * sc;
             for (hit, key, lbl) in [
                 (MainHit::OcrAuto, "auto", "自动分析"),
                 (MainHit::OcrBlock, "block", "单块文字"),
                 (MainHit::OcrSparse, "sparse", "零散文字"),
             ] {
-                let r = D2D_RECT_F { left: ox, top: y3, right: ox + 74.0 * sc, bottom: y3 + 28.0 * sc };
+                let r = D2D_RECT_F { left: ox, top: y3, right: ox + 74.0 * sc, bottom: y3 + 30.0 * sc };
                 let on = st.preferences.ocr_layout == key;
                 c.draw_pill_button_fade(r, lbl, None, if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: r, enabled: true });
                 ox += 80.0 * sc;
             }
 
-            c.draw_line(c2.left + 16.0 * sc, c2.top + 176.0 * sc, c2.right - 16.0 * sc, c2.top + 176.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            let y4 = c2.top + 188.0 * sc;
-            c.draw_text("朗读语速", D2D_RECT_F { left: c2.left + 16.0 * sc, top: y4, right: c2.left + 140.0 * sc, bottom: y4 + 28.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
-            let mut sx_rate = c2.right - 16.0 * sc - (58.0 * 4.0 + 6.0 * 3.0) * sc;
+            c.draw_line(c2.left + 18.0 * sc, c2.top + 190.0 * sc, c2.right - 18.0 * sc, c2.top + 190.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let y4 = c2.top + 204.0 * sc;
+            c.draw_text("朗读语速", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y4, right: c2.left + 140.0 * sc, bottom: y4 + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            let mut sx_rate = c2.right - 18.0 * sc - (58.0 * 4.0 + 6.0 * 3.0) * sc;
             for (idx, &(code, _full_lbl)) in SPEECH_RATES.iter().enumerate() {
                 let short_lbl = code.replace('x', "×");
-                let r = D2D_RECT_F { left: sx_rate, top: y4, right: sx_rate + 58.0 * sc, bottom: y4 + 28.0 * sc };
+                let r = D2D_RECT_F { left: sx_rate, top: y4, right: sx_rate + 58.0 * sc, bottom: y4 + 30.0 * sc };
                 let on = st.preferences.speech_rate == code;
                 c.draw_pill_button_fade(
                     r,
@@ -3169,18 +3182,18 @@ fn paint_settings_view(
         }
 
         SettingsSection::About => {
-            let c1 = D2D_RECT_F { left: cx, top: 88.0 * sc + sy, right: cx + cw, bottom: 164.0 * sc + sy };
+            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 176.0 * sc + sy };
             c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
-            c.draw_brand_logo(D2D_RECT_F { left: c1.left + 16.0 * sc, top: c1.top + 18.0 * sc, right: c1.left + 56.0 * sc, bottom: c1.top + 58.0 * sc });
-            let em_r = D2D_RECT_F { left: c1.right - 16.0 * sc - 84.0 * sc, top: c1.top + 24.0 * sc, right: c1.right - 16.0 * sc, bottom: c1.top + 52.0 * sc };
-            let upd_btn_w = if st.available_update.is_some() { 96.0 * sc } else { 84.0 * sc };
-            let upd_r = D2D_RECT_F { left: em_r.left - 8.0 * sc - upd_btn_w, top: c1.top + 24.0 * sc, right: em_r.left - 8.0 * sc, bottom: c1.top + 52.0 * sc };
-            c.draw_text(&format!("{PRODUCT_NAME}  v{APP_VERSION}"), D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 14.0 * sc, right: upd_r.left - 10.0 * sc, bottom: c1.top + 38.0 * sc }, 15.0 * sc, 2, 0, pal.ink, false);
+            c.draw_brand_logo(D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 21.0 * sc, right: c1.left + 60.0 * sc, bottom: c1.top + 63.0 * sc });
+            let em_r = D2D_RECT_F { left: c1.right - 18.0 * sc - 86.0 * sc, top: c1.top + 27.0 * sc, right: c1.right - 18.0 * sc, bottom: c1.top + 57.0 * sc };
+            let upd_btn_w = if st.available_update.is_some() { 98.0 * sc } else { 86.0 * sc };
+            let upd_r = D2D_RECT_F { left: em_r.left - 8.0 * sc - upd_btn_w, top: c1.top + 27.0 * sc, right: em_r.left - 8.0 * sc, bottom: c1.top + 57.0 * sc };
+            c.draw_text(&format!("{PRODUCT_NAME}  v{APP_VERSION}"), D2D_RECT_F { left: c1.left + 74.0 * sc, top: c1.top + 18.0 * sc, right: upd_r.left - 12.0 * sc, bottom: c1.top + 42.0 * sc }, 15.0 * sc, 2, 0, pal.ink, false);
             let sub_line = match &st.available_update {
                 Some(ver) => format!("发现新版本 v{ver} · 联系邮箱：{CONTACT_EMAIL}"),
                 None => format!("联系邮箱：{CONTACT_EMAIL}"),
             };
-            c.draw_text(&sub_line, D2D_RECT_F { left: c1.left + 68.0 * sc, top: c1.top + 40.0 * sc, right: upd_r.left - 10.0 * sc, bottom: c1.top + 60.0 * sc }, 11.5 * sc, 0, 0, if st.available_update.is_some() { pal.accent_text } else { pal.muted }, false);
+            c.draw_text(&sub_line, D2D_RECT_F { left: c1.left + 74.0 * sc, top: c1.top + 44.0 * sc, right: upd_r.left - 12.0 * sc, bottom: c1.top + 64.0 * sc }, 11.5 * sc, 0, 0, if st.available_update.is_some() { pal.accent_text } else { pal.muted }, false);
             let (upd_lbl, upd_style) = if st.checking_update {
                 ("检查中…".to_string(), BtnStyle::SoftAccent)
             } else if let Some(ref ver) = st.available_update {
@@ -3194,13 +3207,13 @@ fn paint_settings_view(
             hits.push(HitBox { id: MainHit::CopyEmailBtn, rect: em_r, enabled: true });
 
             // Online Update Preferences Card
-            let c_upd = D2D_RECT_F { left: cx, top: 176.0 * sc + sy, right: cx + cw, bottom: 298.0 * sc + sy };
+            let c_upd = D2D_RECT_F { left: cx, top: 190.0 * sc + sy, right: cx + cw, bottom: 326.0 * sc + sy };
             c.draw_card(c_upd, card_rad, pal.card, pal.border, pal.dark);
             draw_toggle_row(
                 c,
                 c_upd.left,
                 c_upd.right,
-                c_upd.top + 12.0 * sc,
+                c_upd.top + 16.0 * sc,
                 "启动时自动检查更新",
                 "后台静默检测新版本（每日最多一次），支持应用内极速热更新。",
                 tt(MainHit::ToggleAutoUpdate, st.preferences.auto_check_updates),
@@ -3209,32 +3222,32 @@ fn paint_settings_view(
                 &pal,
                 hits,
             );
-            c.draw_line(c_upd.left + 16.0 * sc, c_upd.top + 62.0 * sc, c_upd.right - 16.0 * sc, c_upd.top + 62.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            let ym = c_upd.top + 72.0 * sc;
-            c.draw_text("更新下载源", D2D_RECT_F { left: c_upd.left + 16.0 * sc, top: ym, right: c_upd.right - 186.0 * sc, bottom: ym + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
-            c.draw_text("GitHub 下载慢时可切换加速镜像或填写自定义 HTTPS 代理。", D2D_RECT_F { left: c_upd.left + 16.0 * sc, top: ym + 22.0 * sc, right: c_upd.right - 186.0 * sc, bottom: ym + 40.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
+            c.draw_line(c_upd.left + 18.0 * sc, c_upd.top + 70.0 * sc, c_upd.right - 18.0 * sc, c_upd.top + 70.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let ym = c_upd.top + 82.0 * sc;
+            c.draw_text("更新下载源", D2D_RECT_F { left: c_upd.left + 18.0 * sc, top: ym, right: c_upd.right - 186.0 * sc, bottom: ym + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            c.draw_text("GitHub 下载慢时可切换加速镜像或填写自定义 HTTPS 代理。", D2D_RECT_F { left: c_upd.left + 18.0 * sc, top: ym + 22.0 * sc, right: c_upd.right - 186.0 * sc, bottom: ym + 40.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
             let mir_lbl = format!("{} ▾", short_mirror_label(&st.preferences.update_mirror));
-            let mir_r = D2D_RECT_F { left: c_upd.right - 16.0 * sc - 156.0 * sc, top: ym + 6.0 * sc, right: c_upd.right - 16.0 * sc, bottom: ym + 34.0 * sc };
+            let mir_r = D2D_RECT_F { left: c_upd.right - 18.0 * sc - 156.0 * sc, top: ym + 5.0 * sc, right: c_upd.right - 18.0 * sc, bottom: ym + 35.0 * sc };
             c.draw_pill_button_fade(mir_r, &mir_lbl, None, BtnStyle::Secondary, ht(MainHit::MirrorPicker), pressed == Some(MainHit::MirrorPicker), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::MirrorPicker, rect: mir_r, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 310.0 * sc + sy, right: cx + cw, bottom: 310.0 * sc + sy + (COMPONENTS.len() as f32) * 48.0 * sc + 12.0 * sc };
+            let c2 = D2D_RECT_F { left: cx, top: 340.0 * sc + sy, right: cx + cw, bottom: 340.0 * sc + sy + (COMPONENTS.len() as f32) * 52.0 * sc + 16.0 * sc };
             c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             for (i, &(role, name, lic, _url)) in COMPONENTS.iter().enumerate() {
-                let ry = c2.top + 6.0 * sc + (i as f32) * 48.0 * sc;
+                let ry = c2.top + 8.0 * sc + (i as f32) * 52.0 * sc;
                 if i > 0 {
-                    c.draw_line(c2.left + 16.0 * sc, ry, c2.right - 16.0 * sc, ry, hairline_rgb, hairline_alpha, 1.0);
+                    c.draw_line(c2.left + 18.0 * sc, ry, c2.right - 18.0 * sc, ry, hairline_rgb, hairline_alpha, 1.0);
                 }
-                c.draw_text(name, D2D_RECT_F { left: c2.left + 16.0 * sc, top: ry + 4.0 * sc, right: c2.right - 110.0 * sc, bottom: ry + 24.0 * sc }, 12.0 * sc, 2, 0, pal.ink, false);
-                c.draw_text(&format!("{role} · {lic}"), D2D_RECT_F { left: c2.left + 16.0 * sc, top: ry + 24.0 * sc, right: c2.right - 110.0 * sc, bottom: ry + 42.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
-                let sr = D2D_RECT_F { left: c2.right - 16.0 * sc - 78.0 * sc, top: ry + 11.0 * sc, right: c2.right - 16.0 * sc, bottom: ry + 37.0 * sc };
+                c.draw_text(name, D2D_RECT_F { left: c2.left + 18.0 * sc, top: ry + 6.0 * sc, right: c2.right - 114.0 * sc, bottom: ry + 26.0 * sc }, 12.0 * sc, 2, 0, pal.ink, false);
+                c.draw_text(&format!("{role} · {lic}"), D2D_RECT_F { left: c2.left + 18.0 * sc, top: ry + 26.0 * sc, right: c2.right - 114.0 * sc, bottom: ry + 44.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
+                let sr = D2D_RECT_F { left: c2.right - 18.0 * sc - 80.0 * sc, top: ry + 12.0 * sc, right: c2.right - 18.0 * sc, bottom: ry + 40.0 * sc };
                 c.draw_pill_button_fade(sr, "查看来源", None, BtnStyle::Secondary, ht(MainHit::CompSource(i)), pressed == Some(MainHit::CompSource(i)), false, dpi, &pal);
                 hits.push(HitBox { id: MainHit::CompSource(i), rect: sr, enabled: true });
             }
 
-            let fy = c2.bottom + 12.0 * sc;
-            let l1 = D2D_RECT_F { left: cx, top: fy, right: cx + 92.0 * sc, bottom: fy + 28.0 * sc };
-            let l2 = D2D_RECT_F { left: l1.right + 8.0 * sc, top: fy, right: l1.right + 100.0 * sc, bottom: fy + 28.0 * sc };
+            let fy = c2.bottom + 14.0 * sc;
+            let l1 = D2D_RECT_F { left: cx, top: fy, right: cx + 96.0 * sc, bottom: fy + 30.0 * sc };
+            let l2 = D2D_RECT_F { left: l1.right + 8.0 * sc, top: fy, right: l1.right + 104.0 * sc, bottom: fy + 30.0 * sc };
             c.draw_pill_button_fade(l1, "组件许可", None, BtnStyle::Secondary, ht(MainHit::OpenLicensesBtn), pressed == Some(MainHit::OpenLicensesBtn), false, dpi, &pal);
             c.draw_pill_button_fade(l2, "OCR 许可", None, BtnStyle::Secondary, ht(MainHit::OpenOcrLicensesBtn), pressed == Some(MainHit::OpenOcrLicensesBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::OpenLicensesBtn, rect: l1, enabled: true });
@@ -3279,9 +3292,9 @@ fn draw_toggle_row(
     c.draw_text(
         title,
         D2D_RECT_F {
-            left: left + 16.0 * sc,
+            left: left + 18.0 * sc,
             top,
-            right: right - 72.0 * sc,
+            right: right - 76.0 * sc,
             bottom: top + 22.0 * sc,
         },
         12.5 * sc,
@@ -3293,9 +3306,9 @@ fn draw_toggle_row(
     c.draw_text(
         desc,
         D2D_RECT_F {
-            left: left + 16.0 * sc,
+            left: left + 18.0 * sc,
             top: top + 22.0 * sc,
-            right: right - 72.0 * sc,
+            right: right - 76.0 * sc,
             bottom: top + 40.0 * sc,
         },
         11.0 * sc,
@@ -3305,9 +3318,9 @@ fn draw_toggle_row(
         false,
     );
     let tr = D2D_RECT_F {
-        left: right - 16.0 * sc - 40.0 * sc,
+        left: right - 18.0 * sc - 40.0 * sc,
         top: top + 10.0 * sc,
-        right: right - 16.0 * sc,
+        right: right - 18.0 * sc,
         bottom: top + 30.0 * sc,
     };
     c.draw_toggle_progress(tr, progress, pal);

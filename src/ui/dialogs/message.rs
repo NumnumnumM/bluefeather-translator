@@ -37,15 +37,18 @@ impl FluentDialogModel for MessageDialogModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
-        let footer_h = 56.0 * sc;
+        let footer_h = 58.0 * sc;
         let fy = h - footer_h;
+        let pad_x = 24.0 * sc;
+        let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
+        let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
 
         // Clean Fluent ContentDialog body (no clunky box-in-a-box)
         let badge = D2D_RECT_F {
-            left: 22.0 * sc,
-            top: 22.0 * sc,
-            right: 54.0 * sc,
-            bottom: 54.0 * sc,
+            left: pad_x,
+            top: 24.0 * sc,
+            right: pad_x + 32.0 * sc,
+            bottom: 56.0 * sc,
         };
         let (badge_bg, badge_fg, icon) = match self.kind {
             MsgKind::Info => (pal.accent_soft, pal.accent, IconKind::Info),
@@ -71,12 +74,12 @@ impl FluentDialogModel for MessageDialogModel {
         c.draw_text(
             &self.title,
             D2D_RECT_F {
-                left: badge.right + 14.0 * sc,
-                top: 20.0 * sc,
-                right: w - 22.0 * sc,
-                bottom: 44.0 * sc,
+                left: badge.right + 16.0 * sc,
+                top: 22.0 * sc,
+                right: w - pad_x,
+                bottom: 46.0 * sc,
             },
-            14.5 * sc,
+            15.0 * sc,
             2,
             0,
             pal.ink,
@@ -85,10 +88,10 @@ impl FluentDialogModel for MessageDialogModel {
         c.draw_text(
             &self.body,
             D2D_RECT_F {
-                left: badge.right + 14.0 * sc,
-                top: 48.0 * sc,
-                right: w - 22.0 * sc,
-                bottom: fy - 14.0 * sc,
+                left: badge.right + 16.0 * sc,
+                top: 52.0 * sc,
+                right: w - pad_x,
+                bottom: fy - 16.0 * sc,
             },
             12.0 * sc,
             0,
@@ -108,16 +111,16 @@ impl FluentDialogModel for MessageDialogModel {
             pal.header,
             1.0,
         );
-        c.draw_line(0.0, fy, w, fy, pal.border, 0.75, 1.0);
+        c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
 
-        let bh = 32.0 * sc;
+        let bh = 34.0 * sc;
         let by = fy + (footer_h - bh) * 0.5;
         match self.kind {
             MsgKind::Info | MsgKind::Error => {
                 let ok_r = D2D_RECT_F {
-                    left: w - 20.0 * sc - 86.0 * sc,
+                    left: w - pad_x - 88.0 * sc,
                     top: by,
-                    right: w - 20.0 * sc,
+                    right: w - pad_x,
                     bottom: by + bh,
                 };
                 c.draw_pill_button(
@@ -139,15 +142,15 @@ impl FluentDialogModel for MessageDialogModel {
             }
             MsgKind::Confirm => {
                 let ok_r = D2D_RECT_F {
-                    left: w - 18.0 * sc - 88.0 * sc,
+                    left: w - pad_x - 88.0 * sc,
                     top: by,
-                    right: w - 18.0 * sc,
+                    right: w - pad_x,
                     bottom: by + bh,
                 };
                 let cancel_r = D2D_RECT_F {
-                    left: ok_r.left - 8.0 * sc - 82.0 * sc,
+                    left: ok_r.left - 10.0 * sc - 82.0 * sc,
                     top: by,
-                    right: ok_r.left - 8.0 * sc,
+                    right: ok_r.left - 10.0 * sc,
                     bottom: by + bh,
                 };
                 c.draw_pill_button(
@@ -217,12 +220,12 @@ fn open_fluent_message(owner: HWND, kind: MsgKind, title: &str, msg: &str) -> bo
         .map(|l| (l.chars().count() / 24) + 1)
         .sum::<usize>()
         .clamp(1, 10) as i32;
-    let logical_h = (172 + line_est * 22).clamp(210, 370);
+    let logical_h = (182 + line_est * 22).clamp(220, 380);
     let confirmed = Rc::new(RefCell::new(false));
     let out = Rc::clone(&confirmed);
     let t = title.to_string();
     let b = msg.to_string();
-    run_fluent_dialog(owner, title, 430, logical_h, palette, move |_hwnd, _dpi, _font| {
+    run_fluent_dialog(owner, title, 444, logical_h, palette, move |_hwnd, _dpi, _font| {
         Box::new(MessageDialogModel {
             kind,
             title: t,

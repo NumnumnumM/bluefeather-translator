@@ -43,12 +43,12 @@ impl InteractionModel {
         }
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
-        let card2_top = px(236);
-        let box_top = card2_top + px(60);
-        let box_bot = ch - px(92);
+        let card2_top = px(262);
+        let box_top = card2_top + px(74);
+        let box_bot = ch - px(106);
         let box_h = (box_bot - box_top).max(px(48));
         self.apps_box
-            .set_bounds(px(40), box_top, (cw - px(92)).max(120), box_h);
+            .set_bounds(px(56), box_top, (cw - px(112)).max(120), box_h);
     }
 
     fn validate_duplicates(&mut self) -> bool {
@@ -108,39 +108,41 @@ impl FluentDialogModel for InteractionModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
+        let pad_x = 24.0 * sc;
+
         // Card 1: Interactive Shortcut Recorder (4 global hotkeys)
         let c1 = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 14.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: 224.0 * sc,
+            left: pad_x,
+            top: 18.0 * sc,
+            right: w - pad_x,
+            bottom: 248.0 * sc,
         };
-        c.draw_card(c1, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
             "全局快捷键（点击录制组合键）",
             D2D_RECT_F {
-                left: c1.left + 16.0 * sc,
-                top: c1.top + 10.0 * sc,
-                right: c1.right - 104.0 * sc,
-                bottom: c1.top + 32.0 * sc,
+                left: c1.left + 18.0 * sc,
+                top: c1.top + 14.0 * sc,
+                right: c1.right - 108.0 * sc,
+                bottom: c1.top + 36.0 * sc,
             },
-            13.0 * sc,
+            13.5 * sc,
             2,
             0,
             pal.ink,
             false,
         );
         let reset_r = D2D_RECT_F {
-            left: c1.right - 16.0 * sc - 84.0 * sc,
-            top: c1.top + 8.0 * sc,
-            right: c1.right - 16.0 * sc,
-            bottom: c1.top + 34.0 * sc,
+            left: c1.right - 18.0 * sc - 84.0 * sc,
+            top: c1.top + 12.0 * sc,
+            right: c1.right - 18.0 * sc,
+            bottom: c1.top + 38.0 * sc,
         };
         c.draw_pill_button(
             reset_r,
             "恢复默认",
             None,
-            BtnStyle::Ghost,
+            BtnStyle::Borderless,
             hover == Some(4),
             pressed == Some(4),
             false,
@@ -154,26 +156,26 @@ impl FluentDialogModel for InteractionModel {
         });
 
         for i in 0..4 {
-            let y = c1.top + 42.0 * sc + (i as f32) * 38.0 * sc;
+            let y = c1.top + 50.0 * sc + (i as f32) * 42.0 * sc;
             c.draw_text(
                 HOTKEY_LABELS[i],
                 D2D_RECT_F {
-                    left: c1.left + 16.0 * sc,
+                    left: c1.left + 18.0 * sc,
                     top: y,
-                    right: c1.left + 164.0 * sc,
-                    bottom: y + 30.0 * sc,
+                    right: c1.left + 174.0 * sc,
+                    bottom: y + 34.0 * sc,
                 },
-                12.0 * sc,
+                12.5 * sc,
                 0,
                 0,
                 pal.muted,
                 false,
             );
             let pill = D2D_RECT_F {
-                left: c1.left + 170.0 * sc,
+                left: c1.left + 180.0 * sc,
                 top: y,
-                right: c1.right - 16.0 * sc,
-                bottom: y + 30.0 * sc,
+                right: c1.right - 18.0 * sc,
+                bottom: y + 34.0 * sc,
             };
             let id = 10 + i as u32;
             let is_rec = self.recording == Some(i);
@@ -192,15 +194,15 @@ impl FluentDialogModel for InteractionModel {
             } else {
                 pal.border
             };
-            c.fill_round_rect(pill, 7.0 * sc, bg, 1.0);
-            c.stroke_round_rect(pill, 7.0 * sc, border, if is_rec { 1.6 } else { 1.0 }, 1.0);
+            c.fill_round_rect(pill, 8.0 * sc, bg, 1.0);
+            c.stroke_round_rect(pill, 8.0 * sc, border, if is_rec { 1.6 } else { 1.0 }, 1.0);
             c.draw_icon(
                 IconKind::Keyboard,
                 D2D_RECT_F {
-                    left: pill.left + 10.0 * sc,
-                    top: pill.top + 8.0 * sc,
-                    right: pill.left + 24.0 * sc,
-                    bottom: pill.bottom - 8.0 * sc,
+                    left: pill.left + 12.0 * sc,
+                    top: pill.top + 10.0 * sc,
+                    right: pill.left + 26.0 * sc,
+                    bottom: pill.bottom - 10.0 * sc,
                 },
                 if is_rec { pal.accent } else { pal.muted },
             );
@@ -212,9 +214,9 @@ impl FluentDialogModel for InteractionModel {
             c.draw_text(
                 &text,
                 D2D_RECT_F {
-                    left: pill.left + 32.0 * sc,
+                    left: pill.left + 34.0 * sc,
                     top: pill.top,
-                    right: pill.right - 74.0 * sc,
+                    right: pill.right - 78.0 * sc,
                     bottom: pill.bottom,
                 },
                 12.0 * sc,
@@ -233,9 +235,9 @@ impl FluentDialogModel for InteractionModel {
                 c.draw_text(
                     "点击修改",
                     D2D_RECT_F {
-                        left: pill.right - 72.0 * sc,
+                        left: pill.right - 74.0 * sc,
                         top: pill.top,
-                        right: pill.right - 10.0 * sc,
+                        right: pill.right - 12.0 * sc,
                         bottom: pill.bottom,
                     },
                     10.5 * sc,
@@ -254,21 +256,21 @@ impl FluentDialogModel for InteractionModel {
 
         // Card 2: Shortcut-only apps
         let c2 = D2D_RECT_F {
-            left: 20.0 * sc,
-            top: 236.0 * sc,
-            right: w - 20.0 * sc,
-            bottom: h - 74.0 * sc,
+            left: pad_x,
+            top: 262.0 * sc,
+            right: w - pad_x,
+            bottom: h - 80.0 * sc,
         };
-        c.draw_card(c2, 11.0 * sc, pal.card, pal.border, pal.dark);
+        c.draw_card(c2, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
             "仅使用快捷键的应用",
             D2D_RECT_F {
-                left: c2.left + 16.0 * sc,
-                top: c2.top + 10.0 * sc,
-                right: c2.right - 120.0 * sc,
-                bottom: c2.top + 30.0 * sc,
+                left: c2.left + 18.0 * sc,
+                top: c2.top + 14.0 * sc,
+                right: c2.right - 126.0 * sc,
+                bottom: c2.top + 34.0 * sc,
             },
-            13.0 * sc,
+            13.5 * sc,
             2,
             0,
             pal.ink,
@@ -277,22 +279,22 @@ impl FluentDialogModel for InteractionModel {
         c.draw_text(
             "每行填写一个 .exe 文件名（在这些应用中不弹悬停图标）",
             D2D_RECT_F {
-                left: c2.left + 16.0 * sc,
-                top: c2.top + 31.0 * sc,
-                right: c2.right - 120.0 * sc,
-                bottom: c2.top + 48.0 * sc,
+                left: c2.left + 18.0 * sc,
+                top: c2.top + 36.0 * sc,
+                right: c2.right - 126.0 * sc,
+                bottom: c2.top + 54.0 * sc,
             },
-            11.0 * sc,
+            11.2 * sc,
             0,
             0,
             pal.muted,
             false,
         );
         let browse_r = D2D_RECT_F {
-            left: c2.right - 16.0 * sc - 96.0 * sc,
-            top: c2.top + 14.0 * sc,
-            right: c2.right - 16.0 * sc,
-            bottom: c2.top + 42.0 * sc,
+            left: c2.right - 18.0 * sc - 98.0 * sc,
+            top: c2.top + 16.0 * sc,
+            right: c2.right - 18.0 * sc,
+            bottom: c2.top + 46.0 * sc,
         };
         c.draw_pill_button(
             browse_r,
@@ -312,18 +314,18 @@ impl FluentDialogModel for InteractionModel {
         });
 
         let inner_box = D2D_RECT_F {
-            left: c2.left + 14.0 * sc,
-            top: c2.top + 54.0 * sc,
-            right: c2.right - 14.0 * sc,
-            bottom: c2.bottom - 12.0 * sc,
+            left: c2.left + 18.0 * sc,
+            top: c2.top + 64.0 * sc,
+            right: c2.right - 18.0 * sc,
+            bottom: c2.bottom - 16.0 * sc,
         };
         draw_input_shell(c, inner_box, sc, &pal);
         if let Some(ss) = self.apps_box.scroll_state() {
             let tr = D2D_RECT_F {
-                left: inner_box.right - 10.0 * sc,
-                top: inner_box.top + 6.0 * sc,
-                right: inner_box.right - 2.0 * sc,
-                bottom: inner_box.bottom - 6.0 * sc,
+                left: inner_box.right - 11.0 * sc,
+                top: inner_box.top + 8.0 * sc,
+                right: inner_box.right - 3.0 * sc,
+                bottom: inner_box.bottom - 8.0 * sc,
             };
             self.apps_track = Some(tr);
             c.draw_fluent_scrollbar(tr, ss.ratio_top, ss.ratio_size, false, false, sc, &pal);
@@ -335,9 +337,9 @@ impl FluentDialogModel for InteractionModel {
             c.draw_text(
                 &self.error,
                 D2D_RECT_F {
-                    left: 20.0 * sc,
+                    left: pad_x,
                     top: c2.bottom + 6.0 * sc,
-                    right: w - 20.0 * sc,
+                    right: w - pad_x,
                     bottom: c2.bottom + 24.0 * sc,
                 },
                 11.5 * sc,
@@ -348,18 +350,18 @@ impl FluentDialogModel for InteractionModel {
             );
         }
 
-        let by = h - 46.0 * sc;
-        let bh = 32.0 * sc;
+        let by = h - 50.0 * sc;
+        let bh = 34.0 * sc;
         let save_r = D2D_RECT_F {
-            left: w - 20.0 * sc - 96.0 * sc,
+            left: w - pad_x - 100.0 * sc,
             top: by,
-            right: w - 20.0 * sc,
+            right: w - pad_x,
             bottom: by + bh,
         };
         let cancel_r = D2D_RECT_F {
-            left: save_r.left - 8.0 * sc - 78.0 * sc,
+            left: save_r.left - 10.0 * sc - 78.0 * sc,
             top: by,
-            right: save_r.left - 8.0 * sc,
+            right: save_r.left - 10.0 * sc,
             bottom: by + bh,
         };
         c.draw_pill_button(
@@ -519,7 +521,7 @@ pub fn open_interaction_dialog(
         .collect::<Vec<_>>()
         .join("\n");
 
-    run_fluent_dialog(owner, "快捷键与应用规则", 580, 520, palette, move |hwnd, dpi, _font| {
+    run_fluent_dialog(owner, "快捷键与应用规则", 610, 566, palette, move |hwnd, dpi, _font| {
         let mut apps_box = RichEditBox::create_with_scrollbar(
             hwnd,
             23,

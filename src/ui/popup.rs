@@ -60,6 +60,9 @@ const BADGE_IDLE_LEAVE_MS: u32 = 2500;
 const TOOLTIP_DELAY_MS: u32 = 400;
 const POPUP_FADE_SECS: f32 = 0.11;
 
+/// Default logical width (at 96 DPI) of a standard translation SelectionPopup card.
+pub const POPUP_CARD_BASE_W: i32 = 436;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
     TriggerTranslate,
@@ -1105,7 +1108,7 @@ impl PopupInner {
                 .as_ref()
                 .is_some_and(|d| !d.headword.is_empty())
         {
-            self.px(58)
+            self.px(66)
         } else {
             0
         }
@@ -1117,7 +1120,7 @@ impl PopupInner {
             && !self.word_card_drill_chips.is_empty()
             && !self.show_original
         {
-            self.px(32)
+            self.px(36)
         } else {
             0
         }
@@ -1335,25 +1338,25 @@ impl PopupInner {
                     mb
                 } else {
                     let base_w_log = if self.is_word_card {
-                        468
+                        476
                     } else if self.is_screenshot {
-                        456
+                        464
                     } else {
-                        420
+                        POPUP_CARD_BASE_W
                     };
                     let max_w = (work.right - work.left - self.px(32)).max(self.px(280));
                     let max_popup_h = (work.bottom - work.top - gap * 2).max(self.px(180));
-                    let head_h = self.px(38);
+                    let head_h = self.px(42);
                     let banner_h = self.word_banner_height_px();
                     let drill_h = self.drill_strip_height_px();
                     let foot_h = if !self.running && !self.result.text.is_empty() {
-                        self.px(38)
+                        self.px(42)
                     } else if self.running || !self.status.is_empty() {
-                        self.px(32)
+                        self.px(36)
                     } else {
-                        self.px(10)
+                        self.px(14)
                     };
-                    let chrome_base = head_h + banner_h + self.px(14) + drill_h + foot_h;
+                    let chrome_base = head_h + banner_h + self.px(22) + drill_h + foot_h;
                     let display_txt = if self.result.text.is_empty() {
                         self.status.clone()
                     } else {
@@ -1362,7 +1365,7 @@ impl PopupInner {
                     let body_spacing = self.display.spacing;
 
                     let measure_body = |this: &Self, width_px: i32| -> i32 {
-                        let inner_w = (width_px - this.px(28)).max(this.px(120));
+                        let inner_w = (width_px - this.px(36)).max(this.px(120));
                         this.result_box
                             .measure_content_height(inner_w)
                             .unwrap_or_else(|| {
@@ -1380,34 +1383,34 @@ impl PopupInner {
 
                     // Gently widen for long passages / expanded deep word cards so full content
                     // stays comfortable to read and fits cleanly inside the monitor work area.
-                    let wide_1 = self.px(540).min(max_w);
+                    let wide_1 = self.px(548).min(max_w);
                     if wide_1 > w && raw_body_h + chrome_base > (max_popup_h * 58 / 100) {
                         w = wide_1;
                         raw_body_h = measure_body(self, w);
-                        let wide_2 = self.px(620).min(max_w);
+                        let wide_2 = self.px(628).min(max_w);
                         if wide_2 > w && raw_body_h + chrome_base > (max_popup_h * 82 / 100) {
                             w = wide_2;
                             raw_body_h = measure_body(self, w);
                         }
                     }
 
-                    let inner_w = (w - self.px(28)).max(self.px(120));
+                    let inner_w = (w - self.px(36)).max(self.px(120));
                     let orig_h = if self.show_original && !self.selection.text.is_empty() {
                         let max_orig_box = (max_popup_h / 3).clamp(self.px(80), self.px(240));
                         let measured_orig = self
                             .orig_box
-                            .measure_content_height(inner_w - self.px(12))
+                            .measure_content_height(inner_w - self.px(16))
                             .unwrap_or_else(|| {
                                 self.estimate_text_height(
                                     &self.selection.text,
-                                    inner_w - self.px(16),
+                                    inner_w - self.px(20),
                                     (self.display.font_size - 1).max(9),
                                     3,
                                 )
                             })
                             .clamp(self.px(36), max_orig_box);
                         self.auto_orig_box_h = measured_orig;
-                        measured_orig + self.px(26)
+                        measured_orig + self.px(36)
                     } else {
                         self.auto_orig_box_h = 0;
                         0
@@ -1485,29 +1488,29 @@ impl PopupInner {
             self.orig_box.set_visible(false);
             return;
         }
-        let head_h = self.px(38);
+        let head_h = self.px(42);
         let banner_h = self.word_banner_height_px();
         let drill_h = self.drill_strip_height_px();
         let foot_h = if !self.running && !self.result.text.is_empty() {
-            self.px(38)
+            self.px(42)
         } else if self.running || !self.status.is_empty() {
-            self.px(32)
+            self.px(36)
         } else {
-            self.px(10)
+            self.px(14)
         };
-        let pad_x = self.px(14);
-        let top = head_h + banner_h + self.px(8);
-        let bottom = (h - foot_h - drill_h - self.px(6)).max(top + self.px(24));
+        let pad_x = self.px(18);
+        let top = head_h + banner_h + self.px(12);
+        let bottom = (h - foot_h - drill_h - self.px(10)).max(top + self.px(24));
 
         if self.show_original && !self.selection.text.is_empty() {
             let avail = (bottom - top).max(self.px(48));
             let orig_box_h = if self.auto_orig_box_h > 0 && self.manual_bounds.is_none() {
                 self.auto_orig_box_h
-                    .min((avail - self.px(50)).max(self.px(36)))
+                    .min((avail - self.px(56)).max(self.px(36)))
             } else {
                 (avail / 3).clamp(self.px(44), self.px(220))
             };
-            let res_bottom = (bottom - orig_box_h - self.px(26)).max(top + self.px(24));
+            let res_bottom = (bottom - orig_box_h - self.px(36)).max(top + self.px(24));
             self.result_box.reposition_noactivate(RECT {
                 left: pad_x,
                 top,
@@ -1515,12 +1518,12 @@ impl PopupInner {
                 bottom: res_bottom,
             });
             self.result_box.set_visible(true);
-            let orig_top = res_bottom + self.px(22);
+            let orig_top = res_bottom + self.px(30);
             self.orig_box.reposition_noactivate(RECT {
-                left: pad_x + self.px(6),
+                left: pad_x + self.px(8),
                 top: orig_top,
-                right: w - pad_x - self.px(6),
-                bottom: (bottom - self.px(4)).max(orig_top + self.px(20)),
+                right: w - pad_x - self.px(8),
+                bottom: (bottom - self.px(6)).max(orig_top + self.px(20)),
             });
             self.orig_box.set_visible(true);
         } else {
@@ -1624,7 +1627,7 @@ impl PopupInner {
             }
 
             c.clear(pal.card);
-            let head_h = 38.0 * sc;
+            let head_h = 42.0 * sc;
             let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
             let hairline_alpha = if pal.dark { 0.065 } else { 0.06 };
             // Clean neutral Apple header bar
@@ -1660,17 +1663,17 @@ impl PopupInner {
             // Top-left brand badge & title
             let logo_sz = 18.0 * sc;
             let logo_r = D2D_RECT_F {
-                left: 12.0 * sc,
+                left: 14.0 * sc,
                 top: (head_h - logo_sz) * 0.5,
-                right: 12.0 * sc + logo_sz,
+                right: 14.0 * sc + logo_sz,
                 bottom: (head_h + logo_sz) * 0.5,
             };
             c.draw_brand_logo(logo_r);
 
             // Header action buttons (right to left)
-            let btn_h = 24.0 * sc;
+            let btn_h = 26.0 * sc;
             let btn_y = (head_h - btn_h) * 0.5;
-            let mut rx = w - 8.0 * sc;
+            let mut rx = w - 10.0 * sc;
 
             let close_r = D2D_RECT_F {
                 left: rx - btn_h,
@@ -1868,11 +1871,11 @@ impl PopupInner {
                     c.draw_line(0.0, b_bot, w, b_bot, hairline_rgb, hairline_alpha, 1.0);
 
                     // Row 1: Headword + optional `→ lemma` on left; `读词` + optional level pill on right
-                    let r1_top = b_top + 6.0 * sc;
-                    let r1_bot = b_top + 30.0 * sc;
-                    let mut right_edge = w - 12.0 * sc;
+                    let r1_top = b_top + 9.0 * sc;
+                    let r1_bot = b_top + 33.0 * sc;
+                    let mut right_edge = w - 14.0 * sc;
 
-                    let speak_hw_w = 60.0 * sc;
+                    let speak_hw_w = 62.0 * sc;
                     let speak_hw_r = D2D_RECT_F {
                         left: right_edge - speak_hw_w,
                         top: r1_top + 1.0 * sc,
@@ -1930,7 +1933,7 @@ impl PopupInner {
                     c.draw_text(
                         &hw_display,
                         D2D_RECT_F {
-                            left: 14.0 * sc,
+                            left: 18.0 * sc,
                             top: r1_top,
                             right: right_edge.max(110.0 * sc),
                             bottom: r1_bot,
@@ -1943,9 +1946,9 @@ impl PopupInner {
                     );
 
                     // Row 2: IPA phonetic + colored POS capsules on left; optional `读例句` on right
-                    let r2_top = b_top + 33.0 * sc;
-                    let r2_bot = b_top + 53.0 * sc;
-                    let mut r2_right = w - 12.0 * sc;
+                    let r2_top = b_top + 37.0 * sc;
+                    let r2_bot = b_top + 57.0 * sc;
+                    let mut r2_right = w - 14.0 * sc;
 
                     if !wd.examples.is_empty() {
                         let ex_w = 78.0 * sc;
@@ -1974,7 +1977,7 @@ impl PopupInner {
                         r2_right = ex_r.left - 6.0 * sc;
                     }
 
-                    let mut mx = 14.0 * sc;
+                    let mut mx = 18.0 * sc;
                     if !wd.phonetic.is_empty() {
                         let ph_w = ((wd.phonetic.chars().count() as f32) * 6.5 + 10.0)
                             .clamp(44.0, 175.0)
@@ -2017,11 +2020,11 @@ impl PopupInner {
 
             // Original collapsed card frame
             let foot_h = if !running && has_result {
-                38.0 * sc
+                42.0 * sc
             } else if running || !status.is_empty() {
-                32.0 * sc
+                36.0 * sc
             } else {
-                10.0 * sc
+                14.0 * sc
             };
             if show_original && has_sel {
                 let mut ob = RECT::default();
@@ -2033,20 +2036,20 @@ impl PopupInner {
                     let _ = GetWindowRect(self.hwnd, &mut wp);
                 }
                 let box_r = D2D_RECT_F {
-                    left: 12.0 * sc,
-                    top: (ob.top - wp.top) as f32 - 18.0 * sc,
-                    right: w - 12.0 * sc,
-                    bottom: (ob.bottom - wp.top) as f32 + 4.0 * sc,
+                    left: 16.0 * sc,
+                    top: (ob.top - wp.top) as f32 - 22.0 * sc,
+                    right: w - 16.0 * sc,
+                    bottom: (ob.bottom - wp.top) as f32 + 6.0 * sc,
                 };
-                c.fill_round_rect(box_r, 8.0 * sc, pal.subtle, 1.0);
-                c.stroke_round_rect(box_r, 8.0 * sc, pal.border, 1.0, 1.0);
+                c.fill_round_rect(box_r, 10.0 * sc, pal.subtle, 1.0);
+                c.stroke_round_rect(box_r, 10.0 * sc, pal.border, 1.0, 1.0);
                 c.draw_text(
                     "原文",
                     D2D_RECT_F {
-                        left: box_r.left + 8.0 * sc,
-                        top: box_r.top + 2.0 * sc,
-                        right: box_r.right - 8.0 * sc,
-                        bottom: box_r.top + 18.0 * sc,
+                        left: box_r.left + 10.0 * sc,
+                        top: box_r.top + 4.0 * sc,
+                        right: box_r.right - 10.0 * sc,
+                        bottom: box_r.top + 20.0 * sc,
                     },
                     10.5 * sc,
                     1,
@@ -2060,11 +2063,11 @@ impl PopupInner {
             let fy = h - foot_h;
             if drill_h > 0.0 && !wc_chips.is_empty() {
                 let d_top = fy - drill_h;
-                c.draw_line(12.0 * sc, d_top, w - 12.0 * sc, d_top, hairline_rgb, hairline_alpha, 1.0);
-                let ch = 22.0 * sc;
+                c.draw_line(16.0 * sc, d_top, w - 16.0 * sc, d_top, hairline_rgb, hairline_alpha, 1.0);
+                let ch = 24.0 * sc;
                 let cy = d_top + (drill_h - ch) * 0.5;
-                let mut dx = 12.0 * sc;
-                let max_dx = w - 12.0 * sc;
+                let mut dx = 16.0 * sc;
+                let max_dx = w - 16.0 * sc;
                 for (idx, chip) in wc_chips.iter().enumerate().take(8) {
                     let hit_id = PopupHit::DrillChip(idx as u8);
                     let display = if chip.kind == DrillChipKind::Lemma {
@@ -2103,20 +2106,20 @@ impl PopupInner {
                         rect: cr,
                         enabled: true,
                     });
-                    dx = cr.right + 5.0 * sc;
+                    dx = cr.right + 6.0 * sc;
                 }
             }
 
             if running || !status.is_empty() {
                 c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
-                let mut text_right = w - 12.0 * sc;
+                let mut text_right = w - 16.0 * sc;
                 if running {
                     let cw = 64.0 * sc;
-                    let ch = 22.0 * sc;
+                    let ch = 24.0 * sc;
                     let cr = D2D_RECT_F {
-                        left: w - 10.0 * sc - cw,
+                        left: w - 12.0 * sc - cw,
                         top: fy + (foot_h - ch) * 0.5,
-                        right: w - 10.0 * sc,
+                        right: w - 12.0 * sc,
                         bottom: fy + (foot_h + ch) * 0.5,
                     };
                     c.draw_pill_button(
@@ -2140,7 +2143,7 @@ impl PopupInner {
                 c.draw_text(
                     &status,
                     D2D_RECT_F {
-                        left: 12.0 * sc,
+                        left: 16.0 * sc,
                         top: fy,
                         right: text_right,
                         bottom: h,
@@ -2153,7 +2156,7 @@ impl PopupInner {
                 );
             } else if has_result {
                 c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
-                let chip_h = 24.0 * sc;
+                let chip_h = 26.0 * sc;
                 let cy = fy + (foot_h - chip_h) * 0.5;
                 let eligible = if is_wc {
                     let has_deep = wc_data
@@ -2172,12 +2175,12 @@ impl PopupInner {
                     )
                 };
                 let max_right = if latency.is_empty() {
-                    w - 22.0 * sc
+                    w - 24.0 * sc
                 } else {
-                    w - 54.0 * sc
+                    w - 58.0 * sc
                 };
                 let chip_layout =
-                    layout_footer_chips(&eligible, 10.0 * sc, cy, chip_h, max_right, sc);
+                    layout_footer_chips(&eligible, 14.0 * sc, cy, chip_h, max_right, sc);
 
                 for placed in &chip_layout.visible {
                     let spec = placed.spec;
@@ -2271,9 +2274,9 @@ impl PopupInner {
             if let Some(st) = res_scroll {
                 let track = D2D_RECT_F {
                     left: w - 12.0 * sc,
-                    top: ((rb_win.top - wp_win.top) as f32).max(head_h + 6.0 * sc),
-                    right: w - 2.0 * sc,
-                    bottom: ((rb_win.bottom - wp_win.top) as f32).min(fy - 4.0 * sc),
+                    top: ((rb_win.top - wp_win.top) as f32).max(head_h + banner_h + 8.0 * sc),
+                    right: w - 3.0 * sc,
+                    bottom: ((rb_win.bottom - wp_win.top) as f32).min(fy - 6.0 * sc),
                 };
                 if track.bottom - track.top > 18.0 * sc {
                     c.draw_fluent_scrollbar(
@@ -2295,9 +2298,9 @@ impl PopupInner {
             }
             if let Some(st) = orig_scroll {
                 let track = D2D_RECT_F {
-                    left: w - 20.0 * sc,
+                    left: w - 24.0 * sc,
                     top: ((ob_win.top - wp_win.top) as f32),
-                    right: w - 12.0 * sc,
+                    right: w - 16.0 * sc,
                     bottom: ((ob_win.bottom - wp_win.top) as f32),
                 };
                 if track.bottom - track.top > 16.0 * sc {
@@ -2487,9 +2490,9 @@ unsafe extern "system" fn popup_wnd_proc(
                     let sc = p.dpi as f32 / 96.0;
                     let orig_region = D2D_RECT_F {
                         left: 0.0,
-                        top: (ob.top - wp.top) as f32 - 18.0 * sc,
+                        top: (ob.top - wp.top) as f32 - 22.0 * sc,
                         right: (wp.right - wp.left) as f32,
-                        bottom: (ob.bottom - wp.top) as f32 + 4.0 * sc,
+                        bottom: (ob.bottom - wp.top) as f32 + 6.0 * sc,
                     };
                     wheel_target_is_orig(fx, fy, Some(orig_region), p.orig_scroll_track)
                 } else {

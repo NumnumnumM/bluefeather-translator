@@ -531,9 +531,9 @@ pub(super) fn draw_dropdown_pill(
     c.draw_text(
         label,
         D2D_RECT_F {
-            left: r.left + 10.0 * sc,
+            left: r.left + 12.0 * sc,
             top: r.top,
-            right: r.right - 22.0 * sc,
+            right: r.right - 24.0 * sc,
             bottom: r.bottom,
         },
         12.0 * sc,
@@ -545,9 +545,9 @@ pub(super) fn draw_dropdown_pill(
     c.draw_icon(
         IconKind::Chevron,
         D2D_RECT_F {
-            left: r.right - 20.0 * sc,
+            left: r.right - 22.0 * sc,
             top: r.top + (r.bottom - r.top - 12.0 * sc) * 0.5,
-            right: r.right - 8.0 * sc,
+            right: r.right - 10.0 * sc,
             bottom: r.bottom - (r.bottom - r.top - 12.0 * sc) * 0.5,
         },
         pal.muted,
