@@ -40,6 +40,14 @@ struct ModelManagerModel {
     status_err: bool,
 }
 
+impl Drop for ModelManagerModel {
+    fn drop(&mut self) {
+        if let Some(ref job) = self.download {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl ModelManagerModel {
     fn refresh(&mut self) {
         self.local_models = scan_local_models(&self.app_dir);
@@ -670,4 +678,36 @@ pub fn open_model_manager_dialog(
     });
     let val = selected.borrow().clone();
     val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_model_manager_cancels_active_download() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let _model = ModelManagerModel {
+                app_dir: PathBuf::new(),
+                active_path: None,
+                local_models: Vec::new(),
+                selected_out: Rc::new(RefCell::new(None)),
+                download: Some(DownloadJob {
+                    catalog_id: "hy-mt2-1.8b",
+                    downloaded: Arc::new(AtomicU64::new(0)),
+                    total: Arc::new(AtomicU64::new(1024)),
+                    cancel: Arc::clone(&cancel),
+                    done: Arc::new(Mutex::new(None)),
+                }),
+                status: String::new(),
+                status_err: false,
+            };
+            assert!(!cancel.load(Ordering::Relaxed));
+        }
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "Dropping ModelManagerModel (Esc/WM_CLOSE) must cancel in-flight download"
+        );
+    }
 }

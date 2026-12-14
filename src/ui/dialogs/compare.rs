@@ -71,6 +71,7 @@ struct CompareModel {
     review_box: RichEditBox,
     review_revealer: StreamRevealer,
     last_timer_tick: Option<Instant>,
+    last_painted_tenths: Option<u64>,
     source_track: Option<D2D_RECT_F>,
     primary_track: Option<D2D_RECT_F>,
     review_track: Option<D2D_RECT_F>,
@@ -144,6 +145,7 @@ impl CompareModel {
         }
         self.rx = None;
         self.running = false;
+        self.last_painted_tenths = None;
         if !hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
@@ -173,6 +175,7 @@ impl CompareModel {
         self.review_revealer.reset();
         self.review_box.clear_fade();
         self.last_timer_tick = Some(Instant::now());
+        self.last_painted_tenths = None;
         self.review_box
             .set_plain(&format!("正在使用「{profile}」精翻复核…"));
         self.status = format!("正在向「{profile}」请求复核译文…");
@@ -207,6 +210,23 @@ fn format_latency(ms: u64) -> String {
     } else {
         format!("{ms} ms")
     }
+}
+
+fn should_repaint_compare_tick(
+    running: bool,
+    elapsed_ms: Option<u64>,
+    last_painted_tenths: Option<u64>,
+    revealed_more: bool,
+    state_changed: bool,
+) -> (bool, Option<u64>) {
+    let cur_tenths = if running {
+        elapsed_ms.map(|ms| ms / 100)
+    } else {
+        None
+    };
+    let tenth_changed = running && cur_tenths != last_painted_tenths;
+    let next_tenths = if running { cur_tenths } else { None };
+    (tenth_changed || revealed_more || state_changed, next_tenths)
 }
 
 impl FluentDialogModel for CompareModel {
@@ -504,8 +524,10 @@ impl FluentDialogModel for CompareModel {
                 .started_at
                 .map(|t| t.elapsed().as_millis() as u64)
                 .unwrap_or(0);
+            let tenths = ms / 100;
+            self.last_painted_tenths = Some(tenths);
             (
-                format!("复核中 · {:.1}s", ms as f64 / 1000.0),
+                format!("复核中 · {}.{}s", tenths / 10, tenths % 10),
                 pal.accent_soft,
                 pal.accent_text,
             )
@@ -814,6 +836,8 @@ impl FluentDialogModel for CompareModel {
             return true;
         }
 
+        let prev_has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
+
         if let Some(partial) = latest_partial {
             if !self.review_revealer.is_active() {
                 self.review_box.clear_fade();
@@ -832,11 +856,14 @@ impl FluentDialogModel for CompareModel {
             }
         }
         let fading = self.review_box.tick_fade();
+        let cur_has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
+        let state_changed = cur_has_review != prev_has_review;
 
         if disconnected && self.running {
             self.rx = None;
             self.active_cancel = None;
             self.running = false;
+            self.last_painted_tenths = None;
             if self.review_text.trim().is_empty() {
                 self.review_revealer.reset();
                 self.review_box.clear_fade();
@@ -870,7 +897,18 @@ impl FluentDialogModel for CompareModel {
                 let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
             }
         }
-        self.running || revealed_more
+        let elapsed_ms = self.started_at.map(|t| t.elapsed().as_millis() as u64);
+        let (need_repaint, next_tenths) = should_repaint_compare_tick(
+            self.running,
+            elapsed_ms,
+            self.last_painted_tenths,
+            revealed_more,
+            state_changed,
+        );
+        if need_repaint {
+            self.last_painted_tenths = next_tenths;
+        }
+        need_repaint
     }
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
@@ -1043,6 +1081,7 @@ where
                 review_box,
                 review_revealer: StreamRevealer::new(),
                 last_timer_tick: None,
+                last_painted_tenths: None,
                 source_track: None,
                 primary_track: None,
                 review_track: None,
@@ -1062,4 +1101,40 @@ where
 
     let val = adopted.borrow().clone();
     val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_timer_skips_idle_60fps_repaints_within_same_tenth_second() {
+        // Initial tick while waiting at 10ms -> tenth 0 != None -> paint once
+        let (paint0, t0) = should_repaint_compare_tick(true, Some(10), None, false, false);
+        assert!(paint0);
+        assert_eq!(t0, Some(0));
+
+        // Subsequent 16ms ticks within 0.0s (26ms, 42ms, 95ms) -> NO full-dialog repaint!
+        for ms in [26, 42, 58, 74, 95] {
+            let (paint, t) = should_repaint_compare_tick(true, Some(ms), t0, false, false);
+            assert!(!paint, "idle tick at {ms}ms should not trigger full D2D repaint");
+            assert_eq!(t, Some(0));
+        }
+
+        // Crossing into 0.1s (105ms) -> repaint once for elapsed label update
+        let (paint1, t1) = should_repaint_compare_tick(true, Some(105), t0, false, false);
+        assert!(paint1);
+        assert_eq!(t1, Some(1));
+
+        // New text revealed or status/button change within same tenth -> must repaint
+        let (paint_rev, _) = should_repaint_compare_tick(true, Some(120), t1, true, false);
+        assert!(paint_rev);
+        let (paint_st, _) = should_repaint_compare_tick(true, Some(120), t1, false, true);
+        assert!(paint_st);
+
+        // Not running and nothing revealed -> no repaint
+        let (paint_done, t_done) = should_repaint_compare_tick(false, Some(500), t1, false, false);
+        assert!(!paint_done);
+        assert_eq!(t_done, None);
+    }
 }

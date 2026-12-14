@@ -8,21 +8,23 @@
 //! magnifier loupe during selection/resize, and a floating post-selection
 //! action bar (`翻译`, `仅识字`, `取消`).
 
+use crate::platform::screenshot::MonitorSnapshot;
 use crate::platform::theme::{all_monitors, MonitorMetrics};
 use std::cell::RefCell;
+use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GdiAlphaBlend, GetDC, GetPixel, GetStockObject, InvalidateRect, LineTo, MoveToEx,
-    Rectangle, ReleaseDC, RoundRect, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode,
-    SetTextColor, StretchBlt, UpdateWindow, AC_SRC_OVER, BLENDFUNCTION, CAPTUREBLT,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT,
-    HGDIOBJ, HRGN, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
-    STRETCH_BLT_MODE, TRANSPARENT,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GdiAlphaBlend, GetDC, GetPixel, GetStockObject,
+    InvalidateRect, LineTo, MoveToEx, Rectangle, ReleaseDC, RoundRect, SelectClipRgn, SelectObject,
+    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, UpdateWindow, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
+    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, HRGN,
+    NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, STRETCH_BLT_MODE, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -30,11 +32,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, LoadCursorW,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST,
-    IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE,
-    IDC_SIZEWE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_PRINTCLIENT,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, CS_DBLCLKS,
+    HWND_TOPMOST, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+    IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_SHOW, WM_CAPTURECHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_PAINT, WM_PRINTCLIENT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const MIN_REGION: i32 = 8;
@@ -600,6 +603,7 @@ fn ensure_class() {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(overlay_wnd_proc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
@@ -631,6 +635,138 @@ unsafe fn create_ui_font(height_px: i32, semibold: bool) -> HFONT {
         (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
         w!("Microsoft YaHei UI"),
     )
+}
+
+/// Build the pre-dimmed backdrop bitmap and reusable backbuffer from an already-captured
+/// full-color frozen bitmap for a monitor.
+unsafe fn build_dimmed_and_back_surfaces(
+    screen_dc: HDC,
+    mem_dc: HDC,
+    frozen_bmp: HBITMAP,
+    w: i32,
+    h: i32,
+) -> (HBITMAP, HBITMAP) {
+    let dimmed_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+    if !dimmed_bmp.0.is_null() {
+        let src_dc = CreateCompatibleDC(screen_dc);
+        let tint_dc = CreateCompatibleDC(screen_dc);
+        let tint_bmp = CreateCompatibleBitmap(screen_dc, 1, 1);
+        if !src_dc.0.is_null() && !tint_dc.0.is_null() && !tint_bmp.0.is_null() {
+            let old_dst = SelectObject(mem_dc, HGDIOBJ(dimmed_bmp.0));
+            let old_src = SelectObject(src_dc, HGDIOBJ(frozen_bmp.0));
+            let _ = BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
+
+            let old_tint = SelectObject(tint_dc, HGDIOBJ(tint_bmp.0));
+            let tint_brush = CreateSolidBrush(rgb(10, 16, 28));
+            let one_px = RECT {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            };
+            FillRect(tint_dc, &one_px, tint_brush);
+            let _ = DeleteObject(HGDIOBJ(tint_brush.0));
+
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 132,
+                AlphaFormat: 0,
+            };
+            let _ = GdiAlphaBlend(mem_dc, 0, 0, w, h, tint_dc, 0, 0, 1, 1, blend);
+
+            let _ = SelectObject(tint_dc, old_tint);
+            let _ = SelectObject(src_dc, old_src);
+            let _ = SelectObject(mem_dc, old_dst);
+        }
+        if !tint_bmp.0.is_null() {
+            let _ = DeleteObject(HGDIOBJ(tint_bmp.0));
+        }
+        if !tint_dc.0.is_null() {
+            let _ = DeleteDC(tint_dc);
+        }
+        if !src_dc.0.is_null() {
+            let _ = DeleteDC(src_dc);
+        }
+    }
+    let back_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+    (dimmed_bmp, back_bmp)
+}
+
+fn find_matching_bgra_snapshot<'a>(
+    snapshots: Option<&'a [MonitorSnapshot]>,
+    mon: &MonitorMetrics,
+) -> Option<&'a [u8]> {
+    let w = mon.bounds.right - mon.bounds.left;
+    let h = mon.bounds.bottom - mon.bounds.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let expected_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    snapshots?.iter().find_map(|snap| {
+        if snap.bounds == mon.bounds
+            && snap.width == w
+            && snap.height == h
+            && snap.bgra.len() == expected_len
+        {
+            Some(snap.bgra.as_slice())
+        } else {
+            None
+        }
+    })
+}
+
+/// Construct overlay surfaces directly from a pre-captured top-down 32-bit BGRA monitor buffer
+/// (zero redundant full-screen `BitBlt`), falling back to live capture if DIB allocation fails.
+unsafe fn build_monitor_surfaces_from_bgra(
+    mon: &MonitorMetrics,
+    bgra: &[u8],
+) -> (HBITMAP, HBITMAP, HBITMAP) {
+    let w = mon.bounds.right - mon.bounds.left;
+    let h = mon.bounds.bottom - mon.bounds.top;
+    if w <= 0 || h <= 0 || bgra.len() != (w as usize) * (h as usize) * 4 {
+        return capture_monitor_surfaces(mon);
+    }
+    let screen_dc = GetDC(HWND::default());
+    if screen_dc.0.is_null() {
+        return (HBITMAP::default(), HBITMAP::default(), HBITMAP::default());
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    if mem_dc.0.is_null() {
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        return (HBITMAP::default(), HBITMAP::default(), HBITMAP::default());
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top-down 32-bit BGRA
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: bgra.len() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let frozen_bmp = match CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(hbmp) if !hbmp.0.is_null() && !bits.is_null() => {
+            std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+            hbmp
+        }
+        _ => {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return capture_monitor_surfaces(mon);
+        }
+    };
+
+    let (dimmed_bmp, back_bmp) = build_dimmed_and_back_surfaces(screen_dc, mem_dc, frozen_bmp, w, h);
+    let _ = DeleteDC(mem_dc);
+    let _ = ReleaseDC(HWND::default(), screen_dc);
+    (frozen_bmp, dimmed_bmp, back_bmp)
 }
 
 /// Capture full-color frozen bitmap, pre-dimmed backdrop bitmap, and reusable backbuffer
@@ -678,51 +814,7 @@ unsafe fn capture_monitor_surfaces(mon: &MonitorMetrics) -> (HBITMAP, HBITMAP, H
         return (HBITMAP::default(), HBITMAP::default(), HBITMAP::default());
     }
 
-    let dimmed_bmp = CreateCompatibleBitmap(screen_dc, w, h);
-    if !dimmed_bmp.0.is_null() {
-        let src_dc = CreateCompatibleDC(screen_dc);
-        let tint_dc = CreateCompatibleDC(screen_dc);
-        let tint_bmp = CreateCompatibleBitmap(screen_dc, 1, 1);
-        if !src_dc.0.is_null() && !tint_dc.0.is_null() && !tint_bmp.0.is_null() {
-            let old_dst = SelectObject(mem_dc, HGDIOBJ(dimmed_bmp.0));
-            let old_src = SelectObject(src_dc, HGDIOBJ(frozen_bmp.0));
-            let _ = BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
-
-            let old_tint = SelectObject(tint_dc, HGDIOBJ(tint_bmp.0));
-            let tint_brush = CreateSolidBrush(rgb(10, 16, 28));
-            let one_px = RECT {
-                left: 0,
-                top: 0,
-                right: 1,
-                bottom: 1,
-            };
-            FillRect(tint_dc, &one_px, tint_brush);
-            let _ = DeleteObject(HGDIOBJ(tint_brush.0));
-
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 132,
-                AlphaFormat: 0,
-            };
-            let _ = GdiAlphaBlend(mem_dc, 0, 0, w, h, tint_dc, 0, 0, 1, 1, blend);
-
-            let _ = SelectObject(tint_dc, old_tint);
-            let _ = SelectObject(src_dc, old_src);
-            let _ = SelectObject(mem_dc, old_dst);
-        }
-        if !tint_bmp.0.is_null() {
-            let _ = DeleteObject(HGDIOBJ(tint_bmp.0));
-        }
-        if !tint_dc.0.is_null() {
-            let _ = DeleteDC(tint_dc);
-        }
-        if !src_dc.0.is_null() {
-            let _ = DeleteDC(src_dc);
-        }
-    }
-
-    let back_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+    let (dimmed_bmp, back_bmp) = build_dimmed_and_back_surfaces(screen_dc, mem_dc, frozen_bmp, w, h);
     let _ = DeleteDC(mem_dc);
     let _ = ReleaseDC(HWND::default(), screen_dc);
     (frozen_bmp, dimmed_bmp, back_bmp)
@@ -744,8 +836,23 @@ where
 /// Show the upgraded frozen-screen screenshot overlay with floating post-selection
 /// action bar (`翻译`, `仅识字`, `取消`).
 ///
-/// `default_ocr_only` controls which primary action is highlighted and triggered by `Enter`.
+/// `default_ocr_only` controls which primary action is highlighted and triggered by `Enter`
+/// or double-clicking inside the selection.
 pub fn show_screen_overlay_v2<F>(default_ocr_only: bool, on_done: F) -> Result<(), String>
+where
+    F: FnOnce(OverlayAction, RECT, POINT) + 'static,
+{
+    show_screen_overlay_v2_with_snapshots(default_ocr_only, None, on_done)
+}
+
+/// Show the frozen-screen screenshot overlay reusing pre-captured BGRA `MonitorSnapshot`s
+/// (from `snapshot_all_monitors_bgra()`) to avoid duplicating full-screen `BitBlt` passes.
+/// Any monitor missing a matching BGRA snapshot transparently falls back to live capture.
+pub fn show_screen_overlay_v2_with_snapshots<F>(
+    default_ocr_only: bool,
+    snapshots: Option<&[MonitorSnapshot]>,
+    on_done: F,
+) -> Result<(), String>
 where
     F: FnOnce(OverlayAction, RECT, POINT) + 'static,
 {
@@ -757,11 +864,15 @@ where
     }
     let desktop = virtual_desktop_bounds(&monitors);
 
-    // 1. Freeze ALL monitors BEFORE creating or displaying any overlay window.
+    // 1. Reuse pre-captured BGRA snapshots where available; freeze remaining monitors BEFORE showing overlay.
     let mut captured: Vec<(MonitorMetrics, HBITMAP, HBITMAP, HBITMAP)> =
         Vec::with_capacity(monitors.len());
     for mon in monitors {
-        let (frozen, dimmed, back) = unsafe { capture_monitor_surfaces(&mon) };
+        let (frozen, dimmed, back) = if let Some(bgra) = find_matching_bgra_snapshot(snapshots, &mon) {
+            unsafe { build_monitor_surfaces_from_bgra(&mon, bgra) }
+        } else {
+            unsafe { capture_monitor_surfaces(&mon) }
+        };
         captured.push((mon, frozen, dimmed, back));
     }
 
@@ -1842,6 +1953,48 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RightClickOutcome {
+    ClearSelection { release_capture: bool },
+    CancelOverlay,
+}
+
+fn resolve_right_click(phase: &OverlayPhase) -> RightClickOutcome {
+    match phase {
+        OverlayPhase::Idle => RightClickOutcome::CancelOverlay,
+        OverlayPhase::Confirming { .. } => RightClickOutcome::ClearSelection {
+            release_capture: false,
+        },
+        OverlayPhase::Dragging { .. }
+        | OverlayPhase::Resizing { .. }
+        | OverlayPhase::Moving { .. } => RightClickOutcome::ClearSelection {
+            release_capture: true,
+        },
+    }
+}
+
+fn resolve_confirm_double_click(
+    bounds: RECT,
+    action_bar: &ActionBarLayout,
+    default_ocr_only: bool,
+    pt: POINT,
+    hit_radius: i32,
+) -> Option<OverlayAction> {
+    match confirm_hit_test(bounds, action_bar, pt, hit_radius) {
+        Some(ConfirmHit::Interior) => Some(if default_ocr_only {
+            OverlayAction::OcrOnly
+        } else {
+            OverlayAction::Translate
+        }),
+        Some(ConfirmHit::ActionButton(ActionBarButton::Translate)) => {
+            Some(OverlayAction::Translate)
+        }
+        Some(ConfirmHit::ActionButton(ActionBarButton::OcrOnly)) => Some(OverlayAction::OcrOnly),
+        Some(ConfirmHit::ActionButton(ActionBarButton::Cancel)) => Some(OverlayAction::Cancelled),
+        _ => None,
+    }
+}
+
 #[inline]
 unsafe fn mouse_screen_point(hwnd: HWND, lparam: LPARAM) -> POINT {
     let mut pt = POINT {
@@ -1928,7 +2081,59 @@ unsafe extern "system" fn overlay_wnd_proc(
             }
         }
         WM_RBUTTONDOWN => {
-            finish_overlay(OverlayAction::Cancelled, RECT::default(), POINT::default());
+            let outcome = OVERLAY.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(ref mut s) = *b {
+                        let res = resolve_right_click(&s.phase);
+                        if matches!(res, RightClickOutcome::ClearSelection { .. }) {
+                            s.phase = OverlayPhase::Idle;
+                        }
+                        return Some(res);
+                    }
+                }
+                None
+            });
+            match outcome {
+                Some(RightClickOutcome::ClearSelection { release_capture }) => {
+                    if release_capture {
+                        let _ = ReleaseCapture();
+                    }
+                    apply_cursor(IDC_CROSS);
+                    repaint_all();
+                }
+                Some(RightClickOutcome::CancelOverlay) | None => {
+                    finish_overlay(OverlayAction::Cancelled, RECT::default(), POINT::default());
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDBLCLK => {
+            let pt = mouse_screen_point(hwnd, lparam);
+            let pending = OVERLAY.with(|c| {
+                c.try_borrow().ok().and_then(|b| {
+                    b.as_ref().and_then(|s| match s.phase {
+                        OverlayPhase::Confirming {
+                            bounds,
+                            ref action_bar,
+                            ..
+                        } => {
+                            let r = hit_radius_for_point(&s.windows, pt);
+                            resolve_confirm_double_click(
+                                bounds,
+                                action_bar,
+                                s.default_ocr_only,
+                                pt,
+                                r,
+                            )
+                            .map(|act| (act, bounds, pt))
+                        }
+                        _ => None,
+                    })
+                })
+            });
+            if let Some((act, bounds, cursor)) = pending {
+                finish_overlay(act, bounds, cursor);
+            }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
@@ -2587,5 +2792,121 @@ mod tests {
         assert_eq!(cursor_for_handle(ResizeHandle::East), IDC_SIZEWE);
         assert_eq!(cursor_for_handle(ResizeHandle::North), IDC_SIZENS);
         assert_eq!(cursor_for_handle(ResizeHandle::South), IDC_SIZENS);
+    }
+
+    #[test]
+    fn double_click_inside_selection_confirms_default_action_and_ignores_outside() {
+        let mon = test_monitor(0, 0, 1920, 1080, 96);
+        let bounds = RECT {
+            left: 200,
+            top: 200,
+            right: 500,
+            bottom: 360,
+        };
+        let bar = compute_action_bar_layout(bounds, &mon);
+        let inside = POINT { x: 350, y: 280 };
+        let outside = POINT { x: 50, y: 50 };
+        let on_handle = POINT { x: 200, y: 200 };
+
+        assert_eq!(
+            resolve_confirm_double_click(bounds, &bar, false, inside, 8),
+            Some(OverlayAction::Translate)
+        );
+        assert_eq!(
+            resolve_confirm_double_click(bounds, &bar, true, inside, 8),
+            Some(OverlayAction::OcrOnly)
+        );
+        assert_eq!(
+            resolve_confirm_double_click(bounds, &bar, false, outside, 8),
+            None
+        );
+        assert_eq!(
+            resolve_confirm_double_click(bounds, &bar, false, on_handle, 8),
+            None
+        );
+    }
+
+    #[test]
+    fn right_click_in_confirming_clears_selection_and_second_right_click_cancels() {
+        let mon = test_monitor(0, 0, 1920, 1080, 96);
+        let bounds = RECT {
+            left: 100,
+            top: 100,
+            right: 400,
+            bottom: 300,
+        };
+        let bar = compute_action_bar_layout(bounds, &mon);
+        let confirming = OverlayPhase::Confirming {
+            bounds,
+            cursor: POINT { x: 400, y: 300 },
+            action_bar: bar,
+            action_bar_hwnd: HWND::default(),
+            hover: None,
+            hover_handle: None,
+        };
+        // First right-click in Confirming clears selection box (does not exit overlay)
+        assert_eq!(
+            resolve_right_click(&confirming),
+            RightClickOutcome::ClearSelection {
+                release_capture: false
+            }
+        );
+        // Second right-click (now Idle) cancels overlay
+        assert_eq!(
+            resolve_right_click(&OverlayPhase::Idle),
+            RightClickOutcome::CancelOverlay
+        );
+    }
+
+    #[test]
+    fn bgra_snapshot_matching_and_surface_construction() {
+        let mon = test_monitor(0, 0, 16, 16, 96);
+        let pixel_count = 16usize * 16usize;
+        // Fill with solid BGRA pixel (B=0x33, G=0x77, R=0xBB, A=0xFF)
+        let mut bgra = Vec::with_capacity(pixel_count * 4);
+        for _ in 0..pixel_count {
+            bgra.extend_from_slice(&[0x33, 0x77, 0xBB, 0xFF]);
+        }
+        let snap = MonitorSnapshot {
+            bounds: mon.bounds,
+            width: 16,
+            height: 16,
+            gray: vec![0; pixel_count],
+            bgra: bgra.clone(),
+        };
+        let empty_bgra_snap = MonitorSnapshot {
+            bounds: mon.bounds,
+            width: 16,
+            height: 16,
+            gray: vec![0; pixel_count],
+            bgra: Vec::new(),
+        };
+
+        assert!(find_matching_bgra_snapshot(None, &mon).is_none());
+        assert!(find_matching_bgra_snapshot(Some(&[empty_bgra_snap]), &mon).is_none());
+        let snaps = [snap];
+        let matched = find_matching_bgra_snapshot(Some(&snaps), &mon)
+            .expect("matching BGRA snapshot should be reused");
+        assert_eq!(matched.len(), pixel_count * 4);
+
+        unsafe {
+            let (frozen, dimmed, back) = build_monitor_surfaces_from_bgra(&mon, matched);
+            assert!(!frozen.0.is_null(), "frozen_bmp must be created from BGRA");
+            assert!(!dimmed.0.is_null(), "dimmed_bmp must be created");
+            assert!(!back.0.is_null(), "back_bmp must be created");
+
+            let screen_dc = GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let old = SelectObject(mem_dc, HGDIOBJ(frozen.0));
+            let px = GetPixel(mem_dc, 4, 4);
+            assert_eq!(px, rgb(0xBB, 0x77, 0x33), "frozen bitmap pixel must match BGRA input");
+            let _ = SelectObject(mem_dc, old);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+
+            let _ = DeleteObject(HGDIOBJ(frozen.0));
+            let _ = DeleteObject(HGDIOBJ(dimmed.0));
+            let _ = DeleteObject(HGDIOBJ(back.0));
+        }
     }
 }

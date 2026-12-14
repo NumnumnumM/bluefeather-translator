@@ -9,7 +9,7 @@ use super::host::{
 use super::message::{show_error, show_info};
 use crate::core::history::{export_anki_tsv, HistoryStore, VocabCard, VocabFilter};
 use crate::core::languages::language_label;
-use crate::core::word_card::{format_word_card_rich, parse_word_card};
+use crate::core::word_card::{format_word_card_rich, WordCardData};
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{pos_badge_colors, BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
@@ -40,6 +40,7 @@ struct VocabReviewModel {
     filter: VocabFilter,
     cards: Vec<VocabCard>,
     index: usize,
+    parsed_card: Option<WordCardData>,
     total_count: usize,
     mastered_count: usize,
     revealed: bool,
@@ -84,10 +85,12 @@ impl VocabReviewModel {
 
     fn sync_card_ui(&mut self) {
         if let Some(card) = self.cards.get(self.index) {
-            let (_, rich) = format_word_card_rich(&card.word, &card.definition, false, false);
+            let (parsed, rich) = format_word_card_rich(&card.word, &card.definition, false, false);
+            self.parsed_card = Some(parsed);
             self.def_box.set_rich_text(&rich);
             self.def_box.set_visible(self.revealed);
         } else {
+            self.parsed_card = None;
             self.def_box.set_plain("");
             self.def_box.set_visible(false);
         }
@@ -483,7 +486,9 @@ impl FluentDialogModel for VocabReviewModel {
             );
 
             // Prominent large bold DirectWrite word/phrase + structured IPA/lemma/POS strip
-            let parsed = parse_word_card(&card.word, &card.definition);
+            // (reuses cached `WordCardData` parsed once when selecting the card in `sync_card_ui`).
+            let fallback_parsed = WordCardData::default();
+            let parsed = self.parsed_card.as_ref().unwrap_or(&fallback_parsed);
             let word_clean = card.word.split_whitespace().collect::<Vec<_>>().join(" ");
             let char_cnt = word_clean.chars().count();
             let has_meta = !parsed.phonetic.is_empty()
@@ -1079,6 +1084,7 @@ pub fn open_vocab_review_dialog<F>(
                 filter: initial_filter,
                 cards: fallback_cards,
                 index: 0,
+                parsed_card: None,
                 total_count: init_total,
                 mastered_count: init_mastered,
                 revealed: false,
@@ -1094,4 +1100,95 @@ pub fn open_vocab_review_dialog<F>(
             Box::new(model)
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    };
+
+    #[test]
+    fn sync_card_ui_caches_parsed_word_card_on_selection() {
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                200,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create hidden parent")
+        };
+        let pal = Palette::for_dark(true);
+        let def_box = RichEditBox::create_with_scrollbar(
+            parent, 25, true, pal.card_result, pal.ink, "", 11, 4, false,
+        )
+        .expect("create def_box");
+
+        let cards = vec![
+            VocabCard {
+                id: 1,
+                created_at: "2026-12-14T00:00:00Z".into(),
+                word: "serendipity".into(),
+                definition: "[音标] /ˌserənˈdɪpəti/\n[释义] n. 机缘巧合".into(),
+                target: "zh".into(),
+                mastered: false,
+            },
+            VocabCard {
+                id: 2,
+                created_at: "2026-12-14T00:01:00Z".into(),
+                word: "ephemeral".into(),
+                definition: "[音标] /ɪˈfemərəl/\n[释义] adj. 短暂的".into(),
+                target: "zh".into(),
+                mastered: false,
+            },
+        ];
+
+        let mut model = VocabReviewModel {
+            store: None,
+            filter: VocabFilter::Unmastered,
+            cards,
+            index: 0,
+            parsed_card: None,
+            total_count: 2,
+            mastered_count: 0,
+            revealed: false,
+            def_box,
+            def_track: None,
+            dragging_scroll: false,
+            status: DEFAULT_HINT.into(),
+            status_is_error: false,
+            on_speak: Box::new(|_| {}),
+        };
+        model.sync_card_ui();
+        let p0 = model.parsed_card.as_ref().expect("card 0 parsed and cached");
+        assert_eq!(p0.phonetic, "/ˌserənˈdɪpəti/");
+        assert!(p0.unique_pos_tags().iter().any(|t| t == "n."));
+
+        model.step_card(1);
+        let p1 = model.parsed_card.as_ref().expect("card 1 parsed and cached");
+        assert_eq!(p1.phonetic, "/ɪˈfemərəl/");
+        assert!(p1.unique_pos_tags().iter().any(|t| t == "adj."));
+
+        model.cards.clear();
+        model.index = 0;
+        model.sync_card_ui();
+        assert!(model.parsed_card.is_none());
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
 }

@@ -22,23 +22,23 @@ use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_ALLOWMULTISELECT, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_ESCAPE, VK_RETURN,
+    EnableWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClassNameW, GetClientRect, GetMessageW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PostQuitMessage,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos, SetWindowTextW,
-    ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, ES_AUTOHSCROLL, HMENU, IDC_ARROW,
-    IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW,
-    TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    DispatchMessageW, GetClassNameW, GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, LoadCursorW, MoveWindow,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, ES_AUTOHSCROLL,
+    GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HMENU, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
     WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED,
     WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -558,6 +558,74 @@ pub(super) fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
 
+fn next_tab_index(len: usize, current: Option<usize>, reverse: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match current {
+        None => {
+            if reverse {
+                len - 1
+            } else {
+                0
+            }
+        }
+        Some(i) => {
+            if reverse {
+                (i + len - 1) % len
+            } else {
+                (i + 1) % len
+            }
+        }
+    })
+}
+
+fn collect_tabbable_child_inputs(dialog: HWND) -> Vec<(HWND, bool)> {
+    let mut out = Vec::new();
+    let mut cur = unsafe { GetWindow(dialog, GW_CHILD) }.unwrap_or_default();
+    while !cur.0.is_null() {
+        let style = unsafe { GetWindowLongPtrW(cur, GWL_STYLE) } as u32;
+        let visible = (style & WS_VISIBLE.0) != 0;
+        let disabled = (style & WS_DISABLED.0) != 0;
+        let tabstop = (style & WS_TABSTOP.0) != 0;
+        if visible && !disabled && tabstop {
+            let mut cls = [0u16; 32];
+            let n = unsafe { GetClassNameW(cur, &mut cls) };
+            let cname = String::from_utf16_lossy(&cls[..n as usize]);
+            if cname.eq_ignore_ascii_case("EDIT") {
+                out.push((cur, true));
+            } else if cname.eq_ignore_ascii_case("RICHEDIT50W") {
+                out.push((cur, false));
+            }
+        }
+        cur = unsafe { GetWindow(cur, GW_HWNDNEXT) }.unwrap_or_default();
+    }
+    out
+}
+
+fn cycle_tab_focus(dialog: HWND, reverse: bool) -> bool {
+    let inputs = collect_tabbable_child_inputs(dialog);
+    if inputs.is_empty() {
+        return false;
+    }
+    let focused = unsafe { GetFocus() };
+    let cur_idx = inputs.iter().position(|(h, _)| *h == focused);
+    if inputs.len() == 1 && cur_idx == Some(0) && !inputs[0].1 {
+        return false;
+    }
+    let Some(next_idx) = next_tab_index(inputs.len(), cur_idx, reverse) else {
+        return false;
+    };
+    let (target, is_single_edit) = inputs[next_idx];
+    unsafe {
+        let _ = SetFocus(target);
+        if is_single_edit {
+            SendMessageW(target, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        }
+    }
+    true
+}
+
 unsafe extern "system" fn fluent_modal_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -767,6 +835,26 @@ unsafe extern "system" fn fluent_modal_wnd_proc(
             if started_drag {
                 SetCapture(hwnd);
             }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            FLUENT_MODALS.with(|s| {
+                if let Ok(mut v) = s.try_borrow_mut() {
+                    if let Some(m) = v.iter_mut().rev().find(|m| m.hwnd == hwnd) {
+                        let was_dragging = m.dragging;
+                        let had_pressed = m.pressed.take().is_some();
+                        m.dragging = false;
+                        if was_dragging {
+                            if let Some(ref mut model) = m.model {
+                                model.on_drag_end();
+                            }
+                        }
+                        if was_dragging || had_pressed {
+                            repaint_hwnd(hwnd);
+                        }
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -1034,6 +1122,19 @@ pub(super) fn run_fluent_dialog<F>(
                 PostQuitMessage(0);
                 continue;
             }
+            if msg.message == WM_KEYDOWN
+                && msg.wParam.0 == VK_TAB.0 as usize
+                && (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd).as_bool())
+            {
+                let ctrl = ((GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000) != 0;
+                let alt = ((GetKeyState(VK_MENU.0 as i32) as u16) & 0x8000) != 0;
+                if !ctrl && !alt {
+                    let shift = ((GetKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000) != 0;
+                    if cycle_tab_focus(hwnd, shift) {
+                        continue;
+                    }
+                }
+            }
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize {
                 let mut cls = [0u16; 32];
                 let n = GetClassNameW(msg.hwnd, &mut cls);
@@ -1085,4 +1186,137 @@ pub(super) fn run_fluent_dialog<F>(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::richedit::RichEditBox;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct DummyModal {
+        drag_ended: Rc<Cell<bool>>,
+    }
+
+    impl FluentDialogModel for DummyModal {
+        fn paint(
+            &mut self,
+            _c: &mut Canvas<'_>,
+            _w: f32,
+            _h: f32,
+            _sc: f32,
+            _dpi: u32,
+            _pal: Palette,
+            _hover: Option<u32>,
+            _pressed: Option<u32>,
+            _hits: &mut Vec<HitBox<u32>>,
+        ) {
+        }
+
+        fn on_click(&mut self, _hwnd: HWND, _id: u32, _anchor: D2D_RECT_F, _y: f32) -> bool {
+            false
+        }
+
+        fn on_drag_end(&mut self) {
+            self.drag_ended.set(true);
+        }
+    }
+
+    #[test]
+    fn tab_index_cycles_forward_and_reverse_cleanly() {
+        assert_eq!(next_tab_index(0, None, false), None);
+        assert_eq!(next_tab_index(1, None, false), Some(0));
+        assert_eq!(next_tab_index(1, None, true), Some(0));
+        assert_eq!(next_tab_index(3, None, false), Some(0));
+        assert_eq!(next_tab_index(3, None, true), Some(2));
+        assert_eq!(next_tab_index(3, Some(0), false), Some(1));
+        assert_eq!(next_tab_index(3, Some(2), false), Some(0));
+        assert_eq!(next_tab_index(3, Some(0), true), Some(2));
+        assert_eq!(next_tab_index(3, Some(2), true), Some(1));
+    }
+
+    #[test]
+    fn fluent_modal_capturechanged_and_tab_collection_work_live_win32() {
+        ensure_fluent_modal_class();
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_DLGMODALFRAME,
+                w!("BluefeatherFluentD2dDialog"),
+                w!("Test"),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                320,
+                220,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create modal host")
+        };
+        let pal = Palette::for_dark(true);
+        let edit_brush = unsafe { CreateSolidBrush(COLORREF(rgb_to_colorref(pal.card))) };
+        let edit_font = make_edit_font(96, 10);
+        let drag_ended = Rc::new(Cell::new(false));
+
+        let e1 = create_fluent_edit(hwnd, "one", 10, 10, 120, 24, 1, edit_font);
+        let e2 = create_fluent_edit(hwnd, "two", 10, 44, 120, 24, 2, edit_font);
+        let ro_rich = RichEditBox::create_with_scrollbar(
+            hwnd, 3, true, pal.card, pal.ink, "", 10, 3, false,
+        )
+        .expect("ro richedit");
+        let rw_rich = RichEditBox::create_with_scrollbar(
+            hwnd, 4, false, pal.card, pal.ink, "", 10, 3, false,
+        )
+        .expect("rw richedit");
+
+        // Tab collection must pick up visible editable EDIT + RICHEDIT50W in order, skipping read-only
+        let tabbable = collect_tabbable_child_inputs(hwnd);
+        assert_eq!(tabbable.len(), 3, "expected 2 EDITs + 1 editable RICHEDIT50W");
+        assert_eq!(tabbable[0], (e1, true));
+        assert_eq!(tabbable[1], (e2, true));
+        assert_eq!(tabbable[2], (rw_rich.hwnd, false));
+        assert!(!tabbable.iter().any(|(h, _)| *h == ro_rich.hwnd));
+
+        // WM_CAPTURECHANGED must clear dragging, pressed, and notify model.on_drag_end()
+        FLUENT_MODALS.with(|s| {
+            s.borrow_mut().push(FluentModalHost {
+                hwnd,
+                dpi: 96,
+                palette: pal,
+                surface: D2dSurface::new(hwnd),
+                edit_brush,
+                edit_font,
+                hits: Vec::new(),
+                hover: None,
+                pressed: Some(7),
+                dragging: true,
+                model: Some(Box::new(DummyModal {
+                    drag_ended: Rc::clone(&drag_ended),
+                })),
+            });
+        });
+        unsafe {
+            SendMessageW(hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+        }
+        assert!(drag_ended.get(), "WM_CAPTURECHANGED must invoke on_drag_end()");
+        FLUENT_MODALS.with(|s| {
+            let mut v = s.borrow_mut();
+            let pos = v.iter().rposition(|m| m.hwnd == hwnd).unwrap();
+            assert!(!v[pos].dragging, "WM_CAPTURECHANGED must clear dragging");
+            assert!(v[pos].pressed.is_none(), "WM_CAPTURECHANGED must clear pressed");
+            let mut host = v.remove(pos);
+            host.surface.discard();
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(host.edit_brush.0));
+                let _ = DeleteObject(HGDIOBJ(host.edit_font.0));
+            }
+        });
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
 }

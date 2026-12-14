@@ -195,7 +195,7 @@ impl FluentDialogModel for InteractionModel {
                 pal.border
             };
             c.fill_round_rect(pill, 8.0 * sc, bg, 1.0);
-            c.stroke_round_rect(pill, 8.0 * sc, border, if is_rec { 1.6 } else { 1.0 }, 1.0);
+            c.stroke_round_rect(pill, 8.0 * sc, border, 1.0, if is_rec { 1.6 } else { 1.0 });
             c.draw_icon(
                 IconKind::Keyboard,
                 D2D_RECT_F {
@@ -423,14 +423,8 @@ impl FluentDialogModel for InteractionModel {
                 self.recording = None;
                 let picked = pick_exe_files(hwnd);
                 if !picked.is_empty() {
-                    let mut lines = self.apps_box.get_text().trim().to_string();
-                    for name in picked {
-                        if !lines.is_empty() {
-                            lines.push('\n');
-                        }
-                        lines.push_str(&name);
-                    }
-                    self.apps_box.set_plain(&lines);
+                    let merged = merge_exe_lines(&self.apps_box.get_text(), &picked);
+                    self.apps_box.set_plain(&merged);
                 }
                 false
             }
@@ -501,6 +495,32 @@ impl FluentDialogModel for InteractionModel {
     }
 }
 
+fn merge_exe_lines(existing: &str, picked: &[String]) -> String {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    for name in picked {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key.clone()) {
+            out.push(key);
+        }
+    }
+    out.join("\n")
+}
+
 pub fn open_interaction_dialog(
     owner: HWND,
     current: &InteractionSettings,
@@ -549,4 +569,23 @@ pub fn open_interaction_dialog(
     });
     let val = result.borrow().clone();
     val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_exe_lines_deduplicates_case_insensitively_and_preserves_order() {
+        let merged = merge_exe_lines(
+            "MsEdge.exe\n\nnotepad.exe\nMSEDGE.EXE\n",
+            &[
+                "msedge.exe".into(),
+                "code.exe".into(),
+                "CODE.EXE".into(),
+                "  wt.exe  ".into(),
+            ],
+        );
+        assert_eq!(merged, "MsEdge.exe\nnotepad.exe\ncode.exe\nwt.exe");
+    }
 }

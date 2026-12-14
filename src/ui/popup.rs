@@ -40,15 +40,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
-    KillTimer, LoadCursorW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     TrackPopupMenuEx, GWL_EXSTYLE, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENWSE,
     LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE,
-    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_CAPTURECHANGED,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NOTIFY, WM_PAINT,
+    WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const MA_NOACTIVATE: isize = 3;
@@ -175,6 +175,11 @@ fn sync_redraw_popup(hwnd: HWND) {
 /// Default logical width (at 96 DPI) of a standard translation SelectionPopup card.
 pub const POPUP_CARD_BASE_W: i32 = 436;
 
+/// Safe minimum logical width (at 96 DPI) for a SelectionPopup card so header action
+/// pills (including `"已复制"` and target language pill) never collide with the heading
+/// or collapse the draggable header area to 0px.
+pub const POPUP_CARD_MIN_W: i32 = 340;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
     TriggerTranslate,
@@ -258,6 +263,7 @@ struct PopupInner {
     heading: String,
     status: String,
     status_error: bool,
+    result_is_error: bool,
     running: bool,
     anim_start: Instant,
     fade_start: Option<Instant>,
@@ -622,6 +628,7 @@ impl SelectionPopup {
             heading: "译文".into(),
             status: String::new(),
             status_error: false,
+            result_is_error: false,
             running: false,
             anim_start: Instant::now(),
             fade_start: None,
@@ -944,6 +951,7 @@ impl SelectionPopup {
             p.heading = heading.to_string();
             p.status = status.to_string();
             p.status_error = false;
+            p.result_is_error = false;
             p.running = true;
             p.anim_start = Instant::now();
             p.result = RichText::default();
@@ -1004,6 +1012,7 @@ impl SelectionPopup {
             let Some(p) = borrow.as_mut() else { return };
             p.status = status.to_string();
             p.status_error = false;
+            p.result_is_error = false;
             let formatted = if p.is_word_card {
                 p.word_card_raw = partial.text.clone();
                 let (data, formatted) =
@@ -1061,17 +1070,21 @@ impl SelectionPopup {
                 p.stop_anim();
                 if p.result.text.is_empty() {
                     p.status.clear();
+                    p.status_error = false;
+                    p.result_is_error = true;
                     p.result_box.set_text_color(p.palette.error);
                     p.result_box.set_plain(&result.text);
                 } else {
                     p.status = result.text.clone();
                     p.status_error = true;
+                    p.result_is_error = false;
                 }
                 p.place_window();
                 true
             } else {
                 p.status.clear();
                 p.status_error = false;
+                p.result_is_error = false;
                 p.latency_badge = latency_label.to_string();
                 p.has_segments = has_segments;
                 let formatted = if p.is_word_card {
@@ -1155,11 +1168,14 @@ impl SelectionPopup {
             p.bounds_gliding = false;
             if p.result.text.is_empty() {
                 p.status.clear();
+                p.status_error = false;
+                p.result_is_error = false;
                 p.result_box.set_text_color(p.palette.muted);
                 p.result_box.set_plain("已取消翻译。");
             } else {
                 p.status = "已取消翻译。".into();
                 p.status_error = false;
+                p.result_is_error = false;
             }
             p.place_window();
             true
@@ -1288,6 +1304,8 @@ impl PopupInner {
         self.speaking = false;
         self.menu_open = false;
         self.status.clear();
+        self.status_error = false;
+        self.result_is_error = false;
         self.latency_badge.clear();
         self.is_screenshot = false;
         self.is_word_card = false;
@@ -1303,15 +1321,18 @@ impl PopupInner {
 
     fn sync_editors(&mut self) {
         let code_rgb = if self.palette.dark { 0x7DD3FC } else { 0x0369A1 };
+        let result_fg = if self.result_is_error && self.result.text.is_empty() {
+            self.palette.error
+        } else if self.running && self.result.text.is_empty() {
+            self.palette.muted
+        } else {
+            self.palette.ink
+        };
         self.result_box
             .set_semantic_colors(self.palette.accent_text, self.palette.muted, code_rgb);
         self.result_box.update_appearance(
             self.palette.card,
-            if self.running && self.result.text.is_empty() {
-                self.palette.muted
-            } else {
-                self.palette.ink
-            },
+            result_fg,
             &self.display.font_family,
             self.display.font_size,
             self.display.spacing,
@@ -1323,14 +1344,6 @@ impl PopupInner {
             (self.display.font_size - 1).max(9),
             (self.display.spacing / 2).clamp(0, 12),
         );
-        if !self.result.text.is_empty() && (self.is_word_card || !self.result.spans.is_empty()) {
-            let formatted = if self.is_word_card {
-                self.result.clone()
-            } else {
-                format_popup_rich(&self.result)
-            };
-            self.result_box.set_rich_text(&formatted);
-        }
     }
 
     fn word_banner_height_px(&self) -> i32 {
@@ -1638,18 +1651,16 @@ impl PopupInner {
         } else {
             POPUP_CARD_BASE_W
         };
-        let max_w = (work.right - work.left - self.px(32)).max(self.px(280));
+        let max_w = (work.right - work.left - self.px(32)).max(self.px(POPUP_CARD_MIN_W));
         let max_popup_h = (work.bottom - work.top - gap * 2).max(self.px(180));
         let head_h = self.px(42);
         let banner_h = self.word_banner_height_px();
         let drill_h = self.drill_strip_height_px();
-        let foot_h = if !self.running && !self.result.text.is_empty() {
-            self.px(42)
-        } else if self.running || !self.status.is_empty() {
-            self.px(36)
-        } else {
-            self.px(14)
-        };
+        let foot_h = self.px(popup_footer_height_logical(
+            self.running,
+            !self.result.text.is_empty(),
+            !self.status.is_empty(),
+        ));
         let chrome_base = head_h + banner_h + self.px(22) + drill_h + foot_h;
         let display_txt = if self.result.text.is_empty() {
             self.status.clone()
@@ -1915,13 +1926,11 @@ impl PopupInner {
         let head_h = self.px(42);
         let banner_h = self.word_banner_height_px();
         let drill_h = self.drill_strip_height_px();
-        let foot_h = if !self.running && !self.result.text.is_empty() {
-            self.px(42)
-        } else if self.running || !self.status.is_empty() {
-            self.px(36)
-        } else {
-            self.px(14)
-        };
+        let foot_h = self.px(popup_footer_height_logical(
+            self.running,
+            !self.result.text.is_empty(),
+            !self.status.is_empty(),
+        ));
         let pad_x = self.px(18);
         let top = head_h + banner_h + self.px(12);
         let bottom = (h - foot_h - drill_h - self.px(10)).max(top + self.px(24));
@@ -2221,7 +2230,7 @@ impl PopupInner {
 
             // In-place target language switcher pill (`自动 ▾` / `简中 ▾` / `英语 ▾`)
             let lang_label = format!("{target_pill} ▾");
-            let lang_w = ((target_pill.chars().count() as f32) * 11.5 + 24.0).clamp(52.0, 82.0) * sc;
+            let lang_w = ((target_pill.chars().count() as f32) * 11.5 + 24.0).clamp(52.0, 76.0) * sc;
             let lang_r = D2D_RECT_F {
                 left: rx - lang_w,
                 top: btn_y,
@@ -2272,19 +2281,22 @@ impl PopupInner {
                 });
                 title_left = back_r.right + 4.0 * sc;
             }
-            let title_r = D2D_RECT_F {
-                left: title_left,
-                top: 0.0,
-                right: (lang_r.left - 6.0 * sc).max(title_left + 20.0 * sc),
-                bottom: head_h,
-            };
-            c.draw_text(&heading, title_r, 12.5 * sc, 2, 0, pal.ink, false);
+            let title_right = (lang_r.left - 6.0 * sc).max(title_left);
+            if title_right - title_left >= 8.0 * sc {
+                let title_r = D2D_RECT_F {
+                    left: title_left,
+                    top: 0.0,
+                    right: title_right,
+                    bottom: head_h,
+                };
+                c.draw_text(&heading, title_r, 12.5 * sc, 2, 0, pal.ink, false);
+            }
             new_hits.push(HitBox {
                 id: PopupHit::DragHeader,
                 rect: D2D_RECT_F {
-                    left: title_left,
+                    left: 0.0,
                     top: 0.0,
-                    right: lang_r.left,
+                    right: lang_r.left.max(title_left),
                     bottom: head_h,
                 },
                 enabled: true,
@@ -2456,13 +2468,8 @@ impl PopupInner {
             }
 
             // Original collapsed card frame
-            let foot_h = if !running && has_result {
-                42.0 * sc
-            } else if running || !status.is_empty() {
-                36.0 * sc
-            } else {
-                14.0 * sc
-            };
+            let footer_mode = resolve_popup_footer_mode(running, has_result, !status.is_empty());
+            let foot_h = (popup_footer_height_logical(running, has_result, !status.is_empty()) as f32) * sc;
             if show_original && has_sel {
                 let mut ob = RECT::default();
                 unsafe {
@@ -2547,16 +2554,15 @@ impl PopupInner {
                 }
             }
 
-            if running || !status.is_empty() {
-                c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
-                let mut text_right = w - 16.0 * sc;
-                if running {
+            match footer_mode {
+                PopupFooterMode::Running => {
+                    c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
                     let cw = 64.0 * sc;
                     let ch = 24.0 * sc;
                     let cr = D2D_RECT_F {
-                        left: w - 12.0 * sc - cw,
+                        left: w - 18.0 * sc - cw,
                         top: fy + (foot_h - ch) * 0.5,
-                        right: w - 12.0 * sc,
+                        right: w - 18.0 * sc,
                         bottom: fy + (foot_h + ch) * 0.5,
                     };
                     c.draw_pill_button(
@@ -2575,137 +2581,171 @@ impl PopupInner {
                         rect: cr,
                         enabled: true,
                     });
-                    text_right = cr.left - 8.0 * sc;
-                }
-                c.draw_text(
-                    &status,
-                    D2D_RECT_F {
-                        left: 16.0 * sc,
-                        top: fy,
-                        right: text_right,
-                        bottom: h,
-                    },
-                    11.5 * sc,
-                    0,
-                    0,
-                    if status_error { pal.error } else { pal.muted },
-                    false,
-                );
-            } else if has_result {
-                c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
-                let chip_h = 26.0 * sc;
-                let cy = fy + (foot_h - chip_h) * 0.5;
-                let eligible = if is_wc {
-                    let has_deep = wc_data
-                        .as_ref()
-                        .is_some_and(WordCardData::has_deep_analysis);
-                    collect_word_card_footer_chips(has_deep, wc_deep_loading, fav, speaking, has_sel)
-                } else {
-                    collect_footer_chips(
-                        is_scr,
-                        has_sel,
-                        is_word_sel,
-                        has_seg,
-                        src_copied,
-                        fav,
-                        speaking,
-                    )
-                };
-                let max_right = if latency.is_empty() {
-                    w - 24.0 * sc
-                } else {
-                    w - 58.0 * sc
-                };
-                let chip_layout =
-                    layout_footer_chips(&eligible, 14.0 * sc, cy, chip_h, max_right, sc);
-
-                for placed in &chip_layout.visible {
-                    let spec = placed.spec;
-                    c.draw_pill_button(
-                        placed.rect,
-                        spec.label,
-                        Some(spec.icon),
-                        if spec.active {
-                            BtnStyle::SoftAccent
-                        } else {
-                            BtnStyle::Borderless
-                        },
-                        hover == Some(spec.id),
-                        pressed == Some(spec.id),
-                        false,
-                        dpi,
-                        &pal,
-                    );
-                    new_hits.push(HitBox {
-                        id: spec.id,
-                        rect: placed.rect,
-                        enabled: true,
-                    });
-                }
-
-                if let Some(more_r) = chip_layout.more_button {
-                    c.draw_pill_button(
-                        more_r,
-                        "",
-                        Some(IconKind::MoreHoriz),
-                        BtnStyle::Borderless,
-                        hover == Some(PopupHit::MoreMenu),
-                        pressed == Some(PopupHit::MoreMenu),
-                        false,
-                        dpi,
-                        &pal,
-                    );
-                    new_hits.push(HitBox {
-                        id: PopupHit::MoreMenu,
-                        rect: more_r,
-                        enabled: true,
-                    });
-                }
-                next_overflow_chips = chip_layout.overflow;
-
-                if !latency.is_empty() {
                     c.draw_text(
-                        &latency,
+                        &status,
                         D2D_RECT_F {
-                            left: chip_layout.end_x,
+                            left: 16.0 * sc,
                             top: fy,
-                            right: w - 16.0 * sc,
+                            right: (cr.left - 8.0 * sc).max(16.0 * sc),
                             bottom: h,
                         },
-                        10.5 * sc,
-                        1,
-                        2,
-                        pal.muted,
+                        11.5 * sc,
+                        0,
+                        0,
+                        if status_error { pal.error } else { pal.muted },
                         false,
                     );
                 }
+                PopupFooterMode::ResultActions => {
+                    c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
+                    let chip_h = 26.0 * sc;
+                    let cy = fy + (foot_h - chip_h) * 0.5;
+                    let eligible = if is_wc {
+                        let has_deep = wc_data
+                            .as_ref()
+                            .is_some_and(WordCardData::has_deep_analysis);
+                        collect_word_card_footer_chips(has_deep, wc_deep_loading, fav, speaking, has_sel)
+                    } else {
+                        collect_footer_chips(
+                            is_scr,
+                            has_sel,
+                            is_word_sel,
+                            has_seg,
+                            src_copied,
+                            fav,
+                            speaking,
+                        )
+                    };
+                    let right_text = if !status.is_empty() {
+                        Some((status.as_str(), if status_error { pal.error } else { pal.muted }))
+                    } else if !latency.is_empty() {
+                        Some((latency.as_str(), pal.muted))
+                    } else {
+                        None
+                    };
+                    let max_right = if !status.is_empty() {
+                        let reserve = ((status.chars().count() as f32) * 10.5 + 24.0)
+                            .clamp(64.0, 128.0)
+                            * sc;
+                        (w - reserve).max(14.0 * sc + 32.0 * sc)
+                    } else if !latency.is_empty() {
+                        w - 58.0 * sc
+                    } else {
+                        w - 24.0 * sc
+                    };
+                    let chip_layout =
+                        layout_footer_chips(&eligible, 14.0 * sc, cy, chip_h, max_right, sc);
 
-                // Bottom-right resize grip
-                let gsz = 14.0 * sc;
-                let br = D2D_RECT_F {
-                    left: w - gsz,
-                    top: h - gsz,
-                    right: w,
-                    bottom: h,
-                };
-                c.draw_line(w - 4.0 * sc, h - 9.0 * sc, w - 9.0 * sc, h - 4.0 * sc, pal.muted, 0.55, 1.1);
-                c.draw_line(w - 4.0 * sc, h - 5.0 * sc, w - 5.0 * sc, h - 4.0 * sc, pal.muted, 0.55, 1.1);
-                new_hits.push(HitBox {
-                    id: PopupHit::GripBR,
-                    rect: br,
-                    enabled: true,
-                });
-                new_hits.push(HitBox {
-                    id: PopupHit::GripTL,
-                    rect: D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: 11.0 * sc,
-                        bottom: 11.0 * sc,
-                    },
-                    enabled: true,
-                });
+                    for placed in &chip_layout.visible {
+                        let spec = placed.spec;
+                        c.draw_pill_button(
+                            placed.rect,
+                            spec.label,
+                            Some(spec.icon),
+                            if spec.active {
+                                BtnStyle::SoftAccent
+                            } else {
+                                BtnStyle::Borderless
+                            },
+                            hover == Some(spec.id),
+                            pressed == Some(spec.id),
+                            false,
+                            dpi,
+                            &pal,
+                        );
+                        new_hits.push(HitBox {
+                            id: spec.id,
+                            rect: placed.rect,
+                            enabled: true,
+                        });
+                    }
+
+                    if let Some(more_r) = chip_layout.more_button {
+                        c.draw_pill_button(
+                            more_r,
+                            "",
+                            Some(IconKind::MoreHoriz),
+                            BtnStyle::Borderless,
+                            hover == Some(PopupHit::MoreMenu),
+                            pressed == Some(PopupHit::MoreMenu),
+                            false,
+                            dpi,
+                            &pal,
+                        );
+                        new_hits.push(HitBox {
+                            id: PopupHit::MoreMenu,
+                            rect: more_r,
+                            enabled: true,
+                        });
+                    }
+                    next_overflow_chips = chip_layout.overflow;
+
+                    if let Some((txt, rgb)) = right_text {
+                        let r_right = w - 16.0 * sc;
+                        if r_right - chip_layout.end_x >= 16.0 * sc {
+                            c.draw_text(
+                                txt,
+                                D2D_RECT_F {
+                                    left: chip_layout.end_x,
+                                    top: fy,
+                                    right: r_right,
+                                    bottom: h,
+                                },
+                                10.5 * sc,
+                                1,
+                                2,
+                                rgb,
+                                false,
+                            );
+                        }
+                    }
+                }
+                PopupFooterMode::StatusOnly => {
+                    c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
+                    c.draw_text(
+                        &status,
+                        D2D_RECT_F {
+                            left: 16.0 * sc,
+                            top: fy,
+                            right: (w - 20.0 * sc).max(16.0 * sc),
+                            bottom: h,
+                        },
+                        11.5 * sc,
+                        0,
+                        0,
+                        if status_error { pal.error } else { pal.muted },
+                        false,
+                    );
+                }
+                PopupFooterMode::Minimal => {}
             }
+
+            // Always expose bottom-right and top-left resize grips in Card mode
+            // (including loading, streaming, cancelled, and error states).
+            let gsz = 14.0 * sc;
+            let br = D2D_RECT_F {
+                left: w - gsz,
+                top: h - gsz,
+                right: w,
+                bottom: h,
+            };
+            c.draw_line(w - 4.0 * sc, h - 9.0 * sc, w - 9.0 * sc, h - 4.0 * sc, pal.muted, 0.55, 1.1);
+            c.draw_line(w - 4.0 * sc, h - 5.0 * sc, w - 5.0 * sc, h - 4.0 * sc, pal.muted, 0.55, 1.1);
+            new_hits.push(HitBox {
+                id: PopupHit::GripBR,
+                rect: br,
+                enabled: true,
+            });
+            new_hits.push(HitBox {
+                id: PopupHit::GripTL,
+                rect: D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 11.0 * sc,
+                    bottom: 11.0 * sc,
+                },
+                enabled: true,
+            });
 
             // Sleek Fluent overlay pill scrollbars (zero mismatched scrollbar gutter)
             if let Some(st) = res_scroll {
@@ -2909,20 +2949,38 @@ unsafe extern "system" fn popup_wnd_proc(
                 return LRESULT(0);
             }
         }
+        WM_CAPTURECHANGED => {
+            POPUP_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(p) = b.as_mut() {
+                        let had_drag = p.drag_kind.take().is_some();
+                        let had_pressed = p.pressed.take().is_some();
+                        if had_drag || had_pressed {
+                            p.repaint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as i32;
             let mut pt = POINT {
                 x: (lparam.0 & 0xFFFF) as i16 as i32,
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let target = POPUP_INST.with(|c| {
-                let Ok(b) = c.try_borrow() else {
-                    return None;
+            let handled = POPUP_INST.with(|c| {
+                let Ok(mut b) = c.try_borrow_mut() else {
+                    return false;
                 };
-                let p = b.as_ref()?;
+                let Some(p) = b.as_mut() else {
+                    return false;
+                };
                 if p.mode != PopupMode::Card {
-                    return None;
+                    return false;
                 }
+                p.hide_tooltip();
                 let fx = pt.x as f32;
                 let fy = pt.y as f32;
                 let use_orig = if p.show_original && !p.selection.text.is_empty() {
@@ -2941,28 +2999,17 @@ unsafe extern "system" fn popup_wnd_proc(
                 } else {
                     false
                 };
-                Some(if use_orig {
-                    p.orig_box.hwnd
+                let changed = if use_orig {
+                    p.orig_box.scroll_by_wheel(delta)
                 } else {
-                    p.result_box.hwnd
-                })
+                    p.result_box.scroll_by_wheel(delta)
+                };
+                if changed {
+                    p.repaint();
+                }
+                true
             });
-            if let Some(target_hwnd) = target {
-                POPUP_INST.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(p) = b.as_mut() {
-                            p.hide_tooltip();
-                        }
-                    }
-                });
-                SendMessageW(target_hwnd, WM_MOUSEWHEEL, wparam, lparam);
-                POPUP_INST.with(|c| {
-                    if let Ok(b) = c.try_borrow() {
-                        if let Some(p) = b.as_ref() {
-                            p.repaint();
-                        }
-                    }
-                });
+            if handled {
                 return LRESULT(0);
             }
         }
@@ -3119,7 +3166,7 @@ unsafe extern "system" fn popup_wnd_proc(
                     let dx = cur.x - start_pt.x;
                     let dy = cur.y - start_pt.y;
                     let work = p.monitor.work;
-                    let min_w = p.px(284);
+                    let min_w = p.px(POPUP_CARD_MIN_W);
                     let min_h = p.px(110);
                     let next = match kind {
                         PopupHit::DragHeader => RECT {
@@ -3161,7 +3208,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             let scaled = RECT {
                                 left,
                                 top,
-                                right: left + new_w.max(scale_px(284, next_mon.dpi)),
+                                right: left + new_w.max(scale_px(POPUP_CARD_MIN_W, next_mon.dpi)),
                                 bottom: top + new_h.max(scale_px(110, next_mon.dpi)),
                             };
                             p.monitor = next_mon;
@@ -3287,15 +3334,16 @@ unsafe extern "system" fn popup_wnd_proc(
             let mut pending_more_menu: Option<(D2D_RECT_F, Vec<PopupHit>, bool, bool, bool)> = None;
             let mut pending_polish_menu: Option<D2D_RECT_F> = None;
             let mut sync_redraw_lbuttonup = false;
+            let mut ended_drag = false;
             POPUP_INST.with(|c| {
                 let Ok(mut borrow) = c.try_borrow_mut() else {
                     return;
                 };
                 let Some(p) = borrow.as_mut() else { return };
                 if p.drag_kind.take().is_some() {
-                    let _ = ReleaseCapture();
                     p.pressed = None;
                     p.repaint();
+                    ended_drag = true;
                     return;
                 }
                 let prev = p.pressed.take();
@@ -3406,6 +3454,10 @@ unsafe extern "system" fn popup_wnd_proc(
                     p.repaint();
                 }
             });
+            if ended_drag {
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
             if sync_redraw_lbuttonup {
                 sync_redraw_popup(hwnd);
             }
@@ -3494,6 +3546,34 @@ unsafe extern "system" fn popup_wnd_proc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupFooterMode {
+    Running,
+    ResultActions,
+    StatusOnly,
+    Minimal,
+}
+
+fn resolve_popup_footer_mode(running: bool, has_result: bool, has_status: bool) -> PopupFooterMode {
+    if running {
+        PopupFooterMode::Running
+    } else if has_result {
+        PopupFooterMode::ResultActions
+    } else if has_status {
+        PopupFooterMode::StatusOnly
+    } else {
+        PopupFooterMode::Minimal
+    }
+}
+
+fn popup_footer_height_logical(running: bool, has_result: bool, has_status: bool) -> i32 {
+    match resolve_popup_footer_mode(running, has_result, has_status) {
+        PopupFooterMode::ResultActions => 42,
+        PopupFooterMode::Running | PopupFooterMode::StatusOnly => 36,
+        PopupFooterMode::Minimal => 14,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4089,6 +4169,7 @@ fn dispatch_popup_action(act: PopupAction) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
     fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
         D2D_RECT_F {
@@ -4848,6 +4929,215 @@ mod tests {
         assert!(!gliding_after, "spring glide must finish cleanly after completion");
         assert!(!timer_after, "TIMER_ANIM must auto-stop at 0% idle CPU");
         assert_eq!(ex_final & (WS_EX_LAYERED.0 as isize), 0);
+
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump();
+    }
+
+    #[test]
+    fn footer_mode_keeps_chips_on_cancel_and_partial_error() {
+        assert_eq!(resolve_popup_footer_mode(true, false, true), PopupFooterMode::Running);
+        assert_eq!(resolve_popup_footer_mode(true, true, true), PopupFooterMode::Running);
+        assert_eq!(
+            resolve_popup_footer_mode(false, true, true),
+            PopupFooterMode::ResultActions
+        );
+        assert_eq!(
+            resolve_popup_footer_mode(false, true, false),
+            PopupFooterMode::ResultActions
+        );
+        assert_eq!(
+            resolve_popup_footer_mode(false, false, true),
+            PopupFooterMode::StatusOnly
+        );
+        assert_eq!(
+            resolve_popup_footer_mode(false, false, false),
+            PopupFooterMode::Minimal
+        );
+        assert_eq!(popup_footer_height_logical(false, true, true), 42);
+        assert_eq!(popup_footer_height_logical(true, true, true), 36);
+        assert_eq!(popup_footer_height_logical(false, false, false), 14);
+        assert_eq!(POPUP_CARD_MIN_W, 340);
+    }
+
+    #[test]
+    fn popup_cancel_partial_error_grips_narrow_header_and_capturechanged_live_win32() {
+        use windows::Win32::Graphics::Gdi::UpdateWindow;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        let popup = SelectionPopup::create(
+            Palette::for_dark(true),
+            DisplaySettings::default(),
+            |_| {},
+        )
+        .expect("create popup");
+        let hwnd = popup.hwnd();
+
+        // 1. Loading/running state must expose GripBR & GripTL
+        popup.start_card(
+            RichText::plain("hello world"),
+            0,
+            200,
+            200,
+            "划词翻译",
+            "正在翻译…",
+            false,
+            false,
+        );
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+        pump();
+        POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            assert!(
+                p.hits.iter().any(|h| h.id == PopupHit::GripBR),
+                "GripBR must be emitted during loading state"
+            );
+            assert!(
+                p.hits.iter().any(|h| h.id == PopupHit::GripTL),
+                "GripTL must be emitted during loading state"
+            );
+            assert!(
+                p.hits.iter().any(|h| h.id == PopupHit::Cancel),
+                "Cancel button must be present while running"
+            );
+        });
+
+        // 2. Cancel with partial result -> non-empty status MUST NOT suppress footer chips or grips!
+        popup.update_progress(&RichText::plain("部分译文已生成"), "正在翻译…");
+        popup.set_cancelled();
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+        pump();
+        POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            assert!(!p.status.is_empty(), "status should show cancellation message");
+            assert!(
+                p.hits.iter().any(|h| h.id == PopupHit::Favourite),
+                "Favourite footer chip vanished after cancel with partial result"
+            );
+            assert!(
+                p.hits.iter().any(|h| h.id == PopupHit::Speech),
+                "Speech footer chip vanished after cancel with partial result"
+            );
+            assert!(p.hits.iter().any(|h| h.id == PopupHit::GripBR));
+            assert!(p.hits.iter().any(|h| h.id == PopupHit::GripTL));
+        });
+
+        // 3. Partial error with partial result -> chips & grips must stay available!
+        popup.complete(
+            &RichText::plain("网络连接中断"),
+            true,
+            "",
+            false,
+            None,
+        );
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+        pump();
+        POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            assert!(p.status_error);
+            assert!(p.hits.iter().any(|h| h.id == PopupHit::Favourite));
+            assert!(p.hits.iter().any(|h| h.id == PopupHit::GripBR));
+            assert!(p.hits.iter().any(|h| h.id == PopupHit::GripTL));
+        });
+
+        // 4. Narrow min width (340 logical px) + "已复制" must preserve positive DragHeader width
+        popup.set_copied_feedback(true);
+        POPUP_INST.with(|c| {
+            let mut b = c.borrow_mut();
+            let p = b.as_mut().unwrap();
+            let min_w = p.px(POPUP_CARD_MIN_W);
+            let min_h = p.px(180);
+            p.manual_bounds = Some(RECT {
+                left: 100,
+                top: 100,
+                right: 100 + min_w,
+                bottom: 100 + min_h,
+            });
+            p.place_window();
+            p.repaint();
+        });
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+        pump();
+        POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            let drag = p
+                .hits
+                .iter()
+                .find(|h| h.id == PopupHit::DragHeader)
+                .expect("DragHeader hitbox missing");
+            let lang = p
+                .hits
+                .iter()
+                .find(|h| h.id == PopupHit::TargetLang)
+                .expect("TargetLang hitbox missing");
+            assert!(
+                drag.rect.right - drag.rect.left >= 40.0,
+                "DragHeader collapsed at min_w: {:?}",
+                drag.rect
+            );
+            assert!(
+                drag.rect.right <= lang.rect.left + 0.5,
+                "DragHeader overlaps TargetLang: drag={:?}, lang={:?}",
+                drag.rect,
+                lang.rect
+            );
+        });
+
+        // 5. WM_CAPTURECHANGED clears wedged drag_kind & pressed so is_dragging() recovers
+        POPUP_INST.with(|c| {
+            let mut b = c.borrow_mut();
+            let p = b.as_mut().unwrap();
+            p.drag_kind = Some((
+                PopupHit::DragHeader,
+                POINT { x: 120, y: 120 },
+                RECT {
+                    left: 100,
+                    top: 100,
+                    right: 440,
+                    bottom: 280,
+                },
+            ));
+            p.pressed = Some(PopupHit::DragHeader);
+        });
+        assert!(popup.is_dragging());
+        unsafe {
+            SendMessageW(hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+        }
+        pump();
+        assert!(
+            !popup.is_dragging(),
+            "WM_CAPTURECHANGED must clear drag_kind so is_dragging() never wedges"
+        );
+        POPUP_INST.with(|c| {
+            let b = c.borrow();
+            let p = b.as_ref().unwrap();
+            assert!(p.pressed.is_none(), "WM_CAPTURECHANGED must clear pressed");
+        });
 
         popup.dismiss();
         unsafe {

@@ -38,26 +38,28 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DeferWindowPos, DestroyMenu, EndDeferWindowPos, GetClientRect, GetSystemMetrics,
-    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer, LoadCursorW, LoadImageW, RegisterClassExW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
-    TrackPopupMenuEx, ES_AUTOHSCROLL, ES_PASSWORD, HICON, HMENU, HTCAPTION, HTCLIENT, HTTOP,
-    HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, NCCALCSIZE_PARAMS, SM_CXICON,
-    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CXSMICON, SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON,
-    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, TPM_LEFTALIGN,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer,
+    LoadCursorW, LoadImageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, ES_AUTOHSCROLL,
+    ES_PASSWORD, HICON, HMENU, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MINMAXINFO, NCCALCSIZE_PARAMS, SM_CXICON, SM_CXPADDEDBORDER, SM_CXSIZEFRAME,
+    SM_CXSMICON, SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_TOPALIGN, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE,
-    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE,
+    WM_NCMOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
 pub const WM_APP_EVENT: u32 = WM_APP + 1;
@@ -765,6 +767,7 @@ impl MainWindow {
                 let prev_disp = m.state.display.clone();
                 let prev_open = m.state.settings_open;
                 let prev_sec = m.state.section;
+                let prev_profile = m.state.active_profile.clone();
                 let prev_backend = m.state.model_settings.backend.clone();
                 let prev_cloud = m.state.model_settings.cloud.clone();
                 let prev_status_empty = m.state.status_text.is_empty();
@@ -792,6 +795,12 @@ impl MainWindow {
                     m.sync_editors();
                 } else if m.state.display != prev_disp {
                     m.sync_editors();
+                }
+
+                if m.state.active_profile != prev_profile
+                    || (prev_open && !m.state.settings_open)
+                {
+                    m.reset_cloud_key_visibility();
                 }
 
                 if m.state.model_settings.cloud != prev_cloud {
@@ -882,6 +891,21 @@ impl MainInner {
             self.state.display.font_size,
             self.state.display.spacing,
         );
+    }
+
+    fn reset_cloud_key_visibility(&mut self) {
+        if self.cloud_key_visible {
+            self.cloud_key_visible = false;
+            unsafe {
+                SendMessageW(
+                    self.cloud_key_edit,
+                    EM_SETPASSWORDCHAR,
+                    WPARAM(0x25CF),
+                    LPARAM(0),
+                );
+                let _ = InvalidateRect(self.cloud_key_edit, None, true);
+            }
+        }
     }
 
     fn sync_cloud_edits(&mut self) {
@@ -1029,10 +1053,11 @@ impl MainInner {
         }
     }
 
-    fn clamp_settings_scroll(&mut self, h_px: i32) {
+    fn clamp_settings_scroll(&mut self, w_px: i32, h_px: i32) {
         let sc = (self.dpi as f32 / 96.0).max(0.5);
+        let w_log = (w_px as f32) / sc;
         let h_log = (h_px as f32) / sc;
-        let content_bottom = settings_content_bottom_logical(&self.state);
+        let content_bottom = settings_content_bottom_logical(&self.state, w_log);
         self.settings_max_scroll = (content_bottom - h_log).max(0.0);
         self.settings_scroll_y = self.settings_scroll_y.clamp(0.0, self.settings_max_scroll);
     }
@@ -1086,7 +1111,7 @@ impl MainInner {
         } else {
             self.source_box.set_visible(false);
             self.result_box.set_visible(false);
-            self.clamp_settings_scroll(h);
+            self.clamp_settings_scroll(w, h);
             let show_cloud = self.state.section == SettingsSection::Model
                 && self.state.model_settings.backend == "cloud";
             if show_cloud {
@@ -1203,7 +1228,7 @@ impl MainInner {
         let mut next_set_tr: Option<D2D_RECT_F> = None;
         let mut new_hits: Vec<HitBox<MainHit>> = Vec::new();
         if self.state.settings_open {
-            self.clamp_settings_scroll(rc.bottom - rc.top);
+            self.clamp_settings_scroll(rc.right - rc.left, rc.bottom - rc.top);
         }
         let set_scroll_y = self.settings_scroll_y;
         let set_max_scroll = self.settings_max_scroll;
@@ -1311,7 +1336,8 @@ impl MainInner {
                         bottom: (h - 12.0 * sc).max(112.0 * sc),
                     };
                     let view_h = ((h / sc) - 81.0).max(60.0);
-                    let content_h = (settings_content_bottom_logical(st) - 81.0).max(view_h);
+                    let content_h =
+                        (settings_content_bottom_logical(st, w / sc.max(0.5)) - 81.0).max(view_h);
                     let ratio_size = (view_h / content_h).clamp(0.14, 0.92);
                     let ratio_top = (set_scroll_y / set_max_scroll).clamp(0.0, 1.0);
                     c.draw_fluent_scrollbar(
@@ -2523,7 +2549,85 @@ fn paint_translation_view(
 // 方案 A · 晴空流体 — Embedded 5-Section Fluent Settings View
 // ---------------------------------------------------------------------------
 
-fn settings_content_bottom_logical(st: &MainViewState) -> f32 {
+#[derive(Debug, Clone, Copy)]
+struct DataOcrEngineLayout {
+    #[cfg_attr(not(test), allow(dead_code))]
+    stacked: bool,
+    label_rect: D2D_RECT_F,
+    buttons: [(MainHit, &'static str, &'static str, D2D_RECT_F); 3],
+    row_h: f32,
+}
+
+fn data_ocr_engine_extra_h_logical(cw_log: f32) -> f32 {
+    if cw_log < 460.0 {
+        28.0
+    } else {
+        0.0
+    }
+}
+
+fn compute_data_ocr_engine_layout(
+    card_left: f32,
+    card_right: f32,
+    row_top: f32,
+    sc: f32,
+) -> DataOcrEngineLayout {
+    let cw_log = (card_right - card_left) / sc.max(0.5);
+    let specs = [
+        (MainHit::OcrEngAuto, "auto", "自动（系统优先）", 116.0 * sc),
+        (MainHit::OcrEngWinrt, "winrt", "Windows OCR", 96.0 * sc),
+        (MainHit::OcrEngTesseract, "tesseract", "Tesseract", 76.0 * sc),
+    ];
+    let gap = 6.0 * sc;
+    let total_btn_w = specs.iter().map(|s| s.3).sum::<f32>() + gap * 2.0;
+    let stacked = cw_log < 460.0;
+    let (label_rect, btn_top, mut ex, row_h) = if stacked {
+        (
+            D2D_RECT_F {
+                left: card_left + 18.0 * sc,
+                top: row_top,
+                right: card_right - 18.0 * sc,
+                bottom: row_top + 22.0 * sc,
+            },
+            row_top + 28.0 * sc,
+            card_left + 18.0 * sc,
+            74.0 * sc,
+        )
+    } else {
+        let start_x = card_right - 18.0 * sc - total_btn_w;
+        (
+            D2D_RECT_F {
+                left: card_left + 18.0 * sc,
+                top: row_top,
+                right: (start_x - 10.0 * sc).max(card_left + 18.0 * sc),
+                bottom: row_top + 30.0 * sc,
+            },
+            row_top,
+            start_x,
+            46.0 * sc,
+        )
+    };
+    let mut buttons = [(MainHit::OcrEngAuto, "", "", D2D_RECT_F::default()); 3];
+    for (idx, (hit, key, lbl, bw)) in specs.into_iter().enumerate() {
+        let r = D2D_RECT_F {
+            left: ex,
+            top: btn_top,
+            right: ex + bw,
+            bottom: btn_top + 30.0 * sc,
+        };
+        buttons[idx] = (hit, key, lbl, r);
+        ex += bw + gap;
+    }
+    DataOcrEngineLayout {
+        stacked,
+        label_rect,
+        buttons,
+        row_h,
+    }
+}
+
+fn settings_content_bottom_logical(st: &MainViewState, w_log: f32) -> f32 {
+    let cw_log = (w_log - 204.0 - 56.0).clamp(320.0, 740.0);
     match st.section {
         SettingsSection::Model => {
             if st.model_settings.backend == "cloud" {
@@ -2534,7 +2638,7 @@ fn settings_content_bottom_logical(st: &MainViewState) -> f32 {
         }
         SettingsSection::Display => 406.0,
         SettingsSection::Interaction => 476.0,
-        SettingsSection::Data => 578.0,
+        SettingsSection::Data => 578.0 + data_ocr_engine_extra_h_logical(cw_log),
         SettingsSection::About => 340.0 + (COMPONENTS.len() as f32) * 52.0 + 16.0 + 14.0 + 30.0 + 28.0,
     }
 }
@@ -3186,7 +3290,8 @@ fn paint_settings_view(
             hits.push(HitBox { id: MainHit::OpenVocabBtn, rect: vb, enabled: true });
             hits.push(HitBox { id: MainHit::ClearCacheBtn, rect: cb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 294.0 * sc + sy, right: cx + cw, bottom: 548.0 * sc + sy };
+            let ocr_extra = data_ocr_engine_extra_h_logical(cw / sc.max(0.5)) * sc;
+            let c2 = D2D_RECT_F { left: cx, top: 294.0 * sc + sy, right: cx + cw, bottom: 548.0 * sc + ocr_extra + sy };
             c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             let y1 = c2.top + 16.0 * sc;
             c.draw_text("空闲释放本地模型", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y1, right: c2.right - 160.0 * sc, bottom: y1 + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
@@ -3202,24 +3307,19 @@ fn paint_settings_view(
 
             c.draw_line(c2.left + 18.0 * sc, c2.top + 70.0 * sc, c2.right - 18.0 * sc, c2.top + 70.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             let y2 = c2.top + 84.0 * sc;
-            c.draw_text("截屏 OCR 引擎", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y2, right: c2.left + 150.0 * sc, bottom: y2 + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
-            let mut ex = c2.right - 18.0 * sc - 300.0 * sc;
-            for (hit, key, lbl, bw) in [
-                (MainHit::OcrEngAuto, "auto", "自动（系统优先）", 116.0 * sc),
-                (MainHit::OcrEngWinrt, "winrt", "Windows OCR", 96.0 * sc),
-                (MainHit::OcrEngTesseract, "tesseract", "Tesseract", 76.0 * sc),
-            ] {
-                let r = D2D_RECT_F { left: ex, top: y2, right: ex + bw, bottom: y2 + 30.0 * sc };
+            let ocr_layout = compute_data_ocr_engine_layout(c2.left, c2.right, y2, sc);
+            c.draw_text("截屏 OCR 引擎", ocr_layout.label_rect, 12.5 * sc, 2, 0, pal.ink, false);
+            for (hit, key, lbl, r) in ocr_layout.buttons {
                 let on = st.preferences.ocr_engine == key;
                 c.draw_pill_button_fade(r, lbl, None, if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
                 hits.push(HitBox { id: hit, rect: r, enabled: true });
-                ex += bw + 6.0 * sc;
             }
 
-            c.draw_line(c2.left + 18.0 * sc, c2.top + 130.0 * sc, c2.right - 18.0 * sc, c2.top + 130.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            let y3 = c2.top + 144.0 * sc;
-            c.draw_text("截屏 OCR 识别布局", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y3, right: c2.left + 180.0 * sc, bottom: y3 + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            let sep3_y = y2 + ocr_layout.row_h;
+            c.draw_line(c2.left + 18.0 * sc, sep3_y, c2.right - 18.0 * sc, sep3_y, hairline_rgb, hairline_alpha, 1.0);
+            let y3 = sep3_y + 14.0 * sc;
             let mut ox = c2.right - 18.0 * sc - 234.0 * sc;
+            c.draw_text("截屏 OCR 识别布局", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y3, right: (ox - 10.0 * sc).max(c2.left + 18.0 * sc), bottom: y3 + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
             for (hit, key, lbl) in [
                 (MainHit::OcrAuto, "auto", "自动分析"),
                 (MainHit::OcrBlock, "block", "单块文字"),
@@ -3232,8 +3332,9 @@ fn paint_settings_view(
                 ox += 80.0 * sc;
             }
 
-            c.draw_line(c2.left + 18.0 * sc, c2.top + 190.0 * sc, c2.right - 18.0 * sc, c2.top + 190.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            let y4 = c2.top + 204.0 * sc;
+            let sep4_y = sep3_y + 60.0 * sc;
+            c.draw_line(c2.left + 18.0 * sc, sep4_y, c2.right - 18.0 * sc, sep4_y, hairline_rgb, hairline_alpha, 1.0);
+            let y4 = sep4_y + 14.0 * sc;
             c.draw_text("朗读语速", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y4, right: c2.left + 140.0 * sc, bottom: y4 + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
             let mut sx_rate = c2.right - 18.0 * sc - (58.0 * 4.0 + 6.0 * 3.0) * sc;
             for (idx, &(code, _full_lbl)) in SPEECH_RATES.iter().enumerate() {
@@ -3460,17 +3561,138 @@ unsafe extern "system" fn main_wnd_proc(
             }
             let drag_band_h = scale_px(52, dpi);
             if pt.y >= 0 && pt.y < drag_band_h {
-                let on_interactive = MAIN_INST.with(|c| {
-                    c.try_borrow().ok().is_some_and(|b| {
-                        b.as_ref()
-                            .is_some_and(|m| m.hit_test(pt.x as f32, pt.y as f32).is_some())
+                let hit = MAIN_INST.with(|c| {
+                    c.try_borrow().ok().and_then(|b| {
+                        b.as_ref().and_then(|m| m.hit_test(pt.x as f32, pt.y as f32))
                     })
                 });
-                if !on_interactive {
-                    return LRESULT(HTCAPTION as isize);
+                match hit {
+                    Some(MainHit::WinMaxBtn) => return LRESULT(HTMAXBUTTON as isize),
+                    None => return LRESULT(HTCAPTION as isize),
+                    Some(_) => {}
                 }
             }
             return LRESULT(HTCLIENT as isize);
+        }
+        WM_NCMOUSEMOVE => {
+            if wparam.0 == HTMAXBUTTON as usize {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE | TME_NONCLIENT,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                MAIN_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(m) = b.as_mut() {
+                            if m.hover != Some(MainHit::WinMaxBtn) {
+                                m.hover = Some(MainHit::WinMaxBtn);
+                                m.arm_tooltip_for_hover();
+                                m.ensure_anim_running();
+                                m.repaint();
+                            }
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+            MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        if m.hover.is_some() {
+                            m.clear_tooltip();
+                            m.hover = None;
+                            m.ensure_anim_running();
+                            m.repaint();
+                        }
+                    }
+                }
+            });
+        }
+        WM_NCMOUSELEAVE => {
+            MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        let had = m.hover == Some(MainHit::WinMaxBtn)
+                            || m.pressed == Some(MainHit::WinMaxBtn)
+                            || m.tooltip_ready;
+                        m.clear_tooltip();
+                        if m.hover == Some(MainHit::WinMaxBtn) {
+                            m.hover = None;
+                        }
+                        if m.pressed == Some(MainHit::WinMaxBtn) {
+                            m.pressed = None;
+                        }
+                        if !m.hover_t.is_empty() {
+                            m.ensure_anim_running();
+                        }
+                        if had {
+                            m.repaint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_NCLBUTTONDOWN => {
+            if wparam.0 == HTMAXBUTTON as usize {
+                MAIN_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(m) = b.as_mut() {
+                            m.clear_tooltip();
+                            m.pressed = Some(MainHit::WinMaxBtn);
+                            m.repaint();
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+        }
+        WM_NCLBUTTONUP => {
+            if wparam.0 == HTMAXBUTTON as usize {
+                let do_toggle = MAIN_INST.with(|c| {
+                    c.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut b| {
+                            b.as_mut().map(|m| {
+                                let matched = m.pressed.take() == Some(MainHit::WinMaxBtn);
+                                m.repaint();
+                                matched
+                            })
+                        })
+                        .unwrap_or(false)
+                });
+                if do_toggle {
+                    let zoomed = IsZoomed(hwnd).as_bool();
+                    let _ = ShowWindow(hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+                }
+                return LRESULT(0);
+            }
+            MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        if m.pressed == Some(MainHit::WinMaxBtn) {
+                            m.pressed = None;
+                            m.repaint();
+                        }
+                    }
+                }
+            });
+        }
+        WM_CAPTURECHANGED => {
+            MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        let had_drag = m.scroll_drag.take().is_some();
+                        let had_pressed = m.pressed.take().is_some();
+                        if had_drag || had_pressed {
+                            m.repaint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
         }
         WM_APP_EVENT => {
             dispatch_main_action(MainAction::DrainAppEvents);
@@ -3669,6 +3891,7 @@ unsafe extern "system" fn main_wnd_proc(
                             if let Some(m) = b.as_mut() {
                                 m.clear_tooltip();
                                 m.hover = None;
+                                m.reset_cloud_key_visibility();
                                 m.state.settings_open = false;
                                 m.layout();
                                 m.repaint();
@@ -3703,7 +3926,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_SETCURSOR => {
             let hit_code = (lparam.0 & 0xFFFF) as u32;
-            if hit_code == HTCLIENT {
+            if hit_code == HTCLIENT || hit_code == HTMAXBUTTON {
                 let is_btn = MAIN_INST.with(|c| {
                     c.try_borrow()
                         .ok()
@@ -3904,7 +4127,6 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(m) = b.as_mut() {
                         if m.scroll_drag.take().is_some() {
-                            let _ = ReleaseCapture();
                             m.pressed = None;
                             m.repaint();
                             return true;
@@ -3914,6 +4136,7 @@ unsafe extern "system" fn main_wnd_proc(
                 false
             });
             if ended_scroll {
+                let _ = ReleaseCapture();
                 return LRESULT(0);
             }
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -4009,6 +4232,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                 m.clear_tooltip();
                 m.hover = None;
                 m.hover_t.clear();
+                m.reset_cloud_key_visibility();
                 m.state.settings_open = false;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -4296,6 +4520,9 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                     }
                     MainHit::ProfilePicker => {
                         if let Some(name) = m.state.profiles.get(idx).cloned() {
+                            if name != m.state.active_profile {
+                                m.reset_cloud_key_visibility();
+                            }
                             act = Some(MainAction::SelectProfile(name));
                         }
                     }
@@ -4559,5 +4786,208 @@ mod tests {
         assert_eq!(toggle_eased(&map, MainHit::TogglePopup, false), 0.0);
         map.insert(MainHit::TogglePopup, 0.5);
         assert!((toggle_eased(&map, MainHit::TogglePopup, false) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn data_ocr_engine_layout_avoids_overlap_at_680px_and_stays_inline_when_wide() {
+        // At 680px min window width: rail=204, side margins=56 -> cw=420px
+        let narrow_left = 232.0;
+        let narrow_right = narrow_left + 420.0;
+        let narrow = compute_data_ocr_engine_layout(narrow_left, narrow_right, 378.0, 1.0);
+        assert!(narrow.stacked, "680px narrow layout must stack label above OCR engine pills");
+        for (_, _, _, br) in narrow.buttons {
+            assert!(
+                br.top >= narrow.label_rect.bottom,
+                "label {:?} must not overlap button {:?}",
+                narrow.label_rect,
+                br
+            );
+            assert!(
+                br.left >= narrow_left + 17.5 && br.right <= narrow_right - 17.5,
+                "button {:?} overflowed narrow card [{narrow_left}, {narrow_right}]",
+                br
+            );
+        }
+
+        // At 920px default window width: cw=660px -> inline single row with zero overlap
+        let wide_left = 232.0;
+        let wide_right = wide_left + 660.0;
+        let wide = compute_data_ocr_engine_layout(wide_left, wide_right, 378.0, 1.0);
+        assert!(!wide.stacked, "wide layout should keep label and OCR engine pills inline");
+        assert!(
+            wide.label_rect.right < wide.buttons[0].3.left,
+            "inline label {:?} overlaps first button {:?}",
+            wide.label_rect,
+            wide.buttons[0].3
+        );
+    }
+
+    #[test]
+    fn main_window_capturechanged_htmaxbutton_and_profile_key_reset_live_win32() {
+        use windows::Win32::Graphics::Gdi::{ClientToScreen, UpdateWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+        };
+
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
+
+        let st = MainViewState {
+            palette: Palette::for_dark(true),
+            target_code: "zh".into(),
+            recent_target_languages: Vec::new(),
+            model_state: "idle".into(),
+            model_pill_label: "本地".into(),
+            model_detail_name: "Hy-MT2".into(),
+            model_detail_device: "CPU".into(),
+            result_badge: String::new(),
+            status_text: String::new(),
+            status_is_error: false,
+            status_is_success: false,
+            translating: false,
+            has_result: false,
+            has_segments: false,
+            is_favourite: false,
+            copied_feedback: false,
+            source_chars: 0,
+            glossary_hits: 0,
+            settings_open: true,
+            section: SettingsSection::Model,
+            profiles: vec!["Profile A".into(), "Profile B".into()],
+            active_profile: "Profile A".into(),
+            model_settings: ModelSettings::default(),
+            inference_device: "auto".into(),
+            cloud_feedback: String::new(),
+            cloud_feedback_error: false,
+            cloud_testing: false,
+            cloud_fetching_models: false,
+            checking_update: false,
+            available_update: None,
+            display: DisplaySettings::default(),
+            interaction: InteractionSettings::default(),
+            preferences: Preferences::default(),
+            glossary: Glossary::default(),
+            startup_enabled: false,
+        };
+
+        let win = MainWindow::create(st, |_| {}).expect("create main win");
+        let hwnd = win.hwnd();
+
+        // 1. WM_CAPTURECHANGED clears scroll_drag and pressed
+        MAIN_INST.with(|c| {
+            let mut b = c.borrow_mut();
+            let m = b.as_mut().unwrap();
+            m.scroll_drag = Some((
+                MainHit::SettingsScroll,
+                D2D_RECT_F {
+                    left: 900.0,
+                    top: 80.0,
+                    right: 912.0,
+                    bottom: 500.0,
+                },
+            ));
+            m.pressed = Some(MainHit::SettingsScroll);
+        });
+        unsafe {
+            SendMessageW(hwnd, WM_CAPTURECHANGED, WPARAM(0), LPARAM(0));
+        }
+        MAIN_INST.with(|c| {
+            let b = c.borrow();
+            let m = b.as_ref().unwrap();
+            assert!(m.scroll_drag.is_none(), "WM_CAPTURECHANGED must clear scroll_drag");
+            assert!(m.pressed.is_none(), "WM_CAPTURECHANGED must clear pressed");
+        });
+
+        // 2. Switching active_profile resets cloud_key_visible to false
+        MAIN_INST.with(|c| {
+            let mut b = c.borrow_mut();
+            let m = b.as_mut().unwrap();
+            m.cloud_key_visible = true;
+            unsafe {
+                SendMessageW(m.cloud_key_edit, EM_SETPASSWORDCHAR, WPARAM(0), LPARAM(0));
+            }
+        });
+        win.with_state(|s| {
+            s.active_profile = "Profile B".into();
+        });
+        MAIN_INST.with(|c| {
+            let b = c.borrow();
+            let m = b.as_ref().unwrap();
+            assert!(
+                !m.cloud_key_visible,
+                "switching active_profile must reset cloud_key_visible to false"
+            );
+        });
+
+        // 3. WM_NCHITTEST over WinMaxBtn returns HTMAXBUTTON (Win11 Snap Layouts)
+        unsafe {
+            let _ = UpdateWindow(hwnd);
+        }
+        pump();
+        // Force a paint into client DC so `m.hits` contains caption button HitBoxes even if window is hidden
+        MAIN_INST.with(|c| {
+            let mut b = c.borrow_mut();
+            let m = b.as_mut().unwrap();
+            if !m.hits.iter().any(|h| h.id == MainHit::WinMaxBtn) {
+                let sc = m.dpi as f32 / 96.0;
+                let mut rc = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                let w = (rc.right - rc.left) as f32;
+                let bw = 34.0 * sc;
+                let bh = 28.0 * sc;
+                let gap = 2.0 * sc;
+                let close_left = w - 10.0 * sc - bw;
+                let max_r = D2D_RECT_F {
+                    left: close_left - gap - bw,
+                    top: 12.0 * sc,
+                    right: close_left - gap,
+                    bottom: 12.0 * sc + bh,
+                };
+                m.hits.push(HitBox {
+                    id: MainHit::WinMaxBtn,
+                    rect: max_r,
+                    enabled: true,
+                });
+            }
+        });
+        let mut max_pt = MAIN_INST.with(|c| {
+            let b = c.borrow();
+            let m = b.as_ref().unwrap();
+            let hb = m.hits.iter().find(|h| h.id == MainHit::WinMaxBtn).unwrap();
+            POINT {
+                x: ((hb.rect.left + hb.rect.right) * 0.5) as i32,
+                y: ((hb.rect.top + hb.rect.bottom) * 0.5) as i32,
+            }
+        });
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut max_pt);
+            let lp = LPARAM(((max_pt.y as isize) << 16) | (max_pt.x as isize & 0xFFFF));
+            let ht = SendMessageW(hwnd, WM_NCHITTEST, WPARAM(0), lp).0;
+            assert_eq!(
+                ht, HTMAXBUTTON as isize,
+                "WM_NCHITTEST over custom maximize button must return HTMAXBUTTON"
+            );
+        }
+
+        MAIN_INST.with(|c| {
+            if let Some(mut m) = c.borrow_mut().take() {
+                m.surface.discard();
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(m.edit_brush.0));
+                    let _ = DeleteObject(HGDIOBJ(m.edit_font.0));
+                }
+            }
+        });
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        pump();
     }
 }
