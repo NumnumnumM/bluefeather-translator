@@ -121,13 +121,14 @@ pub enum MainAction {
     SwapSourceResult,
     BackTranslate,
     PolishText(String),
+    TogglePolishDiff,
     CompareReview,
     OpenHistory,
     OpenVocabReview,
     OcrClipboardImage {
         width: i32,
         height: i32,
-        gray: Vec<u8>,
+        bgra: Vec<u8>,
     },
     ModelLoadOrReload,
     ModelUnload,
@@ -156,6 +157,7 @@ pub enum MainAction {
     EditPrompt,
     EditGlossary,
     UpdateDisplay(DisplaySettings),
+    ToggleMarkdownRender,
     SetThemeMode(String),
     SetSpeechRate(String),
     CheckUpdate,
@@ -169,8 +171,11 @@ pub enum MainAction {
     ToggleStartup,
     ToggleHistoryEnabled,
     ToggleCacheEnabled,
+    ToggleTm,
     ClearCache,
+    ClearTm,
     SetIdleMinutes(i32),
+    SetVisionMode(String),
     SetOcrEngine(String),
     SetOcrLayout(String),
     CopyContactEmail,
@@ -209,6 +214,7 @@ enum MainHit {
     SpeakSourceBtn,
     SwapBtn,
     BackTranslateBtn,
+    PolishDiffBtn,
     FavBtn,
     CopyBtn,
     ScreenshotBtn,
@@ -260,6 +266,7 @@ enum MainHit {
     ThemeSystem,
     ThemeLight,
     ThemeDark,
+    ToggleMarkdownRender,
     // Settings: Interaction
     EditRulesBtn,
     TogglePopup,
@@ -268,10 +275,15 @@ enum MainHit {
     // Settings: Data
     ToggleHistory,
     ToggleCache,
+    ToggleTm,
     OpenHistoryBtn,
     OpenVocabBtn,
     ClearCacheBtn,
+    ClearTmBtn,
     IdlePicker,
+    VisionAuto,
+    VisionAlways,
+    VisionOff,
     OcrEngAuto,
     OcrEngWinrt,
     OcrEngTesseract,
@@ -307,10 +319,14 @@ pub struct MainViewState {
     pub translating: bool,
     pub has_result: bool,
     pub has_segments: bool,
+    pub is_polish_result: bool,
+    pub polish_diff_enabled: bool,
     pub is_favourite: bool,
     pub copied_feedback: bool,
     pub source_chars: usize,
     pub glossary_hits: usize,
+    pub vocab_due_count: usize,
+    pub tm_entry_count: usize,
     pub settings_open: bool,
     pub section: SettingsSection,
     // Settings snapshot
@@ -1376,6 +1392,7 @@ impl MainInner {
                                         | MainHit::SpeakSourceBtn
                                         | MainHit::SwapBtn
                                         | MainHit::BackTranslateBtn
+                                        | MainHit::PolishDiffBtn
                                         | MainHit::FavBtn
                                         | MainHit::CopyBtn
                                 ) {
@@ -1451,7 +1468,7 @@ fn show_popup_menu_hwnd(hwnd: HWND, anchor: D2D_RECT_F, items: &[(String, bool)]
     }
 }
 
-fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 6] {
+fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 8] {
     [
         (MainHit::TogglePopup, st.preferences.popup_enabled),
         (
@@ -1461,6 +1478,11 @@ fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 6] {
         (MainHit::ToggleStartup, st.startup_enabled),
         (MainHit::ToggleHistory, st.preferences.history_enabled),
         (MainHit::ToggleCache, st.preferences.cache_enabled),
+        (MainHit::ToggleTm, st.preferences.tm_enabled),
+        (
+            MainHit::ToggleMarkdownRender,
+            st.preferences.markdown_render_enabled,
+        ),
         (MainHit::ToggleAutoUpdate, st.preferences.auto_check_updates),
     ]
 }
@@ -1835,17 +1857,28 @@ fn paint_translation_view(
         enabled: true,
     });
 
+    let (vocab_lbl, vocab_w, vocab_style) = if st.vocab_due_count > 0 {
+        let lbl = if w >= 760.0 * sc {
+            format!("生词本 · {}", st.vocab_due_count)
+        } else {
+            format!("· {}", st.vocab_due_count)
+        };
+        let vw = ((lbl.chars().count() as f32) * 8.6 + 34.0).clamp(52.0, 126.0) * sc;
+        (lbl, vw, BtnStyle::SoftAccent)
+    } else {
+        (String::new(), ico_sz, BtnStyle::Borderless)
+    };
     let vocab_r = D2D_RECT_F {
-        left: hist_r.left - 4.0 * sc - ico_sz,
+        left: hist_r.left - 4.0 * sc - vocab_w,
         top: ico_y,
         right: hist_r.left - 4.0 * sc,
         bottom: ico_y + ico_sz,
     };
     c.draw_pill_button_fade(
         vocab_r,
-        "",
+        &vocab_lbl,
         Some(IconKind::Book),
-        BtnStyle::Borderless,
+        vocab_style,
         ht(MainHit::VocabBtn),
         pressed == Some(MainHit::VocabBtn),
         false,
@@ -2258,10 +2291,41 @@ fn paint_translation_view(
     });
 
     let mut leftmost_res_btn = fav_r.left;
+    if st.is_polish_result && st.has_result {
+        let diff_r = D2D_RECT_F {
+            left: leftmost_res_btn - 3.0 * sc - 68.0 * sc,
+            top: mb_y,
+            right: leftmost_res_btn - 3.0 * sc,
+            bottom: mb_y + mb_h,
+        };
+        if diff_r.left >= right_card.left + 52.0 * sc {
+            c.draw_pill_button_fade(
+                diff_r,
+                "差异对比",
+                None,
+                if st.polish_diff_enabled {
+                    BtnStyle::SoftAccent
+                } else {
+                    BtnStyle::Borderless
+                },
+                ht(MainHit::PolishDiffBtn),
+                pressed == Some(MainHit::PolishDiffBtn),
+                false,
+                dpi,
+                &pal,
+            );
+            hits.push(HitBox {
+                id: MainHit::PolishDiffBtn,
+                rect: diff_r,
+                enabled: true,
+            });
+            leftmost_res_btn = diff_r.left;
+        }
+    }
     let back_tr_r = D2D_RECT_F {
-        left: fav_r.left - 3.0 * sc - 42.0 * sc,
+        left: leftmost_res_btn - 3.0 * sc - 42.0 * sc,
         top: mb_y,
-        right: fav_r.left - 3.0 * sc,
+        right: leftmost_res_btn - 3.0 * sc,
         bottom: mb_y + mb_h,
     };
     if back_tr_r.left >= right_card.left + 52.0 * sc {
@@ -2638,9 +2702,9 @@ fn settings_content_bottom_logical(st: &MainViewState, w_log: f32) -> f32 {
                 530.0
             }
         }
-        SettingsSection::Display => 406.0,
-        SettingsSection::Interaction => 476.0,
-        SettingsSection::Data => 578.0 + data_ocr_engine_extra_h_logical(cw_log),
+        SettingsSection::Display => 486.0,
+        SettingsSection::Interaction => 498.0,
+        SettingsSection::Data => 696.0 + data_ocr_engine_extra_h_logical(cw_log),
         SettingsSection::About => 340.0 + (COMPONENTS.len() as f32) * 52.0 + 16.0 + 14.0 + 30.0 + 28.0,
     }
 }
@@ -3251,21 +3315,45 @@ fn paint_settings_view(
                 bottom: prev.bottom - 36.0 * sc + bsz * 0.5,
             };
             c.draw_brand_logo(badge_r);
+
+            // Card 2: Markdown / Code Rendering Toggle
+            let md_card = D2D_RECT_F {
+                left: cx,
+                top: 392.0 * sc + sy,
+                right: cx + cw,
+                bottom: 458.0 * sc + sy,
+            };
+            c.draw_card(md_card, card_rad, pal.card, pal.border, pal.dark);
+            draw_toggle_row(
+                c,
+                md_card.left,
+                md_card.right,
+                md_card.top + 13.0 * sc,
+                "译文 Markdown / 代码渲染",
+                "将常规译文中的代码块、行内代码、粗体、列表与标题渲染为排版样式（复制仍为纯文本）。",
+                tt(MainHit::ToggleMarkdownRender, st.preferences.markdown_render_enabled),
+                MainHit::ToggleMarkdownRender,
+                sc,
+                &pal,
+                hits,
+            );
         }
 
         SettingsSection::Interaction => {
-            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 196.0 * sc + sy };
+            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 218.0 * sc + sy };
             c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
             c.draw_text("快捷键与应用规则", D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 16.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 38.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
             let sum1 = format!("划词  {}    ·    截屏  {}", st.interaction.selection.label(), st.interaction.screenshot.label());
             let sum2 = format!("原地替换  {}    ·    截屏识字  {}", st.interaction.replace_selection.label(), st.interaction.ocr_only.label());
+            let sum3 = format!("聚光灯快译  {}", st.interaction.spotlight_hotkey.label());
             c.draw_text(&sum1, D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 44.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 64.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
             c.draw_text(&sum2, D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 66.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 86.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
-            let eb = D2D_RECT_F { left: c1.right - 18.0 * sc - 90.0 * sc, top: c1.top + 36.0 * sc, right: c1.right - 18.0 * sc, bottom: c1.top + 68.0 * sc };
+            c.draw_text(&sum3, D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 88.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 108.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
+            let eb = D2D_RECT_F { left: c1.right - 18.0 * sc - 90.0 * sc, top: c1.top + 46.0 * sc, right: c1.right - 18.0 * sc, bottom: c1.top + 78.0 * sc };
             c.draw_pill_button_fade(eb, "编辑规则", None, BtnStyle::Secondary, ht(MainHit::EditRulesBtn), pressed == Some(MainHit::EditRulesBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::EditRulesBtn, rect: eb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 210.0 * sc + sy, right: cx + cw, bottom: 416.0 * sc + sy };
+            let c2 = D2D_RECT_F { left: cx, top: 232.0 * sc + sy, right: cx + cw, bottom: 438.0 * sc + sy };
             c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             draw_toggle_row(c, c2.left, c2.right, c2.top + 16.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", tt(MainHit::TogglePopup, st.preferences.popup_enabled), MainHit::TogglePopup, sc, &pal, hits);
             c.draw_line(c2.left + 18.0 * sc, c2.top + 70.0 * sc, c2.right - 18.0 * sc, c2.top + 70.0 * sc, hairline_rgb, hairline_alpha, 1.0);
@@ -3276,24 +3364,38 @@ fn paint_settings_view(
         }
 
         SettingsSection::Data => {
-            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 280.0 * sc + sy };
+            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 344.0 * sc + sy };
             c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
             draw_toggle_row(c, c1.left, c1.right, c1.top + 16.0 * sc, "自动保存历史", "在本机 SQLite 保存原文与译文，可搜索、收藏和导出。", tt(MainHit::ToggleHistory, st.preferences.history_enabled), MainHit::ToggleHistory, sc, &pal, hits);
             c.draw_line(c1.left + 18.0 * sc, c1.top + 68.0 * sc, c1.right - 18.0 * sc, c1.top + 68.0 * sc, hairline_rgb, hairline_alpha, 1.0);
             draw_toggle_row(c, c1.left, c1.right, c1.top + 80.0 * sc, "复用翻译缓存", "相同内容与配置再次翻译时，毫秒级直接返回已有译文。", tt(MainHit::ToggleCache, st.preferences.cache_enabled), MainHit::ToggleCache, sc, &pal, hits);
             c.draw_line(c1.left + 18.0 * sc, c1.top + 132.0 * sc, c1.right - 18.0 * sc, c1.top + 132.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            let hb = D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.bottom - 44.0 * sc, right: c1.left + 118.0 * sc, bottom: c1.bottom - 14.0 * sc };
-            let vb = D2D_RECT_F { left: hb.right + 8.0 * sc, top: hb.top, right: hb.right + 108.0 * sc, bottom: hb.bottom };
-            let cb = D2D_RECT_F { left: vb.right + 8.0 * sc, top: hb.top, right: vb.right + 98.0 * sc, bottom: hb.bottom };
+            let tm_desc = format!(
+                "按句复用历史译文并向大模型提供相似句参考 · 已记忆 {} 条句对",
+                st.tm_entry_count
+            );
+            draw_toggle_row(c, c1.left, c1.right, c1.top + 144.0 * sc, "句级翻译记忆（TM）", &tm_desc, tt(MainHit::ToggleTm, st.preferences.tm_enabled), MainHit::ToggleTm, sc, &pal, hits);
+            c.draw_line(c1.left + 18.0 * sc, c1.top + 196.0 * sc, c1.right - 18.0 * sc, c1.top + 196.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let vocab_btn_lbl = if st.vocab_due_count > 0 {
+                format!("生词本 · {}", st.vocab_due_count)
+            } else {
+                "生词本复习".to_string()
+            };
+            let hb = D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.bottom - 44.0 * sc, right: c1.left + 110.0 * sc, bottom: c1.bottom - 14.0 * sc };
+            let vb = D2D_RECT_F { left: hb.right + 8.0 * sc, top: hb.top, right: hb.right + 104.0 * sc, bottom: hb.bottom };
+            let cb = D2D_RECT_F { left: vb.right + 8.0 * sc, top: hb.top, right: vb.right + 92.0 * sc, bottom: hb.bottom };
+            let tmb = D2D_RECT_F { left: cb.right + 8.0 * sc, top: hb.top, right: (cb.right + 92.0 * sc).min(c1.right - 18.0 * sc), bottom: hb.bottom };
             c.draw_pill_button_fade(hb, "历史与收藏", None, BtnStyle::Secondary, ht(MainHit::OpenHistoryBtn), pressed == Some(MainHit::OpenHistoryBtn), false, dpi, &pal);
-            c.draw_pill_button_fade(vb, "生词本复习", None, BtnStyle::SoftAccent, ht(MainHit::OpenVocabBtn), pressed == Some(MainHit::OpenVocabBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(vb, &vocab_btn_lbl, None, BtnStyle::SoftAccent, ht(MainHit::OpenVocabBtn), pressed == Some(MainHit::OpenVocabBtn), false, dpi, &pal);
             c.draw_pill_button_fade(cb, "清空缓存", None, BtnStyle::Secondary, ht(MainHit::ClearCacheBtn), pressed == Some(MainHit::ClearCacheBtn), false, dpi, &pal);
+            c.draw_pill_button_fade(tmb, "清空记忆", None, BtnStyle::Secondary, ht(MainHit::ClearTmBtn), pressed == Some(MainHit::ClearTmBtn), st.tm_entry_count == 0, dpi, &pal);
             hits.push(HitBox { id: MainHit::OpenHistoryBtn, rect: hb, enabled: true });
             hits.push(HitBox { id: MainHit::OpenVocabBtn, rect: vb, enabled: true });
             hits.push(HitBox { id: MainHit::ClearCacheBtn, rect: cb, enabled: true });
+            hits.push(HitBox { id: MainHit::ClearTmBtn, rect: tmb, enabled: st.tm_entry_count > 0 });
 
             let ocr_extra = data_ocr_engine_extra_h_logical(cw / sc.max(0.5)) * sc;
-            let c2 = D2D_RECT_F { left: cx, top: 294.0 * sc + sy, right: cx + cw, bottom: 548.0 * sc + ocr_extra + sy };
+            let c2 = D2D_RECT_F { left: cx, top: 358.0 * sc + sy, right: cx + cw, bottom: 668.0 * sc + ocr_extra + sy };
             c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             let y1 = c2.top + 16.0 * sc;
             c.draw_text("空闲释放本地模型", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y1, right: c2.right - 160.0 * sc, bottom: y1 + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
@@ -3308,7 +3410,23 @@ fn paint_settings_view(
             hits.push(HitBox { id: MainHit::IdlePicker, rect: id_r, enabled: true });
 
             c.draw_line(c2.left + 18.0 * sc, c2.top + 70.0 * sc, c2.right - 18.0 * sc, c2.top + 70.0 * sc, hairline_rgb, hairline_alpha, 1.0);
-            let y2 = c2.top + 84.0 * sc;
+            let yv = c2.top + 84.0 * sc;
+            let mut vx = c2.right - 18.0 * sc - (56.0 + 76.0 + 68.0 + 12.0) * sc;
+            c.draw_text("截屏视觉直译", D2D_RECT_F { left: c2.left + 18.0 * sc, top: yv, right: (vx - 10.0 * sc).max(c2.left + 18.0 * sc), bottom: yv + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
+            for (hit, key, lbl, bw) in [
+                (MainHit::VisionAuto, "auto", "自动", 56.0 * sc),
+                (MainHit::VisionAlways, "always", "始终启用", 76.0 * sc),
+                (MainHit::VisionOff, "off", "仅 OCR", 68.0 * sc),
+            ] {
+                let r = D2D_RECT_F { left: vx, top: yv, right: vx + bw, bottom: yv + 30.0 * sc };
+                let on = st.preferences.vision_mode == key;
+                c.draw_pill_button_fade(r, lbl, None, if on { BtnStyle::SoftAccent } else { BtnStyle::Secondary }, ht(hit), pressed == Some(hit), false, dpi, &pal);
+                hits.push(HitBox { id: hit, rect: r, enabled: true });
+                vx += bw + 6.0 * sc;
+            }
+
+            c.draw_line(c2.left + 18.0 * sc, c2.top + 130.0 * sc, c2.right - 18.0 * sc, c2.top + 130.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let y2 = c2.top + 144.0 * sc;
             let ocr_layout = compute_data_ocr_engine_layout(c2.left, c2.right, y2, sc);
             c.draw_text("截屏 OCR 引擎", ocr_layout.label_rect, 12.5 * sc, 2, 0, pal.ink, false);
             for (hit, key, lbl, r) in ocr_layout.buttons {
@@ -4260,6 +4378,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                 m.clear_tooltip();
                 m.hover = None;
                 m.hover_t.clear();
+                m.seed_toggle_targets();
                 m.state.section = SettingsSection::Display;
                 m.settings_scroll_y = 0.0;
                 m.layout();
@@ -4304,6 +4423,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::SpeakSourceBtn => act = Some(MainAction::SpeakSource),
             MainHit::SwapBtn => act = Some(MainAction::SwapSourceResult),
             MainHit::BackTranslateBtn => act = Some(MainAction::BackTranslate),
+            MainHit::PolishDiffBtn => act = Some(MainAction::TogglePolishDiff),
             MainHit::FavBtn => act = Some(MainAction::ToggleFavourite),
             MainHit::CopyBtn => act = Some(MainAction::CopyResult),
             MainHit::ScreenshotBtn => act = Some(MainAction::Screenshot),
@@ -4423,6 +4543,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::ThemeSystem => act = Some(MainAction::SetThemeMode("system".into())),
             MainHit::ThemeLight => act = Some(MainAction::SetThemeMode("light".into())),
             MainHit::ThemeDark => act = Some(MainAction::SetThemeMode("dark".into())),
+            MainHit::ToggleMarkdownRender => act = Some(MainAction::ToggleMarkdownRender),
 
             // Settings: Interaction & Data & About
             MainHit::EditRulesBtn => act = Some(MainAction::EditInteraction),
@@ -4431,7 +4552,9 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::ToggleStartup => act = Some(MainAction::ToggleStartup),
             MainHit::ToggleHistory => act = Some(MainAction::ToggleHistoryEnabled),
             MainHit::ToggleCache => act = Some(MainAction::ToggleCacheEnabled),
+            MainHit::ToggleTm => act = Some(MainAction::ToggleTm),
             MainHit::ClearCacheBtn => act = Some(MainAction::ClearCache),
+            MainHit::ClearTmBtn => act = Some(MainAction::ClearTm),
             MainHit::IdlePicker => {
                 let opts = [(0, "始终保留"), (5, "5 分钟"), (10, "10 分钟"), (15, "15 分钟"), (30, "30 分钟"), (60, "60 分钟")];
                 let items: Vec<(String, bool)> = opts
@@ -4440,6 +4563,9 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                     .collect();
                 pending_menu = Some((m.hwnd, anchor, MainHit::IdlePicker, items));
             }
+            MainHit::VisionAuto => act = Some(MainAction::SetVisionMode("auto".into())),
+            MainHit::VisionAlways => act = Some(MainAction::SetVisionMode("always".into())),
+            MainHit::VisionOff => act = Some(MainAction::SetVisionMode("off".into())),
             MainHit::OcrEngAuto => act = Some(MainAction::SetOcrEngine("auto".into())),
             MainHit::OcrEngWinrt => act = Some(MainAction::SetOcrEngine("winrt".into())),
             MainHit::OcrEngTesseract => act = Some(MainAction::SetOcrEngine("tesseract".into())),
@@ -4639,6 +4765,11 @@ fn main_hit_tooltip(
         MainHit::SpeakSourceBtn => Some("朗读原文"),
         MainHit::SwapBtn => Some("互换语言与译文"),
         MainHit::BackTranslateBtn => Some("回译核对"),
+        MainHit::PolishDiffBtn => Some(if st.polish_diff_enabled {
+            "关闭差异对比（显示纯净润色结果）"
+        } else {
+            "开启差异对比（高亮增删改）"
+        }),
         MainHit::FavBtn => Some(if st.is_favourite {
             "取消收藏"
         } else {
@@ -4761,10 +4892,14 @@ mod tests {
             translating: false,
             has_result: true,
             has_segments: false,
+            is_polish_result: false,
+            polish_diff_enabled: true,
             is_favourite: false,
             copied_feedback: false,
             source_chars: 5,
             glossary_hits: 0,
+            vocab_due_count: 0,
+            tm_entry_count: 0,
             settings_open: false,
             section: SettingsSection::Model,
             profiles: Vec::new(),
@@ -4863,10 +4998,14 @@ mod tests {
             translating: false,
             has_result: false,
             has_segments: false,
+            is_polish_result: false,
+            polish_diff_enabled: true,
             is_favourite: false,
             copied_feedback: false,
             source_chars: 0,
             glossary_hits: 0,
+            vocab_due_count: 0,
+            tm_entry_count: 0,
             settings_open: true,
             section: SettingsSection::Model,
             profiles: vec!["Profile A".into(), "Profile B".into()],

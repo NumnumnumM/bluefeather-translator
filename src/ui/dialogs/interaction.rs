@@ -104,14 +104,15 @@ impl InteractionModel {
             }
             set.insert(t.to_lowercase());
         }
+        let spotlight = self.hotkeys[4].clone();
         let settings = InteractionSettings {
             selection: self.hotkeys[0].clone(),
             screenshot: self.hotkeys[1].clone(),
             replace_selection: self.hotkeys[2].clone(),
             ocr_only: self.hotkeys[3].clone(),
+            spotlight_hotkey: spotlight.clone(),
             shortcut_only: set,
         };
-        let spotlight = self.hotkeys[4].clone();
         *self.out.borrow_mut() = Some((settings, spotlight));
         true
     }
@@ -603,7 +604,7 @@ pub fn open_interaction_dialog(
     current: &InteractionSettings,
     palette: Palette,
 ) -> Option<InteractionSettings> {
-    open_interaction_dialog_with_spotlight(owner, current, &default_spotlight_hotkey(), palette)
+    open_interaction_dialog_with_spotlight(owner, current, &current.spotlight_hotkey, palette)
         .map(|(settings, _)| settings)
 }
 

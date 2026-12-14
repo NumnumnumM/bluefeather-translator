@@ -22,7 +22,7 @@ pub use host::{
     pick_anki_export_file, pick_doc_file, pick_exe_files, pick_export_file, pick_gguf_file,
     pick_glossary_export_file, pick_glossary_import_file, pick_image_or_doc_file,
 };
-pub use interaction::open_interaction_dialog;
+pub use interaction::{open_interaction_dialog, open_interaction_dialog_with_spotlight};
 pub use message::{confirm_yes_no, show_error, show_info};
 pub use model_manager::open_model_manager_dialog;
 pub use model_picker::open_cloud_model_picker_dialog;

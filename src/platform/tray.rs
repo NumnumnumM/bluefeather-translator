@@ -37,10 +37,12 @@ const MENU_EXIT: usize = 4;
 const MENU_OCR_ONLY: usize = 5;
 const MENU_VOCAB: usize = 6;
 const MENU_SELECTION: usize = 7;
+const MENU_SPOTLIGHT: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
+    Spotlight,
     Screenshot,
     OcrOnly,
     OpenVocab,
@@ -169,6 +171,7 @@ unsafe extern "system" fn tray_wnd_proc(
             .unwrap_or((false, true));
         if let Ok(menu) = CreatePopupMenu() {
             let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("打开蓝羽翻译"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_SPOTLIGHT, w!("聚光灯快译"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SCREENSHOT, w!("截屏翻译"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_OCR_ONLY, w!("截屏识字（仅复制）"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_VOCAB, w!("生词本复习"));
@@ -205,6 +208,7 @@ unsafe extern "system" fn tray_wnd_proc(
 
             action = match cmd.0 as usize {
                 MENU_OPEN => Some(TrayEvent::Open),
+                MENU_SPOTLIGHT => Some(TrayEvent::Spotlight),
                 MENU_SCREENSHOT => Some(TrayEvent::Screenshot),
                 MENU_OCR_ONLY => Some(TrayEvent::OcrOnly),
                 MENU_VOCAB => Some(TrayEvent::OpenVocab),

@@ -1250,6 +1250,198 @@ pub fn decode_image_file_gray(path: &Path) -> Result<(i32, i32, Vec<u8>), String
     decode_image_bytes_gray(&bytes)
 }
 
+/// Decode in-memory raster image bytes (PNG / JPG / BMP / WebP) via Windows WinRT
+/// `BitmapDecoder` into opaque top-down 32-bit BGRA `(width, height, bgra)` composited
+/// over white, suitable for Vision-LLM PNG encoding and instant grayscale OCR fallback.
+pub fn decode_image_bytes_bgra(bytes: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
+    use windows::Graphics::Imaging::{
+        BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap,
+    };
+    use windows::Storage::Streams::{Buffer, DataReader, DataWriter, InMemoryRandomAccessStream};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    if bytes.is_empty() {
+        return Err("图片数据为空。".into());
+    }
+    if (bytes.len() as u64) > MAX_IMAGE_FILE_BYTES {
+        return Err("图片文件过大（最大支持 20 MB）。".into());
+    }
+
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let need_uninit = hr.is_ok();
+
+    let res = (|| -> Result<(i32, i32, Vec<u8>), String> {
+        let stream = InMemoryRandomAccessStream::new()
+            .map_err(|e| format!("无法创建图像内存流：{e}"))?;
+        let writer = DataWriter::CreateDataWriter(&stream)
+            .map_err(|e| format!("无法创建图像流写入器：{e}"))?;
+        writer
+            .WriteBytes(bytes)
+            .map_err(|e| format!("写入图像数据失败：{e}"))?;
+        writer
+            .StoreAsync()
+            .map_err(|e| format!("提交图像数据失败：{e}"))?
+            .get()
+            .map_err(|e| format!("等待图像写入失败：{e}"))?;
+        let _ = writer.FlushAsync().and_then(|op| op.get());
+        let _ = writer.DetachStream();
+        stream
+            .Seek(0)
+            .map_err(|e| format!("重置图像流位置失败：{e}"))?;
+
+        let decoder = BitmapDecoder::CreateAsync(&stream)
+            .map_err(|e| format!("无法初始化图像解码器：{e}"))?
+            .get()
+            .map_err(|e| format!("无法解析图片格式，请确认图片未损坏：{e}"))?;
+
+        let pw = decoder
+            .PixelWidth()
+            .map_err(|e| format!("读取图片宽度失败：{e}"))? as i64;
+        let ph = decoder
+            .PixelHeight()
+            .map_err(|e| format!("读取图片高度失败：{e}"))? as i64;
+        if pw < 1
+            || ph < 1
+            || pw > MAX_IMAGE_DIM as i64
+            || ph > MAX_IMAGE_DIM as i64
+            || pw * ph > MAX_SNAPSHOT_PIXELS
+        {
+            return Err("图片分辨率超出允许范围（最大 8192×8192）。".into());
+        }
+
+        let raw_bmp = decoder
+            .GetSoftwareBitmapAsync()
+            .map_err(|e| format!("无法解码图片像素：{e}"))?
+            .get()
+            .map_err(|e| format!("解码图片像素失败：{e}"))?;
+        let width = raw_bmp
+            .PixelWidth()
+            .map_err(|e| format!("读取位图宽度失败：{e}"))?;
+        let height = raw_bmp
+            .PixelHeight()
+            .map_err(|e| format!("读取位图高度失败：{e}"))?;
+        if width < 1 || height < 1 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+            return Err("图片尺寸无效。".into());
+        }
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "图片像素数溢出。".to_string())?;
+
+        let raw_fmt = raw_bmp.BitmapPixelFormat().ok();
+        let raw_alpha = raw_bmp.BitmapAlphaMode().ok();
+
+        let (bgra_bmp, has_alpha, premultiplied) =
+            if raw_alpha == Some(BitmapAlphaMode::Ignore) {
+                let bmp = if raw_fmt == Some(BitmapPixelFormat::Bgra8) {
+                    raw_bmp
+                } else {
+                    SoftwareBitmap::ConvertWithAlpha(
+                        &raw_bmp,
+                        BitmapPixelFormat::Bgra8,
+                        BitmapAlphaMode::Ignore,
+                    )
+                    .or_else(|_| SoftwareBitmap::Convert(&raw_bmp, BitmapPixelFormat::Bgra8))
+                    .map_err(|e| format!("转换图片像素格式失败：{e}"))?
+                };
+                (bmp, false, false)
+            } else if raw_fmt == Some(BitmapPixelFormat::Bgra8)
+                && raw_alpha == Some(BitmapAlphaMode::Premultiplied)
+            {
+                (raw_bmp, true, true)
+            } else if raw_fmt == Some(BitmapPixelFormat::Bgra8)
+                && raw_alpha == Some(BitmapAlphaMode::Straight)
+            {
+                (raw_bmp, true, false)
+            } else if let Ok(bmp) = SoftwareBitmap::ConvertWithAlpha(
+                &raw_bmp,
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Premultiplied,
+            ) {
+                (bmp, true, true)
+            } else if let Ok(bmp) = SoftwareBitmap::ConvertWithAlpha(
+                &raw_bmp,
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Straight,
+            ) {
+                (bmp, true, false)
+            } else {
+                let bmp = SoftwareBitmap::Convert(&raw_bmp, BitmapPixelFormat::Bgra8)
+                    .map_err(|e| format!("转换图片像素格式失败：{e}"))?;
+                let pm = bmp.BitmapAlphaMode().ok() == Some(BitmapAlphaMode::Premultiplied);
+                let alpha = bmp.BitmapAlphaMode().ok() != Some(BitmapAlphaMode::Ignore);
+                (bmp, alpha, pm)
+            };
+
+        let bgra_len = pixel_count
+            .checked_mul(4)
+            .ok_or_else(|| "图片缓冲大小溢出。".to_string())?;
+        let ibuf =
+            Buffer::Create(bgra_len as u32).map_err(|e| format!("无法分配图像缓冲：{e}"))?;
+        bgra_bmp
+            .CopyToBuffer(&ibuf)
+            .map_err(|e| format!("复制图像像素失败：{e}"))?;
+        let reader =
+            DataReader::FromBuffer(&ibuf).map_err(|e| format!("无法读取图像缓冲：{e}"))?;
+        let mut bgra = vec![0u8; bgra_len];
+        reader
+            .ReadBytes(&mut bgra)
+            .map_err(|e| format!("读取图像像素失败：{e}"))?;
+
+        for px in bgra.as_chunks_mut::<4>().0 {
+            if has_alpha {
+                let a = px[3];
+                if a == 0 {
+                    px[0] = 255;
+                    px[1] = 255;
+                    px[2] = 255;
+                } else if a < 255 {
+                    if premultiplied {
+                        let inv_a = 255u8 - a;
+                        px[0] = px[0].saturating_add(inv_a);
+                        px[1] = px[1].saturating_add(inv_a);
+                        px[2] = px[2].saturating_add(inv_a);
+                    } else {
+                        let a32 = a as u32;
+                        let inv_a = 255u32 - a32;
+                        px[0] = ((px[0] as u32 * a32 + 255 * inv_a + 127) / 255) as u8;
+                        px[1] = ((px[1] as u32 * a32 + 255 * inv_a + 127) / 255) as u8;
+                        px[2] = ((px[2] as u32 * a32 + 255 * inv_a + 127) / 255) as u8;
+                    }
+                }
+            }
+            px[3] = 255;
+        }
+        Ok((width, height, bgra))
+    })();
+
+    if need_uninit {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    res
+}
+
+/// Decode a local image file (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, `<= 20 MB`)
+/// into opaque top-down 32-bit BGRA `(width, height, bgra)` using native Windows WinRT imaging.
+pub fn decode_image_file_bgra(path: &Path) -> Result<(i32, i32, Vec<u8>), String> {
+    if !is_supported_image_file(path) {
+        return Err("不支持的图片格式，请选择 PNG、JPG、BMP 或 WebP 图片。".into());
+    }
+    let meta = std::fs::metadata(path).map_err(|_| "无法访问所选图片文件。".to_string())?;
+    if !meta.is_file() {
+        return Err("所选路径不是有效的图片文件。".into());
+    }
+    if meta.len() == 0 {
+        return Err("图片文件为空。".into());
+    }
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err("图片文件过大（最大支持 20 MB）。".into());
+    }
+    let bytes = std::fs::read(path).map_err(|_| "读取图片文件失败。".to_string())?;
+    decode_image_bytes_bgra(&bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

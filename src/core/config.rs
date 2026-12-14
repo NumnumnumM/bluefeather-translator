@@ -154,6 +154,10 @@ fn default_proxy_mode() -> String {
     "auto".into()
 }
 
+fn default_vision_mode() -> String {
+    "auto".into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     pub target: String,
@@ -189,6 +193,12 @@ pub struct Preferences {
     pub update_mirror: String,
     #[serde(default = "default_proxy_mode")]
     pub proxy_mode: String, // "auto" | "direct"
+    #[serde(default = "default_vision_mode")]
+    pub vision_mode: String, // "auto" | "always" | "off"
+    #[serde(default = "default_true")]
+    pub markdown_render_enabled: bool,
+    #[serde(default = "default_true")]
+    pub tm_enabled: bool,
 }
 
 impl Default for Preferences {
@@ -217,6 +227,9 @@ impl Default for Preferences {
             last_update_check_epoch: 0,
             update_mirror: String::new(),
             proxy_mode: default_proxy_mode(),
+            vision_mode: default_vision_mode(),
+            markdown_render_enabled: true,
+            tm_enabled: true,
         }
     }
 }
@@ -385,6 +398,20 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
             pref.proxy_mode = s.to_string();
         }
     }
+    if let Some(s) = obj.get("vision_mode").and_then(|v| v.as_str()) {
+        if matches!(s, "auto" | "always" | "off") {
+            pref.vision_mode = s.to_string();
+        }
+    }
+    if let Some(b) = obj
+        .get("markdown_render_enabled")
+        .and_then(|v| v.as_bool())
+    {
+        pref.markdown_render_enabled = b;
+    }
+    if let Some(b) = obj.get("tm_enabled").and_then(|v| v.as_bool()) {
+        pref.tm_enabled = b;
+    }
     pref
 }
 
@@ -529,26 +556,33 @@ impl Hotkey {
             return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
         }
         let key_upper = parts.last().unwrap().to_ascii_uppercase();
-        let key_ok = (key_upper.len() == 1
+        let (key_ok, key_canonical) = if key_upper == "SPACE" {
+            (true, "Space".to_string())
+        } else if (key_upper.len() == 1
             && (key_upper.as_bytes()[0].is_ascii_uppercase()
                 || key_upper.as_bytes()[0].is_ascii_digit()))
             || (key_upper.starts_with('F')
                 && key_upper[1..]
                     .parse::<u32>()
-                    .is_ok_and(|n| (1..=12).contains(&n)));
+                    .is_ok_and(|n| (1..=12).contains(&n)))
+        {
+            (true, key_upper)
+        } else {
+            (false, String::new())
+        };
         if !key_ok {
-            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字、Space 或 F1–F12。".into());
         }
 
         let mod_parts = &parts[..parts.len() - 1];
         let mut seen = BTreeSet::new();
         for m in mod_parts {
             if !matches!(m.as_str(), "ctrl" | "alt" | "shift" | "win") || !seen.insert(m.as_str()) {
-                return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
+                return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字、Space 或 F1–F12。".into());
             }
         }
         if !seen.contains("ctrl") && !seen.contains("alt") && !seen.contains("win") {
-            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字、Space 或 F1–F12。".into());
         }
         let ordered = ["Ctrl", "Alt", "Shift", "Win"]
             .iter()
@@ -557,7 +591,7 @@ impl Hotkey {
             .collect();
         Ok(Self {
             modifiers: ordered,
-            key: key_upper,
+            key: key_canonical,
         })
     }
 
@@ -582,7 +616,9 @@ impl Hotkey {
     }
 
     pub fn vk(&self) -> u32 {
-        if self.key.len() == 1 {
+        if self.key.eq_ignore_ascii_case("Space") {
+            0x20 // VK_SPACE
+        } else if self.key.len() == 1 {
             self.key.as_bytes()[0] as u32
         } else {
             0x6F + self.key[1..].parse::<u32>().unwrap_or(1)
@@ -595,7 +631,9 @@ impl Hotkey {
         if !ctrl && !alt && !win {
             return None;
         }
-        let key = if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
+        let key = if vk == 0x20 {
+            "Space".to_string()
+        } else if (0x41..=0x5A).contains(&vk) || (0x30..=0x39).contains(&vk) {
             (vk as u8 as char).to_string()
         } else if (0x70..=0x7B).contains(&vk) {
             format!("F{}", vk - 0x6F)
@@ -619,12 +657,20 @@ impl Hotkey {
     }
 }
 
+pub fn default_spotlight_hotkey() -> Hotkey {
+    Hotkey {
+        modifiers: vec!["Ctrl".into(), "Alt".into()],
+        key: "Space".into(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InteractionSettings {
     pub selection: Hotkey,
     pub screenshot: Hotkey,
     pub replace_selection: Hotkey,
     pub ocr_only: Hotkey,
+    pub spotlight_hotkey: Hotkey,
     pub shortcut_only: BTreeSet<String>,
 }
 
@@ -647,19 +693,21 @@ impl Default for InteractionSettings {
                 modifiers: vec!["Ctrl".into(), "Alt".into()],
                 key: "S".into(),
             },
+            spotlight_hotkey: default_spotlight_hotkey(),
             shortcut_only: BTreeSet::new(),
         }
     }
 }
 
 impl InteractionSettings {
-    /// Validate that all 4 global hotkeys are mutually distinct.
+    /// Validate that all 5 global hotkeys are mutually distinct.
     pub fn has_duplicate_hotkeys(&self) -> bool {
         let all = [
             &self.selection,
             &self.screenshot,
             &self.replace_selection,
             &self.ocr_only,
+            &self.spotlight_hotkey,
         ];
         for i in 0..all.len() {
             for j in (i + 1)..all.len() {
@@ -742,6 +790,26 @@ pub fn load_interaction_settings(path: Option<&Path>) -> InteractionSettings {
                 }
             }
         });
+    let spotlight = obj
+        .get("spotlight_hotkey")
+        .or_else(|| obj.get("spotlight"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| Hotkey::parse(s).ok())
+        .filter(|h| h != &sel && h != &scr && h != &rep && h != &ocr)
+        .unwrap_or_else(|| {
+            if def.spotlight_hotkey != sel
+                && def.spotlight_hotkey != scr
+                && def.spotlight_hotkey != rep
+                && def.spotlight_hotkey != ocr
+            {
+                def.spotlight_hotkey.clone()
+            } else {
+                Hotkey {
+                    modifiers: vec!["Ctrl".into(), "Alt".into(), "Shift".into()],
+                    key: "Space".into(),
+                }
+            }
+        });
     let mut names = BTreeSet::new();
     if let Some(arr) = obj.get("shortcut_only").and_then(|v| v.as_array()) {
         for v in arr {
@@ -757,6 +825,7 @@ pub fn load_interaction_settings(path: Option<&Path>) -> InteractionSettings {
         screenshot: scr,
         replace_selection: rep,
         ocr_only: ocr,
+        spotlight_hotkey: spotlight,
         shortcut_only: names,
     }
 }
@@ -773,6 +842,7 @@ pub fn save_interaction_settings(
         "screenshot": settings.screenshot.label(),
         "replace_selection": settings.replace_selection.label(),
         "ocr_only": settings.ocr_only.label(),
+        "spotlight_hotkey": settings.spotlight_hotkey.label(),
         "shortcut_only": settings.shortcut_only.iter().cloned().collect::<Vec<_>>(),
     });
     let json = serde_json::to_string_pretty(&data)

@@ -191,6 +191,53 @@ pub fn compose_effective_prompt(custom_template: Option<&str>, tone: &str) -> Op
     }
 }
 
+/// Safely prepend fuzzy Translation Memory reference hints to an effective prompt template,
+/// escaping any literal braces (`{` / `}`), stripping NUL bytes, and guaranteeing the
+/// resulting template stays within `MAX_PROMPT_TEMPLATE_CHARS` and passes validation.
+pub fn compose_prompt_with_tm_hints(
+    base_template: Option<&str>,
+    tm_hints: &str,
+) -> Option<String> {
+    let cleaned = tm_hints.replace('\0', "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return base_template.map(str::to_string);
+    }
+    let base = base_template.unwrap_or(DEFAULT_PROMPT_TEMPLATE);
+    let base_chars = base.chars().count();
+    let max_hint_chars = MAX_PROMPT_TEMPLATE_CHARS
+        .saturating_sub(base_chars)
+        .saturating_sub(2);
+    if max_hint_chars < 24 {
+        return base_template.map(str::to_string);
+    }
+    let mut escaped = String::with_capacity(trimmed.len() + 16);
+    let mut used_chars = 0usize;
+    for ch in trimmed.chars() {
+        let add_chars = if ch == '{' || ch == '}' { 2 } else { 1 };
+        if used_chars + add_chars > max_hint_chars {
+            break;
+        }
+        if ch == '{' {
+            escaped.push_str("{{");
+        } else if ch == '}' {
+            escaped.push_str("}}");
+        } else {
+            escaped.push(ch);
+        }
+        used_chars += add_chars;
+    }
+    if escaped.trim().is_empty() {
+        return base_template.map(str::to_string);
+    }
+    let candidate = format!("{escaped}\n\n{base}");
+    if validate_prompt_template(&candidate).is_ok() {
+        Some(candidate)
+    } else {
+        base_template.map(str::to_string)
+    }
+}
+
 /// Built-in writing refinement / polishing modes operating in the source language.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolishMode {
