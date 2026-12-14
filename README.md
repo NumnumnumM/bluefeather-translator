@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.3.3** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.4.0** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -116,6 +116,16 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <sub><b>云端模型选择器</b> · 实时关键词检索、键盘上下导航与 Fluent 胶囊滚动条</sub>
 </p>
 
+## 2.4.0 七大生产力与多模态功能重磅升级
+
+- **离线公式 / 文档 OCR（PaddleOCR-VL-1.8 GGUF + LaTeX 保护）**：复用已内置的 `llama.cpp`（`mtmd.dll` + Vulkan GPU 加速，零 Python、零额外 DLL），在「本地模型管理」新增 ModelScope 国内直连断点下载 `PaddleOCR-VL-1.8`（0.9B 多模态 GGUF + 视觉编码器，SHA-256 严格校验），可在「设置 → 记录与资源 → 截屏 OCR 引擎」切换为「公式 OCR (VL)」离线高精度识别数学公式与图文混排，并自动启用 LaTeX 公式占位符保护（`$...$` / `$$...$$` / `\(...\)` / `\[...\]`），翻译不破坏公式。
+- **Vision-LLM 多模态截屏直译**：自动识别视觉大模型（GPT-4o / Qwen-VL / Gemini / GLM-4V / Claude 等），截屏或主窗口贴图/拖图可直接走多模态 `image_url` 流式直译；模型不支持或使用本地引擎时无感回退 OCR，并支持在设置中切换「自动 / 始终启用 / 仅 OCR」。
+- **聚光灯快捷翻译栏（Spotlight Quick Bar）**：新增独立第 5 组全局快捷键 `Ctrl + Alt + Space`（及托盘入口），在光标所在屏居中唤起极简悬浮快译条，支持 `Enter` 即时流式展开、目标语快切、一键复制 / 钉住到桌面 / 转入主窗口 / 词卡 / 朗读与 `Esc` 取消关闭。
+- **精翻复核 & AI 润色行内 Diff 差异高亮**：内置中英文混合分词 LCS Diff 引擎与 RichEdit 4.1 增删底纹/删除线渲染；精翻复核对照窗与主窗口 AI 润色均支持一键开关「差异高亮 / 差异对比」，同时复制与采用始终输出纯净译文。
+- **SM-2 间隔重复生词本 + 独立表存储**：新增标准 SM-2 记忆算法与独立 `vocab_cards` SQLite 表（幂等迁移历史收藏词卡）；复习弹窗升级为 4 档记忆评分（`1 重来 / 2 困难 / 3 良好 / 4 简单`，带实时下次复习间隔预览），主窗口顶栏「生词本」实时显示待复习角标（`生词本 · N`）。
+- **多浮窗图钉固定（Pin & Fork）+ 截屏贴图（Snipaste 风格）**：划词浮窗点击「固定」后分叉为独立置顶卡片（最多 8 张），下次划词自动新建新浮窗并错位避让；截屏工具栏新增「贴图」（`P` / `T`），支持多张置顶桌面贴图（左键拖拽、滚轮 25%–400% 缩放、`Ctrl + 滚轮` 调透明度、右键复制 / OCR 翻译 / OCR 仅识字 / 公式识别 LaTeX / 关闭全部）。
+- **常规译文 Markdown / 等宽代码渲染 + 句级翻译记忆（TM）**：主窗口、划词浮窗与聚光灯栏统一支持流式防闪烁 Markdown 标题、列表、粗斜体与 `Consolas` 等宽代码块渲染；新增句级翻译记忆（`translation_memory` SQLite 表），精确命中 0 ms 秒出（`TM 命中`），模糊命中自动注入安全转义参考提示，支持设置页开关与清空管理。
+
 ## 2.3.3 在线更新多通道容错与代理回退
 
 - **更新检查四层容错链**：检查更新优先按当前系统代理（`ProxyMode::Auto`）访问 GitHub REST API；遇到共享代理 IP 触发 `HTTP 403/429` 限流或代理异常时，自动回退直连 API，继而无速率限制的 GitHub 网页通道（`releases/latest` 重定向 + `expanded_assets` 内联 SHA-256 摘要），并在已配置更新镜像时支持镜像 `302` 跳转 + `SHA256SUMS.txt` 兜底检查，彻底解决开代理限流或直连超时导致的检查失败。
@@ -173,7 +183,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 ## 安装
 
-下载 `Bluefeather-Translator-Setup-2.3.3.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
+下载 `Bluefeather-Translator-Setup-2.4.0.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
 
 - 安装时可选下载 Hy-MT2 1.8B Q4_K_M 模型（约 1.13 GB），或选择已有兼容 GGUF 文件。
 - 使用云端 API 时可跳过模型下载，在「设置 → 模型与提示词」填写 Base URL、模型 ID 和 API Key（Windows DPAPI 加密保存）。

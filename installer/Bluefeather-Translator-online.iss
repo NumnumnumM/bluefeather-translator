@@ -1,6 +1,6 @@
 #define AppName "蓝羽翻译"
 #ifndef AppVersion
-#define AppVersion "2.3.3"
+#define AppVersion "2.4.0"
 #endif
 #define AppExe "Bluefeather-Translator.exe"
 #ifndef ReleaseDir
