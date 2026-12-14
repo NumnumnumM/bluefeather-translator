@@ -226,6 +226,23 @@ impl DbConn {
     fn last_insert_rowid(&self) -> i64 {
         api().map(|a| unsafe { (a.last_insert_rowid)(self.raw) }).unwrap_or(0)
     }
+
+    fn in_transaction<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.exec("BEGIN IMMEDIATE")?;
+        match f() {
+            Ok(val) => {
+                if let Err(e) = self.exec("COMMIT") {
+                    let _ = self.exec("ROLLBACK");
+                    return Err(e);
+                }
+                Ok(val)
+            }
+            Err(e) => {
+                let _ = self.exec("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
 }
 
 impl Stmt {
@@ -485,6 +502,7 @@ impl HistoryStore {
             .unwrap_or_else(|| app_data_dir().join("translations.sqlite3"));
         let conn = DbConn::open(&path)?;
         conn.exec("PRAGMA journal_mode=WAL;")?;
+        conn.exec("PRAGMA synchronous = NORMAL;")?;
         conn.exec(
             "CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY,
@@ -531,6 +549,10 @@ impl HistoryStore {
                 conn.exec("ALTER TABLE history ADD COLUMN mastered INTEGER NOT NULL DEFAULT 0")?;
             }
         }
+        conn.exec(
+            "CREATE INDEX IF NOT EXISTS idx_history_kind_mastered ON history(kind, mastered);
+             CREATE INDEX IF NOT EXISTS idx_history_kind_target_source ON history(kind, target, LOWER(TRIM(source)));",
+        )?;
         Ok(Self {
             path,
             conn: Mutex::new(conn),
@@ -560,8 +582,7 @@ impl HistoryStore {
         let seg_json = segments_to_json(segments);
 
         let conn = self.conn.lock().unwrap();
-        conn.exec("BEGIN IMMEDIATE")?;
-        let res = (|| -> Result<Option<i64>, String> {
+        conn.in_transaction(|| {
             let ins = conn.prepare(
                 "INSERT INTO history (created_at, source, source_spans, result, result_spans, target, model_label, kind, segments)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -578,10 +599,18 @@ impl HistoryStore {
             ins.step()?;
             let id = conn.last_insert_rowid();
 
+            // Never evict favourite rows or vocabulary cards (`word` / `word_card`), and
+            // count only non-favourite, non-vocab history rows against `max_history`.
             let trim = conn.prepare(
                 "DELETE FROM history WHERE id IN (
-                    SELECT id FROM history WHERE favourite = 0 ORDER BY id ASC
-                    LIMIT MAX(0, (SELECT COUNT(*) FROM history) - ?)
+                    SELECT id FROM history
+                    WHERE favourite = 0 AND kind NOT IN ('word', 'word_card')
+                    ORDER BY id ASC
+                    LIMIT MAX(
+                        0,
+                        (SELECT COUNT(*) FROM history
+                         WHERE favourite = 0 AND kind NOT IN ('word', 'word_card')) - ?
+                    )
                 )",
             )?;
             trim.bind_i64(1, self.max_history as i64)?;
@@ -591,17 +620,7 @@ impl HistoryStore {
             check.bind_i64(1, id)?;
             let retained = check.step()?;
             Ok(if retained { Some(id) } else { None })
-        })();
-        match res {
-            Ok(id) => {
-                conn.exec("COMMIT")?;
-                Ok(id)
-            }
-            Err(e) => {
-                let _ = conn.exec("ROLLBACK");
-                Err(e)
-            }
-        }
+        })
     }
 
     pub fn search(
@@ -841,8 +860,7 @@ impl HistoryStore {
         let spans = result.spans_to_json();
         let seg_json = segments_to_json(segments);
         let conn = self.conn.lock().unwrap();
-        conn.exec("BEGIN IMMEDIATE")?;
-        let res = (|| -> Result<(), String> {
+        conn.in_transaction(|| {
             let ins = conn.prepare(
                 "INSERT INTO cache (key, result, result_spans, accessed, segments) VALUES (?, ?, ?, ?, ?)
                  ON CONFLICT(key) DO UPDATE SET result = excluded.result, result_spans = excluded.result_spans,
@@ -863,17 +881,7 @@ impl HistoryStore {
             trim.bind_i64(1, self.max_cache as i64)?;
             trim.step()?;
             Ok(())
-        })();
-        match res {
-            Ok(()) => {
-                conn.exec("COMMIT")?;
-                Ok(())
-            }
-            Err(e) => {
-                let _ = conn.exec("ROLLBACK");
-                Err(e)
-            }
-        }
+        })
     }
 
     pub fn clear_cache(&self) -> Result<(), String> {
@@ -1134,5 +1142,168 @@ mod tests {
         assert_eq!(migrated.get(1).unwrap().unwrap().source.text, "old source");
         drop(migrated);
         let _ = fs::remove_dir_all(legacy_path.parent().unwrap());
+    }
+
+    #[test]
+    fn history_trim_preserves_unfavourited_vocab_and_retains_new_rows_with_1000_plus_favourites() {
+        let db_path = unique_temp_db("trim-vocab-fav.sqlite3");
+        {
+            let store = HistoryStore::open_with_limits(Some(&db_path), 5, 3).unwrap();
+            let vocab_word = store
+                .record(
+                    &RichText::plain("ephemeral"),
+                    &RichText::plain("adj. 短暂的"),
+                    "zh",
+                    "Local",
+                    "word",
+                    &[],
+                )
+                .unwrap()
+                .unwrap();
+            let vocab_card = store
+                .record(
+                    &RichText::plain("resilient"),
+                    &RichText::plain("adj. 有韧性的"),
+                    "zh",
+                    "Local",
+                    "word_card",
+                    &[],
+                )
+                .unwrap()
+                .unwrap();
+
+            // Record 12 regular non-favourite translations -> only 5 newest regular rows kept,
+            // while BOTH unfavourited vocab cards remain intact.
+            let mut regular_ids = Vec::new();
+            for i in 0..12 {
+                let id = store
+                    .record(
+                        &RichText::plain(format!("regular src {i}")),
+                        &RichText::plain(format!("regular res {i}")),
+                        "zh",
+                        "Local",
+                        "translation",
+                        &[],
+                    )
+                    .unwrap()
+                    .unwrap();
+                regular_ids.push(id);
+            }
+
+            assert!(store.get(vocab_word).unwrap().is_some(), "unfavourited word evicted");
+            assert!(store.get(vocab_card).unwrap().is_some(), "unfavourited word_card evicted");
+            assert_eq!(store.list_vocab_cards(VocabFilter::All).unwrap().len(), 2);
+
+            let regular_rows = store.search("", false, Some("translation"), 100).unwrap();
+            assert_eq!(regular_rows.len(), 5);
+            assert!(store.get(regular_ids[0]).unwrap().is_none());
+            assert!(store.get(*regular_ids.last().unwrap()).unwrap().is_some());
+        }
+        let _ = fs::remove_dir_all(db_path.parent().unwrap());
+
+        // Real MAX_HISTORY (1,000) with >= 1,000 favourites + unfavourited vocab
+        let fav_db = unique_temp_db("fav-1005.sqlite3");
+        {
+            let store = HistoryStore::open(Some(&fav_db)).unwrap();
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.in_transaction(|| {
+                    for i in 0..(MAX_HISTORY + 5) {
+                        conn.exec(&format!(
+                            "INSERT INTO history (created_at, source, source_spans, result, result_spans, target, model_label, kind, favourite, segments)
+                             VALUES ('2026-12-14T00:00:00+00:00', 'fav src {i}', '[]', 'fav res {i}', '[]', 'zh', 'Local', 'translation', 1, '[]')"
+                        ))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            }
+            let vocab_id = store
+                .record(
+                    &RichText::plain("ubiquitous"),
+                    &RichText::plain("adj. 无处不在的"),
+                    "zh",
+                    "Local",
+                    "word",
+                    &[],
+                )
+                .unwrap()
+                .expect("vocab card must be retained even with >= 1000 favourites");
+            let fresh_id = store
+                .record(
+                    &RichText::plain("brand new sentence"),
+                    &RichText::plain("全新的译文"),
+                    "zh",
+                    "Local",
+                    "translation",
+                    &[],
+                )
+                .unwrap()
+                .expect("new translation must NOT be evicted when >= 1000 favourites exist");
+            assert_eq!(store.get(fresh_id).unwrap().unwrap().source.text, "brand new sentence");
+            assert_eq!(store.get(vocab_id).unwrap().unwrap().source.text, "ubiquitous");
+            assert_eq!(store.vocab_stats().unwrap(), (1, 0));
+        }
+        let _ = fs::remove_dir_all(fav_db.parent().unwrap());
+    }
+
+    #[test]
+    fn indexes_synchronous_normal_and_failed_commit_rollback() {
+        let db_path = unique_temp_db("pragma-idx-rollback.sqlite3");
+        {
+            let store = HistoryStore::open(Some(&db_path)).unwrap();
+            let conn = store.conn.lock().unwrap();
+
+            // PRAGMA synchronous = NORMAL (1)
+            let sync_stmt = conn.prepare("PRAGMA synchronous;").unwrap();
+            assert!(sync_stmt.step().unwrap());
+            assert_eq!(sync_stmt.col_i64(0), 1);
+            drop(sync_stmt);
+
+            // Both performance indexes must exist
+            let idx_stmt = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_history_kind_mastered', 'idx_history_kind_target_source')",
+                )
+                .unwrap();
+            let mut found = Vec::new();
+            while idx_stmt.step().unwrap() {
+                found.push(idx_stmt.col_str(0));
+            }
+            drop(idx_stmt);
+            found.sort();
+            assert_eq!(
+                found,
+                vec![
+                    "idx_history_kind_mastered".to_string(),
+                    "idx_history_kind_target_source".to_string()
+                ]
+            );
+
+            // Trigger a COMMIT-time error via a DEFERRABLE INITIALLY DEFERRED FK violation
+            // and verify in_transaction rolls back cleanly so subsequent transactions succeed.
+            conn.exec(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE fk_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE fk_child (
+                     parent_id INTEGER REFERENCES fk_parent(id) DEFERRABLE INITIALLY DEFERRED
+                 );",
+            )
+            .unwrap();
+            let commit_err = conn.in_transaction(|| {
+                conn.exec("INSERT INTO fk_child VALUES (999999)")?;
+                Ok(())
+            });
+            assert!(commit_err.is_err(), "deferred FK should fail at COMMIT");
+
+            // Connection must NOT be wedged inside an open transaction!
+            conn.in_transaction(|| {
+                conn.exec("INSERT INTO fk_parent VALUES (1)")?;
+                conn.exec("INSERT INTO fk_child VALUES (1)")?;
+                Ok(())
+            })
+            .expect("subsequent transaction must succeed cleanly after failed COMMIT rollback");
+        }
+        let _ = fs::remove_dir_all(db_path.parent().unwrap());
     }
 }

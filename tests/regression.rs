@@ -838,8 +838,21 @@ fn history_retention_cache_concurrency_and_exports() {
     drop(reopened);
     drop(store);
 
-    // Retention limit (MAX_HISTORY=5, MAX_CACHE=3) + favourite protection
+    // Retention limit (MAX_HISTORY=5, MAX_CACHE=3) + favourite & vocab protection:
+    // favourites and vocab cards (`word`/`word_card`) live outside the non-favourite
+    // translation retention cap so >= MAX_HISTORY favourites never drop new translations.
     let bounded = HistoryStore::open_with_limits(Some(&db_path), 5, 3).unwrap();
+    let vocab_id = bounded
+        .record(
+            &RichText::plain("ephemeral"),
+            &RichText::plain("adj. 短暂的"),
+            "zh",
+            "Test",
+            "word",
+            &[],
+        )
+        .unwrap()
+        .unwrap();
     for i in 0..10 {
         bounded
             .record(
@@ -852,8 +865,14 @@ fn history_retention_cache_concurrency_and_exports() {
             )
             .unwrap();
     }
-    assert_eq!(bounded.search("", false, None, 100).unwrap().len(), 5);
+    let all_rows = bounded.search("", false, None, 100).unwrap();
+    let non_fav_translations = all_rows
+        .iter()
+        .filter(|r| !r.favourite && r.kind != "word" && r.kind != "word_card")
+        .count();
+    assert_eq!(non_fav_translations, 5);
     assert!(bounded.get(id).unwrap().unwrap().favourite);
+    assert!(bounded.get(vocab_id).unwrap().is_some());
 
     for i in 0..5 {
         bounded
@@ -872,10 +891,12 @@ fn history_retention_cache_concurrency_and_exports() {
     for row in bounded.search("", false, None, 100).unwrap() {
         bounded.set_favourite(row.id, true).unwrap();
     }
-    // All 5 slots are favourites -> new non-favourite record returns None
-    assert!(bounded
+    let fav_count_before = bounded.search("", true, None, 100).unwrap().len();
+    assert!(fav_count_before >= 5);
+    // Even with >= MAX_HISTORY favourites, new non-favourite translations are still retained
+    let retained_id = bounded
         .record(
-            &RichText::plain("no room"),
+            &RichText::plain("still has room"),
             &RichText::plain("new result"),
             "en",
             "Test",
@@ -883,8 +904,15 @@ fn history_retention_cache_concurrency_and_exports() {
             &[],
         )
         .unwrap()
-        .is_none());
-    assert_eq!(bounded.search("", false, None, 100).unwrap().len(), 5);
+        .expect("new translation must be retained despite >= max_history favourites");
+    assert_eq!(
+        bounded.get(retained_id).unwrap().unwrap().source.text,
+        "still has room"
+    );
+    assert_eq!(
+        bounded.search("", false, None, 100).unwrap().len(),
+        fav_count_before + 1
+    );
     drop(bounded);
 
     // Concurrent multi-thread writes (6 threads x 6 = 36 records) + JSON & CSV export

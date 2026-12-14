@@ -4,6 +4,7 @@
 //! - Track 2: Universal streaming-safe Markdown -> styled `RichText` renderer so raw `**`,
 //!   `###`, or `- ` format markers never appear in Popup, MainWindow, Vocab Flashcards, or Anki.
 
+use crate::core::languages::{is_cjk, is_kana_or_hangul, is_word_char};
 use crate::core::rich_text::{InlineStyle, RichText, StyleSpan};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1118,54 +1119,186 @@ pub fn format_word_card_rich(
     (data, b.build())
 }
 
+fn is_cjk_script(c: char) -> bool {
+    is_cjk(c) || is_kana_or_hangul(c)
+}
+
+fn is_non_cjk_alpha(c: char) -> bool {
+    c.is_alphabetic() && !is_cjk_script(c)
+}
+
+fn eq_char_ci(a: char, b: char) -> bool {
+    a == b || a.to_lowercase().eq(b.to_lowercase())
+}
+
+fn latin_word_matches(word_low: &str, target_low: &str) -> bool {
+    let w_len = word_low.chars().count();
+    let t_len = target_low.chars().count();
+    word_low == target_low
+        || (t_len >= 4 && word_low.starts_with(target_low) && w_len <= t_len + 4)
+        || (w_len >= 4 && target_low.starts_with(word_low) && t_len <= w_len + 4)
+}
+
 fn append_highlighted_example(b: &mut RichBuilder, sentence: &str, headword: &str, lemma: &str) {
     let mut targets: Vec<String> = Vec::new();
     for cand in [headword.trim(), lemma.trim()] {
-        if cand.chars().count() >= 2 {
+        let char_len = cand.chars().count();
+        let eligible = char_len >= 2 || (char_len == 1 && cand.chars().all(is_cjk_script));
+        if eligible {
             let lower = cand.to_lowercase();
-            if !targets.contains(&lower) {
-                targets.push(lower);
+            if !targets.iter().any(|existing| existing.to_lowercase() == lower) {
+                targets.push(cand.to_string());
             }
         }
     }
-    if targets.is_empty() {
+    if targets.is_empty() || sentence.is_empty() {
+        b.push(sentence, InlineStyle::NONE);
+        return;
+    }
+    targets.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
+
+    let chars: Vec<char> = sentence.chars().collect();
+    let mut char_to_byte: Vec<usize> = sentence.char_indices().map(|(bi, _)| bi).collect();
+    char_to_byte.push(sentence.len());
+
+    // Tokenize non-CJK alphabetic word spans `(start_char, end_char, lowercase_text)` so
+    // CJK runs never swallow adjacent Latin tokens and multi-word English phrases can match.
+    let mut tokens: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if is_non_cjk_alpha(chars[i]) {
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if is_non_cjk_alpha(chars[i])
+                    || (matches!(chars[i], '-' | '\'' | '\u{2019}')
+                        && i + 1 < chars.len()
+                        && is_non_cjk_alpha(chars[i + 1]))
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let tok = &sentence[char_to_byte[start]..char_to_byte[i]];
+            tokens.push((start, i, tok.to_lowercase()));
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    for cand in &targets {
+        if cand.chars().any(is_cjk_script) {
+            let pat: Vec<char> = cand.chars().collect();
+            if pat.is_empty() || pat.len() > chars.len() {
+                continue;
+            }
+            let pat_first_word = is_word_char(pat[0]);
+            let pat_last_word = is_word_char(*pat.last().unwrap());
+            for pos in 0..=(chars.len() - pat.len()) {
+                if pat
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &pc)| eq_char_ci(chars[pos + k], pc))
+                {
+                    let end = pos + pat.len();
+                    let left_ok = !pat_first_word || pos == 0 || !is_word_char(chars[pos - 1]);
+                    let right_ok =
+                        !pat_last_word || end == chars.len() || !is_word_char(chars[end]);
+                    if left_ok && right_ok {
+                        matches.push((pos, end));
+                    }
+                }
+            }
+        } else {
+            let t_words: Vec<String> = cand
+                .split_whitespace()
+                .map(|w| w.to_lowercase())
+                .collect();
+            if t_words.len() >= 2 {
+                // Match consecutive Latin tokens separated only by whitespace (or a single dash)
+                if tokens.len() >= t_words.len() {
+                    for k in 0..=(tokens.len() - t_words.len()) {
+                        let words_ok = t_words
+                            .iter()
+                            .enumerate()
+                            .all(|(j, tw)| latin_word_matches(&tokens[k + j].2, tw));
+                        if !words_ok {
+                            continue;
+                        }
+                        let gaps_ok = (0..t_words.len() - 1).all(|j| {
+                            let gap = &chars[tokens[k + j].1..tokens[k + j + 1].0];
+                            !gap.is_empty()
+                                && (gap.iter().all(|c| c.is_whitespace())
+                                    || gap == ['-']
+                                    || gap == ['\u{2013}'])
+                        });
+                        if gaps_ok {
+                            matches.push((tokens[k].0, tokens[k + t_words.len() - 1].1));
+                        }
+                    }
+                }
+                // Also match hyphenated single-token realization (e.g. "activation-loop")
+                for (s, e, low) in &tokens {
+                    if low.contains('-') {
+                        let parts: Vec<&str> = low.split('-').collect();
+                        if parts.len() == t_words.len()
+                            && parts
+                                .iter()
+                                .zip(t_words.iter())
+                                .all(|(p, tw)| latin_word_matches(p, tw))
+                        {
+                            matches.push((*s, *e));
+                        }
+                    }
+                }
+            } else if let Some(t_single) = t_words.first() {
+                for (s, e, low) in &tokens {
+                    if latin_word_matches(low, t_single) {
+                        matches.push((*s, *e));
+                    }
+                }
+            }
+        }
+    }
+
+    if matches.is_empty() {
         b.push(sentence, InlineStyle::NONE);
         return;
     }
 
-    // Tokenize ASCII/Latin word runs for clean whole-word / prefix-stem highlight
-    let chars: Vec<char> = sentence.chars().collect();
-    let mut i = 0usize;
-    let mut plain_buf = String::new();
-    while i < chars.len() {
-        if chars[i].is_alphabetic() {
-            let start = i;
-            while i < chars.len() && (chars[i].is_alphabetic() || matches!(chars[i], '-' | '\'')) {
-                i += 1;
+    matches.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(matches.len());
+    for (s, e) in matches {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
             }
-            let tok: String = chars[start..i].iter().collect();
-            let low = tok.to_lowercase();
-            let matched = targets.iter().any(|t| {
-                low == *t
-                    || (t.len() >= 4 && low.starts_with(t.as_str()) && low.len() <= t.len() + 4)
-                    || (low.len() >= 4 && t.starts_with(low.as_str()) && t.len() <= low.len() + 4)
-            });
-            if matched {
-                if !plain_buf.is_empty() {
-                    b.push(&plain_buf, InlineStyle::NONE);
-                    plain_buf.clear();
-                }
-                b.push(&tok, InlineStyle::BOLD.union(InlineStyle::ACCENT));
-            } else {
-                plain_buf.push_str(&tok);
-            }
-        } else {
-            plain_buf.push(chars[i]);
-            i += 1;
         }
+        merged.push((s, e));
     }
-    if !plain_buf.is_empty() {
-        b.push(&plain_buf, InlineStyle::NONE);
+
+    let mut cursor = 0usize;
+    for (s, e) in merged {
+        if cursor < s {
+            b.push(
+                &sentence[char_to_byte[cursor]..char_to_byte[s]],
+                InlineStyle::NONE,
+            );
+        }
+        b.push(
+            &sentence[char_to_byte[s]..char_to_byte[e]],
+            InlineStyle::BOLD.union(InlineStyle::ACCENT),
+        );
+        cursor = e;
+    }
+    if cursor < chars.len() {
+        b.push(
+            &sentence[char_to_byte[cursor]..char_to_byte[chars.len()]],
+            InlineStyle::NONE,
+        );
     }
 }
 
@@ -1226,21 +1359,157 @@ pub fn extract_drill_chips(data: &WordCardData) -> Vec<DrillChip> {
     out
 }
 
+fn sanitize_tag_field(raw: &str, escape_pipe: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\r' | '\n' => ' ',
+            '|' if escape_pipe => '｜',
+            other => other,
+        };
+        if mapped == ' ' {
+            if !prev_ws && !out.is_empty() {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_ws = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Serialize a parsed [`WordCardData`] into canonical `[标签]` lines so non-tagged
+/// base cards (JSON or legacy Markdown) retain every field when deep analysis is merged.
+fn canonicalize_word_card_tags(card: &WordCardData, include_deep: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let headword = sanitize_tag_field(&card.headword, false);
+    if !headword.is_empty() {
+        out.push(format!("[词头] {headword}"));
+    }
+    let lemma = sanitize_tag_field(&card.lemma, false);
+    if !lemma.is_empty() {
+        out.push(format!("[原型] {lemma}"));
+    }
+    let phonetic = sanitize_tag_field(&card.phonetic, false);
+    if !phonetic.is_empty() {
+        out.push(format!("[音标] {phonetic}"));
+    }
+    let level = sanitize_tag_field(&card.level, false);
+    if !level.is_empty() {
+        out.push(format!("[标签] {level}"));
+    }
+    for s in &card.senses {
+        let pos = sanitize_tag_field(&s.pos, true);
+        let domain = sanitize_tag_field(&s.domain, true);
+        let meaning = sanitize_tag_field(&s.meaning, true);
+        let en_gloss = sanitize_tag_field(&s.en_gloss, false);
+        if meaning.is_empty() {
+            continue;
+        }
+        if !en_gloss.is_empty() {
+            out.push(format!("[释义] {pos} | {domain} | {meaning} | {en_gloss}"));
+        } else {
+            out.push(format!("[释义] {pos} | {domain} | {meaning}"));
+        }
+    }
+    if !card.forms.is_empty() {
+        let joined: Vec<String> = card
+            .forms
+            .iter()
+            .map(|f| sanitize_tag_field(f, false))
+            .filter(|f| !f.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            out.push(format!("[词形] {}", joined.join(", ")));
+        }
+    }
+    if !card.collocations.is_empty() {
+        let joined: Vec<String> = card
+            .collocations
+            .iter()
+            .map(|c| sanitize_tag_field(c, false))
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            out.push(format!("[搭配] {}", joined.join(", ")));
+        }
+    }
+    for ex in &card.examples {
+        let sent = sanitize_tag_field(&ex.sentence, true);
+        let tr = sanitize_tag_field(&ex.translation, false);
+        if sent.is_empty() {
+            continue;
+        }
+        if !tr.is_empty() {
+            out.push(format!("[例句] {sent} | {tr}"));
+        } else {
+            out.push(format!("[例句] {sent}"));
+        }
+    }
+    if !card.synonyms.is_empty() {
+        let joined: Vec<String> = card
+            .synonyms
+            .iter()
+            .map(|s| sanitize_tag_field(s, false))
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            out.push(format!("[近义] {}", joined.join(", ")));
+        }
+    }
+    if !card.antonyms.is_empty() {
+        let joined: Vec<String> = card
+            .antonyms
+            .iter()
+            .map(|a| sanitize_tag_field(a, false))
+            .filter(|a| !a.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            out.push(format!("[反义] {}", joined.join(", ")));
+        }
+    }
+    if include_deep {
+        for line in card.etymology.lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                out.push(format!("[词根] {t}"));
+            }
+        }
+        for line in card.nuance.lines() {
+            let t = line.trim();
+            if !t.is_empty() {
+                out.push(format!("[辨析] {t}"));
+            }
+        }
+    }
+    out
+}
+
 /// Merge an on-demand Deep Analysis output (`[词根]` / `[辨析]` / `[反义]` / `[搭配]`)
-/// onto the base Word Card raw text without duplicating existing sections.
+/// onto the base Word Card raw text without duplicating existing sections or wiping
+/// JSON / legacy-Markdown base cards.
 pub fn merge_deep_analysis(base_raw: &str, deep_raw: &str) -> String {
-    let base_trimmed = base_raw.trim_end();
+    let base_trimmed = base_raw.trim();
     let deep_trimmed = deep_raw.trim();
     if deep_trimmed.is_empty() {
-        return base_trimmed.to_string();
+        return base_raw.trim_end().to_string();
     }
     let parsed_deep = parse_word_card("", deep_trimmed);
     let mut lines: Vec<String> = Vec::new();
-    if !parsed_deep.etymology.is_empty() {
-        lines.push(format!("[词根] {}", parsed_deep.etymology));
+    for line in parsed_deep.etymology.lines() {
+        let t = line.trim();
+        if !t.is_empty() {
+            lines.push(format!("[词根] {t}"));
+        }
     }
-    if !parsed_deep.nuance.is_empty() {
-        lines.push(format!("[辨析] {}", parsed_deep.nuance));
+    for line in parsed_deep.nuance.lines() {
+        let t = line.trim();
+        if !t.is_empty() {
+            lines.push(format!("[辨析] {t}"));
+        }
     }
     if !parsed_deep.antonyms.is_empty() {
         lines.push(format!("[反义] {}", parsed_deep.antonyms.join(", ")));
@@ -1251,22 +1520,52 @@ pub fn merge_deep_analysis(base_raw: &str, deep_raw: &str) -> String {
     if lines.is_empty() {
         // Fallback: append cleaned plain lines
         let clean = render_markdown_rich(deep_trimmed, false).text;
-        if clean.trim().is_empty() {
-            return base_trimmed.to_string();
+        let single = clean.trim().replace('\n', " ");
+        if single.is_empty() {
+            return base_raw.trim_end().to_string();
         }
-        return format!("{base_trimmed}\n[辨析] {}", clean.trim().replace('\n', " "));
+        lines.push(format!("[辨析] {single}"));
     }
-    // Strip prior [词根]/[辨析] lines from base so repeated clicks stay idempotent
-    let base_norm = base_trimmed.replace("\r\n", "\n");
-    let kept: Vec<&str> = base_norm
-        .split('\n')
-        .filter(|l| {
-            !matches!(
-                parse_tag_line(l).as_ref().map(|(k, _)| k.as_str()),
-                Some("词根" | "词根词缀" | "词根记忆" | "辨析" | "近义辨析" | "etymology" | "nuance")
-            )
-        })
-        .collect();
+
+    // Canonicalize JSON / legacy-Markdown / free-form base cards into `[标签]` lines first
+    // so appending `[词根]`/`[辨析]` never breaks JSON parsing or bypasses legacy Markdown.
+    let kept: Vec<String> = if base_trimmed.is_empty() {
+        Vec::new()
+    } else if let Some(json_card) = try_parse_json_card("", base_trimmed) {
+        canonicalize_word_card_tags(&json_card, false)
+    } else if try_parse_tagged_card("", base_trimmed).is_some() {
+        // Strip prior [词根]/[辨析] lines from tagged base so repeated clicks stay idempotent
+        let base_norm = base_raw.trim_end().replace("\r\n", "\n");
+        base_norm
+            .split('\n')
+            .filter(|l| {
+                !matches!(
+                    parse_tag_line(l).as_ref().map(|(k, _)| k.as_str()),
+                    Some(
+                        "词根"
+                            | "词根词缀"
+                            | "词根记忆"
+                            | "辨析"
+                            | "近义辨析"
+                            | "etymology"
+                            | "nuance"
+                    )
+                )
+            })
+            .map(str::to_string)
+            .collect()
+    } else if let Some(legacy_card) = try_parse_legacy_markdown_card("", base_trimmed) {
+        canonicalize_word_card_tags(&legacy_card, false)
+    } else {
+        let clean = render_markdown_rich(base_trimmed, false).text;
+        clean
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| format!("[释义] {}", sanitize_tag_field(l, true)))
+            .collect()
+    };
+
     if kept.is_empty() {
         lines.join("\n")
     } else {
@@ -1291,6 +1590,8 @@ fn looks_like_structured_or_markdown_card(raw: &str) -> bool {
         || t.contains("[词头]")
         || t.contains("[例句]")
         || t.contains("[音标]")
+        || t.contains("[词根]")
+        || t.contains("[辨析]")
         || (t.starts_with('{') && t.ends_with('}') && t.contains("\"senses\""))
         || t.contains("\n- **")
         || t.starts_with("- **")
@@ -1405,5 +1706,144 @@ mod tests {
         let (p_front, p_back) = format_word_card_anki("test", "n. 测试\t换行");
         assert_eq!(p_front, "test");
         assert_eq!(p_back, "n. 测试\t换行");
+    }
+
+    #[test]
+    fn merge_deep_analysis_preserves_json_and_legacy_markdown_cards() {
+        // 1. JSON base card (including fenced ```json) must keep all fields after deep merge
+        let json_base = r#"```json
+        {
+          "headword": "activation loop",
+          "lemma": "activation loop",
+          "phonetic": "/ˌæktɪˈveɪʃən luːp/",
+          "level": "结构生物学",
+          "senses": [
+            {"pos": "phr.", "domain": "生物化学", "meaning": "激活环", "en_gloss": "flexible catalytic segment"}
+          ],
+          "forms": ["activation loops"],
+          "collocations": ["activation loop phosphorylation"],
+          "examples": [
+            {"sentence": "Phosphorylation of the activation loop switches the kinase on.", "translation": "激活环的磷酸化会开启激酶活性。"}
+          ],
+          "synonyms": ["T-loop", "catalytic loop"]
+        }
+        ```"#;
+        let deep = "[词根] activate(激活) + loop(环)\n[辨析] activation loop 强调激酶激活构象；T-loop 侧重结构命名";
+        let merged_json = merge_deep_analysis(json_base, deep);
+        let (parsed_json, rich_json) =
+            format_word_card_rich("activation loop", &merged_json, true, false);
+        assert!(!parsed_json.raw_fallback);
+        assert_eq!(parsed_json.headword, "activation loop");
+        assert_eq!(parsed_json.phonetic, "/ˌæktɪˈveɪʃən luːp/");
+        assert_eq!(parsed_json.level, "结构生物学");
+        assert_eq!(parsed_json.senses.len(), 1);
+        assert_eq!(parsed_json.senses[0].pos, "phr.");
+        assert_eq!(parsed_json.senses[0].domain, "生物化学");
+        assert_eq!(parsed_json.senses[0].meaning, "激活环");
+        assert_eq!(parsed_json.senses[0].en_gloss, "flexible catalytic segment");
+        assert_eq!(parsed_json.examples.len(), 1);
+        assert!(parsed_json.examples[0].sentence.contains("activation loop"));
+        assert!(parsed_json.examples[0].translation.contains("激活环的磷酸化"));
+        assert_eq!(parsed_json.forms, vec!["activation loops"]);
+        assert_eq!(parsed_json.synonyms, vec!["T-loop", "catalytic loop"]);
+        assert!(parsed_json.has_deep_analysis());
+        assert!(parsed_json.etymology.contains("activate"));
+        assert!(parsed_json.nuance.contains("T-loop"));
+        assert!(rich_json.text.contains("激活环"));
+        assert!(rich_json.text.contains("词根记忆"));
+
+        // 2. Legacy Markdown base card must keep senses, examples, phonetic, synonyms, forms
+        let legacy_md = "\
+**alignments** /əˈlaɪnmənts/
+
+- **词性**: 名词
+- **常见释义**: 排列、对齐；一致性
+- **词形变化**: align, aligned
+- **同义词**: arrangement, coordination
+  - 例句: The alignments of the stars were studied carefully.
+  翻译: 人们仔细研究了星星的排列。";
+        let merged_md = merge_deep_analysis(legacy_md, "[词根] a- + lign + -ment\n[辨析] alignment 偏校准一致");
+        let parsed_md = parse_word_card("alignments", &merged_md);
+        assert!(!parsed_md.raw_fallback);
+        assert_eq!(parsed_md.headword, "alignments");
+        assert_eq!(parsed_md.phonetic, "/əˈlaɪnmənts/");
+        assert_eq!(parsed_md.senses.len(), 1);
+        assert_eq!(parsed_md.senses[0].pos, "n.");
+        assert_eq!(parsed_md.senses[0].meaning, "排列、对齐；一致性");
+        assert_eq!(parsed_md.examples.len(), 1);
+        assert!(parsed_md.examples[0].sentence.contains("alignments of the stars"));
+        assert!(parsed_md.examples[0].translation.contains("星星的排列"));
+        assert_eq!(parsed_md.forms, vec!["align", "aligned"]);
+        assert_eq!(parsed_md.synonyms, vec!["arrangement", "coordination"]);
+        assert!(parsed_md.has_deep_analysis());
+
+        // 3. Re-merging deep analysis stays idempotent without wiping or duplicating
+        let remerged = merge_deep_analysis(&merged_md, "[词根] updated root\n[辨析] updated nuance");
+        let parsed_re = parse_word_card("alignments", &remerged);
+        assert_eq!(parsed_re.senses.len(), 1);
+        assert_eq!(parsed_re.examples.len(), 1);
+        assert_eq!(parsed_re.etymology, "updated root");
+        assert_eq!(parsed_re.nuance, "updated nuance");
+    }
+
+    #[test]
+    fn example_highlighting_supports_cjk_and_multi_word_english_phrases() {
+        let highlighted_texts = |sentence: &str, headword: &str, lemma: &str| -> Vec<String> {
+            let mut b = RichBuilder::new();
+            append_highlighted_example(&mut b, sentence, headword, lemma);
+            let rt = b.build();
+            let chars: Vec<char> = rt.text.chars().collect();
+            rt.spans
+                .into_iter()
+                .filter(|s| {
+                    s.styles.contains(InlineStyle::BOLD) && s.styles.contains(InlineStyle::ACCENT)
+                })
+                .map(|s| chars[s.start..s.end].iter().collect())
+                .collect()
+        };
+
+        // CJK headword inside Chinese sentence without spaces
+        assert_eq!(
+            highlighted_texts("多序列比对揭示了保守基序。", "序列比对", ""),
+            vec!["序列比对".to_string()]
+        );
+
+        // Japanese Katakana headword (including prolonged mark ー)
+        assert_eq!(
+            highlighted_texts("このアルゴリズムは高速です。", "アルゴリズム", ""),
+            vec!["アルゴリズム".to_string()]
+        );
+
+        // Multi-word English phrase (exact + inflected + hyphenated)
+        assert_eq!(
+            highlighted_texts(
+                "Phosphorylation of the activation loop switches the kinase on.",
+                "activation loop",
+                ""
+            ),
+            vec!["activation loop".to_string()]
+        );
+        assert_eq!(
+            highlighted_texts(
+                "Keep both activation loops and activation-loop motifs aligned.",
+                "activation loop",
+                ""
+            ),
+            vec!["activation loops".to_string(), "activation-loop".to_string()]
+        );
+        assert_eq!(
+            highlighted_texts(
+                "Please keep the design in alignment with the specification.",
+                "in alignment with",
+                ""
+            ),
+            vec!["in alignment with".to_string()]
+        );
+
+        // English headword adjacent to CJK characters without spaces
+        assert_eq!(
+            highlighted_texts("在代码中使用alignment可以提升性能。", "alignment", ""),
+            vec!["alignment".to_string()]
+        );
     }
 }

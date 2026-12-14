@@ -73,10 +73,17 @@ pub fn is_han(c: char) -> bool {
         || (0x20000..=0x323AF).contains(&u)
 }
 
-pub fn is_kana_or_hangul(c: char) -> bool {
+pub fn is_kana(c: char) -> bool {
     let u = c as u32;
     (0x3041..=0x30FA).contains(&u)
+        || u == 0x30FC
+        || (0x31F0..=0x31FF).contains(&u)
         || (0xFF66..=0xFF9F).contains(&u)
+}
+
+pub fn is_kana_or_hangul(c: char) -> bool {
+    let u = c as u32;
+    is_kana(c)
         || (0x1100..=0x11FF).contains(&u)
         || (0x3131..=0x318E).contains(&u)
         || (0xAC00..=0xD7A3).contains(&u)
@@ -84,7 +91,10 @@ pub fn is_kana_or_hangul(c: char) -> bool {
 
 pub fn is_cjk(c: char) -> bool {
     let u = c as u32;
-    is_han(c) || (0x3041..=0x30FF).contains(&u) || (0xAC00..=0xD7AF).contains(&u)
+    is_han(c)
+        || is_kana(c)
+        || (0x3041..=0x30FF).contains(&u)
+        || (0xAC00..=0xD7AF).contains(&u)
 }
 
 pub fn is_word_char(c: char) -> bool {
@@ -99,20 +109,29 @@ pub fn resolve_target(text: &str, target: &str) -> Result<String, String> {
         return Ok(target.to_string());
     }
     let mut han_count = 0usize;
-    let mut letter_count = 0usize;
+    let mut other_word_count = 0usize;
+    let mut in_other_word = false;
     let mut has_kana_hangul = false;
     for ch in text.chars() {
         if is_han(ch) {
             han_count += 1;
-        }
-        if ch.is_alphabetic() {
-            letter_count += 1;
-        }
-        if is_kana_or_hangul(ch) {
+            in_other_word = false;
+        } else if is_kana_or_hangul(ch) {
             has_kana_hangul = true;
+            in_other_word = false;
+        } else if ch.is_alphabetic() {
+            if !in_other_word {
+                other_word_count += 1;
+                in_other_word = true;
+            }
+        } else if matches!(ch, '_' | '-' | '\'' | '\u{2019}') || ch.is_ascii_digit() {
+            // Keep identifiers, contractions, and alphanumeric terms (e.g. OAuth2,
+            // COVID-19, snake_case, don't) as a single word token once started.
+        } else {
+            in_other_word = false;
         }
     }
-    if han_count > 0 && han_count * 2 >= letter_count && !has_kana_hangul {
+    if han_count > 0 && han_count >= other_word_count && !has_kana_hangul {
         Ok("en".into())
     } else {
         Ok("zh".into())
@@ -245,5 +264,52 @@ mod tests {
         assert!(!is_word("https://example.com"));
         assert!(!is_word("line1\nline2"));
         assert!(!is_word(""));
+    }
+
+    #[test]
+    fn resolve_target_auto_handles_chinese_tech_sentences_and_kana_extensions() {
+        // Chinese technical sentences with English terms must resolve to "en", not "zh"
+        assert_eq!(
+            resolve_target("在 Kubernetes 中配置 Prometheus 告警", "auto").unwrap(),
+            "en"
+        );
+        assert_eq!(
+            resolve_target("在 TypeScript 中使用 React hooks", "auto").unwrap(),
+            "en"
+        );
+        assert_eq!(
+            resolve_target("请修复 NullPointerException", "auto").unwrap(),
+            "en"
+        );
+        assert_eq!(
+            resolve_target("用 Rust 写一个 HTTP Server", "auto").unwrap(),
+            "en"
+        );
+        assert_eq!(
+            resolve_target("检查 max_history_count 配置项", "auto").unwrap(),
+            "en"
+        );
+
+        // English sentences mentioning a few Chinese chars must still resolve to "zh"
+        assert_eq!(
+            resolve_target("This is an English paragraph mentioning 汉字 once.", "auto").unwrap(),
+            "zh"
+        );
+        assert_eq!(
+            resolve_target("Translate 你好 to English please", "auto").unwrap(),
+            "zh"
+        );
+        assert_eq!(
+            resolve_target("Configure Prometheus alerts in Kubernetes", "auto").unwrap(),
+            "zh"
+        );
+
+        // Kana prolonged mark ー (\u{30FC}) and Katakana Phonetic Extensions (\u{31F0}..=\u{31FF})
+        assert!(is_kana_or_hangul('\u{30FC}'));
+        assert!(is_kana_or_hangul('\u{31F0}'));
+        assert!(is_kana_or_hangul('\u{31FF}'));
+        assert_eq!(resolve_target("漢字ー", "auto").unwrap(), "zh");
+        assert_eq!(resolve_target("日本語のテスト", "auto").unwrap(), "zh");
+        assert_eq!(resolve_target("한국어 테스트 韓國", "auto").unwrap(), "zh");
     }
 }

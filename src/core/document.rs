@@ -1,8 +1,8 @@
 //! Document layout preservation (Markdown headings, lists, quotes, code fences),
 //! passage splitting, popup whitespace cleanup, and PDF soft-line unwrapping.
 
-use crate::core::languages::is_han;
-use crate::core::rich_text::{byte_to_char_offset, RichText, StyleSpan};
+use crate::core::languages::{is_han, is_kana};
+use crate::core::rich_text::{RichText, StyleSpan};
 
 fn trim_byte_range(text: &str, start: usize, end: usize) -> (usize, usize) {
     let slice = &text[start..end];
@@ -507,36 +507,29 @@ pub fn format_popup_rich(content: &RichText) -> RichText {
         return RichText::plain(display.join("\n"));
     }
 
-    // Track original char ranges of each line in content.text
+    // Track original char ranges of each line in content.text in a single O(N) scan
     let mut line_char_ranges: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    let bytes = content.text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' {
-            let cs = byte_to_char_offset(&content.text, start);
-            let ce = byte_to_char_offset(&content.text, i);
-            line_char_ranges.push((cs, ce));
-            i += if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                2
-            } else {
-                1
-            };
-            start = i;
-        } else if bytes[i] == b'\n' {
-            let cs = byte_to_char_offset(&content.text, start);
-            let ce = byte_to_char_offset(&content.text, i);
-            line_char_ranges.push((cs, ce));
-            i += 1;
-            start = i;
+    let mut line_start_char = 0usize;
+    let mut char_idx = 0usize;
+    let mut chars = content.text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            line_char_ranges.push((line_start_char, char_idx));
+            char_idx += 1;
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                char_idx += 1;
+            }
+            line_start_char = char_idx;
+        } else if ch == '\n' {
+            line_char_ranges.push((line_start_char, char_idx));
+            char_idx += 1;
+            line_start_char = char_idx;
         } else {
-            i += 1;
+            char_idx += 1;
         }
     }
-    line_char_ranges.push((
-        byte_to_char_offset(&content.text, start),
-        content.char_len(),
-    ));
+    line_char_ranges.push((line_start_char, char_idx));
 
     let mut out_lines: Vec<&str> = Vec::new();
     let mut out_spans: Vec<StyleSpan> = Vec::new();
@@ -632,7 +625,11 @@ pub fn merge_soft_lines(text: &str) -> String {
             prev.push_str(line);
         } else {
             let first_ch = line.chars().next().unwrap_or(' ');
-            let join = if is_han(last_ch) || is_han(first_ch) {
+            let join = if is_han(last_ch)
+                || is_han(first_ch)
+                || is_kana(last_ch)
+                || is_kana(first_ch)
+            {
                 ""
             } else {
                 " "
@@ -642,4 +639,57 @@ pub fn merge_soft_lines(text: &str) -> String {
         }
     }
     output.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::rich_text::InlineStyle;
+
+    #[test]
+    fn merge_soft_lines_avoids_spaces_for_japanese_hiragana_and_katakana() {
+        assert_eq!(merge_soft_lines("これはテスト\nです"), "これはテストです");
+        assert_eq!(merge_soft_lines("カタカナの\nテスト"), "カタカナのテスト");
+        assert_eq!(
+            merge_soft_lines("コンピューター\nシステム"),
+            "コンピューターシステム"
+        );
+        assert_eq!(merge_soft_lines("漢字と\nひらがな"), "漢字とひらがな");
+        assert_eq!(
+            merge_soft_lines("Hello wrapped\nEnglish line"),
+            "Hello wrapped English line"
+        );
+        // Korean Hangul uses spaces between words
+        assert_eq!(
+            merge_soft_lines("안녕하세요\n반갑습니다"),
+            "안녕하세요 반갑습니다"
+        );
+    }
+
+    #[test]
+    fn format_popup_rich_preserves_multibyte_spans_across_crlf_and_blank_collapsing() {
+        let text = "第一行\r\n\r\n\r\n第二行\r第三行";
+        // Char offsets in `text`:
+        // 0..3 = "第一行", 3='\r', 4='\n', 5='\r', 6='\n', 7='\r', 8='\n',
+        // 9..12 = "第二行", 12='\r', 13..16 = "第三行"
+        let rt = RichText::new(
+            text,
+            vec![
+                StyleSpan::new(0, 3, InlineStyle::BOLD),
+                StyleSpan::new(9, 12, InlineStyle::ITALIC),
+                StyleSpan::new(13, 16, InlineStyle::UNDERLINE),
+            ],
+        );
+        let formatted = format_popup_rich(&rt);
+        assert_eq!(formatted.text, "第一行\n\n第二行\n第三行");
+        // In formatted.text: 0..3="第一行", 3='\n', 4='\n', 5..8="第二行", 8='\n', 9..12="第三行"
+        assert_eq!(
+            formatted.spans,
+            vec![
+                StyleSpan::new(0, 3, InlineStyle::BOLD),
+                StyleSpan::new(5, 8, InlineStyle::ITALIC),
+                StyleSpan::new(9, 12, InlineStyle::UNDERLINE),
+            ]
+        );
+    }
 }

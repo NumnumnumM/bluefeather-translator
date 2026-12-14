@@ -59,16 +59,134 @@ impl TranslationTone {
     }
 }
 
+enum TemplatePart<'a> {
+    Plain(String),
+    Atomic(&'a str),
+}
+
+fn split_template_parts(template: &str) -> Vec<TemplatePart<'_>> {
+    let mut parts: Vec<TemplatePart<'_>> = Vec::new();
+    let mut plain = String::new();
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let atomic = if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                Some(&template[i..i + 2])
+            } else if template[i..].starts_with("{text}") {
+                Some(&template[i..i + "{text}".len()])
+            } else if template[i..].starts_with("{target_language}") {
+                Some(&template[i..i + "{target_language}".len()])
+            } else {
+                None
+            }
+        } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            Some(&template[i..i + 2])
+        } else {
+            None
+        };
+
+        if let Some(tok) = atomic {
+            if !plain.is_empty() {
+                parts.push(TemplatePart::Plain(std::mem::take(&mut plain)));
+            }
+            parts.push(TemplatePart::Atomic(tok));
+            i += tok.len();
+        } else {
+            let ch = template[i..].chars().next().unwrap();
+            plain.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    if !plain.is_empty() {
+        parts.push(TemplatePart::Plain(plain));
+    }
+    parts
+}
+
+fn fit_prompt_with_prefix(prefix: &str, base: &str) -> String {
+    let prefix_chars = prefix.chars().count();
+    let base_chars = base.chars().count();
+    if prefix_chars + base_chars <= MAX_PROMPT_TEMPLATE_CHARS {
+        return format!("{prefix}{base}");
+    }
+    if base_chars > MAX_PROMPT_TEMPLATE_CHARS {
+        return base.to_string();
+    }
+
+    let mut overflow = prefix_chars + base_chars - MAX_PROMPT_TEMPLATE_CHARS;
+    let mut parts = split_template_parts(base);
+    let total_plain: usize = parts
+        .iter()
+        .map(|p| match p {
+            TemplatePart::Plain(s) => s.chars().count(),
+            TemplatePart::Atomic(_) => 0,
+        })
+        .sum();
+    if total_plain < overflow {
+        return base.to_string();
+    }
+
+    while overflow > 0 {
+        let Some((idx, max_len)) = parts
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, p)| match p {
+                TemplatePart::Plain(s) => {
+                    let len = s.chars().count();
+                    (len > 0).then_some((idx, len))
+                }
+                TemplatePart::Atomic(_) => None,
+            })
+            .max_by_key(|&(_, len)| len)
+        else {
+            return base.to_string();
+        };
+
+        let take = overflow.min(max_len);
+        if let TemplatePart::Plain(s) = &mut parts[idx] {
+            let trimmed_end = s.trim_end();
+            let body_chars = trimmed_end.chars().count();
+            if body_chars >= take && trimmed_end.len() < s.len() {
+                let tail_ws = &s[trimmed_end.len()..];
+                let kept_body: String = trimmed_end.chars().take(body_chars - take).collect();
+                *s = format!("{kept_body}{tail_ws}");
+            } else {
+                *s = s.chars().take(max_len - take).collect();
+            }
+        }
+        overflow -= take;
+    }
+
+    let mut candidate = String::with_capacity(prefix.len() + base.len());
+    candidate.push_str(prefix);
+    for p in &parts {
+        match p {
+            TemplatePart::Plain(s) => candidate.push_str(s),
+            TemplatePart::Atomic(tok) => candidate.push_str(tok),
+        }
+    }
+    if candidate.chars().count() <= MAX_PROMPT_TEMPLATE_CHARS
+        && validate_prompt_template(&candidate).is_ok()
+    {
+        candidate
+    } else {
+        base.to_string()
+    }
+}
+
 /// Compose an effective prompt template combining an optional custom template and
 /// the selected tone preset. Returns `custom` unchanged when `tone == "standard"`
-/// so existing v2.0.0 translation caches stay 100% warm.
+/// so existing v2.0.0 translation caches stay 100% warm, and guarantees a valid
+/// custom template (`<= MAX_PROMPT_TEMPLATE_CHARS`) never exceeds the limit.
 pub fn compose_effective_prompt(custom_template: Option<&str>, tone: &str) -> Option<String> {
     let parsed = TranslationTone::from_code(tone);
     match parsed.guidance() {
         None => custom_template.map(str::to_string),
         Some(guide) => {
             let base = custom_template.unwrap_or(DEFAULT_PROMPT_TEMPLATE);
-            Some(format!("{guide}\n{base}"))
+            let prefix = format!("{guide}\n");
+            Some(fit_prompt_with_prefix(&prefix, base))
         }
     }
 }
@@ -169,9 +287,13 @@ pub const WORD_DEEP_PROMPT: &str = "请用{target_language}对下面的词条做
 /// Build a Word Card prompt template, optionally embedding a concise context sentence
 /// so the model prioritizes the context-exact meaning first.
 pub fn build_word_card_prompt_template(context: Option<&str>) -> String {
-    let Some(ctx) = context.map(str::trim).filter(|c| !c.is_empty()) else {
+    let Some(cleaned) = context.map(|c| c.replace('\0', "")) else {
         return WORD_PROMPT.to_string();
     };
+    let ctx = cleaned.trim();
+    if ctx.is_empty() {
+        return WORD_PROMPT.to_string();
+    }
     let clipped: String = ctx.chars().take(240).collect();
     let escaped = clipped.replace('{', "{{").replace('}', "}}");
     format!(
@@ -181,9 +303,13 @@ pub fn build_word_card_prompt_template(context: Option<&str>) -> String {
 
 /// Build an on-demand Deep Analysis prompt template for a Word Card.
 pub fn build_word_deep_prompt_template(existing_hint: Option<&str>) -> String {
-    let Some(hint) = existing_hint.map(str::trim).filter(|c| !c.is_empty()) else {
+    let Some(cleaned) = existing_hint.map(|c| c.replace('\0', "")) else {
         return WORD_DEEP_PROMPT.to_string();
     };
+    let hint = cleaned.trim();
+    if hint.is_empty() {
+        return WORD_DEEP_PROMPT.to_string();
+    }
     let clipped: String = hint.chars().take(180).collect();
     let escaped = clipped.replace('{', "{{").replace('}', "}}");
     format!("已有基础释义摘要：「{escaped}」。\n{WORD_DEEP_PROMPT}")
@@ -302,5 +428,63 @@ pub fn build_instruction(
         format!("将下方带 XML 标签的文字翻译为{target_name}。{STYLE_INSTRUCTIONS}{hints}\n\n{source}")
     } else {
         format!("将以下文本翻译为{target_name}，只输出译文，无需额外解释。{hints}\n\n{source}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_effective_prompt_fits_max_length_custom_templates_with_tone() {
+        // Custom template right at MAX_PROMPT_TEMPLATE_CHARS (3000) with escaped braces + placeholders
+        let head = "Translate to {target_language} ({{keep}}): ";
+        let tail = "\n\n{text}";
+        let pad_len = MAX_PROMPT_TEMPLATE_CHARS - head.chars().count() - tail.chars().count();
+        let max_valid = format!("{head}{}{tail}", "x".repeat(pad_len));
+        assert_eq!(max_valid.chars().count(), MAX_PROMPT_TEMPLATE_CHARS);
+        assert!(validate_prompt_template(&max_valid).is_ok());
+
+        for tone in ["academic", "technical", "concise"] {
+            let composed = compose_effective_prompt(Some(&max_valid), tone).unwrap();
+            assert!(
+                composed.chars().count() <= MAX_PROMPT_TEMPLATE_CHARS,
+                "tone `{tone}` pushed template to {} chars",
+                composed.chars().count()
+            );
+            assert!(
+                validate_prompt_template(&composed).is_ok(),
+                "tone `{tone}` produced invalid template"
+            );
+            assert!(composed.contains("{target_language}"));
+            assert!(composed.contains("{text}"));
+            assert!(composed.contains("{{keep}}"));
+            assert!(composed.contains(TranslationTone::from_code(tone).guidance().unwrap()));
+        }
+
+        // Degenerate template made entirely of escaped braces + placeholders at max length
+        // must still stay valid and <= MAX_PROMPT_TEMPLATE_CHARS.
+        let fixed = "{target_language}{text}";
+        let pairs = (MAX_PROMPT_TEMPLATE_CHARS - fixed.chars().count()) / 4;
+        let brace_heavy = format!("{}{fixed}", "{{}}".repeat(pairs));
+        assert!(validate_prompt_template(&brace_heavy).is_ok());
+        let composed_braces = compose_effective_prompt(Some(&brace_heavy), "technical").unwrap();
+        assert!(composed_braces.chars().count() <= MAX_PROMPT_TEMPLATE_CHARS);
+        assert!(validate_prompt_template(&composed_braces).is_ok());
+    }
+
+    #[test]
+    fn word_card_prompt_templates_strip_nul_bytes() {
+        let tpl = build_word_card_prompt_template(Some("hello\0world {x}\0"));
+        assert!(!tpl.contains('\0'));
+        assert!(tpl.contains("helloworld {{x}}"));
+        assert!(validate_prompt_template(&tpl).is_ok());
+
+        let only_nul = build_word_card_prompt_template(Some("\0 \0"));
+        assert_eq!(only_nul, WORD_PROMPT);
+
+        let deep = build_word_deep_prompt_template(Some("n. 对齐\0释义"));
+        assert!(!deep.contains('\0'));
+        assert!(validate_prompt_template(&deep).is_ok());
     }
 }
