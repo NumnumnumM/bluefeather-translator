@@ -138,11 +138,11 @@ pub fn clean_translation_text(content: &str) -> Result<String, TranslationError>
             None => "",
         };
     }
-    if let Some(inner) = translation
-        .strip_prefix("<answer>")
-        .and_then(|s| s.strip_suffix("</answer>"))
-    {
-        translation = inner.trim();
+    if let Some(after_open) = translation.strip_prefix("<answer>") {
+        translation = match after_open.split_once("</answer>") {
+            Some((inner, _)) => inner.trim(),
+            None => after_open.trim(),
+        };
     }
     if translation.is_empty() {
         Err(TranslationError::Content(
@@ -268,6 +268,7 @@ pub trait TranslationEngine {
         cancel: Option<&AtomicBool>,
         mut on_partial: Option<&mut dyn FnMut(RichText)>,
     ) -> Result<RichText, TranslationError> {
+        let content = content.strip();
         let source = validated_source(&content.text)?;
         if content.spans.is_empty() {
             let has_partial = on_partial.is_some();
@@ -286,7 +287,7 @@ pub trait TranslationEngine {
             return Ok(RichText::plain(res));
         }
 
-        let shared = shared_styles(content);
+        let shared = shared_styles(&content);
         let extras: Vec<StyleSpan> = content
             .spans
             .iter()
@@ -777,4 +778,26 @@ fn needs_space(
             && is_word_char(source_chars[i - 1])
             && is_word_char(source_chars[i])
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clean_translation_text_strips_unclosed_or_trailing_answer_tags() {
+        assert_eq!(
+            clean_translation_text("<think>reasoning</think><answer>你好</answer>").unwrap(),
+            "你好"
+        );
+        assert_eq!(
+            clean_translation_text("<answer>你好世界").unwrap(),
+            "你好世界"
+        );
+        assert_eq!(
+            clean_translation_text("<answer>你好世界</answer>.").unwrap(),
+            "你好世界"
+        );
+        assert!(clean_translation_text("<answer></answer>").is_err());
+    }
 }

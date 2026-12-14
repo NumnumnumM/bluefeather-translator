@@ -109,11 +109,25 @@ pub fn atomic_write_bytes(destination: &Path, data: &[u8]) -> std::io::Result<()
         return Err(e);
     }
 
-    if let Err(e) = fs::rename(&temp, destination) {
-        let _ = fs::remove_file(&temp);
-        return Err(e);
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match fs::rename(&temp, destination) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = matches!(e.raw_os_error(), Some(5 | 32 | 33))
+                    || e.kind() == std::io::ErrorKind::PermissionDenied;
+                last_err = Some(e);
+                if !retryable || attempt == 3 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(
+                    25 * u64::from(attempt + 1),
+                ));
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&temp);
+    Err(last_err.unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -134,6 +148,10 @@ fn default_review_profile() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_proxy_mode() -> String {
+    "auto".into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +187,8 @@ pub struct Preferences {
     pub last_update_check_epoch: u64,
     #[serde(default)]
     pub update_mirror: String,
+    #[serde(default = "default_proxy_mode")]
+    pub proxy_mode: String, // "auto" | "direct"
 }
 
 impl Default for Preferences {
@@ -196,6 +216,7 @@ impl Default for Preferences {
             skipped_update_version: String::new(),
             last_update_check_epoch: 0,
             update_mirror: String::new(),
+            proxy_mode: default_proxy_mode(),
         }
     }
 }
@@ -249,7 +270,9 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
     };
     let mut pref = Preferences::default();
     if let Some(s) = obj.get("target").and_then(|v| v.as_str()) {
-        pref.target = s.to_string();
+        if s == "auto" || language_label(s).is_some() {
+            pref.target = s.to_string();
+        }
     }
     if let Some(b) = obj.get("popup_enabled").and_then(|v| v.as_bool()) {
         pref.popup_enabled = b;
@@ -355,6 +378,11 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
                 && !trimmed.chars().any(|c| c.is_whitespace() || (c as u32) < 32))
         {
             pref.update_mirror = trimmed.to_string();
+        }
+    }
+    if let Some(s) = obj.get("proxy_mode").and_then(|v| v.as_str()) {
+        if matches!(s, "auto" | "direct") {
+            pref.proxy_mode = s.to_string();
         }
     }
     pref
@@ -886,9 +914,14 @@ pub fn normalize_base_url(value: &str) -> Result<String, String> {
         lower
     };
 
-    let is_loopback_http = scheme == "http" && parsed_ip.is_some_and(|ip| ip.is_loopback());
+    let is_localhost = normalized_host == "localhost" || normalized_host == "localhost.";
+    let is_loopback_http =
+        scheme == "http" && (parsed_ip.is_some_and(|ip| ip.is_loopback()) || is_localhost);
     if scheme != "https" && !is_loopback_http {
-        return Err("云端 API 地址必须使用 HTTPS。HTTP 仅允许本机回环 IP。".into());
+        return Err(
+            "云端 API 地址必须使用 HTTPS。HTTP 仅允许本机回环地址（localhost / 127.0.0.1 / [::1]）。"
+                .into(),
+        );
     }
 
     let default_port = if scheme == "https" { 443 } else { 80 };
@@ -932,7 +965,7 @@ fn percent_encode_path(path: &str) -> String {
 
 pub fn cloud_completion_url(base_url: &str) -> Result<String, String> {
     let url = normalize_base_url(base_url)?;
-    if url.ends_with(CHAT_PATH) {
+    if url.to_ascii_lowercase().ends_with(CHAT_PATH) {
         Ok(url)
     } else {
         Ok(format!("{url}{CHAT_PATH}"))
@@ -1246,13 +1279,11 @@ impl ModelProfilesStore {
             else {
                 continue;
             };
+            // Preserve the profile & its DPAPI API key even if `prompt_template` is corrupt;
+            // reset only the invalid prompt template back to `None`.
             let prompt_template = match pobj.get("prompt_template") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::String(s)) => match validate_prompt_template(s) {
-                    Ok(v) => Some(v),
-                    Err(_) => continue,
-                },
-                _ => continue,
+                Some(serde_json::Value::String(s)) => validate_prompt_template(s).ok(),
+                _ => None,
             };
             let folded = name.to_lowercase();
             if !seen.insert(folded) {
@@ -1286,23 +1317,27 @@ impl ModelProfilesStore {
                 .find(|p| Some(p.name.as_str()) == active_req)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| profiles[0].name.clone());
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.profiles = profiles;
             guard.active_name = active_name;
         }
     }
 
     pub fn names(&self) -> Vec<String> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.profiles.iter().map(|p| p.name.clone()).collect()
     }
 
     pub fn active_name(&self) -> String {
-        self.inner.lock().unwrap().active_name.clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_name
+            .clone()
     }
 
     pub fn current(&self) -> ModelProfile {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.profiles
             .iter()
             .find(|p| p.name == g.active_name)
@@ -1311,7 +1346,7 @@ impl ModelProfilesStore {
     }
 
     pub fn get(&self, name: &str) -> Result<ModelProfile, String> {
-        let g = self.inner.lock().unwrap();
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.profiles
             .iter()
             .find(|p| p.name == name)
@@ -1404,7 +1439,7 @@ impl ModelProfilesStore {
         inference_device: &str,
         name: Option<&str>,
     ) -> Result<ModelProfile, String> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let target_name = validate_profile_name(name.unwrap_or(&g.active_name))?;
         if settings.backend == "cloud" && !settings.cloud.credential_unavailable {
             settings.cloud = validate_cloud_settings(&settings.cloud)?;
@@ -1442,7 +1477,7 @@ impl ModelProfilesStore {
     }
 
     pub fn rename(&self, new_name: &str) -> Result<(), String> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let new_name = validate_profile_name(new_name)?;
         if new_name == g.active_name {
             return Ok(());
@@ -1470,7 +1505,7 @@ impl ModelProfilesStore {
     }
 
     pub fn delete(&self, name: &str) -> Result<(), String> {
-        let mut g = self.inner.lock().unwrap();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !g.profiles.iter().any(|p| p.name == name) {
             return Err("此配置已不存在，请重新选择。".into());
         }
@@ -1581,5 +1616,128 @@ mod tests {
                 ("fr", "法语"),
             ]
         );
+    }
+
+    #[test]
+    fn normalize_base_url_allows_http_localhost_and_rejects_remote_http() {
+        assert_eq!(
+            normalize_base_url("http://localhost:11434/v1").unwrap(),
+            "http://localhost:11434/v1"
+        );
+        assert_eq!(
+            normalize_base_url("http://LOCALHOST:1234").unwrap(),
+            "http://localhost:1234/v1"
+        );
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:11434/v1").unwrap(),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert!(normalize_base_url("http://example.com/v1").is_err());
+        assert!(normalize_base_url("http://localhost.evil.com/v1").is_err());
+        assert_eq!(
+            cloud_completion_url("https://api.example.com/v1/Chat/Completions").unwrap(),
+            "https://api.example.com/v1/Chat/Completions"
+        );
+    }
+
+    #[test]
+    fn preferences_proxy_mode_defaults_auto_and_roundtrips() {
+        let def = Preferences::default();
+        assert_eq!(def.proxy_mode, "auto");
+
+        let legacy_json = r#"{
+            "target": "zh",
+            "popup_enabled": true,
+            "window_width": 920,
+            "window_height": 540,
+            "window_x": null,
+            "window_y": null,
+            "maximized": false,
+            "history_enabled": true,
+            "cache_enabled": true,
+            "idle_minutes": 10,
+            "ocr_layout": "auto",
+            "ocr_engine": "auto",
+            "tone": "standard"
+        }"#;
+        let parsed: Preferences = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.proxy_mode, "auto");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bf-pref-proxy-{}.json",
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let pref = Preferences {
+            proxy_mode: "direct".into(),
+            ..Default::default()
+        };
+        save_preferences(&pref, Some(&tmp)).unwrap();
+        let loaded = load_preferences(Some(&tmp));
+        assert_eq!(loaded.proxy_mode, "direct");
+
+        // Invalid proxy_mode falls back safely to "auto"
+        fs::write(&tmp, r#"{"proxy_mode":"bogus","target":"not-a-lang"}"#).unwrap();
+        let invalid_loaded = load_preferences(Some(&tmp));
+        assert_eq!(invalid_loaded.proxy_mode, "auto");
+        assert_eq!(invalid_loaded.target, "auto");
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn model_profiles_preserves_profile_and_dpapi_key_when_prompt_template_invalid() {
+        let dir = std::env::temp_dir().join(format!(
+            "bf-prof-corrupt-tpl-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model-profiles.json");
+
+        let store = ModelProfilesStore::new(
+            ModelSettings::default(),
+            "auto".into(),
+            Some(dir.clone()),
+            Some(path.clone()),
+        );
+        let cloud_settings = ModelSettings {
+            model_path: None,
+            prompt_template: Some("Translate {text} into {target_language}.".into()),
+            backend: "cloud".into(),
+            cloud: CloudSettings {
+                base_url: "https://api.example.com/v1".into(),
+                model: "gpt-4o-mini".into(),
+                api_key: "sk-preserve-me-123".into(),
+                credential_unavailable: false,
+                protected_key: String::new(),
+            },
+        };
+        store.commit(cloud_settings, "auto", Some("云端主力")).unwrap();
+
+        // Corrupt only prompt_template on disk (missing {text} placeholder)
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for p in doc["profiles"].as_array_mut().unwrap() {
+            if p["name"].as_str() == Some("云端主力") {
+                p["prompt_template"] = serde_json::json!("Broken template without placeholders");
+            }
+        }
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+
+        // Reloading must KEEP the profile and its DPAPI API key, clearing only prompt_template to None
+        let reloaded = ModelProfilesStore::new(
+            ModelSettings::default(),
+            "auto".into(),
+            Some(dir.clone()),
+            Some(path.clone()),
+        );
+        let prof = reloaded
+            .get("云端主力")
+            .expect("profile must not be dropped on invalid prompt_template");
+        assert_eq!(prof.settings.prompt_template, None);
+        assert_eq!(prof.settings.backend, "cloud");
+        assert_eq!(prof.settings.cloud.api_key, "sk-preserve-me-123");
+        assert!(!prof.settings.cloud.credential_unavailable);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

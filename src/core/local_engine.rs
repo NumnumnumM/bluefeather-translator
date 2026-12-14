@@ -10,11 +10,13 @@ use crate::core::backend::{
 };
 use crate::core::cloud::read_line_bounded;
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl};
+use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -34,6 +36,131 @@ const TURN_END_MARKERS: &[&str] = &[
 ];
 const TEMPLATE_BOUNDARY: &str = "BLUEFEATHER-TRANSLATION-PLACEHOLDER-8f31ca64b902";
 const MAX_SERVER_PROPERTIES_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LOCAL_STREAM_WIRE_BYTES: usize = 16 * MAX_RESPONSE_BYTES;
+const VULKAN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PROBE_STDOUT_BYTES: usize = 256 * 1024;
+
+// ---------------------------------------------------------------------------
+// Win32 Job Object RAII guard (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+// Ensures spawned llama-server.exe never leaks as an orphan on crash/abort/kill.
+// ---------------------------------------------------------------------------
+
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
+    fn SetInformationJobObject(
+        h_job: *mut c_void,
+        job_object_information_class: u32,
+        lp_job_object_information: *const c_void,
+        cb_job_object_information_length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
+}
+
+struct KillOnCloseJob(*mut c_void);
+
+unsafe impl Send for KillOnCloseJob {}
+unsafe impl Sync for KillOnCloseJob {}
+
+impl KillOnCloseJob {
+    fn assign(process: &Child) -> Option<Self> {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let guard = Self(job);
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                guard.0,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const JobObjectExtendedLimitInformation as *const c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                return None;
+            }
+            let proc_handle = process.as_raw_handle();
+            if AssignProcessToJobObject(guard.0, proc_handle) == 0 {
+                return None;
+            }
+            Some(guard)
+        }
+    }
+}
+
+impl Drop for KillOnCloseJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Returns `true` for Hy-MT2 family GGUF filenames (e.g. `Hy-MT2-1.8B-*`, `Hy-MT2-7B-*`)
+/// regardless of which directory they were downloaded into.
+pub fn is_hy_mt2_model_path(model: &Path) -> bool {
+    let Some(name) = model.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("hy-mt2") || lower.contains("hy_mt2") || lower.contains("hymt2")
+}
+
+/// Returns `true` specifically for Hy-MT2-1.8B GGUF filenames whose chat wrapper token IDs
+/// (`BEGIN_SENTENCE`, `USER_ROLE`, `ASSISTANT_ROLE`) are statically known.
+pub fn is_hy_mt2_1_8b_model_path(model: &Path) -> bool {
+    let Some(name) = model.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    (lower.contains("hy-mt2") || lower.contains("hy_mt2") || lower.contains("hymt2"))
+        && lower.contains("1.8b")
+}
 
 pub fn app_directory() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
@@ -78,6 +205,16 @@ impl LlamaCppBackend {
         bundled_hy_mt18: bool,
         timeout_secs: u32,
     ) -> Result<Self, TranslationError> {
+        Self::new_with_options(base_url, api_key, bundled_hy_mt18, bundled_hy_mt18, timeout_secs)
+    }
+
+    pub fn new_with_options(
+        base_url: &str,
+        api_key: Option<String>,
+        use_hy_mt18_tokens: bool,
+        use_hy_mt2_stop_markers: bool,
+        timeout_secs: u32,
+    ) -> Result<Self, TranslationError> {
         let parsed = ParsedUrl::parse(base_url)
             .map_err(|_| TranslationError::Other("本地模型服务地址无效。".into()))?;
         if parsed.https
@@ -87,12 +224,12 @@ impl LlamaCppBackend {
             return Err(TranslationError::Other("本地模型服务地址无效。".into()));
         }
         let client = HttpClient::new().map_err(TranslationError::Other)?;
-        let initial_tokens = if bundled_hy_mt18 {
+        let initial_tokens = if use_hy_mt18_tokens {
             Some((vec![BEGIN_SENTENCE, USER_ROLE], vec![ASSISTANT_ROLE]))
         } else {
             None
         };
-        let stop_markers = if bundled_hy_mt18 {
+        let stop_markers = if use_hy_mt2_stop_markers {
             TURN_END_MARKERS.to_vec()
         } else {
             Vec::new()
@@ -106,6 +243,10 @@ impl LlamaCppBackend {
             chat_tokens: Mutex::new(initial_tokens),
             stop_markers,
         })
+    }
+
+    pub fn stop_markers(&self) -> &[&'static str] {
+        &self.stop_markers
     }
 
     fn post_local(
@@ -123,7 +264,17 @@ impl LlamaCppBackend {
             port: self.port,
             path: path.to_string(),
         };
-        let mut headers = vec![("Content-Type", "application/json".to_string())];
+        let mut headers = vec![
+            ("Content-Type", "application/json".to_string()),
+            (
+                "Accept",
+                if stream {
+                    "text/event-stream".to_string()
+                } else {
+                    "application/json".to_string()
+                },
+            ),
+        ];
         if let Some(ref key) = self.api_key {
             headers.push(("Authorization", format!("Bearer {key}")));
         }
@@ -186,7 +337,7 @@ impl LlamaCppBackend {
     }
 
     fn chat_wrapper(&self, cancel: Option<&AtomicBool>) -> Result<(Vec<u64>, Vec<u64>), TranslationError> {
-        if let Some(pair) = self.chat_tokens.lock().unwrap().clone() {
+        if let Some(pair) = self.chat_tokens.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return Ok(pair);
         }
         let data = self
@@ -218,7 +369,8 @@ impl LlamaCppBackend {
         if prefix.len() + suffix.len() >= MAX_PROMPT_TOKENS {
             return Err(TranslationError::Other("模型内置的对话模板超出单次翻译长度。".into()));
         }
-        *self.chat_tokens.lock().unwrap() = Some((prefix.clone(), suffix.clone()));
+        *self.chat_tokens.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((prefix.clone(), suffix.clone()));
         Ok((prefix, suffix))
     }
 }
@@ -294,20 +446,20 @@ fn read_completion_stream<R: BufRead>(
 ) -> Result<serde_json::Value, TranslationError> {
     let mut accumulated = String::new();
     let mut throttler = PartialThrottler::new(on_partial);
-    let mut remaining = MAX_RESPONSE_BYTES;
+    let mut remaining_wire = MAX_LOCAL_STREAM_WIRE_BYTES;
     let mut line_buf = Vec::new();
 
     loop {
         check_cancelled(cancel)?;
         line_buf.clear();
-        let n = read_line_bounded(reader, &mut line_buf, remaining + 1)?;
+        let n = read_line_bounded(reader, &mut line_buf, remaining_wire + 1)?;
         if n == 0 {
             break;
         }
-        if n > remaining {
+        if n > remaining_wire {
             return Err(TranslationError::Other("本地模型响应过长，请选择较短的文字后重试。".into()));
         }
-        remaining -= n;
+        remaining_wire -= n;
         let Some(rest) = line_buf.strip_prefix(b"data:") else {
             continue;
         };
@@ -326,6 +478,11 @@ fn read_completion_stream<R: BufRead>(
             })?,
         };
         if !content.is_empty() {
+            if accumulated.len().saturating_add(content.len()) > MAX_RESPONSE_BYTES {
+                return Err(TranslationError::Other(
+                    "本地模型响应过长，请选择较短的文字后重试。".into(),
+                ));
+            }
             accumulated.push_str(content);
             throttler.push(&accumulated, false);
         }
@@ -383,6 +540,7 @@ struct ActiveService {
     preference: String,       // "auto" | "cpu"
     fallback_reason: Option<String>,
     process: Child,
+    _job: Option<KillOnCloseJob>,
 }
 
 pub struct LocalEngine {
@@ -412,16 +570,16 @@ impl LocalEngine {
 
     pub fn set_preference(&self, mode: &str) {
         let m = if mode == "cpu" { "cpu" } else { "auto" };
-        self.config.lock().unwrap().1 = m.to_string();
+        self.config.lock().unwrap_or_else(|e| e.into_inner()).1 = m.to_string();
     }
 
     pub fn set_model(&self, path: Option<PathBuf>) {
         let model = path.unwrap_or_else(|| self.bundled_model.clone());
-        self.config.lock().unwrap().0 = model;
+        self.config.lock().unwrap_or_else(|e| e.into_inner()).0 = model;
     }
 
     pub fn active_info(&self) -> (Option<PathBuf>, Option<String>, Option<String>) {
-        let mut guard = self.service.lock().unwrap();
+        let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut svc) = *guard {
             if matches!(svc.process.try_wait(), Ok(None)) {
                 return (
@@ -440,8 +598,8 @@ impl LocalEngine {
     }
 
     pub fn needs_load(&self) -> bool {
-        let (target_model, target_pref) = self.config.lock().unwrap().clone();
-        let mut guard = self.service.lock().unwrap();
+        let (target_model, target_pref) = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut svc) = *guard {
             if matches!(svc.process.try_wait(), Ok(None)) {
                 return svc.model != target_model || svc.preference != target_pref;
@@ -502,7 +660,12 @@ impl LocalEngine {
     }
 
     fn probe_vulkan(&self) -> Result<String, String> {
-        if let Some(cached) = self.vulkan_probe_cache.lock().unwrap().clone() {
+        if let Some(cached) = self
+            .vulkan_probe_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             return cached;
         }
         let result = (|| -> Result<String, String> {
@@ -512,17 +675,13 @@ impl LocalEngine {
             let mut cmd = self
                 .build_command(true, None)
                 .map_err(|e| e.message().to_string())?;
-            let output = cmd
-                .arg("--list-devices")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .map_err(|_| "无法读取 Vulkan 设备检测结果。".to_string())?;
-            if !output.status.success() {
+            cmd.arg("--list-devices");
+            let (status, stdout_bytes) =
+                run_command_with_timeout(&mut cmd, VULKAN_PROBE_TIMEOUT, Some(&self.closed))?;
+            if !status.success() {
                 return Err("未检测到可用的 Vulkan GPU。".into());
             }
-            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stdout = String::from_utf8_lossy(&stdout_bytes);
             for line in stdout.lines() {
                 let trimmed = line.trim_start();
                 if let Some(rest) = trimmed.strip_prefix("Vulkan") {
@@ -534,7 +693,12 @@ impl LocalEngine {
             }
             Err("未检测到可用的 Vulkan GPU。".into())
         })();
-        *self.vulkan_probe_cache.lock().unwrap() = Some(result.clone());
+        if !self.closed.load(Ordering::SeqCst) {
+            *self
+                .vulkan_probe_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
+        }
         result
     }
 
@@ -610,7 +774,7 @@ impl LocalEngine {
         props
             .get("model_path")
             .and_then(|v| v.as_str())
-            .is_some_and(|p| p.eq_ignore_ascii_case(&model.to_string_lossy()))
+            .is_some_and(|p| paths_match_loose(p, model))
     }
 
     fn start_server(
@@ -666,29 +830,20 @@ impl LocalEngine {
         let mut process = cmd
             .spawn()
             .map_err(|e| TranslationError::Other(format!("无法启动本地推理组件。{e}")))?;
+        let job = KillOnCloseJob::assign(&process);
 
         let confirmed = Arc::new(AtomicBool::new(!use_vulkan));
         if use_vulkan {
-            for stream in [process.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), process.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)].into_iter().flatten() {
+            for stream in [
+                process.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+                process.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 let flag = Arc::clone(&confirmed);
                 std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                        if !flag.load(Ordering::Relaxed) && line.contains("model buffer size =") && line.contains("Vulkan") {
-                            if let Some((_, rhs)) = line.split_once("model buffer size =") {
-                                let num: String = rhs
-                                    .trim_start()
-                                    .chars()
-                                    .take_while(|c| c.is_ascii_digit() || *c == '.')
-                                    .collect();
-                                if num.parse::<f64>().is_ok_and(|v| v > 0.0) {
-                                    flag.store(true, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                        line.clear();
-                    }
+                    drain_vulkan_confirmation(stream, &flag);
                 });
             }
         }
@@ -699,7 +854,7 @@ impl LocalEngine {
         let deadline = Instant::now() + Duration::from_secs_f64(load_timeout_secs);
         let mut offload_deadline: Option<Instant> = None;
 
-        while !self.closed.load(Ordering::Relaxed) && Instant::now() < deadline {
+        while !self.closed.load(Ordering::SeqCst) && Instant::now() < deadline {
             if let Ok(Some(status)) = process.try_wait() {
                 return Err(TranslationError::Other(format!(
                     "模型启动失败（{}，退出码 {:?}）。请检查模型是否兼容。",
@@ -710,10 +865,15 @@ impl LocalEngine {
             if Self::server_ready(&probe_client, port, &api_key, model) {
                 if confirmed.load(Ordering::Relaxed) {
                     let base_url = format!("http://127.0.0.1:{port}");
-                    let client = Arc::new(LlamaCppBackend::new(
+                    let use_hy_mt18_tokens =
+                        model == self.bundled_model || is_hy_mt2_1_8b_model_path(model);
+                    let use_hy_mt2_stop_markers =
+                        use_hy_mt18_tokens || is_hy_mt2_model_path(model);
+                    let client = Arc::new(LlamaCppBackend::new_with_options(
                         &base_url,
                         Some(api_key.clone()),
-                        model == self.bundled_model,
+                        use_hy_mt18_tokens,
+                        use_hy_mt2_stop_markers,
                         120,
                     )?);
                     return Ok(ActiveService {
@@ -725,6 +885,7 @@ impl LocalEngine {
                         preference: preference.to_string(),
                         fallback_reason,
                         process,
+                        _job: job,
                     });
                 }
                 let od = *offload_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
@@ -738,7 +899,7 @@ impl LocalEngine {
         }
         let _ = process.kill();
         let _ = process.wait();
-        if self.closed.load(Ordering::Relaxed) {
+        if self.closed.load(Ordering::SeqCst) {
             Err(TranslationError::Other("应用正在关闭。".into()))
         } else {
             Err(TranslationError::Other(
@@ -748,10 +909,16 @@ impl LocalEngine {
     }
 
     pub fn warm_up(&self, force_reload: bool) -> Result<Arc<LlamaCppBackend>, TranslationError> {
-        let _op = self.op_lock.lock().unwrap();
-        let (model, preference) = self.config.lock().unwrap().clone();
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(TranslationError::Other("应用正在关闭。".into()));
+        }
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(TranslationError::Other("应用正在关闭。".into()));
+        }
+        let (model, preference) = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !force_reload {
-            let mut guard = self.service.lock().unwrap();
+            let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut svc) = *guard {
                 if matches!(svc.process.try_wait(), Ok(None))
                     && svc.model == model
@@ -769,6 +936,9 @@ impl LocalEngine {
                 Ok(dev) => match self.start_server(&model, size, &preference, "vulkan", Some(&dev), None) {
                     Ok(s) => s,
                     Err(e) => {
+                        if self.closed.load(Ordering::SeqCst) {
+                            return Err(TranslationError::Other("应用正在关闭。".into()));
+                        }
                         self.start_server(
                             &model,
                             size,
@@ -780,31 +950,42 @@ impl LocalEngine {
                     }
                 },
                 Err(reason) => {
+                    if self.closed.load(Ordering::SeqCst) {
+                        return Err(TranslationError::Other("应用正在关闭。".into()));
+                    }
                     self.start_server(&model, size, &preference, "cpu", None, Some(reason))?
                 }
             }
         } else {
             self.start_server(&model, size, &preference, "cpu", None, None)?
         };
+        let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::SeqCst) {
+            drop(guard);
+            let mut svc = svc;
+            let _ = svc.process.kill();
+            let _ = svc.process.wait();
+            return Err(TranslationError::Other("应用正在关闭。".into()));
+        }
         let client = Arc::clone(&svc.client);
-        *self.service.lock().unwrap() = Some(svc);
+        *guard = Some(svc);
         Ok(client)
     }
 
     fn stop_locked(&self) {
-        if let Some(mut svc) = self.service.lock().unwrap().take() {
+        if let Some(mut svc) = self.service.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = svc.process.kill();
             let _ = svc.process.wait();
         }
     }
 
     pub fn unload(&self) {
-        let _op = self.op_lock.lock().unwrap();
+        let _op = self.op_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.stop_locked();
     }
 
     pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
+        self.closed.store(true, Ordering::SeqCst);
         self.stop_locked();
     }
 }
@@ -812,5 +993,280 @@ impl LocalEngine {
 impl Drop for LocalEngine {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+/// Drain `llama-server.exe` stdout/stderr as raw bytes (`read_until(b'\n')` + `from_utf8_lossy`)
+/// so non-UTF-8/GBK Windows paths never abort pipe draining or break Vulkan GPU offload detection.
+fn drain_vulkan_confirmation<R: Read>(stream: R, confirmed: &AtomicBool) {
+    let mut reader = BufReader::new(stream);
+    let mut raw_line = Vec::new();
+    loop {
+        raw_line.clear();
+        match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if !confirmed.load(Ordering::Relaxed) {
+                    let line = String::from_utf8_lossy(&raw_line);
+                    if line.contains("model buffer size =") && line.contains("Vulkan") {
+                        if let Some((_, rhs)) = line.split_once("model buffer size =") {
+                            let num: String = rhs
+                                .trim_start()
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                                .collect();
+                            if num.parse::<f64>().is_ok_and(|v| v > 0.0) {
+                                confirmed.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Spawn a short-lived probe command with a strict wall-clock timeout and Job Object cleanup,
+/// draining both stdout (bounded) and stderr so pipes can never deadlock.
+fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(ExitStatus, Vec<u8>), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| "无法读取 Vulkan 设备检测结果。".to_string())?;
+    let _job = KillOnCloseJob::assign(&child);
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut collected = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let avail = MAX_PROBE_STDOUT_BYTES.saturating_sub(collected.len());
+                        if avail > 0 {
+                            collected.extend_from_slice(&buf[..n.min(avail)]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            collected
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            loop {
+                match err.read(&mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("应用正在关闭。".into());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("Vulkan 设备检测超时。".into());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("无法读取 Vulkan 设备检测结果。".into());
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
+    Ok((status, stdout_bytes))
+}
+
+fn paths_match_loose(reported: &str, expected: &Path) -> bool {
+    let normalize = |s: &str| {
+        let t = s.trim();
+        let t = t.strip_prefix(r"\\?\").unwrap_or(t);
+        t.replace('/', "\\").to_ascii_lowercase()
+    };
+    if normalize(reported) == normalize(&expected.to_string_lossy()) {
+        return true;
+    }
+    std::fs::canonicalize(reported)
+        .ok()
+        .zip(std::fs::canonicalize(expected).ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn drain_vulkan_confirmation_handles_gbk_non_utf8_paths() {
+        // Simulate Chinese Windows GBK path bytes (`张三` = D5 C5 C8 FD) before the Vulkan buffer line.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"llm_load_model: loading C:\\Users\\");
+        raw.extend_from_slice(&[0xD5, 0xC5, 0xC8, 0xFD]);
+        raw.extend_from_slice(b"\\Hy-MT2-1.8B-Q4_K_M.gguf\r\n");
+        raw.extend_from_slice(b"llama_model_loader: Vulkan0 model buffer size = 1152.30 MiB\r\n");
+
+        let confirmed = AtomicBool::new(false);
+        drain_vulkan_confirmation(Cursor::new(raw), &confirmed);
+        assert!(
+            confirmed.load(Ordering::Relaxed),
+            "non-UTF-8 GBK log line must not break Vulkan offload confirmation"
+        );
+
+        // Zero buffer size must not falsely confirm Vulkan offload
+        let zero_buf = b"Vulkan0 model buffer size = 0.00 MiB\n";
+        let confirmed_zero = AtomicBool::new(false);
+        drain_vulkan_confirmation(Cursor::new(zero_buf.as_slice()), &confirmed_zero);
+        assert!(!confirmed_zero.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn hy_mt2_model_detection_covers_downloaded_1_8b_and_7b() {
+        let p_18b_downloaded =
+            Path::new(r"C:\Users\Test\AppData\Local\Bluefeather-Translator\models\Hy-MT2-1.8B-Q4_K_M.gguf");
+        let p_7b_downloaded =
+            Path::new(r"C:\Users\Test\AppData\Local\Bluefeather-Translator\models\Hy-MT2-7B-Q4_K_M.gguf");
+        let p_other = Path::new(r"C:\Models\qwen2.5-7b-instruct-q4_k_m.gguf");
+
+        assert!(is_hy_mt2_model_path(p_18b_downloaded));
+        assert!(is_hy_mt2_1_8b_model_path(p_18b_downloaded));
+        assert!(is_hy_mt2_model_path(p_7b_downloaded));
+        assert!(!is_hy_mt2_1_8b_model_path(p_7b_downloaded));
+        assert!(!is_hy_mt2_model_path(p_other));
+        assert!(!is_hy_mt2_1_8b_model_path(p_other));
+
+        let b_7b = LlamaCppBackend::new_with_options(
+            "http://127.0.0.1:18080",
+            None,
+            false,
+            is_hy_mt2_model_path(p_7b_downloaded),
+            30,
+        )
+        .unwrap();
+        assert_eq!(b_7b.stop_markers(), TURN_END_MARKERS);
+
+        let b_other = LlamaCppBackend::new_with_options(
+            "http://127.0.0.1:18080",
+            None,
+            false,
+            is_hy_mt2_model_path(p_other),
+            30,
+        )
+        .unwrap();
+        assert!(b_other.stop_markers().is_empty());
+    }
+
+    #[test]
+    fn kill_on_close_job_attaches_and_terminates_child_on_drop() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "ping -n 15 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("spawn ping helper");
+        let job = KillOnCloseJob::assign(&child);
+        if let Some(job_guard) = job {
+            drop(job_guard);
+            // Job close should terminate the child process promptly without calling child.kill()
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut exited = false;
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    exited = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !exited {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+            assert!(
+                exited,
+                "dropping KillOnCloseJob must terminate assigned child process"
+            );
+        } else {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("KillOnCloseJob::assign returned None on Windows");
+        }
+    }
+
+    #[test]
+    fn run_command_with_timeout_kills_hanging_child() {
+        let mut cmd = Command::new("cmd.exe");
+        cmd.args(["/C", "ping -n 15 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW);
+        let started = Instant::now();
+        let err = run_command_with_timeout(&mut cmd, Duration::from_millis(200), None)
+            .expect_err("hanging command must time out");
+        assert!(err.contains("超时"), "unexpected error: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn closed_engine_refuses_warm_up() {
+        let engine = LocalEngine::new(std::env::temp_dir());
+        engine.close();
+        let err = engine.warm_up(false).err().expect("closed engine must fail warm_up");
+        assert!(err.message().contains("关闭"), "got: {}", err.message());
+        assert!(!engine.is_ready());
+    }
+
+    #[test]
+    fn read_completion_stream_allows_large_sse_wire_framing_for_small_text() {
+        // Each SSE envelope has ~300 bytes of padding metadata while carrying 1 byte of content.
+        let pad = "a".repeat(300);
+        let mut wire = Vec::new();
+        for _ in 0..4000 {
+            let line = format!(
+                "data: {{\"content\":\"x\",\"stop\":false,\"pad\":\"{pad}\"}}\n\n"
+            );
+            wire.extend_from_slice(line.as_bytes());
+        }
+        wire.extend_from_slice(b"data: {\"content\":\"\",\"stop\":true}\n\n");
+        assert!(wire.len() > MAX_RESPONSE_BYTES);
+        let mut cur = Cursor::new(wire);
+        let res = read_completion_stream(&mut cur, None, None).unwrap();
+        assert_eq!(res["content"].as_str().unwrap().len(), 4000);
     }
 }

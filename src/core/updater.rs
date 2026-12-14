@@ -90,13 +90,14 @@ pub struct ReleaseInfo {
 impl ReleaseInfo {
     /// Return the best update asset: prefers fast ~1.5 MB `.exe` hot-swap when available
     /// and current install directory is writable; falls back cleanly to full installer.
+    /// When `can_hot_swap` is `false`, only a genuine installer asset is returned.
     pub fn preferred_asset(&self, can_hot_swap: bool) -> Option<UpdateAsset> {
         let hot = self.hot_swap_asset();
         let inst = self.installer_asset();
         if can_hot_swap {
             hot.or(inst)
         } else {
-            inst.or(hot)
+            inst
         }
     }
 
@@ -290,14 +291,24 @@ pub fn parse_sha256_sums(raw: &str, target_filename: &str) -> Option<String> {
     if want.is_empty() {
         return None;
     }
-    for line in raw.lines() {
+    for line in raw.trim_start_matches('\u{FEFF}').lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         let mut parts = trimmed.splitn(2, |c: char| c.is_whitespace());
-        let hash = parts.next()?.trim();
-        let rest = parts.next()?.trim().trim_start_matches('*').trim();
+        let Some(hash) = parts.next().map(str::trim) else {
+            continue;
+        };
+        let Some(rest) = parts
+            .next()
+            .map(|s| s.trim().trim_start_matches('*').trim())
+        else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
         let base = Path::new(rest)
             .file_name()
             .and_then(|n| n.to_str())
@@ -307,6 +318,20 @@ pub fn parse_sha256_sums(raw: &str, target_filename: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Candidate URLs for fetching `SHA256SUMS.txt`: always prefer direct GitHub first
+/// so a third-party mirror cannot forge both the binary and its checksum file,
+/// falling back to the mirror only on transport/HTTP error.
+pub fn sha256_sums_candidate_urls(sums_url: &str, mirror: &str) -> Vec<String> {
+    let mut urls = vec![sums_url.to_string()];
+    if !mirror.trim().is_empty() {
+        let mirrored = apply_mirror_url(sums_url, mirror);
+        if mirrored != sums_url {
+            urls.push(mirrored);
+        }
+    }
+    urls
 }
 
 fn validate_github_repo(repo: &str) -> Result<&str, String> {
@@ -383,7 +408,6 @@ pub fn parse_github_release_json(raw: &[u8]) -> Result<ReleaseInfo, String> {
     }
 
     let mut preferred_installer: Option<AssetCandidate> = None;
-    let mut fallback_exe: Option<AssetCandidate> = None;
     let mut fallback_msi: Option<AssetCandidate> = None;
     let mut hot_swap_exe: Option<AssetCandidate> = None;
     let mut checksums_url: Option<String> = None;
@@ -431,19 +455,13 @@ pub fn parse_github_release_json(raw: &[u8]) -> Result<ReleaseInfo, String> {
                     });
                 }
             } else if is_exe {
+                // Only standalone app binaries go into hot_swap_exe; never promote a
+                // non-Setup executable (like `Bluefeather-Translator.exe`) into installer_asset.
                 if hot_swap_exe.is_none()
                     && (lower == "bluefeather-translator.exe"
                         || (lower.contains("bluefeather") && !is_setup))
                 {
                     hot_swap_exe = Some(AssetCandidate {
-                        name: name.to_string(),
-                        url: url.to_string(),
-                        size,
-                        sha256: sha256.clone(),
-                    });
-                }
-                if fallback_exe.is_none() {
-                    fallback_exe = Some(AssetCandidate {
                         name: name.to_string(),
                         url: url.to_string(),
                         size,
@@ -461,7 +479,7 @@ pub fn parse_github_release_json(raw: &[u8]) -> Result<ReleaseInfo, String> {
         }
     }
 
-    let chosen_inst = preferred_installer.or(fallback_exe).or(fallback_msi);
+    let chosen_inst = preferred_installer.or(fallback_msi);
     let (installer_url, installer_name, installer_size, installer_sha256) = match chosen_inst {
         Some(c) => (Some(c.url), Some(c.name), c.size, c.sha256),
         None => (None, None, None, None),
@@ -547,17 +565,27 @@ pub fn download_update_asset<F>(
 where
     F: FnMut(DownloadProgress),
 {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消更新下载。".into());
+    }
     fs::create_dir_all(dest_dir).map_err(|e| format!("无法创建更新缓存目录：{e}"))?;
 
-    // Resolve expected SHA-256 (prefer asset digest, else fetch SHA256SUMS.txt if present)
-    let mut expected_sha = asset.expected_sha256.clone();
-    if expected_sha.is_none() {
-        if let Some(sums_url) = checksums_url {
-            if let Some(hex) = fetch_expected_sha256(sums_url, &asset.name, mirror, cancel, client) {
-                expected_sha = Some(hex);
-            }
-        }
-    }
+    // Resolve expected SHA-256: prefer GitHub asset digest; if absent and the release publishes
+    // SHA256SUMS.txt, fetch direct GitHub first (mirror fallback only on error) and fail closed
+    // if lookup/verification cannot be completed.
+    let expected_sha = if let Some(ref digest) = asset.expected_sha256 {
+        Some(digest.clone())
+    } else if let Some(sums_url) = checksums_url {
+        Some(fetch_expected_sha256(
+            sums_url,
+            &asset.name,
+            mirror,
+            cancel,
+            client,
+        )?)
+    } else {
+        None
+    };
 
     let safe_name = sanitize_update_filename(&asset.name);
     let final_path = dest_dir.join(&safe_name);
@@ -640,18 +668,14 @@ fn fetch_expected_sha256(
     mirror: &str,
     cancel: &AtomicBool,
     client: &HttpClient,
-) -> Option<String> {
-    let urls = if !mirror.trim().is_empty() {
-        vec![apply_mirror_url(sums_url, mirror), sums_url.to_string()]
-    } else {
-        vec![sums_url.to_string()]
-    };
+) -> Result<String, String> {
+    let urls = sha256_sums_candidate_urls(sums_url, mirror);
     let headers = [("User-Agent", "Bluefeather-Translator".to_string())];
-    for candidate in urls {
+    for (idx, candidate) in urls.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
-            return None;
+            return Err("已取消更新下载。".into());
         }
-        let Ok(parsed) = ParsedUrl::parse(&candidate) else {
+        let Ok(parsed) = ParsedUrl::parse(candidate) else {
             continue;
         };
         let Ok(mut stream) = client.get_download_stream(
@@ -660,20 +684,37 @@ fn fetch_expected_sha256(
             UPDATE_CHECK_TIMEOUT_MS,
             Some(cancel),
         ) else {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("已取消更新下载。".into());
+            }
             continue;
         };
         if stream.status != 200 {
             continue;
         }
         let Ok(bytes) = stream.read_bounded(MAX_CHECKSUM_BYTES, Some(cancel)) else {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("已取消更新下载。".into());
+            }
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);
         if let Some(hex) = parse_sha256_sums(&text, asset_name) {
-            return Some(hex);
+            return Ok(hex);
+        }
+        if idx == 0 {
+            // Direct GitHub returned HTTP 200 for SHA256SUMS.txt without an entry for this asset:
+            // fail closed immediately rather than trusting a third-party mirror to supply one.
+            return Err(format!(
+                "发布校验文件 SHA256SUMS.txt 中未找到 {asset_name} 的 SHA-256 哈希，已中止更新。"
+            ));
         }
     }
-    None
+    if cancel.load(Ordering::Relaxed) {
+        Err("已取消更新下载。".into())
+    } else {
+        Err("无法获取发布校验文件 SHA256SUMS.txt，为确保安全已中止更新。".into())
+    }
 }
 
 fn stream_download_file<F>(
@@ -845,6 +886,16 @@ pub fn launch_after_hot_swap(exe_path: &Path) -> Result<(), String> {
 
 /// Launch a downloaded Inno Setup installer in silent upgrade mode with automatic restart.
 pub fn launch_silent_installer(installer_path: &Path) -> Result<(), String> {
+    let file_name = installer_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !file_name.ends_with(".exe")
+        || (!file_name.contains("setup") && !file_name.contains("installer"))
+    {
+        return Err("更新文件不是有效的安装程序，已拒绝以静默安装模式启动。".into());
+    }
     let args = [
         "/SILENT",
         "/CLOSEAPPLICATIONS",
@@ -1009,5 +1060,142 @@ mod tests {
             1000,
             1000 + AUTO_CHECK_INTERVAL_SECS
         ));
+    }
+
+    #[test]
+    fn parse_sha256_sums_skips_malformed_lines_and_handles_bom() {
+        let h1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let txt = format!(
+            "\u{FEFF}SHA256SUMS:\nmalformed_single_token_without_whitespace\n{h1}  Bluefeather-Translator.exe\n"
+        );
+        assert_eq!(
+            parse_sha256_sums(&txt, "Bluefeather-Translator.exe").as_deref(),
+            Some(h1)
+        );
+    }
+
+    #[test]
+    fn sha256_sums_prefers_direct_github_before_mirror() {
+        let direct = "https://github.com/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/SHA256SUMS.txt";
+        let urls = sha256_sums_candidate_urls(direct, "https://gh-proxy.com/");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], direct);
+        assert_eq!(urls[1], format!("https://gh-proxy.com/{direct}"));
+    }
+
+    #[test]
+    fn release_json_never_promotes_hot_swap_exe_into_installer_asset() {
+        let payload = serde_json::json!({
+            "tag_name": "v2.3.2",
+            "html_url": "https://github.com/NumnumnumM/bluefeather-translator/releases/tag/v2.3.2",
+            "body": "hot-swap only release",
+            "assets": [
+                {
+                    "name": "Bluefeather-Translator.exe",
+                    "browser_download_url": "https://github.com/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/Bluefeather-Translator.exe",
+                    "size": 1_500_000
+                }
+            ]
+        });
+        let info = parse_github_release_json(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        assert!(info.hot_swap_asset().is_some());
+        assert!(
+            info.installer_asset().is_none(),
+            "Bluefeather-Translator.exe must never be promoted into installer_asset"
+        );
+        assert_eq!(
+            info.preferred_asset(true).map(|a| a.kind),
+            Some(UpdateAssetKind::HotSwapExe)
+        );
+        assert!(
+            info.preferred_asset(false).is_none(),
+            "non-writable dir must not fall back to launching hot-swap exe as installer"
+        );
+        assert!(launch_silent_installer(Path::new("Bluefeather-Translator.exe")).is_err());
+    }
+
+    #[test]
+    fn download_update_asset_fails_closed_when_checksums_url_cannot_verify() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                match path {
+                    "/sums-missing-entry" => {
+                        let body = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  OtherFile.exe\n";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(body);
+                    }
+                    _ => {
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+                let _ = conn.flush();
+            }
+        });
+
+        let client = HttpClient::new().unwrap();
+        let cancel = AtomicBool::new(false);
+        let dir = std::env::temp_dir().join(format!("bf-upd-failclosed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let asset = UpdateAsset {
+            kind: UpdateAssetKind::HotSwapExe,
+            name: "Bluefeather-Translator.exe".into(),
+            url: format!("http://127.0.0.1:{port}/Bluefeather-Translator.exe"),
+            size_bytes: None,
+            expected_sha256: None,
+        };
+
+        // 1. SHA256SUMS.txt returned 200 but omitted this asset -> must fail closed!
+        let err1 = download_update_asset(
+            &asset,
+            Some(&format!("http://127.0.0.1:{port}/sums-missing-entry")),
+            "",
+            &dir,
+            &cancel,
+            &client,
+            |_| {},
+        )
+        .expect_err("missing entry in published SHA256SUMS.txt must fail closed");
+        assert!(err1.contains("SHA256SUMS.txt"), "got: {err1}");
+
+        // 2. SHA256SUMS.txt returned 404 -> must fail closed!
+        let err2 = download_update_asset(
+            &asset,
+            Some(&format!("http://127.0.0.1:{port}/sums-404")),
+            "",
+            &dir,
+            &cancel,
+            &client,
+            |_| {},
+        )
+        .expect_err("unreachable published SHA256SUMS.txt must fail closed");
+        assert!(err2.contains("SHA256SUMS.txt"), "got: {err2}");
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

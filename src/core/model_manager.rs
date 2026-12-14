@@ -7,6 +7,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(60);
 
 #[derive(Debug, Clone, Copy)]
 pub struct CatalogModel {
@@ -132,8 +135,88 @@ pub fn format_size_human(bytes: u64) -> String {
     }
 }
 
+/// Parse an HTTP `Content-Range` header (`bytes <start>-<end>/<total|*>`)
+/// into `(start, end, optional_total)`.
+pub fn parse_content_range(header: &str) -> Option<(u64, u64, Option<u64>)> {
+    let trimmed = header.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes ") {
+        return None;
+    }
+    let rest = trimmed[6..].trim();
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_s, end_s) = range_part.trim().split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    let end = end_s.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total_str = total_part.trim();
+    let total = if total_str == "*" {
+        None
+    } else {
+        let t = total_str.parse::<u64>().ok()?;
+        if end >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some((start, end, total))
+}
+
+/// Validate an optional `Content-Range` header on an HTTP 206 resume response.
+/// Returns `Ok(Option<total_bytes>)` when valid (or absent on legacy servers),
+/// and `Err(...)` when malformed or mismatched with `expected_offset`.
+pub fn validate_resume_content_range(
+    content_range: Option<&str>,
+    expected_offset: u64,
+) -> Result<Option<u64>, String> {
+    let Some(raw) = content_range.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let (start, _end, total) = parse_content_range(raw)
+        .ok_or_else(|| format!("模型服务器返回了无效的 Content-Range 头：{raw}"))?;
+    if start != expected_offset {
+        return Err(format!(
+            "断点续传偏移不匹配（期望 {expected_offset}，服务器返回 {start}）。"
+        ));
+    }
+    Ok(total)
+}
+
+/// Verify that `path` starts with the 4-byte `GGUF` magic header.
+pub fn verify_gguf_magic(path: &Path) -> Result<(), String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("无法校验模型文件：{e}"))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|_| "下载的模型文件不完整或已损坏（缺少 GGUF 文件头）。".to_string())?;
+    if &magic != b"GGUF" {
+        return Err("下载的文件不是有效的 GGUF 模型（可能被网络代理或错误页面拦截）。".into());
+    }
+    Ok(())
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = matches!(e.raw_os_error(), Some(5 | 32 | 33))
+                    || e.kind() == std::io::ErrorKind::PermissionDenied;
+                last_err = Some(e);
+                if !retryable || attempt == 3 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25 * u64::from(attempt + 1)));
+            }
+        }
+    }
+    Err(last_err.unwrap())
+}
+
 /// Download a GGUF file into `dest_dir` with HTTP `Range` resume support on a `.part` file,
-/// streaming progress callbacks `(downloaded, total)`, cancellation, and optional SHA-256 check.
+/// streaming progress callbacks `(downloaded, total)`, cancellation, size/GGUF/SHA-256 verification,
+/// and atomic replacement preserving any prior good `.gguf` on failure.
 pub fn download_model_resumable(
     url_str: &str,
     file_name: &str,
@@ -149,43 +232,77 @@ pub fn download_model_resumable(
     let final_path = dest_dir.join(file_name);
     let part_path = dest_dir.join(format!("{file_name}.part"));
 
-    let existing_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     let parsed = ParsedUrl::parse(url_str)?;
     let client = HttpClient::new()?;
 
-    let mut headers = Vec::new();
-    if existing_len > 0 {
-        headers.push(("Range", format!("bytes={existing_len}-")));
-    }
-    let mut stream = client
-        .get_download_stream(&parsed, &headers, 60_000, Some(cancel))
-        .map_err(|e| match e {
-            HttpError::Cancelled => "已取消下载。".to_string(),
-            HttpError::Timeout => "下载超时，请检查网络后重试（已保留断点）。".to_string(),
-            HttpError::TlsCert => "TLS 证书验证失败。".to_string(),
-            _ => "无法连接模型下载服务器，请检查网络或代理设置。".to_string(),
-        })?;
+    // Bounded loop (at most 1 clean restart from offset 0 on HTTP 416 or mismatched 206 Content-Range).
+    let mut force_restart = false;
+    let (mut stream, start_offset, total_bytes) = 'attempt: {
+        for attempt in 0..=1u8 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("已取消下载。".into());
+            }
+            let existing_len = if force_restart {
+                0
+            } else {
+                fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0)
+            };
 
-    let (start_offset, total_bytes) = match stream.status {
-        206 => (
-            existing_len,
-            stream.content_length.map(|n| existing_len + n).unwrap_or(0),
-        ),
-        200 => (0, stream.content_length.unwrap_or(0)),
-        416 if existing_len > 0 => {
-            // Range not satisfiable: truncate and restart cleanly
-            drop(stream);
-            let _ = fs::remove_file(&part_path);
-            return download_model_resumable(
-                url_str,
-                file_name,
-                dest_dir,
-                expected_sha256,
-                cancel,
-                on_progress,
-            );
+            let mut headers = Vec::new();
+            if existing_len > 0 {
+                headers.push(("Range", format!("bytes={existing_len}-")));
+            }
+            let stream = client
+                .get_download_stream(&parsed, &headers, 60_000, Some(cancel))
+                .map_err(|e| match e {
+                    HttpError::Cancelled => "已取消下载。".to_string(),
+                    HttpError::Timeout => "下载超时，请检查网络后重试（已保留断点）。".to_string(),
+                    HttpError::TlsCert => "TLS 证书验证失败。".to_string(),
+                    _ => "无法连接模型下载服务器，请检查网络或代理设置。".to_string(),
+                })?;
+
+            match stream.status {
+                206 => {
+                    // Note for app-integrator: pass `stream.content_range.as_deref()` once
+                    // `HttpResponseStream::content_range` lands from `platform-runtime-fix`.
+                    let content_range_header: Option<&str> = None;
+                    match validate_resume_content_range(content_range_header, existing_len) {
+                        Ok(range_total) => {
+                            let total = range_total
+                                .or_else(|| {
+                                    stream
+                                        .content_length
+                                        .map(|n| existing_len.saturating_add(n))
+                                })
+                                .unwrap_or(0);
+                            break 'attempt (stream, existing_len, total);
+                        }
+                        Err(err) => {
+                            drop(stream);
+                            let _ = fs::remove_file(&part_path);
+                            if attempt == 0 {
+                                force_restart = true;
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                200 => {
+                    let total = stream.content_length.unwrap_or(0);
+                    break 'attempt (stream, 0, total);
+                }
+                416 if existing_len > 0 && attempt == 0 => {
+                    // Range not satisfiable: discard stale .part and restart cleanly once.
+                    drop(stream);
+                    let _ = fs::remove_file(&part_path);
+                    force_restart = true;
+                    continue;
+                }
+                code => return Err(format!("模型服务器返回错误状态码 HTTP {code}。")),
+            }
         }
-        code => return Err(format!("模型服务器返回错误状态码 HTTP {code}。")),
+        return Err("模型下载断点重试失败，请稍后重试。".into());
     };
 
     let mut file = if start_offset > 0 {
@@ -208,6 +325,8 @@ pub fn download_model_resumable(
     };
 
     let mut downloaded = start_offset;
+    let mut last_emit_time = Instant::now();
+    let mut last_emit_bytes = downloaded;
     on_progress(downloaded, total_bytes);
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -220,8 +339,12 @@ pub fn download_model_resumable(
             Ok(n) => {
                 file.write_all(&buf[..n])
                     .map_err(|e| format!("写入模型文件失败（磁盘空间不足？）：{e}"))?;
-                downloaded += n as u64;
-                on_progress(downloaded, total_bytes.max(downloaded));
+                downloaded = downloaded.saturating_add(n as u64);
+                if last_emit_time.elapsed() >= PROGRESS_THROTTLE {
+                    on_progress(downloaded, total_bytes.max(downloaded));
+                    last_emit_time = Instant::now();
+                    last_emit_bytes = downloaded;
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
                 let _ = file.flush();
@@ -233,10 +356,35 @@ pub fn download_model_resumable(
             }
         }
     }
+    if downloaded != last_emit_bytes {
+        on_progress(downloaded, total_bytes.max(downloaded));
+    }
     file.sync_all()
         .map_err(|e| format!("同步模型文件到磁盘失败：{e}"))?;
     drop(file);
 
+    // 1. Verify completeness BEFORE touching any existing valid model file.
+    if downloaded == 0 {
+        let _ = fs::remove_file(&part_path);
+        return Err("模型下载内容为空，未替换现有模型文件。".into());
+    }
+    if total_bytes > 0 && downloaded != total_bytes {
+        if downloaded < total_bytes {
+            return Err(format!(
+                "模型下载未完整（已下载 {} / {}），已保留断点，请重试续传。",
+                format_size_human(downloaded),
+                format_size_human(total_bytes)
+            ));
+        }
+        let _ = fs::remove_file(&part_path);
+        return Err(format!(
+            "模型下载大小异常（期望 {}，实际 {}），已清理损坏文件。",
+            format_size_human(total_bytes),
+            format_size_human(downloaded)
+        ));
+    }
+
+    // 2. Verify SHA-256 (when pinned) or 4-byte GGUF magic header BEFORE replacing existing model.
     if let Some(expected) = expected_sha256 {
         let actual = sha256_file(&part_path)?;
         if !actual.eq_ignore_ascii_case(expected) {
@@ -245,12 +393,26 @@ pub fn download_model_resumable(
                 "模型文件 SHA-256 校验失败（期望 {expected}，实际 {actual}），已清理损坏文件。"
             ));
         }
+    } else if let Err(e) = verify_gguf_magic(&part_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(e);
     }
 
+    // 3. Replace existing model safely with backup & rollback on rename failure.
     if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
+        let backup_path = dest_dir.join(format!("{file_name}.bak"));
+        let _ = fs::remove_file(&backup_path);
+        rename_with_retry(&final_path, &backup_path)
+            .map_err(|e| format!("无法备份旧模型文件：{e}"))?;
+        if let Err(e) = rename_with_retry(&part_path, &final_path) {
+            let _ = rename_with_retry(&backup_path, &final_path);
+            return Err(format!("保存模型文件失败：{e}"));
+        }
+        let _ = fs::remove_file(&backup_path);
+    } else {
+        rename_with_retry(&part_path, &final_path)
+            .map_err(|e| format!("保存模型文件失败：{e}"))?;
     }
-    fs::rename(&part_path, &final_path).map_err(|e| format!("保存模型文件失败：{e}"))?;
     Ok(final_path)
 }
 
@@ -266,4 +428,251 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize_hex())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!(
+            "bf-mm-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn parse_and_validate_content_range_checks_offset_and_total() {
+        assert_eq!(
+            parse_content_range("bytes 4096-8191/12345"),
+            Some((4096, 8191, Some(12345)))
+        );
+        assert_eq!(parse_content_range("bytes 0-99/*"), Some((0, 99, None)));
+        assert_eq!(parse_content_range("bytes 100-50/200"), None);
+        assert_eq!(parse_content_range("bytes 0-200/200"), None);
+        assert_eq!(parse_content_range("items 0-10/20"), None);
+
+        assert_eq!(
+            validate_resume_content_range(Some("bytes 4096-12344/12345"), 4096).unwrap(),
+            Some(12345)
+        );
+        assert!(validate_resume_content_range(Some("bytes 0-12344/12345"), 4096).is_err());
+        assert!(validate_resume_content_range(Some("invalid"), 4096).is_err());
+        assert_eq!(validate_resume_content_range(None, 4096).unwrap(), None);
+    }
+
+    #[test]
+    fn rejects_html_and_truncated_downloads_without_deleting_existing_gguf() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                match path {
+                    "/html" => {
+                        let body = b"<!DOCTYPE html><html>Proxy error</html>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(body);
+                    }
+                    "/truncated" => {
+                        // Advertise 4096 bytes but close after only 128 bytes of GGUF data
+                        let mut body = b"GGUF".to_vec();
+                        body.resize(128, 0xAB);
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(&body);
+                    }
+                    "/valid" => {
+                        let mut body = b"GGUF".to_vec();
+                        body.extend_from_slice(b"-new-valid-model-data");
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(&body);
+                    }
+                    _ => {}
+                }
+                let _ = conn.flush();
+            }
+        });
+
+        let dir = tmp_dir("integrity");
+        let existing = dir.join("Hy-MT2-1.8B-Q4_K_M.gguf");
+        fs::write(&existing, b"GGUF-existing-working-model").unwrap();
+        let cancel = AtomicBool::new(false);
+
+        // 1. HTML error page rejected -> existing .gguf preserved & .part cleaned up
+        let err_html = download_model_resumable(
+            &format!("http://127.0.0.1:{port}/html"),
+            "Hy-MT2-1.8B-Q4_K_M.gguf",
+            &dir,
+            None,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect_err("HTML payload must be rejected");
+        assert!(err_html.contains("GGUF"), "got: {err_html}");
+        assert_eq!(fs::read(&existing).unwrap(), b"GGUF-existing-working-model");
+        assert!(!dir.join("Hy-MT2-1.8B-Q4_K_M.gguf.part").exists());
+
+        // 2. Truncated GGUF rejected -> existing .gguf preserved & .part retained for resume
+        let err_trunc = download_model_resumable(
+            &format!("http://127.0.0.1:{port}/truncated"),
+            "Hy-MT2-1.8B-Q4_K_M.gguf",
+            &dir,
+            None,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect_err("truncated download must be rejected");
+        assert!(err_trunc.contains("未完整"), "got: {err_trunc}");
+        assert_eq!(fs::read(&existing).unwrap(), b"GGUF-existing-working-model");
+        assert!(dir.join("Hy-MT2-1.8B-Q4_K_M.gguf.part").exists());
+        let _ = fs::remove_file(dir.join("Hy-MT2-1.8B-Q4_K_M.gguf.part"));
+
+        // 3. Complete valid GGUF replaces existing cleanly
+        let ok = download_model_resumable(
+            &format!("http://127.0.0.1:{port}/valid"),
+            "Hy-MT2-1.8B-Q4_K_M.gguf",
+            &dir,
+            None,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(ok, existing);
+        assert_eq!(fs::read(&existing).unwrap(), b"GGUF-new-valid-model-data");
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_416_retries_at_most_once_and_progress_is_throttled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+
+        let mut big_gguf = b"GGUF".to_vec();
+        big_gguf.resize(1024 * 1024, 0x42); // 1 MiB (16 x 64 KB chunks)
+        let big_clone = big_gguf.clone();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let mut has_range = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("range:") {
+                        has_range = true;
+                    }
+                }
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                match path {
+                    "/recover-416" => {
+                        if has_range {
+                            let _ = conn.write_all(
+                                b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            );
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                big_clone.len()
+                            );
+                            let _ = conn.write_all(hdr.as_bytes());
+                            let _ = conn.write_all(&big_clone);
+                        }
+                    }
+                    "/always-416" => {
+                        let _ = conn.write_all(
+                            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    _ => {}
+                }
+                let _ = conn.flush();
+            }
+        });
+
+        let dir = tmp_dir("416-throttle");
+        let cancel = AtomicBool::new(false);
+
+        // 1. Stale .part triggers 416 -> single bounded restart succeeds, and 1 MiB download throttles callbacks
+        fs::write(dir.join("m.gguf.part"), b"stale-part").unwrap();
+        let mut events = Vec::new();
+        let path = download_model_resumable(
+            &format!("http://127.0.0.1:{port}/recover-416"),
+            "m.gguf",
+            &dir,
+            None,
+            &cancel,
+            &mut |d, t| events.push((d, t)),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap().len(), big_gguf.len());
+        assert_eq!(events.last().copied(), Some((big_gguf.len() as u64, big_gguf.len() as u64)));
+        assert!(
+            events.len() <= 8,
+            "expected throttled progress callbacks for 1 MiB localhost transfer, got {}",
+            events.len()
+        );
+
+        // 2. Persistent 416 terminates after max 1 retry (2 requests total)
+        let before = hits.load(Ordering::Relaxed);
+        fs::write(dir.join("fail.gguf.part"), b"stale-part").unwrap();
+        let err = download_model_resumable(
+            &format!("http://127.0.0.1:{port}/always-416"),
+            "fail.gguf",
+            &dir,
+            None,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect_err("persistent 416 must fail after bounded retry");
+        assert!(err.contains("416"), "got: {err}");
+        assert_eq!(hits.load(Ordering::Relaxed) - before, 2);
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
