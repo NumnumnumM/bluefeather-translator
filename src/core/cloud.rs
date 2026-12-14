@@ -363,18 +363,22 @@ impl CloudBackend {
                     Some(ref mut f) => Some(*f),
                     None => None,
                 };
-                let content = read_chat_stream(
-                    &mut resp,
-                    cancel,
-                    partial_arg,
-                    self.cumulative_stream,
-                    if self.cumulative_stream {
-                        MAX_CUMULATIVE_STREAM_BYTES
-                    } else {
-                        MAX_SSE_WIRE_BYTES
-                    },
-                )
-                .map_err(CloudPostError::Translation)?;
+                let max_bytes = if self.cumulative_stream {
+                    MAX_CUMULATIVE_STREAM_BYTES
+                } else {
+                    MAX_SSE_WIRE_BYTES
+                };
+                let content = resp
+                    .with_cancel_watcher(cancel, |stream| {
+                        read_chat_stream(
+                            stream,
+                            cancel,
+                            partial_arg,
+                            self.cumulative_stream,
+                            max_bytes,
+                        )
+                    })
+                    .map_err(CloudPostError::Translation)?;
                 return Ok(content);
             }
 
@@ -1455,13 +1459,21 @@ mod tests {
         assert_eq!(c2.proxy_mode(), ProxyMode::Direct);
         assert!(!Arc::ptr_eq(&c1, &c2));
 
-        // Hanging server -> pool.abort_active_requests() must unblock immediately (< 1s)
+        // Hanging server -> wait for TCP accept, then pool.abort_active_requests() must unblock immediately (< 1s)
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let release_srv = Arc::new(AtomicBool::new(false));
         let release_bg = Arc::clone(&release_srv);
+        let (acc_tx, acc_rx) = std::sync::mpsc::channel::<()>();
         let srv = thread::spawn(move || {
-            if let Ok((_conn, _)) = listener.accept() {
+            if let Ok((mut conn, _)) = listener.accept() {
+                if release_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = acc_tx.send(());
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(100)));
+                let mut sink = [0u8; 512];
+                let _ = conn.read(&mut sink);
                 while !release_bg.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(10));
                 }
@@ -1476,10 +1488,9 @@ mod tests {
             backend.complete_instruction("hang", 0.0, None, None)
         });
 
-        let wait_start = Instant::now();
-        while c2.active_request_count() == 0 && wait_start.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(5));
-        }
+        acc_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mock server did not accept WinHTTP connection in time");
         assert!(
             c2.active_request_count() >= 1,
             "expected in-flight request to be tracked by HttpClient"
@@ -1490,6 +1501,7 @@ mod tests {
         let res = req_handle.join().unwrap();
         let elapsed = abort_start.elapsed();
         release_srv.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = srv.join();
 
         assert!(

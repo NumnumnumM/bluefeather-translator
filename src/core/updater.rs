@@ -765,40 +765,42 @@ where
         bytes_per_sec: 0,
     });
 
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("已取消更新下载。".into());
-        }
-        let n = stream.read(&mut buf).map_err(|e| {
-            if cancel.load(Ordering::Relaxed) || e.kind() == std::io::ErrorKind::Interrupted {
-                "已取消更新下载。".to_string()
-            } else if e.kind() == std::io::ErrorKind::TimedOut {
-                "下载更新超时，请检查网络或尝试切换加速镜像。".to_string()
-            } else {
-                format!("下载更新中断：{e}")
+    stream.with_cancel_watcher(Some(cancel), |stream| -> Result<(), String> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("已取消更新下载。".into());
             }
-        })?;
-        if n == 0 {
-            break;
-        }
-        downloaded = downloaded.saturating_add(n as u64);
-        if downloaded > MAX_UPDATE_BYTES {
-            return Err("更新文件体积超出安全上限，已中止下载。".into());
-        }
-        file.write_all(&buf[..n])
-            .map_err(|e| format!("写入更新文件失败：{e}"))?;
-        hasher.update(&buf[..n]);
+            let n = stream.read(&mut buf).map_err(|e| {
+                if cancel.load(Ordering::Relaxed) || e.kind() == std::io::ErrorKind::Interrupted {
+                    "已取消更新下载。".to_string()
+                } else if e.kind() == std::io::ErrorKind::TimedOut {
+                    "下载更新超时，请检查网络或尝试切换加速镜像。".to_string()
+                } else {
+                    format!("下载更新中断：{e}")
+                }
+            })?;
+            if n == 0 {
+                return Ok(());
+            }
+            downloaded = downloaded.saturating_add(n as u64);
+            if downloaded > MAX_UPDATE_BYTES {
+                return Err("更新文件体积超出安全上限，已中止下载。".into());
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("写入更新文件失败：{e}"))?;
+            hasher.update(&buf[..n]);
 
-        if last_emit.elapsed().as_millis() >= 60 {
-            let secs = started.elapsed().as_secs_f64().max(0.05);
-            on_progress(DownloadProgress {
-                downloaded,
-                total,
-                bytes_per_sec: (downloaded as f64 / secs) as u64,
-            });
-            last_emit = Instant::now();
+            if last_emit.elapsed().as_millis() >= 60 {
+                let secs = started.elapsed().as_secs_f64().max(0.05);
+                on_progress(DownloadProgress {
+                    downloaded,
+                    total,
+                    bytes_per_sec: (downloaded as f64 / secs) as u64,
+                });
+                last_emit = Instant::now();
+            }
         }
-    }
+    })?;
     file.sync_all()
         .map_err(|e| format!("刷新更新文件到磁盘失败：{e}"))?;
 

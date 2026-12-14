@@ -348,33 +348,35 @@ pub fn download_model_resumable_with_proxy(
     let mut last_emit_bytes = downloaded;
     on_progress(downloaded, total_bytes);
     let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = file.flush();
-            return Err("已取消下载（已保留断点，下次可续传）。".into());
-        }
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                file.write_all(&buf[..n])
-                    .map_err(|e| format!("写入模型文件失败（磁盘空间不足？）：{e}"))?;
-                downloaded = downloaded.saturating_add(n as u64);
-                if last_emit_time.elapsed() >= PROGRESS_THROTTLE {
-                    on_progress(downloaded, total_bytes.max(downloaded));
-                    last_emit_time = Instant::now();
-                    last_emit_bytes = downloaded;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+    stream.with_cancel_watcher(Some(cancel), |stream| -> Result<(), String> {
+        loop {
+            if cancel.load(Ordering::Relaxed) {
                 let _ = file.flush();
                 return Err("已取消下载（已保留断点，下次可续传）。".into());
             }
-            Err(e) => {
-                let _ = file.flush();
-                return Err(format!("下载中断（已保留断点）：{e}"));
+            match stream.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    file.write_all(&buf[..n])
+                        .map_err(|e| format!("写入模型文件失败（磁盘空间不足？）：{e}"))?;
+                    downloaded = downloaded.saturating_add(n as u64);
+                    if last_emit_time.elapsed() >= PROGRESS_THROTTLE {
+                        on_progress(downloaded, total_bytes.max(downloaded));
+                        last_emit_time = Instant::now();
+                        last_emit_bytes = downloaded;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    let _ = file.flush();
+                    return Err("已取消下载（已保留断点，下次可续传）。".into());
+                }
+                Err(e) => {
+                    let _ = file.flush();
+                    return Err(format!("下载中断（已保留断点）：{e}"));
+                }
             }
         }
-    }
+    })?;
     if downloaded != last_emit_bytes {
         on_progress(downloaded, total_bytes.max(downloaded));
     }

@@ -291,7 +291,8 @@ impl LlamaCppBackend {
             s => return Err(TranslationError::Other(format!("本地模型请求失败（HTTP {s}）。请重试。"))),
         }
         if stream {
-            return read_completion_stream(&mut resp, cancel, on_partial);
+            return resp
+                .with_cancel_watcher(cancel, |s| read_completion_stream(s, cancel, on_partial));
         }
         let raw = resp
             .read_bounded(MAX_RESPONSE_BYTES, cancel)

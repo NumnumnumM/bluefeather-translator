@@ -4837,8 +4837,18 @@ mod tests {
 
         let mut observed_heights = vec![initial_h];
         let mut saw_intermediate_height = false;
+        // Silence OS 16ms TIMER_ANIM during synthetic frame stepping so a slow D2D paint
+        // under heavy parallel test load cannot cause `pump()` to drain 25+ OS timer ticks
+        // in one iteration (leaving `p.anim_running` intact to verify `stop_anim()` at end).
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_ANIM);
+        }
         for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            POPUP_INST.with(|c| {
+                if let Some(p) = c.borrow_mut().as_mut() {
+                    p.last_anim_tick = Some(Instant::now() - std::time::Duration::from_millis(16));
+                }
+            });
             unsafe {
                 SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
             }

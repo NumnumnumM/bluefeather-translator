@@ -700,6 +700,17 @@ impl<'c> HttpResponseStream<'c> {
         self.req.abort();
     }
 
+    /// Run a streaming read loop under a single scoped cancel watcher monitoring `cancel`
+    /// (and the stream's own cancel flag), aborting the WinHTTP handle in `<=10ms` when set.
+    pub fn with_cancel_watcher<T, F>(&mut self, cancel: Option<&AtomicBool>, op: F) -> T
+    where
+        F: FnOnce(&mut Self) -> T,
+    {
+        let slot = Arc::clone(&self.req.slot);
+        let self_cancel = self.cancel;
+        with_cancel_watcher(&slot, cancel, self_cancel, || op(self))
+    }
+
     /// Read immediately available bytes via `WinHttpQueryDataAvailable` + `WinHttpReadData`
     /// so SSE streaming tokens are delivered in real time without waiting to fill a 4KB buffer.
     fn read_chunk_unbuffered(&mut self, dst: &mut [u8]) -> io::Result<usize> {
@@ -769,19 +780,17 @@ impl<'c> HttpResponseStream<'c> {
         max_bytes: usize,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, HttpError> {
-        let slot = Arc::clone(&self.req.slot);
-        let self_cancel = self.cancel;
-        with_cancel_watcher(&slot, cancel, self_cancel, || {
+        self.with_cancel_watcher(cancel, |this| {
             let mut out = Vec::new();
             let mut chunk = [0u8; 8192];
             loop {
-                if self.req.is_aborted()
+                if this.req.is_aborted()
                     || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                    || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    || this.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
                 {
                     return Err(HttpError::Cancelled);
                 }
-                let n = self.read(&mut chunk).map_err(|e| match e.kind() {
+                let n = this.read(&mut chunk).map_err(|e| match e.kind() {
                     io::ErrorKind::Interrupted => HttpError::Cancelled,
                     io::ErrorKind::TimedOut => HttpError::Timeout,
                     _ => HttpError::Network(0),
@@ -841,7 +850,8 @@ fn classify_winhttp_error() -> HttpError {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::mpsc;
     use std::time::Instant;
 
     #[test]
@@ -912,8 +922,13 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let stop_server = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_server);
+        let (acc_tx, acc_rx) = mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = acc_tx.send(());
                 let mut buf = [0u8; 256];
                 let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
                 let _ = s.read(&mut buf);
@@ -934,13 +949,11 @@ mod tests {
                 .map(|_| ())
         });
 
-        // Wait until the request is actively registered
-        let wait_start = Instant::now();
-        while client.active_request_count() == 0 && wait_start.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // Wait until the server actually accepted the TCP connection from WinHTTP
+        acc_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server did not receive WinHTTP connection in time");
         assert_eq!(client.active_request_count(), 1);
-        std::thread::sleep(Duration::from_millis(30));
 
         let abort_start = Instant::now();
         client.abort_active_requests();
@@ -948,6 +961,7 @@ mod tests {
         let elapsed = abort_start.elapsed();
 
         stop_server.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", port));
         let _ = server.join();
 
         assert!(
@@ -969,6 +983,9 @@ mod tests {
         let stop_bg = Arc::clone(&stop_server);
         let server = std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    return;
+                }
                 let mut buf = [0u8; 256];
                 let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
                 let _ = s.read(&mut buf);
@@ -1002,6 +1019,7 @@ mod tests {
         });
 
         stop_server.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", port));
         let _ = server.join();
 
         let err = read_res.expect_err("expected interrupted read");
@@ -1016,8 +1034,13 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let stop_server = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_server);
+        let (acc_tx, acc_rx) = mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                let _ = acc_tx.send(());
                 let mut buf = [0u8; 256];
                 let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
                 let _ = s.read(&mut buf);
@@ -1033,20 +1056,86 @@ mod tests {
         let url = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/slow")).unwrap();
 
         let trigger = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
+            let _ = acc_rx.recv_timeout(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(20));
+            let cancel_at = Instant::now();
             cancel_bg.store(true, Ordering::Relaxed);
+            cancel_at
         });
 
-        let start = Instant::now();
         let res = client.get_json(&url, &[], 30_000, Some(&cancel));
-        let elapsed = start.elapsed();
+        let cancel_at = trigger.join().unwrap();
+        let elapsed = cancel_at.elapsed();
 
         stop_server.store(true, Ordering::Relaxed);
-        let _ = trigger.join();
+        let _ = TcpStream::connect(("127.0.0.1", port));
         let _ = server.join();
 
         assert!(matches!(res, Err(HttpError::Cancelled)), "got {res:?}");
-        assert!(elapsed < Duration::from_millis(600), "cancel took {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "cancel took {elapsed:?}");
+        assert_eq!(client.active_request_count(), 0);
+    }
+
+    #[test]
+    fn cancel_atomic_bool_unblocks_stalled_stream_read_via_with_cancel_watcher() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_server);
+        let (hdr_tx, hdr_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                if stop_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mut buf = [0u8; 256];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = s.read(&mut buf);
+                // Send response headers immediately, then stall forever before body bytes arrive
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\n\r\n";
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.flush();
+                let _ = hdr_tx.send(());
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let client = HttpClient::new().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let url = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/stalled-sse")).unwrap();
+        let mut stream = client
+            .get_download_stream(&url, &[], 30_000, Some(&cancel))
+            .unwrap();
+
+        let trigger = std::thread::spawn(move || {
+            let _ = hdr_rx.recv_timeout(Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(40));
+            let cancel_at = Instant::now();
+            cancel_bg.store(true, Ordering::Relaxed);
+            cancel_at
+        });
+
+        let read_res = stream.with_cancel_watcher(Some(&cancel), |s| {
+            let mut buf = [0u8; 64];
+            s.read(&mut buf)
+        });
+        let cancel_at = trigger.join().unwrap();
+        let elapsed = cancel_at.elapsed();
+        drop(stream);
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+
+        let err = read_res.expect_err("expected interrupted stream read on cancel");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "stream read cancel took too long: {elapsed:?}"
+        );
         assert_eq!(client.active_request_count(), 0);
     }
 
