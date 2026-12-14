@@ -33,14 +33,17 @@ use crate::core::updater::{self, ReleaseInfo, DEFAULT_GITHUB_REPO};
 use crate::core::word_card::{format_word_card_rich, merge_deep_analysis};
 use crate::core::{APP_VERSION, CONTACT_EMAIL, PRODUCT_NAME};
 use crate::platform::clipboard::{
-    copy_formatted_text, paste_replacement_to_foreground, read_clipboard_image_gray,
+    clipboard_has_unicode_text, copy_formatted_text, paste_replacement_to_foreground,
+    read_clipboard_image_gray,
 };
 use crate::platform::hotkeys::{HotkeyEvent, HotkeyManager};
 use crate::platform::lifecycle::{SingleInstance, StartupRegistration};
 use crate::platform::mouse_hook::{MouseEvent, MouseHook};
 use crate::platform::screenshot::{
-    capture_region_gray, check_tesseract_available, crop_snapshots_gray, decode_image_file_gray,
-    is_supported_image_file, run_ocr_with_engine, snapshot_all_monitors, winrt_ocr_available,
+    capture_region_gray, check_tesseract_available, crop_snapshots_bgra_to_gray,
+    decode_image_file_gray, effective_dpi_for_rect, is_supported_image_file, run_ocr_with_engine,
+    run_ocr_with_engine_and_dpi, snapshot_all_monitors_bgra, winrt_ocr_available,
+    MonitorSnapshotBgra,
 };
 use crate::platform::speech::Speech;
 use crate::platform::theme::{
@@ -48,6 +51,7 @@ use crate::platform::theme::{
 };
 use crate::platform::tray::{TrayEvent, TrayIcon};
 use crate::platform::uia::UiaReader;
+use crate::platform::winhttp::ProxyMode;
 use crate::ui::dialogs::{
     confirm_yes_no, open_aligned_reading, open_cloud_model_picker_dialog, open_compare_dialog,
     open_glossary_dialog, open_history_dialog, open_interaction_dialog, open_model_manager_dialog,
@@ -57,14 +61,16 @@ use crate::ui::dialogs::{
     UpdateStatusAction, UpdateStatusKind,
 };
 use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection, WM_APP_EVENT};
-use crate::ui::overlay::{close_screen_overlay, show_screen_overlay_v2, OverlayAction};
+use crate::ui::overlay::{
+    close_screen_overlay, is_overlay_active, show_screen_overlay_v2_with_snapshots, OverlayAction,
+};
 use crate::ui::palette::Palette;
 use crate::ui::popup::{PopupAction, SelectionPopup};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -72,11 +78,14 @@ use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT
 use windows::Win32::UI::Accessibility::{
     SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, IsWindowVisible, KillTimer, MsgWaitForMultipleObjects, PeekMessageW,
-    PostMessageW, PostQuitMessage, SetTimer, TranslateMessage, EVENT_SYSTEM_FOREGROUND, MSG,
-    PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_QUIT,
+    DispatchMessageW, GetAncestor, IsWindowVisible, KillTimer, MsgWaitForMultipleObjects,
+    PeekMessageW, PostMessageW, PostQuitMessage, SetTimer, TranslateMessage,
+    EVENT_SYSTEM_FOREGROUND, GA_ROOT, MSG, PM_REMOVE, QS_ALLINPUT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_KEYDOWN, WM_QUIT,
 };
 
 const TIMER_IDLE_UNLOAD: usize = 1001;
@@ -255,24 +264,24 @@ enum AppEvent {
 #[derive(Clone)]
 struct EventBridge {
     tx: mpsc::Sender<AppEvent>,
-    hwnd: Arc<Mutex<isize>>,
+    hwnd: Arc<AtomicIsize>,
 }
 
 impl EventBridge {
     fn new(tx: mpsc::Sender<AppEvent>) -> Self {
         Self {
             tx,
-            hwnd: Arc::new(Mutex::new(0)),
+            hwnd: Arc::new(AtomicIsize::new(0)),
         }
     }
 
     fn attach_hwnd(&self, hwnd: HWND) {
-        *self.hwnd.lock().unwrap() = hwnd.0 as isize;
+        self.hwnd.store(hwnd.0 as isize, Ordering::Release);
     }
 
     fn send(&self, ev: AppEvent) {
         let _ = self.tx.send(ev);
-        let h = *self.hwnd.lock().unwrap();
+        let h = self.hwnd.load(Ordering::Acquire);
         if h != 0 {
             unsafe {
                 let _ = PostMessageW(HWND(h as _), WM_APP_EVENT, WPARAM(0), LPARAM(0));
@@ -327,6 +336,7 @@ enum UiaTask {
 }
 
 struct UiaWorker {
+    bridge: EventBridge,
     slot: Arc<(Mutex<Option<UiaTask>>, Condvar)>,
     latest_serial: Arc<Mutex<u64>>,
     handle: Option<JoinHandle<()>>,
@@ -338,42 +348,53 @@ impl UiaWorker {
         let latest_serial = Arc::new(Mutex::new(0u64));
         let slot_bg = Arc::clone(&slot);
         let serial_bg = Arc::clone(&latest_serial);
+        let bridge_bg = bridge.clone();
 
         let handle = thread::Builder::new()
             .name("uia-worker".into())
             .spawn(move || {
-                let Ok(reader) = UiaReader::new() else {
-                    return;
-                };
+                // Keep the worker loop alive in graceful fallback mode even if UIA/COM init fails
+                // so `upgrade_rich` and `probe_hover` always reply and never hang the UI.
+                let reader = UiaReader::new().ok();
                 loop {
                     let task = {
                         let (lock, cv) = &*slot_bg;
-                        let mut guard = lock.lock().unwrap();
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         while guard.is_none() {
-                            guard = cv.wait(guard).unwrap();
+                            guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                         }
                         guard.take().unwrap()
                     };
                     match task {
                         UiaTask::Shutdown => break,
                         UiaTask::Hover { serial, hwnd, x, y } => {
+                            let Some(ref reader) = reader else {
+                                bridge_bg.send(AppEvent::UiaHoverResult {
+                                    serial,
+                                    hwnd,
+                                    x,
+                                    y,
+                                    text: None,
+                                });
+                                continue;
+                            };
                             // Brief settle window so target app finishes updating UIA selection range
                             thread::sleep(Duration::from_millis(25));
-                            if *serial_bg.lock().unwrap() != serial {
+                            if *serial_bg.lock().unwrap_or_else(|e| e.into_inner()) != serial {
                                 continue;
                             }
                             let mut found = reader.read(hwnd, x, y, false);
                             if found.is_none() {
                                 thread::sleep(Duration::from_millis(55));
-                                if *serial_bg.lock().unwrap() != serial {
+                                if *serial_bg.lock().unwrap_or_else(|e| e.into_inner()) != serial {
                                     continue;
                                 }
                                 found = reader.read(hwnd, x, y, false);
                             }
-                            if *serial_bg.lock().unwrap() != serial {
+                            if *serial_bg.lock().unwrap_or_else(|e| e.into_inner()) != serial {
                                 continue;
                             }
-                            bridge.send(AppEvent::UiaHoverResult {
+                            bridge_bg.send(AppEvent::UiaHoverResult {
                                 serial,
                                 hwnd,
                                 x,
@@ -388,11 +409,14 @@ impl UiaWorker {
                             y,
                             fallback,
                         } => {
-                            let upgraded = reader
-                                .read(hwnd, x, y, true)
-                                .filter(|r| r.text.trim() == fallback.text.trim())
-                                .unwrap_or(fallback);
-                            bridge.send(AppEvent::UiaRichResult {
+                            let upgraded = match reader {
+                                Some(ref reader) => reader
+                                    .read(hwnd, x, y, true)
+                                    .filter(|r| r.text.trim() == fallback.text.trim())
+                                    .unwrap_or(fallback),
+                                None => fallback,
+                            };
+                            bridge_bg.send(AppEvent::UiaRichResult {
                                 job_id,
                                 text: upgraded,
                             });
@@ -403,6 +427,7 @@ impl UiaWorker {
             .ok();
 
         Self {
+            bridge,
             slot,
             latest_serial,
             handle,
@@ -410,19 +435,36 @@ impl UiaWorker {
     }
 
     fn note_serial(&self, serial: u64) {
-        *self.latest_serial.lock().unwrap() = serial;
+        *self.latest_serial.lock().unwrap_or_else(|e| e.into_inner()) = serial;
     }
 
     fn probe_hover(&self, serial: u64, hwnd: isize, x: i32, y: i32) {
-        *self.latest_serial.lock().unwrap() = serial;
+        *self.latest_serial.lock().unwrap_or_else(|e| e.into_inner()) = serial;
+        if self.handle.is_none() {
+            self.bridge.send(AppEvent::UiaHoverResult {
+                serial,
+                hwnd,
+                x,
+                y,
+                text: None,
+            });
+            return;
+        }
         let (lock, cv) = &*self.slot;
-        *lock.lock().unwrap() = Some(UiaTask::Hover { serial, hwnd, x, y });
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(UiaTask::Hover { serial, hwnd, x, y });
         cv.notify_one();
     }
 
     fn upgrade_rich(&self, job_id: u64, hwnd: isize, x: i32, y: i32, fallback: RichText) {
+        if self.handle.is_none() {
+            self.bridge.send(AppEvent::UiaRichResult {
+                job_id,
+                text: fallback,
+            });
+            return;
+        }
         let (lock, cv) = &*self.slot;
-        *lock.lock().unwrap() = Some(UiaTask::Rich {
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(UiaTask::Rich {
             job_id,
             hwnd,
             x,
@@ -434,7 +476,7 @@ impl UiaWorker {
 
     fn stop(&mut self) {
         let (lock, cv) = &*self.slot;
-        *lock.lock().unwrap() = Some(UiaTask::Shutdown);
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(UiaTask::Shutdown);
         cv.notify_one();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -1296,10 +1338,20 @@ struct App {
 
     // Debounced window geometry
     pending_geom: Option<(i32, i32, i32, i32, bool)>,
+    compare_review_open: bool,
     exiting: bool,
 }
 
 impl App {
+    fn visible_modal_owner(&self) -> HWND {
+        let hwnd = self.main_win.hwnd();
+        if unsafe { IsWindowVisible(hwnd).as_bool() } {
+            hwnd
+        } else {
+            HWND::default()
+        }
+    }
+
     fn alloc_job(&mut self) -> (u64, Arc<AtomicBool>) {
         self.next_job_id += 1;
         (self.next_job_id, Arc::new(AtomicBool::new(false)))
@@ -1308,6 +1360,9 @@ impl App {
     fn cancel_main_job(&mut self) {
         if let Some(j) = self.main_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
+            if self.popup_job.is_none() {
+                self.cloud_pool.abort_active_requests();
+            }
         }
     }
 
@@ -1316,6 +1371,9 @@ impl App {
         self.pending_replace = None;
         if let Some(j) = self.popup_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
+            if self.main_job.is_none() {
+                self.cloud_pool.abort_active_requests();
+            }
         }
         if let Some(j) = self.ocr_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
@@ -1329,7 +1387,8 @@ impl App {
     fn arm_idle_timer(&self) {
         let hwnd = self.main_win.hwnd();
         let mins = self.preferences.idle_minutes;
-        if self.profiles.current().settings.backend == "local"
+        if !self.compare_review_open
+            && self.profiles.current().settings.backend == "local"
             && self.engine.is_ready()
             && mins > 0
         {
@@ -1462,8 +1521,13 @@ impl App {
             self.main_win.with_state(|s| s.checking_update = true);
         }
         let bridge = self.bridge.clone();
+        let proxy_mode = ProxyMode::from_pref(&self.preferences.proxy_mode);
         let _ = thread::Builder::new().name("update-check".into()).spawn(move || {
-            let res = updater::check_latest_release(DEFAULT_GITHUB_REPO, APP_VERSION);
+            let res = updater::check_latest_release_with_proxy(
+                DEFAULT_GITHUB_REPO,
+                APP_VERSION,
+                proxy_mode,
+            );
             bridge.send(AppEvent::UpdateChecked {
                 result: res,
                 silent,
@@ -1475,8 +1539,9 @@ impl App {
         let can_hot_swap = std::env::current_exe()
             .ok()
             .is_some_and(|p| updater::can_hot_swap_exe(&p));
+        let owner = self.visible_modal_owner();
         let outcome = open_update_dialog(
-            self.main_win.hwnd(),
+            owner,
             APP_VERSION,
             &info,
             &self.preferences.update_mirror,
@@ -1966,10 +2031,11 @@ impl App {
         self.popup.dismiss();
         if from_main_window {
             self.main_win.hide();
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(160));
         }
 
-        let snapshots = Arc::new(snapshot_all_monitors());
+        let snapshots = Arc::new(snapshot_all_monitors_bgra());
+        let snaps_for_cb = Arc::clone(&snapshots);
         let bridge = self.bridge.clone();
         let app_dir = self.app_dir.clone();
         let ocr_layout = self.preferences.ocr_layout.clone();
@@ -1980,44 +2046,48 @@ impl App {
             cancel: Arc::clone(&ocr_cancel),
         });
 
-        let overlay_res = show_screen_overlay_v2(ocr_only, move |action, bounds, cursor| match action {
-            OverlayAction::Cancelled => {
-                bridge.send(AppEvent::OcrFinished {
-                    ocr_id,
-                    cursor: POINT::default(),
-                    ocr_only: false,
-                    result: Err("__cancelled__".into()),
-                });
-            }
-            OverlayAction::Translate | OverlayAction::OcrOnly => {
-                let chosen_ocr_only = action == OverlayAction::OcrOnly;
-                let tag = if chosen_ocr_only { "ocr_copy" } else { "ocr_tr" };
-                bridge.send(AppEvent::TranslateWaiting {
-                    id: ocr_id,
-                    origin: JobOrigin::Screenshot,
-                    status: format!("__ocr_start__:{}:{}:{}", tag, cursor.x, cursor.y),
-                });
-                let snaps = Arc::clone(&snapshots);
-                let cancel = Arc::clone(&ocr_cancel);
-                let b2 = bridge.clone();
-                let dir = app_dir.clone();
-                let layout = ocr_layout.clone();
-                let eng = engine_pref.clone();
-                let _ = thread::Builder::new().name("ocr-worker".into()).spawn(move || {
-                    let result = run_ocr_pipeline(&dir, &snaps, bounds, &eng, &layout, &cancel);
-                    b2.send(AppEvent::OcrFinished {
+        let overlay_res = show_screen_overlay_v2_with_snapshots(
+            ocr_only,
+            Some(snapshots.as_slice()),
+            move |action, bounds, cursor| match action {
+                OverlayAction::Cancelled => {
+                    bridge.send(AppEvent::OcrFinished {
                         ocr_id,
-                        cursor,
-                        ocr_only: chosen_ocr_only,
-                        result,
+                        cursor: POINT::default(),
+                        ocr_only: false,
+                        result: Err("__cancelled__".into()),
                     });
-                });
-            }
-        });
+                }
+                OverlayAction::Translate | OverlayAction::OcrOnly => {
+                    let chosen_ocr_only = action == OverlayAction::OcrOnly;
+                    let tag = if chosen_ocr_only { "ocr_copy" } else { "ocr_tr" };
+                    bridge.send(AppEvent::TranslateWaiting {
+                        id: ocr_id,
+                        origin: JobOrigin::Screenshot,
+                        status: format!("__ocr_start__:{}:{}:{}", tag, cursor.x, cursor.y),
+                    });
+                    let snaps = Arc::clone(&snaps_for_cb);
+                    let cancel = Arc::clone(&ocr_cancel);
+                    let b2 = bridge.clone();
+                    let dir = app_dir.clone();
+                    let layout = ocr_layout.clone();
+                    let eng = engine_pref.clone();
+                    let _ = thread::Builder::new().name("ocr-worker".into()).spawn(move || {
+                        let result = run_ocr_pipeline(&dir, &snaps, bounds, &eng, &layout, &cancel);
+                        b2.send(AppEvent::OcrFinished {
+                            ocr_id,
+                            cursor,
+                            ocr_only: chosen_ocr_only,
+                            result,
+                        });
+                    });
+                }
+            },
+        );
 
         if let Err(e) = overlay_res {
             self.ocr_job = None;
-            show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+            show_error(self.visible_modal_owner(), PRODUCT_NAME, &e);
         }
     }
 
@@ -2205,11 +2275,11 @@ impl App {
         let last_selected = Arc::new(Mutex::new(initial_review_profile.clone()));
         let last_selected_cb = Arc::clone(&last_selected);
 
-        let owner = if unsafe { IsWindowVisible(self.main_win.hwnd()).as_bool() } {
-            self.main_win.hwnd()
-        } else {
-            HWND::default()
-        };
+        let owner = self.visible_modal_owner();
+        self.compare_review_open = true;
+        unsafe {
+            let _ = KillTimer(self.main_win.hwnd(), TIMER_IDLE_UNLOAD);
+        }
         let adopted = open_compare_dialog(
             owner,
             &source_text,
@@ -2336,9 +2406,11 @@ impl App {
         );
 
         // Restore active local engine model preference if compare switched local models
+        self.compare_review_open = false;
         let cur_profile = self.profiles.current();
         self.engine.set_model(cur_profile.settings.model_path);
         self.engine.set_preference(&cur_profile.inference_device);
+        self.arm_idle_timer();
 
         // Persist user's preferred review profile when switched to another profile
         if let Ok(chosen) = last_selected.lock() {
@@ -3574,13 +3646,34 @@ impl App {
                 }
             }
             MainAction::EditInteraction => {
-                if let Some(next) =
-                    open_interaction_dialog(self.main_win.hwnd(), &self.interaction, self.palette)
-                {
+                let suspended_hk = self.hotkeys.as_ref().is_some_and(|hk| hk.suspend().is_ok());
+                let edited = open_interaction_dialog(
+                    self.main_win.hwnd(),
+                    &self.interaction,
+                    self.palette,
+                );
+                if let Some(next) = edited {
+                    let mut conflict_msg: Option<String> = None;
                     if let Some(ref hk) = self.hotkeys {
-                        if let Err(e) = hk.reconfigure(next.clone()) {
-                            show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
-                            return;
+                        let report_res = if suspended_hk {
+                            match hk.reconfigure_with_report(next.clone()) {
+                                Ok(_) => hk.resume(),
+                                Err(e) => {
+                                    let _ = hk.resume();
+                                    Err(e)
+                                }
+                            }
+                        } else {
+                            hk.reconfigure_with_report(next.clone())
+                        };
+                        match report_res {
+                            Ok(report) => {
+                                conflict_msg = report.conflict_summary();
+                            }
+                            Err(e) => {
+                                show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+                                return;
+                            }
                         }
                     }
                     if let Err(e) = save_interaction_settings(&next, None) {
@@ -3592,6 +3685,19 @@ impl App {
                     } else {
                         self.interaction = next;
                         self.sync_main_view();
+                        if let Some(warn) = conflict_msg {
+                            self.set_main_status(&warn, true, false);
+                        } else {
+                            self.set_main_status("全局快捷键已更新并生效。", false, true);
+                        }
+                    }
+                } else if suspended_hk {
+                    if let Some(ref hk) = self.hotkeys {
+                        if let Ok(report) = hk.resume() {
+                            if let Some(warn) = report.conflict_summary() {
+                                self.set_main_status(&warn, true, false);
+                            }
+                        }
                     }
                 }
             }
@@ -3726,7 +3832,7 @@ impl App {
             MainAction::HideToTray => {
                 self.main_win.hide();
             }
-            MainAction::ExitApp => {
+            MainAction::ExitApp | MainAction::SessionEnding => {
                 self.shutdown();
             }
             MainAction::Timer(id) => match id {
@@ -3734,7 +3840,10 @@ impl App {
                     unsafe {
                         let _ = KillTimer(self.main_win.hwnd(), TIMER_IDLE_UNLOAD);
                     }
-                    if self.main_job.is_none() && self.popup_job.is_none() {
+                    if self.main_job.is_none()
+                        && self.popup_job.is_none()
+                        && !self.compare_review_open
+                    {
                         self.worker.send(WorkerCmd::IdleUnload);
                     } else {
                         self.arm_idle_timer();
@@ -3907,7 +4016,7 @@ impl App {
                 let src_hwnd = self.popup.source_hwnd();
                 let anchor = self.popup.anchor();
                 if let Some(edited) =
-                    open_source_editor(self.main_win.hwnd(), &sel.text, self.palette)
+                    open_source_editor(self.visible_modal_owner(), &sel.text, self.palette)
                 {
                     self.start_popup_translation(
                         RichText::plain(edited),
@@ -4046,7 +4155,11 @@ impl App {
             }
             PopupAction::AlignedReading => {
                 if !self.popup_segments.is_empty() {
-                    open_aligned_reading(self.main_win.hwnd(), &self.popup_segments, self.palette);
+                    open_aligned_reading(
+                        self.visible_modal_owner(),
+                        &self.popup_segments,
+                        self.palette,
+                    );
                 }
             }
             PopupAction::ToggleFavourite => {
@@ -4108,11 +4221,7 @@ impl App {
             TrayEvent::Screenshot => self.begin_screenshot(false, false),
             TrayEvent::OcrOnly => self.begin_screenshot(false, true),
             TrayEvent::OpenVocab => {
-                let owner = if unsafe { IsWindowVisible(self.main_win.hwnd()).as_bool() } {
-                    self.main_win.hwnd()
-                } else {
-                    HWND::default()
-                };
+                let owner = self.visible_modal_owner();
                 self.open_vocab_review(owner);
             }
             TrayEvent::ToggleSelectionEnabled => {
@@ -4197,6 +4306,8 @@ impl App {
                 self.uia.note_serial(serial);
                 if self.popup.is_visible()
                     && !self.popup.is_pinned()
+                    && !self.popup.is_dragging()
+                    && self.popup.dismiss_on_focus_loss()
                     && !self.popup.contains_point(x, y)
                 {
                     self.cancel_popup_job();
@@ -4263,6 +4374,7 @@ impl App {
         close_screen_overlay();
         self.cancel_main_job();
         self.cancel_popup_job();
+        self.cloud_pool.abort_active_requests();
         self.flush_pending_geom();
         let hwnd = self.main_win.hwnd();
         unsafe {
@@ -4271,6 +4383,7 @@ impl App {
             let _ = KillTimer(hwnd, TIMER_POPUP_COPY_FEEDBACK);
             let _ = KillTimer(hwnd, TIMER_POPUP_SRC_COPY_FEEDBACK);
             let _ = KillTimer(hwnd, TIMER_GEOM_SAVE);
+            let _ = KillTimer(hwnd, TIMER_AUTO_UPDATE_CHECK);
             if !self.fg_hook.0.is_null() {
                 let _ = UnhookWinEvent(self.fg_hook);
             }
@@ -4297,7 +4410,7 @@ impl App {
 
 fn run_ocr_pipeline(
     app_dir: &std::path::Path,
-    snapshots: &[crate::platform::screenshot::MonitorSnapshot],
+    snapshots: &[MonitorSnapshotBgra],
     bounds: RECT,
     engine_pref: &str,
     layout: &str,
@@ -4306,14 +4419,37 @@ fn run_ocr_pipeline(
     if cancel.load(Ordering::Relaxed) {
         return Err("__cancelled__".into());
     }
-    let (w, h, gray) = match crop_snapshots_gray(snapshots, bounds) {
+    let (w, h, gray) = match crop_snapshots_bgra_to_gray(snapshots, bounds) {
         Ok(v) => v,
         Err(_) => capture_region_gray(bounds)?,
     };
     if cancel.load(Ordering::Relaxed) {
         return Err("__cancelled__".into());
     }
-    run_ocr_with_engine(app_dir, w, h, &gray, engine_pref, layout, Some(cancel))
+    let dpi = effective_dpi_for_rect(bounds);
+    run_ocr_with_engine_and_dpi(app_dir, w, h, &gray, engine_pref, layout, dpi, Some(cancel))
+}
+
+fn should_intercept_popup_escape(
+    root_is_popup: bool,
+    root_is_main: bool,
+    popup_visible: bool,
+    popup_pinned: bool,
+    popup_dragging: bool,
+    overlay_active: bool,
+) -> bool {
+    if overlay_active || !popup_visible || popup_dragging {
+        return false;
+    }
+    if root_is_popup {
+        true
+    } else {
+        root_is_main && !popup_pinned
+    }
+}
+
+fn should_hijack_ctrl_v_as_image_ocr(settings_open: bool, clipboard_has_text: bool) -> bool {
+    !settings_open && !clipboard_has_text
 }
 
 fn shorten_label(s: &str, max_chars: usize) -> String {
@@ -4372,7 +4508,9 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let startup = StartupRegistration::current();
     let history = Arc::new(HistoryStore::open(None)?);
     let engine = Arc::new(LocalEngine::new(app_dir.clone()));
-    let cloud_pool = Arc::new(CloudClientPool::new());
+    let cloud_pool = Arc::new(CloudClientPool::new_with_proxy(ProxyMode::from_pref(
+        &preferences.proxy_mode,
+    )));
 
     let active_profile = profiles.current();
     engine.set_model(active_profile.settings.model_path.clone());
@@ -4424,8 +4562,19 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let drain_fn: DrainHandle = Rc::new(RefCell::new(None));
     let drain_for_wnd = Rc::clone(&drain_fn);
     let bridge_main = bridge.clone();
+    let engine_for_end = Arc::clone(&engine);
+    let cloud_for_end = Arc::clone(&cloud_pool);
     let main_win = MainWindow::create(initial_view, move |act| {
         if matches!(act, MainAction::DrainAppEvents) {
+            if let Some(ref f) = *drain_for_wnd.borrow() {
+                f();
+            }
+        } else if matches!(act, MainAction::SessionEnding) {
+            // WM_ENDSESSION is synchronous: abort WinHTTP and tear down llama-server
+            // immediately, then drain shutdown cleanly if not re-entering a modal loop.
+            cloud_for_end.abort_active_requests();
+            engine_for_end.close();
+            bridge_main.send(AppEvent::Main(MainAction::SessionEnding));
             if let Some(ref f) = *drain_for_wnd.borrow() {
                 f();
             }
@@ -4467,10 +4616,13 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     .ok();
 
     let bridge_hk = bridge.clone();
-    let hotkeys = HotkeyManager::start(interaction.clone(), move |he| {
-        bridge_hk.send(AppEvent::Hotkey(he));
-    })
-    .ok();
+    let (hotkeys, hotkey_startup_warning) =
+        match HotkeyManager::start_with_report(interaction.clone(), move |he| {
+            bridge_hk.send(AppEvent::Hotkey(he));
+        }) {
+            Ok((mgr, report)) => (Some(mgr), report.conflict_summary()),
+            Err(err) => (None, Some(format!("全局快捷键启动失败：{err}"))),
+        };
 
     let bridge_mouse = bridge.clone();
     let mouse_hook = MouseHook::start(move |me| {
@@ -4501,6 +4653,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
 
     let main_hwnd = main_win.hwnd();
     let main_source_hwnd = main_win.source_hwnd();
+    let popup_hwnd = popup.hwnd();
     let show_maximized = preferences.maximized;
 
     let app = Rc::new(RefCell::new(App {
@@ -4553,10 +4706,14 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         last_context_sentence: None,
         latest_mouse_serial: 0,
         pending_geom: None,
+        compare_review_open: false,
         exiting: false,
     }));
 
     app.borrow().sync_main_view();
+    if let Some(warn) = hotkey_startup_warning {
+        app.borrow().set_main_status(&warn, true, false);
+    }
     if !background {
         app.borrow().main_win.show(show_maximized);
     }
@@ -4603,6 +4760,35 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
             if msg.message == WM_QUIT {
                 break 'main_loop;
             }
+            // Intercept Esc to dismiss SelectionPopup reliably even when focus is inside
+            // MainWindow or child RichEditBoxes, without stealing Esc from ScreenshotOverlay
+            // or modal dialogs (which run in their own root HWND / nested modal loop).
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+                let root = unsafe {
+                    let anc = GetAncestor(msg.hwnd, GA_ROOT);
+                    if anc.0.is_null() { msg.hwnd } else { anc }
+                };
+                let popup_flags = app.try_borrow().ok().map(|a| {
+                    (
+                        a.popup.is_visible(),
+                        a.popup.is_pinned(),
+                        a.popup.is_dragging(),
+                    )
+                });
+                if let Some((pop_vis, pop_pin, pop_drag)) = popup_flags {
+                    if should_intercept_popup_escape(
+                        root == popup_hwnd,
+                        root == main_hwnd,
+                        pop_vis,
+                        pop_pin,
+                        pop_drag,
+                        is_overlay_active(),
+                    ) {
+                        bridge.send(AppEvent::Popup(PopupAction::Close));
+                        continue;
+                    }
+                }
+            }
             // Intercept Ctrl+Enter inside source RichEdit so it translates cleanly without inserting a newline
             if msg.message == WM_KEYDOWN
                 && msg.hwnd == main_source_hwnd
@@ -4612,13 +4798,16 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
                 bridge.send(AppEvent::Main(MainAction::Translate));
                 continue;
             }
-            // Intercept Ctrl+V in main translation view when clipboard holds an image -> OCR + translate
+            // Intercept Ctrl+V in main translation view when clipboard holds an image (and NOT text) -> OCR + translate
             if msg.message == WM_KEYDOWN
                 && (msg.hwnd == main_source_hwnd || msg.hwnd == main_hwnd)
                 && msg.wParam.0 == (b'V' as usize)
                 && ((unsafe { GetKeyState(VK_CONTROL.0 as i32) } as u16) & 0x8000) != 0
                 && ((unsafe { GetKeyState(VK_MENU.0 as i32) } as u16) & 0x8000) == 0
-                && !app.borrow().main_win.is_settings_open()
+                && should_hijack_ctrl_v_as_image_ocr(
+                    app.borrow().main_win.is_settings_open(),
+                    clipboard_has_unicode_text(),
+                )
             {
                 if let Ok(Some((width, height, gray))) = read_clipboard_image_gray(main_hwnd) {
                     bridge.send(AppEvent::Main(MainAction::OcrClipboardImage {
@@ -4695,5 +4884,73 @@ mod tests {
             format_tray_tooltip(&cloud_empty, default_model),
             "蓝羽翻译 · 云端未配置"
         );
+    }
+
+    #[test]
+    fn event_bridge_is_lock_free_atomic_hwnd() {
+        let (tx, rx) = mpsc::channel::<AppEvent>();
+        let bridge = EventBridge::new(tx);
+        assert_eq!(bridge.hwnd.load(Ordering::Acquire), 0);
+        bridge.attach_hwnd(HWND(0x1234 as _));
+        assert_eq!(bridge.hwnd.load(Ordering::Acquire), 0x1234);
+        // Reset back to 0 so send does not post to a fake HWND
+        bridge.attach_hwnd(HWND::default());
+        bridge.send(AppEvent::SpeechFinished);
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::SpeechFinished)));
+    }
+
+    #[test]
+    fn popup_escape_interception_respects_focus_pin_drag_and_overlay() {
+        // Popup focused (including child RichEdit): closes even if pinned, unless dragging/menu or overlay active
+        assert!(should_intercept_popup_escape(true, false, true, false, false, false));
+        assert!(should_intercept_popup_escape(true, false, true, true, false, false));
+        assert!(!should_intercept_popup_escape(true, false, true, false, true, false));
+        assert!(!should_intercept_popup_escape(true, false, true, false, false, true));
+
+        // MainWindow focused (including child RichEdit): closes unpinned popup, leaves pinned popup alone
+        assert!(should_intercept_popup_escape(false, true, true, false, false, false));
+        assert!(!should_intercept_popup_escape(false, true, true, true, false, false));
+        assert!(!should_intercept_popup_escape(false, true, false, false, false, false));
+        assert!(!should_intercept_popup_escape(false, true, true, false, true, false));
+        assert!(!should_intercept_popup_escape(false, true, true, false, false, true));
+
+        // Unrelated root HWND (e.g. modal dialog): never intercepts Escape
+        assert!(!should_intercept_popup_escape(false, false, true, false, false, false));
+    }
+
+    #[test]
+    fn ctrl_v_image_ocr_guard_skips_when_unicode_text_or_settings_present() {
+        assert!(should_hijack_ctrl_v_as_image_ocr(false, false));
+        assert!(!should_hijack_ctrl_v_as_image_ocr(false, true));
+        assert!(!should_hijack_ctrl_v_as_image_ocr(true, false));
+        assert!(!should_hijack_ctrl_v_as_image_ocr(true, true));
+    }
+
+    #[test]
+    fn uia_worker_without_thread_replies_gracefully_without_hanging() {
+        let (tx, rx) = mpsc::channel::<AppEvent>();
+        let bridge = EventBridge::new(tx);
+        let worker = UiaWorker {
+            bridge,
+            slot: Arc::new((Mutex::new(None), Condvar::new())),
+            latest_serial: Arc::new(Mutex::new(0)),
+            handle: None,
+        };
+        worker.probe_hover(7, 100, 10, 20);
+        match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+            AppEvent::UiaHoverResult { serial, text, .. } => {
+                assert_eq!(serial, 7);
+                assert!(text.is_none());
+            }
+            _ => panic!("expected UiaHoverResult"),
+        }
+        worker.upgrade_rich(9, 100, 10, 20, RichText::plain("fallback"));
+        match rx.recv_timeout(Duration::from_millis(200)).unwrap() {
+            AppEvent::UiaRichResult { job_id, text } => {
+                assert_eq!(job_id, 9);
+                assert_eq!(text.text, "fallback");
+            }
+            _ => panic!("expected UiaRichResult"),
+        }
     }
 }

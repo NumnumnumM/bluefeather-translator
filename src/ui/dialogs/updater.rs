@@ -9,6 +9,7 @@ use super::host::{
     create_fluent_edit, draw_input_shell, get_win_text, rect_contains, repaint_hwnd,
     run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
 };
+use crate::core::config::load_preferences;
 use crate::core::model_manager::format_size_human;
 use crate::core::updater::{
     apply_hot_swap_exe, download_update_asset, validate_update_mirror, DownloadProgress,
@@ -16,7 +17,7 @@ use crate::core::updater::{
 };
 use crate::core::word_card::render_markdown_rich;
 use crate::platform::theme::scale_px;
-use crate::platform::winhttp::HttpClient;
+use crate::platform::winhttp::{HttpClient, ProxyMode};
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
@@ -146,8 +147,9 @@ impl UpdateDialogModel {
         let asset_name = asset.name.clone();
         let total_hint = asset.size_bytes;
 
+        let proxy_mode = ProxyMode::from_pref(&load_preferences(None).proxy_mode);
         std::thread::spawn(move || {
-            let client = match HttpClient::new() {
+            let client = match HttpClient::new_with_proxy(proxy_mode) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = tx.send(DownloadEvent::Error(e));

@@ -1220,6 +1220,12 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
     Ok((width, height, gray))
 }
 
+/// Returns `true` when the Windows clipboard currently contains `CF_UNICODETEXT`
+/// (e.g. plain text or rich Excel/Word/browser copy that also includes a `CF_DIB` preview).
+pub fn clipboard_has_unicode_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() }
+}
+
 /// Read an image (`PNG`, `CF_DIBV5`, or `CF_DIB`) from the Windows clipboard and convert it
 /// directly into top-down 8-bit grayscale `(width, height, Vec<u8>)`.
 ///

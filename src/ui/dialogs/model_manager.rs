@@ -4,11 +4,13 @@
 
 use super::host::{repaint_hwnd, run_fluent_dialog, FluentDialogModel};
 use super::message::{confirm_yes_no, show_error};
+use crate::core::config::load_preferences;
 use crate::core::model_manager::{
-    download_model_resumable, format_size_human, scan_local_models, user_models_dir,
+    download_model_resumable_with_proxy, format_size_human, scan_local_models, user_models_dir,
     LocalModelInfo, MODEL_CATALOG,
 };
 use crate::platform::theme::open_shell_target;
+use crate::platform::winhttp::ProxyMode;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use std::cell::RefCell;
@@ -80,6 +82,7 @@ impl ModelManagerModel {
         let cancel_bg = Arc::clone(&cancel);
         let done_bg = Arc::clone(&done);
         let dest = user_models_dir();
+        let proxy_mode = ProxyMode::from_pref(&load_preferences(None).proxy_mode);
         std::thread::spawn(move || {
             let mut cb = |d: u64, t: u64| {
                 dl_bg.store(d, Ordering::Relaxed);
@@ -87,11 +90,12 @@ impl ModelManagerModel {
                     tot_bg.store(t, Ordering::Relaxed);
                 }
             };
-            let res = download_model_resumable(
+            let res = download_model_resumable_with_proxy(
                 cat.download_url,
                 cat.file_name,
                 &dest,
                 cat.expected_sha256,
+                proxy_mode,
                 &cancel_bg,
                 &mut cb,
             );

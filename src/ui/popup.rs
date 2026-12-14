@@ -1283,6 +1283,7 @@ impl PopupInner {
         self.stop_badge_hide_timer();
         self.hide_tooltip();
         self.mode = PopupMode::Hidden;
+        self.dismiss_on_focus_loss = true;
         self.pinned = false;
         self.show_original = false;
         self.running = false;

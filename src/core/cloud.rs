@@ -9,7 +9,7 @@ use crate::core::backend::{
 use crate::core::config::{
     cloud_completion_url, normalize_base_url, validate_cloud_settings, CloudSettings,
 };
-use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl};
+use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -115,6 +115,7 @@ pub fn is_cumulative_stream_model(model: &str) -> bool {
 /// sessions and re-doing TCP/TLS handshakes.
 #[derive(Default)]
 pub struct CloudClientPool {
+    proxy_mode: Mutex<ProxyMode>,
     client: Mutex<Option<Arc<HttpClient>>>,
 }
 
@@ -123,19 +124,57 @@ impl CloudClientPool {
         Self::default()
     }
 
+    /// Construct a pool configured with an explicit [`ProxyMode`].
+    pub fn new_with_proxy(proxy_mode: ProxyMode) -> Self {
+        Self {
+            proxy_mode: Mutex::new(proxy_mode),
+            client: Mutex::new(None),
+        }
+    }
+
     /// Process-wide shared pool for callers that do not own a dedicated pool.
     pub fn shared() -> &'static Self {
         static SHARED: OnceLock<CloudClientPool> = OnceLock::new();
         SHARED.get_or_init(CloudClientPool::new)
     }
 
+    /// Return the configured [`ProxyMode`] for this pool.
+    pub fn proxy_mode(&self) -> ProxyMode {
+        *self.proxy_mode.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Update the pool's [`ProxyMode`]; if it changed, the cached WinHTTP session
+    /// will be recreated with the new proxy policy on the next request.
+    pub fn set_proxy_mode(&self, proxy_mode: ProxyMode) {
+        let mut mode_guard = self.proxy_mode.lock().unwrap_or_else(|e| e.into_inner());
+        if *mode_guard != proxy_mode {
+            *mode_guard = proxy_mode;
+            let mut client_guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+            *client_guard = None;
+        }
+    }
+
+    /// Immediately abort all active WinHTTP requests on the pooled client (`<1ms`).
+    pub fn abort_active_requests(&self) {
+        let existing = {
+            let guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(Arc::clone)
+        };
+        if let Some(client) = existing {
+            client.abort_active_requests();
+        }
+    }
+
     /// Acquire the pooled `Arc<HttpClient>`, lazily creating it on first use.
     pub fn client(&self) -> Result<Arc<HttpClient>, String> {
+        let mode = *self.proxy_mode.lock().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
+            if existing.proxy_mode() == mode {
+                return Ok(Arc::clone(existing));
+            }
         }
-        let created = Arc::new(HttpClient::new()?);
+        let created = Arc::new(HttpClient::new_with_proxy(mode)?);
         *guard = Some(Arc::clone(&created));
         Ok(created)
     }
@@ -169,7 +208,18 @@ impl CloudBackend {
         api_key: &str,
         timeout_secs: u32,
     ) -> Result<Self, TranslationError> {
-        let client = Arc::new(HttpClient::new().map_err(TranslationError::Other)?);
+        Self::new_with_proxy(base_url, model, api_key, timeout_secs, ProxyMode::Auto)
+    }
+
+    pub fn new_with_proxy(
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        timeout_secs: u32,
+        proxy_mode: ProxyMode,
+    ) -> Result<Self, TranslationError> {
+        let client =
+            Arc::new(HttpClient::new_with_proxy(proxy_mode).map_err(TranslationError::Other)?);
         Self::new_with_client(base_url, model, api_key, timeout_secs, client)
     }
 
@@ -202,6 +252,11 @@ impl CloudBackend {
 
     pub fn http_client(&self) -> &Arc<HttpClient> {
         &self.client
+    }
+
+    /// Immediately abort all active WinHTTP requests on this backend's client (`<1ms`).
+    pub fn abort_active_requests(&self) {
+        self.client.abort_active_requests();
     }
 
     pub fn is_cumulative_stream(&self) -> bool {
@@ -253,9 +308,7 @@ impl CloudBackend {
                 if matches!(resp.status, 429 | 502 | 503 | 504)
                     && retry_attempt < MAX_TRANSIENT_RETRIES
                 {
-                    // Note for app-integrator: pass `resp.retry_after.as_deref()` once
-                    // `HttpResponseStream::retry_after` lands from `platform-runtime-fix`.
-                    let retry_after_header: Option<&str> = None;
+                    let retry_after_header = resp.retry_after.as_deref();
                     let delay = compute_retry_delay_with_fallback(
                         retry_attempt,
                         retry_after_header,
@@ -1387,5 +1440,65 @@ mod tests {
         assert!(reqs[1].1.get("temperature").is_none());
         assert_eq!(reqs[5].0.to_ascii_lowercase(), "text/event-stream");
         let _ = srv.join();
+    }
+
+    #[test]
+    fn cloud_client_pool_proxy_mode_switches_and_aborts_inflight_requests() {
+        let pool = Arc::new(CloudClientPool::new());
+        assert_eq!(pool.proxy_mode(), ProxyMode::Auto);
+        let c1 = pool.client().unwrap();
+        assert_eq!(c1.proxy_mode(), ProxyMode::Auto);
+
+        pool.set_proxy_mode(ProxyMode::Direct);
+        assert_eq!(pool.proxy_mode(), ProxyMode::Direct);
+        let c2 = pool.client().unwrap();
+        assert_eq!(c2.proxy_mode(), ProxyMode::Direct);
+        assert!(!Arc::ptr_eq(&c1, &c2));
+
+        // Hanging server -> pool.abort_active_requests() must unblock immediately (< 1s)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let release_srv = Arc::new(AtomicBool::new(false));
+        let release_bg = Arc::clone(&release_srv);
+        let srv = thread::spawn(move || {
+            if let Ok((_conn, _)) = listener.accept() {
+                while !release_bg.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let pool_bg = Arc::clone(&pool);
+        let req_handle = thread::spawn(move || {
+            let backend = pool_bg
+                .backend(&format!("http://127.0.0.1:{port}/v1"), "gpt-4o-mini", "", 30)
+                .unwrap();
+            backend.complete_instruction("hang", 0.0, None, None)
+        });
+
+        let wait_start = Instant::now();
+        while c2.active_request_count() == 0 && wait_start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            c2.active_request_count() >= 1,
+            "expected in-flight request to be tracked by HttpClient"
+        );
+
+        let abort_start = Instant::now();
+        pool.abort_active_requests();
+        let res = req_handle.join().unwrap();
+        let elapsed = abort_start.elapsed();
+        release_srv.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+
+        assert!(
+            matches!(res, Err(TranslationError::Cancelled)),
+            "expected Cancelled after abort_active_requests, got: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "abort_active_requests took too long: {elapsed:?}"
+        );
     }
 }

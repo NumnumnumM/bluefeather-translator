@@ -2,7 +2,7 @@
 
 use crate::core::config::app_data_dir;
 use crate::core::crypto::Sha256Hasher;
-use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl};
+use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -225,6 +225,27 @@ pub fn download_model_resumable(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> Result<PathBuf, String> {
+    download_model_resumable_with_proxy(
+        url_str,
+        file_name,
+        dest_dir,
+        expected_sha256,
+        ProxyMode::Auto,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Same as [`download_model_resumable`], using an explicit WinHTTP [`ProxyMode`].
+pub fn download_model_resumable_with_proxy(
+    url_str: &str,
+    file_name: &str,
+    dest_dir: &Path,
+    expected_sha256: Option<&str>,
+    proxy_mode: ProxyMode,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消下载。".into());
     }
@@ -233,7 +254,7 @@ pub fn download_model_resumable(
     let part_path = dest_dir.join(format!("{file_name}.part"));
 
     let parsed = ParsedUrl::parse(url_str)?;
-    let client = HttpClient::new()?;
+    let client = HttpClient::new_with_proxy(proxy_mode)?;
 
     // Bounded loop (at most 1 clean restart from offset 0 on HTTP 416 or mismatched 206 Content-Range).
     let mut force_restart = false;
@@ -263,9 +284,7 @@ pub fn download_model_resumable(
 
             match stream.status {
                 206 => {
-                    // Note for app-integrator: pass `stream.content_range.as_deref()` once
-                    // `HttpResponseStream::content_range` lands from `platform-runtime-fix`.
-                    let content_range_header: Option<&str> = None;
+                    let content_range_header = stream.content_range.as_deref();
                     match validate_resume_content_range(content_range_header, existing_len) {
                         Ok(range_total) => {
                             let total = range_total
@@ -672,6 +691,76 @@ mod tests {
         assert!(err.contains("416"), "got: {err}");
         assert_eq!(hits.load(Ordering::Relaxed) - before, 2);
 
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_206_mismatched_content_range_triggers_clean_restart() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let full_payload = b"GGUF-clean-restarted-model-payload".to_vec();
+        let payload_bg = full_payload.clone();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut has_range = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if line.to_ascii_lowercase().starts_with("range:") {
+                        has_range = true;
+                    }
+                }
+                hits_bg.fetch_add(1, Ordering::Relaxed);
+                if has_range {
+                    // Intentionally lie about start offset (bytes 0-... instead of bytes 10-...)
+                    let bad = b"corrupted-slice";
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bad.len() - 1,
+                        payload_bg.len(),
+                        bad.len()
+                    );
+                    let _ = conn.write_all(hdr.as_bytes());
+                    let _ = conn.write_all(bad);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_bg.len()
+                    );
+                    let _ = conn.write_all(hdr.as_bytes());
+                    let _ = conn.write_all(&payload_bg);
+                }
+                let _ = conn.flush();
+            }
+        });
+
+        let dir = tmp_dir("206-range");
+        fs::write(dir.join("resume.gguf.part"), b"0123456789").unwrap();
+        let cancel = AtomicBool::new(false);
+        let path = download_model_resumable(
+            &format!("http://127.0.0.1:{port}/resume.gguf"),
+            "resume.gguf",
+            &dir,
+            None,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("mismatched 206 Content-Range must cleanly restart and succeed");
+
+        assert_eq!(hits.load(Ordering::Relaxed), 2);
+        assert_eq!(fs::read(&path).unwrap(), full_payload);
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
     }

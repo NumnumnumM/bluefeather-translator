@@ -5,7 +5,7 @@
 //! - Supports 2-second `.exe` hot-swap restart (`exe -> exe.old`) with atomic rollback AND silent Inno Setup upgrade.
 
 use crate::core::crypto::Sha256Hasher;
-use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl};
+use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -507,14 +507,23 @@ pub fn parse_github_release_json(raw: &[u8]) -> Result<ReleaseInfo, String> {
 }
 
 /// Check GitHub Releases for a newer version of `repo` (defaults to
-/// `NumnumnumM/bluefeather-translator` when `repo` is empty).
+/// `NumnumnumM/bluefeather-translator` when `repo` is empty) using [`ProxyMode::Auto`].
 pub fn check_latest_release(
     repo: &str,
     current_version: &str,
 ) -> Result<Option<ReleaseInfo>, String> {
+    check_latest_release_with_proxy(repo, current_version, ProxyMode::Auto)
+}
+
+/// Check GitHub Releases for a newer version of `repo` using an explicit [`ProxyMode`].
+pub fn check_latest_release_with_proxy(
+    repo: &str,
+    current_version: &str,
+    proxy_mode: ProxyMode,
+) -> Result<Option<ReleaseInfo>, String> {
     let slug = validate_github_repo(repo)?;
     let endpoint = format!("https://api.github.com/repos/{slug}/releases/latest");
-    let client = HttpClient::new()?;
+    let client = HttpClient::new_with_proxy(proxy_mode)?;
     check_latest_release_from_url(&endpoint, current_version, &client)
 }
 
