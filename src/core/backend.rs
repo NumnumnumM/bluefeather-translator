@@ -2,6 +2,9 @@
 //! glossary literal protection, `<mtfN>` inline style alignment, `<think>`/`<answer>`
 //! wrapper stripping, and throttled streaming callbacks.
 
+use crate::core::cloud::{should_use_vision, CloudClientPool};
+pub use crate::core::cloud::VisionMode;
+use crate::core::config::{validate_cloud_settings, ModelSettings};
 use crate::core::document::{split_passage, translation_ranges};
 use crate::core::glossary::{protect_literals, Glossary};
 use crate::core::languages::{
@@ -24,6 +27,7 @@ pub enum TranslationError {
     Cancelled,
     Content(String),
     Limit(String),
+    VisionUnsupported(String),
     Other(String),
 }
 
@@ -31,12 +35,19 @@ impl TranslationError {
     pub fn message(&self) -> &str {
         match self {
             Self::Cancelled => "已取消翻译。",
-            Self::Content(m) | Self::Limit(m) | Self::Other(m) => m,
+            Self::Content(m)
+            | Self::Limit(m)
+            | Self::VisionUnsupported(m)
+            | Self::Other(m) => m,
         }
     }
 
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
+    }
+
+    pub fn is_vision_unsupported(&self) -> bool {
+        matches!(self, Self::VisionUnsupported(_))
     }
 }
 
@@ -170,6 +181,29 @@ pub trait TranslationEngine {
         cancel: Option<&AtomicBool>,
         on_partial: Option<&mut dyn FnMut(&str)>,
     ) -> Result<String, TranslationError>;
+
+    /// Returns `true` when this engine supports direct multimodal Vision-LLM screenshot
+    /// translation under `mode`. Defaults to `false` (e.g. local GGUF text-only engine).
+    fn supports_vision(&self, _mode: VisionMode) -> bool {
+        false
+    }
+
+    /// Directly translate a PNG screenshot via multimodal Vision-LLM with streaming callbacks.
+    /// Defaults to `Err(TranslationError::VisionUnsupported(_))` so local text-only engines
+    /// transparently fall back to OCR + text translation.
+    fn stream_translate_image(
+        &self,
+        _png_bytes: &[u8],
+        _target: &str,
+        _tone: Option<&str>,
+        _glossary: Option<&Glossary>,
+        _cancel: Option<&AtomicBool>,
+        _on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        Err(TranslationError::VisionUnsupported(
+            "当前本地引擎不支持多模态图片直译，将自动回退至 OCR 识别翻译。".into(),
+        ))
+    }
 
     fn translate_plain(
         &self,
@@ -456,6 +490,84 @@ pub trait TranslationEngine {
         }
         check_cancelled(cancel)?;
         Ok(RichText::join(&fragments))
+    }
+}
+
+/// Facade over the active translation profile (`local` GGUF vs `cloud` OpenAI-compatible API)
+/// that checks Vision-LLM eligibility and dispatches streaming multimodal screenshot translation
+/// through a shared [`CloudClientPool`].
+pub struct TranslationBackend<'a> {
+    settings: &'a ModelSettings,
+    cloud_pool: &'a CloudClientPool,
+    timeout_secs: u32,
+}
+
+impl<'a> TranslationBackend<'a> {
+    pub fn new(settings: &'a ModelSettings, cloud_pool: &'a CloudClientPool) -> Self {
+        Self {
+            settings,
+            cloud_pool,
+            timeout_secs: 120,
+        }
+    }
+
+    pub fn with_timeout_secs(mut self, timeout_secs: u32) -> Self {
+        self.timeout_secs = timeout_secs;
+        self
+    }
+
+    /// Returns `true` if the active backend is a configured cloud profile eligible for
+    /// Vision-LLM direct screenshot translation under `mode` (always `false` for the local
+    /// GGUF engine, when `mode == VisionMode::Off`, or when cloud credentials are unavailable).
+    pub fn supports_vision(&self, mode: VisionMode) -> bool {
+        if self.settings.backend != "cloud" {
+            return false;
+        }
+        if self.settings.cloud.credential_unavailable
+            || self.settings.cloud.base_url.trim().is_empty()
+        {
+            return false;
+        }
+        should_use_vision(mode, &self.settings.cloud.model)
+    }
+
+    /// Stream direct multimodal screenshot translation via [`CloudClientPool`].
+    ///
+    /// Returns `Err(TranslationError::VisionUnsupported(_))` cleanly when the local GGUF engine
+    /// is active, when `mode` disables vision for the active model, or when the remote endpoint
+    /// rejects multimodal `image_url` inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_translate_image(
+        &self,
+        mode: VisionMode,
+        png_bytes: &[u8],
+        target: &str,
+        tone: Option<&str>,
+        glossary: Option<&Glossary>,
+        cancel: Option<&AtomicBool>,
+        on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        check_cancelled(cancel)?;
+        if self.settings.backend != "cloud" {
+            return Err(TranslationError::VisionUnsupported(
+                "当前为本地 GGUF 引擎，不支持多模态图片直译，将自动回退至 OCR 识别翻译。".into(),
+            ));
+        }
+        if !should_use_vision(mode, &self.settings.cloud.model) {
+            return Err(TranslationError::VisionUnsupported(format!(
+                "当前模型「{}」未启用多模态图片直译，将自动回退至 OCR 识别翻译。",
+                self.settings.cloud.model
+            )));
+        }
+        let validated =
+            validate_cloud_settings(&self.settings.cloud).map_err(TranslationError::Other)?;
+        let cloud = self.cloud_pool.backend(
+            &validated.base_url,
+            &validated.model,
+            &validated.api_key,
+            self.timeout_secs,
+        )?;
+        cloud.stream_translate_image(png_bytes, target, tone, glossary, cancel, on_partial)
     }
 }
 

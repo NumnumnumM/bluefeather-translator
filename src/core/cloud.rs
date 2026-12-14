@@ -9,7 +9,12 @@ use crate::core::backend::{
 use crate::core::config::{
     cloud_completion_url, normalize_base_url, validate_cloud_settings, CloudSettings,
 };
+use crate::core::glossary::{Glossary, MAX_PROMPT_TERMS};
+use crate::core::languages::language_label;
+use crate::core::prompt::TranslationTone;
+use crate::platform::screenshot::{encode_png_data_uri, PNG_SIGNATURE};
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
+use std::collections::HashSet;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,6 +29,7 @@ pub const MAX_SSE_WIRE_BYTES: usize = 16 * MAX_RESPONSE_BYTES;
 pub const MAX_CUMULATIVE_STREAM_BYTES: usize = 64 * MAX_RESPONSE_BYTES;
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const MAX_VISION_PNG_BYTES: usize = 20 * 1024 * 1024;
 const MAX_TRANSIENT_RETRIES: u32 = 2;
 const MAX_RETRY_AFTER_SECS: u64 = 15;
 const MAX_ERROR_DETAIL_CHARS: usize = 240;
@@ -108,6 +114,311 @@ pub fn is_cumulative_stream_model(model: &str) -> bool {
     };
     let tier = rest.split('-').next().unwrap_or("");
     matches!(tier, "plus" | "turbo" | "flash" | "lite" | "max" | "pro")
+}
+
+/// Strategy for multimodal Vision-LLM direct screenshot translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VisionMode {
+    /// Automatically use direct Vision-LLM when the configured cloud model looks multimodal,
+    /// transparently falling back to local OCR + text translation otherwise.
+    #[default]
+    Auto,
+    /// Always attempt direct Vision-LLM for cloud profiles (falling back to OCR if the endpoint
+    /// rejects `image_url`).
+    Always,
+    /// Disable Vision-LLM screenshot upload and always use local OCR + text translation.
+    Off,
+}
+
+/// Choice table for settings UI selectors (`(pref_code, display_label)`).
+pub const VISION_MODE_CHOICES: &[(&str, &str)] = &[
+    ("auto", "自动（识别多模态模型）"),
+    ("always", "始终直译（Vision）"),
+    ("off", "关闭（仅本地 OCR）"),
+];
+
+impl VisionMode {
+    pub fn from_pref(pref: &str) -> Self {
+        match pref.trim().to_ascii_lowercase().as_str() {
+            "always" | "on" | "force" => Self::Always,
+            "off" | "disabled" | "ocr" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_pref(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动（识别多模态模型）",
+            Self::Always => "始终直译（Vision）",
+            Self::Off => "关闭（仅本地 OCR）",
+        }
+    }
+}
+
+/// Heuristic detector for common OpenAI-compatible Vision-LLM model identifiers
+/// (OpenAI GPT-4o/4.1/5/o1/o3/o4, Qwen-VL/QVQ, Gemini, Claude 3/4, GLM-4V/4.xV,
+/// Kimi K2.5, Pixtral, LLaVA, InternVL, MiniCPM-V, and `-vision`/`-vl`/`vl-` tokens),
+/// while rejecting text-only models such as `qwen-mt-plus`, `deepseek-chat`,
+/// `deepseek-r1`, `gpt-3.5-turbo`, and `qwen2.5-7b-instruct`.
+pub fn is_likely_vision_model(model: &str) -> bool {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let tail = trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if tail.is_empty() {
+        return false;
+    }
+
+    let tokens: Vec<&str> = tail
+        .split(['-', '_', ':', ' ', '.'])
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "embedding"
+                | "embeddings"
+                | "embed"
+                | "rerank"
+                | "reranker"
+                | "whisper"
+                | "tts"
+                | "stt"
+                | "moderation"
+        )
+    }) {
+        return false;
+    }
+
+    let has_prefix_bound = |s: &str, prefix: &str| -> bool {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            rest.is_empty()
+                || rest.starts_with('-')
+                || rest.starts_with('_')
+                || rest.starts_with(':')
+                || rest.starts_with('.')
+                || rest.starts_with(' ')
+        } else {
+            false
+        }
+    };
+
+    let base = tail.split(':').next().unwrap_or(&tail);
+
+    // 1. OpenAI multimodal families
+    if has_prefix_bound(base, "gpt-4o")
+        || has_prefix_bound(base, "chatgpt-4o")
+        || has_prefix_bound(base, "gpt-4.1")
+        || has_prefix_bound(base, "gpt-4.5")
+        || has_prefix_bound(base, "gpt-5")
+        || has_prefix_bound(base, "o1")
+        || has_prefix_bound(base, "o3")
+        || has_prefix_bound(base, "o4")
+    {
+        return true;
+    }
+
+    // 2. Qwen multimodal families (Qwen-VL, Qwen2/2.5/3-VL, QVQ, Qwen-Omni)
+    if has_prefix_bound(base, "qwen-vl")
+        || has_prefix_bound(base, "qwen2-vl")
+        || has_prefix_bound(base, "qwen2.5-vl")
+        || has_prefix_bound(base, "qwen2.5vl")
+        || has_prefix_bound(base, "qwen3-vl")
+        || has_prefix_bound(base, "qwen3vl")
+        || has_prefix_bound(base, "qvq")
+        || (base.starts_with("qwen") && tokens.contains(&"omni"))
+    {
+        return true;
+    }
+
+    // 3. Google Gemini (non-embedding)
+    if has_prefix_bound(base, "gemini") {
+        return true;
+    }
+
+    // 4. Anthropic Claude 3 & 4
+    if has_prefix_bound(base, "claude-3")
+        || has_prefix_bound(base, "claude-4")
+        || has_prefix_bound(base, "claude-sonnet-4")
+        || has_prefix_bound(base, "claude-opus-4")
+        || has_prefix_bound(base, "claude-haiku-4")
+    {
+        return true;
+    }
+
+    // 5. Zhipu GLM vision models (`glm-4v`, `glm-4.1v`, `glm-4.5v`, `glm-4.6v`, `glm-5v`, ...)
+    if let Some(after_glm) = base.strip_prefix("glm-") {
+        let bytes = after_glm.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > 0 && i < bytes.len() && bytes[i] == b'.' {
+            let dot = i;
+            i += 1;
+            let mut frac = 0;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+                frac += 1;
+            }
+            if frac == 0 {
+                i = dot;
+            }
+        }
+        if i > 0 && i < bytes.len() && bytes[i] == b'v' {
+            let after_v = &after_glm[i + 1..];
+            if after_v.is_empty()
+                || after_v.starts_with('-')
+                || after_v.starts_with('_')
+                || after_v.starts_with(':')
+            {
+                return true;
+            }
+        }
+    }
+
+    // 6. Moonshot Kimi K2.5
+    if has_prefix_bound(base, "kimi-k2.5") {
+        return true;
+    }
+
+    // 7. Popular open-weight / third-party VLMs
+    if has_prefix_bound(base, "pixtral")
+        || has_prefix_bound(base, "llava")
+        || has_prefix_bound(base, "bakllava")
+        || base.strip_prefix("internvl").is_some_and(|rest| {
+            rest.is_empty()
+                || rest
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.' | b':'))
+        })
+        || has_prefix_bound(base, "minicpm-v")
+        || has_prefix_bound(base, "minicpm-o")
+        || base.starts_with("cogvlm")
+        || has_prefix_bound(base, "molmo")
+        || has_prefix_bound(base, "paligemma")
+        || has_prefix_bound(base, "step-1v")
+        || has_prefix_bound(base, "step-1o")
+    {
+        return true;
+    }
+
+    // 8. Generic delimiter-bounded `-vision`, `vl-` / `-vl`, `vl2`..`vl9`, `vlm`, `multimodal`
+    for &tok in &tokens {
+        if matches!(tok, "vision" | "vl" | "vlm" | "multimodal") {
+            return true;
+        }
+        if let Some(after_vl) = tok.strip_prefix("vl") {
+            if !after_vl.is_empty() && after_vl.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Decide whether a cloud model should use direct multimodal Vision-LLM translation under `mode`.
+pub fn should_use_vision(mode: VisionMode, model: &str) -> bool {
+    match mode {
+        VisionMode::Off => false,
+        VisionMode::Always => !model.trim().is_empty(),
+        VisionMode::Auto => is_likely_vision_model(model),
+    }
+}
+
+/// Build the `(system_prompt, user_text)` pair for direct multimodal screenshot translation,
+/// honoring target language (including `"auto"` CN↔EN), tone preset, and active glossary terms.
+pub fn build_vision_prompts(
+    target: &str,
+    tone: Option<&str>,
+    glossary: Option<&Glossary>,
+) -> Result<(String, String), TranslationError> {
+    let Some(target_label) = language_label(target) else {
+        return Err(TranslationError::Other("请选择支持的目标语言。".into()));
+    };
+
+    let (target_rule, user_text) = if target == "auto" {
+        (
+            "如果截图中的主要文字为中文，请直接翻译为英语；如果主要文字为其他语言，请直接翻译为简体中文。"
+                .to_string(),
+            "请直接识别并翻译这张截图中的全部可见文字（中文译为英语，其他语言译为简体中文）。只输出译文。"
+                .to_string(),
+        )
+    } else {
+        (
+            format!("请将截图中的全部可见文字直接翻译为{target_label}。"),
+            format!("请直接识别并翻译这张截图中的全部可见文字为{target_label}。只输出译文。"),
+        )
+    };
+
+    let mut system = String::from(
+        "你是专业、精准的多模态截屏翻译助手。请完整识别并忠实翻译截图中的所有可见文字，\
+         包括正文段落、标题、数学公式、表格、代码注释以及软件界面标签/按钮，并尽量保留原有的段落、列表和表格结构。\n",
+    );
+    system.push_str(&target_rule);
+
+    if glossary.is_none_or(|g| g.protect_literals) {
+        system.push_str("\n请准确保留数学公式、代码标识符、命令行、URL 与专有名词。");
+    }
+
+    if let Some(tone_code) = tone {
+        if let Some(guide) = TranslationTone::from_code(tone_code).guidance() {
+            system.push_str("\n风格要求：");
+            system.push_str(guide);
+        }
+    }
+
+    if let Some(g) = glossary {
+        let mut lines: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let active: Vec<_> = if target == "auto" {
+            let mut combined = g.active_entries("zh");
+            combined.extend(g.active_entries("en"));
+            combined
+        } else {
+            g.active_entries(target)
+        };
+        for entry in active {
+            let key = entry.source.to_lowercase();
+            if !seen.insert(key) {
+                continue;
+            }
+            if entry.translation.is_empty() {
+                lines.push(format!("- \"{}\" -> 保持原文不译", entry.source));
+            } else {
+                lines.push(format!("- \"{}\" -> \"{}\"", entry.source, entry.translation));
+            }
+            if lines.len() >= MAX_PROMPT_TERMS {
+                break;
+            }
+        }
+        if !lines.is_empty() {
+            system.push_str("\n术语表约束（截图中出现以下术语时请严格采用对应译法）：\n");
+            system.push_str(&lines.join("\n"));
+        }
+    }
+
+    system.push_str(
+        "\n严格要求：只输出最终译文，不要复述原文，不要添加“翻译如下”“截图内容为”等寒暄、说明或多余的代码块包裹。",
+    );
+
+    Ok((system, user_text))
 }
 
 /// Thread-safe WinHTTP session pool that reuses a single `Arc<HttpClient>`
@@ -201,6 +512,9 @@ pub struct CloudBackend {
     timeout_ms: u32,
 }
 
+/// Alias for [`CloudBackend`] representing an OpenAI-compatible cloud Chat Completions client.
+pub type CloudClient = CloudBackend;
+
 impl CloudBackend {
     pub fn new(
         base_url: &str,
@@ -263,16 +577,175 @@ impl CloudBackend {
         self.cumulative_stream
     }
 
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Returns `true` when this cloud client's model should use direct Vision-LLM under `mode`.
+    pub fn supports_vision(&self, mode: VisionMode) -> bool {
+        should_use_vision(mode, &self.model)
+    }
+
     pub fn test_connection(&self, cancel: Option<&AtomicBool>) -> Result<(), TranslationError> {
         self.complete_instruction("Reply with OK.", 0.0, cancel, None)?;
         Ok(())
     }
 
+    /// Stream direct multimodal screenshot translation over OpenAI-compatible Chat Completions
+    /// (`messages` with system prompt + user `[text, image_url]` content array), reusing SSE
+    /// streaming, cancellation, 16 MiB frame budget, 429/5xx retries, and timeout handling.
+    ///
+    /// Returns `Err(TranslationError::VisionUnsupported(_))` when the remote endpoint rejects
+    /// `image_url` / multimodal inputs with HTTP 400/422 so callers can seamlessly fall back to OCR.
+    pub fn stream_translate_image(
+        &self,
+        png_bytes: &[u8],
+        target: &str,
+        tone: Option<&str>,
+        glossary: Option<&Glossary>,
+        cancel: Option<&AtomicBool>,
+        on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        check_cancelled(cancel)?;
+        let messages = build_vision_messages(png_bytes, target, tone, glossary)?;
+        let temp = if glossary.is_some_and(|g| !g.entries.is_empty()) {
+            0.0
+        } else {
+            0.2
+        };
+        self.complete_chat_messages(messages, temp, true, true, cancel, on_partial)
+    }
+
+    /// Non-streaming multimodal screenshot translation over OpenAI-compatible Chat Completions.
+    pub fn translate_image(
+        &self,
+        png_bytes: &[u8],
+        target: &str,
+        tone: Option<&str>,
+        glossary: Option<&Glossary>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, TranslationError> {
+        check_cancelled(cancel)?;
+        let messages = build_vision_messages(png_bytes, target, tone, glossary)?;
+        let temp = if glossary.is_some_and(|g| !g.entries.is_empty()) {
+            0.0
+        } else {
+            0.2
+        };
+        self.complete_chat_messages(messages, temp, false, true, cancel, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_chat_messages(
+        &self,
+        messages: serde_json::Value,
+        temperature: f32,
+        stream_initially: bool,
+        is_vision_request: bool,
+        cancel: Option<&AtomicBool>,
+        mut on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        let mut use_stream = stream_initially;
+        let mut include_temperature = temperature.is_finite();
+        let rounded_temp = if temperature.is_finite() {
+            let clamped = temperature.clamp(0.0, 2.0) as f64;
+            (clamped * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+        let make_payload = |stream: bool, with_temp: bool| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("model".into(), serde_json::Value::String(self.model.clone()));
+            obj.insert("messages".into(), messages.clone());
+            obj.insert("stream".into(), serde_json::Value::Bool(stream));
+            if with_temp {
+                if let Some(num) = serde_json::Number::from_f64(rounded_temp) {
+                    obj.insert("temperature".into(), serde_json::Value::Number(num));
+                }
+            }
+            serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap()
+        };
+
+        let mut retried_no_temp = false;
+        let mut retried_no_stream = false;
+        let response = loop {
+            let payload = make_payload(use_stream, include_temperature);
+            let partial_arg: Option<&mut dyn FnMut(&str)> = if use_stream {
+                match on_partial {
+                    Some(ref mut f) => Some(*f),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match self.post_chat(
+                &payload,
+                use_stream,
+                include_temperature,
+                is_vision_request,
+                cancel,
+                partial_arg,
+            ) {
+                Ok(v) => break v,
+                Err(CloudPostError::TemperatureUnsupported) if !retried_no_temp => {
+                    retried_no_temp = true;
+                    include_temperature = false;
+                }
+                Err(CloudPostError::StreamingUnavailable) if !retried_no_stream => {
+                    retried_no_stream = true;
+                    use_stream = false;
+                }
+                Err(CloudPostError::Translation(t)) => return Err(t),
+                Err(_) => return Err(TranslationError::Other("云端 API 未接受请求。".into())),
+            }
+        };
+
+        let choice = response
+            .get("choices")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                TranslationError::Other(
+                    "云端 API 返回了不兼容的响应。请检查 API 地址和模型名称。".into(),
+                )
+            })?;
+        match choice.get("finish_reason").and_then(|v| v.as_str()) {
+            Some("length") => {
+                return Err(TranslationError::Limit(
+                    "云端模型达到单次输出上限，请缩短原文后重试。".into(),
+                ))
+            }
+            Some("content_filter") => {
+                return Err(TranslationError::Other(
+                    "云端模型未返回译文，服务限制了本次请求。".into(),
+                ))
+            }
+            _ => {}
+        }
+        let message = choice
+            .get("message")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| TranslationError::Other("云端模型未返回可用的译文。".into()))?;
+        if message
+            .get("refusal")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            return Err(TranslationError::Other("云端模型未返回可用的译文。".into()));
+        }
+        let content = extract_message_content(message)
+            .ok_or_else(|| TranslationError::Content("云端模型未返回可用的译文。".into()))?;
+        clean_translation_text(&content)
+            .map_err(|_| TranslationError::Content("云端模型未返回可用的译文。".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn post_chat(
         &self,
         body: &[u8],
         stream_requested: bool,
         include_temperature: bool,
+        is_vision_request: bool,
         cancel: Option<&AtomicBool>,
         mut on_partial: Option<&mut dyn FnMut(&str)>,
     ) -> Result<serde_json::Value, CloudPostError> {
@@ -304,6 +777,17 @@ impl CloudBackend {
                     .unwrap_or_default();
                 check_cancelled(cancel).map_err(CloudPostError::Translation)?;
                 let err_info = extract_api_error_info(&err_raw);
+                let fallback_raw_text = if err_info.message.is_none() {
+                    std::str::from_utf8(&err_raw)
+                        .ok()
+                        .and_then(sanitize_error_detail)
+                } else {
+                    None
+                };
+                let effective_msg = err_info
+                    .message
+                    .as_deref()
+                    .or(fallback_raw_text.as_deref());
 
                 if matches!(resp.status, 429 | 502 | 503 | 504)
                     && retry_attempt < MAX_TRANSIENT_RETRIES
@@ -321,13 +805,10 @@ impl CloudBackend {
 
                 if resp.status == 413
                     || (matches!(resp.status, 400 | 422)
-                        && is_context_length_error(
-                            err_info.code.as_deref(),
-                            err_info.message.as_deref(),
-                        ))
+                        && is_context_length_error(err_info.code.as_deref(), effective_msg))
                 {
                     return Err(CloudPostError::Translation(TranslationError::Limit(
-                        format_context_limit_error(err_info.message.as_deref()),
+                        format_context_limit_error(effective_msg),
                     )));
                 }
 
@@ -336,10 +817,25 @@ impl CloudBackend {
                     && is_temperature_rejected_error(
                         err_info.code.as_deref(),
                         err_info.param.as_deref(),
-                        err_info.message.as_deref(),
+                        effective_msg,
                     )
                 {
                     return Err(CloudPostError::TemperatureUnsupported);
+                }
+
+                if is_vision_request
+                    && matches!(resp.status, 400 | 422)
+                    && is_vision_unsupported_error(
+                        err_info.code.as_deref(),
+                        err_info.param.as_deref(),
+                        effective_msg,
+                    )
+                {
+                    return Err(CloudPostError::Translation(
+                        TranslationError::VisionUnsupported(format_vision_unsupported_error(
+                            effective_msg,
+                        )),
+                    ));
                 }
 
                 if stream_requested && matches!(resp.status, 400 | 422 | 501) {
@@ -347,7 +843,7 @@ impl CloudBackend {
                 }
 
                 return Err(CloudPostError::Translation(TranslationError::Other(
-                    status_error_with_detail(resp.status, err_info.message.as_deref()),
+                    status_error_with_detail(resp.status, effective_msg),
                 )));
             }
 
@@ -403,6 +899,19 @@ impl CloudBackend {
                         format_context_limit_error(info.message.as_deref()),
                     )));
                 }
+                if is_vision_request
+                    && is_vision_unsupported_error(
+                        info.code.as_deref(),
+                        info.param.as_deref(),
+                        info.message.as_deref(),
+                    )
+                {
+                    return Err(CloudPostError::Translation(
+                        TranslationError::VisionUnsupported(format_vision_unsupported_error(
+                            info.message.as_deref(),
+                        )),
+                    ));
+                }
                 let msg = match info.message {
                     Some(detail) => format!("云端 API 未完成请求：{detail}"),
                     None => "云端 API 未完成请求，请检查模型配置后重试。".into(),
@@ -418,6 +927,62 @@ impl CloudBackend {
     }
 }
 
+fn build_vision_messages(
+    png_bytes: &[u8],
+    target: &str,
+    tone: Option<&str>,
+    glossary: Option<&Glossary>,
+) -> Result<serde_json::Value, TranslationError> {
+    if png_bytes.len() < PNG_SIGNATURE.len() || !png_bytes.starts_with(&PNG_SIGNATURE) {
+        return Err(TranslationError::Other("无效的 PNG 图片数据。".into()));
+    }
+    if png_bytes.len() > MAX_VISION_PNG_BYTES {
+        return Err(TranslationError::Limit(
+            "截图体积过大（超过 20 MB），请缩小框选区域后重试。".into(),
+        ));
+    }
+    let (system_prompt, user_text) = build_vision_prompts(target, tone, glossary)?;
+    let data_uri = encode_png_data_uri(png_bytes);
+    Ok(serde_json::json!([
+        {
+            "role": "system",
+            "content": system_prompt,
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": user_text,
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": data_uri,
+                        "detail": "auto",
+                    }
+                }
+            ]
+        }
+    ]))
+}
+
+fn extract_message_content(message: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    match message.get("content") {
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Array(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                    out.push_str(text);
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        _ => None,
+    }
+}
+
 enum CloudPostError {
     StreamingUnavailable,
     TemperatureUnsupported,
@@ -430,96 +995,36 @@ impl TranslationEngine for CloudBackend {
         instruction: &str,
         temperature: f32,
         cancel: Option<&AtomicBool>,
-        mut on_partial: Option<&mut dyn FnMut(&str)>,
+        on_partial: Option<&mut dyn FnMut(&str)>,
     ) -> Result<String, TranslationError> {
-        let mut use_stream = on_partial.is_some();
-        let mut include_temperature = temperature.is_finite();
-        let rounded_temp = if temperature.is_finite() {
-            let clamped = temperature.clamp(0.0, 2.0) as f64;
-            (clamped * 100.0).round() / 100.0
-        } else {
-            0.0
-        };
-        let make_payload = |stream: bool, with_temp: bool| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("model".into(), serde_json::Value::String(self.model.clone()));
-            obj.insert(
-                "messages".into(),
-                serde_json::json!([{"role": "user", "content": instruction}]),
-            );
-            obj.insert("stream".into(), serde_json::Value::Bool(stream));
-            if with_temp {
-                if let Some(num) = serde_json::Number::from_f64(rounded_temp) {
-                    obj.insert("temperature".into(), serde_json::Value::Number(num));
-                }
-            }
-            serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap()
-        };
+        let messages = serde_json::json!([{"role": "user", "content": instruction}]);
+        let stream_initially = on_partial.is_some();
+        self.complete_chat_messages(
+            messages,
+            temperature,
+            stream_initially,
+            false,
+            cancel,
+            on_partial,
+        )
+    }
 
-        let mut retried_no_temp = false;
-        let mut retried_no_stream = false;
-        let response = loop {
-            let payload = make_payload(use_stream, include_temperature);
-            let partial_arg: Option<&mut dyn FnMut(&str)> = if use_stream {
-                match on_partial {
-                    Some(ref mut f) => Some(*f),
-                    None => None,
-                }
-            } else {
-                None
-            };
-            match self.post_chat(&payload, use_stream, include_temperature, cancel, partial_arg) {
-                Ok(v) => break v,
-                Err(CloudPostError::TemperatureUnsupported) if !retried_no_temp => {
-                    retried_no_temp = true;
-                    include_temperature = false;
-                }
-                Err(CloudPostError::StreamingUnavailable) if !retried_no_stream => {
-                    retried_no_stream = true;
-                    use_stream = false;
-                }
-                Err(CloudPostError::Translation(t)) => return Err(t),
-                Err(_) => return Err(TranslationError::Other("云端 API 未接受请求。".into())),
-            }
-        };
+    fn supports_vision(&self, mode: VisionMode) -> bool {
+        CloudBackend::supports_vision(self, mode)
+    }
 
-        let choice = response
-            .get("choices")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| {
-                TranslationError::Other("云端 API 返回了不兼容的响应。请检查 API 地址和模型名称。".into())
-            })?;
-        match choice.get("finish_reason").and_then(|v| v.as_str()) {
-            Some("length") => {
-                return Err(TranslationError::Limit(
-                    "云端模型达到单次输出上限，请缩短原文后重试。".into(),
-                ))
-            }
-            Some("content_filter") => {
-                return Err(TranslationError::Other(
-                    "云端模型未返回译文，服务限制了本次请求。".into(),
-                ))
-            }
-            _ => {}
-        }
-        let message = choice
-            .get("message")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| TranslationError::Other("云端模型未返回可用的译文。".into()))?;
-        if message
-            .get("refusal")
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-        {
-            return Err(TranslationError::Other("云端模型未返回可用的译文。".into()));
-        }
-        let content = message
-            .get("content")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| TranslationError::Content("云端模型未返回可用的译文。".into()))?;
-        clean_translation_text(content)
-            .map_err(|_| TranslationError::Content("云端模型未返回可用的译文。".into()))
+    fn stream_translate_image(
+        &self,
+        png_bytes: &[u8],
+        target: &str,
+        tone: Option<&str>,
+        glossary: Option<&Glossary>,
+        cancel: Option<&AtomicBool>,
+        on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        CloudBackend::stream_translate_image(
+            self, png_bytes, target, tone, glossary, cancel, on_partial,
+        )
     }
 }
 
@@ -566,6 +1071,15 @@ fn process_sse_event(
             return Err(TranslationError::Limit(format_context_limit_error(
                 info.message.as_deref(),
             )));
+        }
+        if is_vision_unsupported_error(
+            info.code.as_deref(),
+            info.param.as_deref(),
+            info.message.as_deref(),
+        ) {
+            return Err(TranslationError::VisionUnsupported(
+                format_vision_unsupported_error(info.message.as_deref()),
+            ));
         }
         let msg = match info.message {
             Some(detail) => format!("云端 API 未完成请求：{detail}"),
@@ -975,6 +1489,107 @@ fn format_context_limit_error(detail: Option<&str>) -> String {
     match detail {
         Some(d) => format!("云端模型上下文超出上限，请缩短原文后重试（{d}）。"),
         None => "云端模型上下文超出上限，请缩短原文后重试。".into(),
+    }
+}
+
+/// Returns `true` when an HTTP 400/422 (or inline API error) indicates that the remote
+/// model/endpoint does not support multimodal `image_url` / vision inputs, enabling silent
+/// fallback to local OCR + text translation.
+pub fn is_vision_unsupported_error(
+    code: Option<&str>,
+    param: Option<&str>,
+    message: Option<&str>,
+) -> bool {
+    if let Some(c) = code {
+        let lc = c.to_ascii_lowercase();
+        if lc.contains("vision")
+            || lc.contains("multimodal")
+            || lc.contains("image_not_supported")
+            || lc.contains("unsupported_content")
+            || lc.contains("unsupported_media")
+        {
+            return true;
+        }
+    }
+    if let Some(p) = param {
+        let lp = p.to_ascii_lowercase();
+        if lp.contains("image_url") || lp == "image" || lp == "images" {
+            return true;
+        }
+    }
+    let Some(msg) = message else {
+        return false;
+    };
+    let lm = msg.to_ascii_lowercase();
+
+    if lm.contains("image_url") {
+        return true;
+    }
+
+    let rejected = lm.contains("not support")
+        || lm.contains("unsupported")
+        || lm.contains("does not")
+        || lm.contains("doesn't")
+        || lm.contains("cannot")
+        || lm.contains("can't")
+        || lm.contains("not allowed")
+        || lm.contains("disallowed")
+        || lm.contains("not enabled")
+        || lm.contains("unavailable")
+        || lm.contains("only supported")
+        || lm.contains("invalid")
+        || lm.contains("unknown variant")
+        || lm.contains("unexpected")
+        || lm.contains("missing")
+        || lm.contains("no vision")
+        || lm.contains("text-only")
+        || lm.contains("text only");
+
+    if (lm.contains("vision")
+        || lm.contains("multimodal")
+        || lm.contains("multi-modal")
+        || lm.contains("image"))
+        && rejected
+    {
+        return true;
+    }
+
+    if lm.contains("invalid content type")
+        || lm.contains("unsupported content type")
+        || lm.contains("content must be a string")
+        || lm.contains("content should be a string")
+        || lm.contains("chatcompletionrequestcontent")
+        || (lm.contains("did not match any variant") && lm.contains("messages"))
+        || (lm.contains("expected a string")
+            && (lm.contains("content") || lm.contains("messages")))
+        || lm.contains("mmproj")
+        || lm.contains("text-only model")
+        || lm.contains("text only model")
+    {
+        return true;
+    }
+
+    if msg.contains("不支持图片")
+        || msg.contains("不支持图像")
+        || msg.contains("不支持视觉")
+        || msg.contains("不支持多模态")
+        || msg.contains("仅支持文本")
+        || (msg.contains("不支持")
+            && (msg.contains("图片")
+                || msg.contains("图像")
+                || msg.contains("视觉")
+                || msg.contains("多模态")))
+    {
+        return true;
+    }
+
+    false
+}
+
+fn format_vision_unsupported_error(detail: Option<&str>) -> String {
+    match detail {
+        Some(d) => format!("当前模型不支持多模态图片直译（{d}），将自动回退至 OCR 识别翻译。"),
+        None => "当前模型不支持多模态图片直译，将自动回退至 OCR 识别翻译。".into(),
     }
 }
 
@@ -1512,5 +2127,107 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "abort_active_requests took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn vision_mode_model_detection_and_error_classification() {
+        assert_eq!(VisionMode::default(), VisionMode::Auto);
+        assert_eq!(VisionMode::from_pref("auto"), VisionMode::Auto);
+        assert_eq!(VisionMode::from_pref("always"), VisionMode::Always);
+        assert_eq!(VisionMode::from_pref("OFF"), VisionMode::Off);
+        assert_eq!(VisionMode::from_pref("unknown"), VisionMode::Auto);
+        assert_eq!(VisionMode::Auto.as_pref(), "auto");
+        assert_eq!(VisionMode::Always.as_pref(), "always");
+        assert_eq!(VisionMode::Off.as_pref(), "off");
+        assert!(!VisionMode::Auto.label().is_empty());
+
+        for model in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "openai/gpt-4.1-mini",
+            "gpt-5",
+            "o1",
+            "o3-mini",
+            "o4-mini",
+            "qwen-vl-max",
+            "qwen2-vl-7b-instruct",
+            "Qwen/Qwen2.5-VL-72B-Instruct",
+            "qwen3-vl-plus",
+            "qvq-max",
+            "gemini-2.5-flash",
+            "claude-3-5-sonnet-20241022",
+            "claude-4-sonnet",
+            "claude-sonnet-4-20250514",
+            "glm-4v-plus",
+            "glm-4.1v-thinking",
+            "glm-4.5v",
+            "glm-4.6v",
+            "kimi-k2.5",
+            "pixtral-large-latest",
+            "llava:13b",
+            "internvl2.5-78b",
+            "minicpm-v:8b",
+            "llama-3.2-11b-vision-instruct",
+            "vl-chat-7b",
+            "deepseek-vl2",
+        ] {
+            assert!(
+                is_likely_vision_model(model),
+                "expected vision model: {model}"
+            );
+            assert!(should_use_vision(VisionMode::Auto, model));
+            assert!(should_use_vision(VisionMode::Always, model));
+            assert!(!should_use_vision(VisionMode::Off, model));
+        }
+
+        for model in [
+            "",
+            "qwen-mt-plus",
+            "qwen-mt-turbo",
+            "deepseek-chat",
+            "deepseek-r1",
+            "gpt-3.5-turbo",
+            "qwen2.5-7b-instruct",
+            "glm-4-flash",
+            "glm-4.5",
+            "kimi-k2",
+            "gemini-embedding-001",
+            "my-eval-model",
+        ] {
+            assert!(
+                !is_likely_vision_model(model),
+                "expected non-vision model: {model}"
+            );
+            assert!(!should_use_vision(VisionMode::Auto, model));
+            assert!(!should_use_vision(VisionMode::Off, model));
+        }
+        assert!(should_use_vision(VisionMode::Always, "deepseek-chat"));
+        assert!(!should_use_vision(VisionMode::Always, ""));
+
+        assert!(is_vision_unsupported_error(
+            Some("invalid_value"),
+            Some("messages"),
+            Some("Invalid content type. image_url is only supported by certain models.")
+        ));
+        assert!(is_vision_unsupported_error(
+            None,
+            None,
+            Some("messages[1]: data did not match any variant of untagged enum ChatCompletionRequestContent")
+        ));
+        assert!(is_vision_unsupported_error(
+            None,
+            None,
+            Some("当前模型不支持多模态图片输入")
+        ));
+        assert!(!is_vision_unsupported_error(
+            Some("unsupported_value"),
+            Some("temperature"),
+            Some("Unsupported value: 'temperature' does not support 0.2")
+        ));
+        assert!(!is_vision_unsupported_error(
+            Some("context_length_exceeded"),
+            None,
+            Some("maximum context length exceeded")
+        ));
     }
 }
