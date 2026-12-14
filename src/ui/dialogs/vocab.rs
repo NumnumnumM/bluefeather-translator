@@ -1,48 +1,67 @@
-//! Vocabulary Book Flashcard Review Dialog (`生词本闪卡复习`) — Item #9.
-//! Fluent Direct2D modal dialog with 3-way mastery filter (`待掌握` / `全部` / `已掌握`),
-//! masked/revealed flashcard view, keyboard shortcuts (Space, Left/Right, M), TTS playback,
-//! and Anki `.tsv` export.
+//! Vocabulary Book SM-2 Spaced Repetition Flashcard Review Dialog (`生词本闪卡复习`).
+//! Fluent Direct2D modal dialog backed by the dedicated `vocab_cards` table with:
+//! - 4-way SRS filter (`待复习` with live due badge / `学习中` / `已掌握` / `全部`)
+//! - Live substring search across terms, phonetics, definitions, and payloads
+//! - SM-2 4-grade review (`1 重来`, `2 困难`, `3 良好`, `4 简单`) with live interval previews
+//! - Ease factor & interval badges, keyboard shortcuts (`Space`, `1`-`4`, `S`, `←`/`→`),
+//!   TTS pronunciation playback, and Anki `.tsv` export.
 
 use super::host::{
-    pick_anki_export_file, rect_contains, run_fluent_dialog, FluentDialogModel,
+    create_fluent_edit, draw_input_shell, get_win_text, pick_anki_export_file, rect_contains,
+    run_fluent_dialog, set_win_text, FluentDialogModel,
 };
 use super::message::{show_error, show_info};
-use crate::core::history::{export_anki_tsv, HistoryStore, VocabCard, VocabFilter};
+use crate::core::history::{
+    export_srs_anki_tsv, now_unix_secs, HistoryStore, SrsVocabCard, VocabFilter, VocabSrsStats,
+};
 use crate::core::languages::language_label;
+use crate::core::srs::{format_due_status, format_interval_preview, is_due, ReviewGrade};
 use crate::core::word_card::{format_word_card_rich, WordCardData};
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{pos_badge_colors, BtnStyle, Canvas, HitBox, IconKind};
-use crate::ui::palette::Palette;
+use crate::ui::palette::{darken_rgb, lighten_rgb, Palette};
 use crate::ui::richedit::RichEditBox;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::core::HSTRING;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_LEFT, VK_MENU, VK_RIGHT, VK_SPACE,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_MENU, VK_NUMPAD1,
+    VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_RETURN, VK_RIGHT, VK_SPACE,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, MoveWindow, SendMessageW, WM_SETFONT};
 
 const ID_DONE: u32 = 1;
-const ID_FILTER_UNMASTERED: u32 = 10;
-const ID_FILTER_ALL: u32 = 11;
+const ID_FILTER_DUE: u32 = 10;
+const ID_FILTER_LEARNING: u32 = 11;
 const ID_FILTER_MASTERED: u32 = 12;
+const ID_FILTER_ALL: u32 = 13;
 const ID_REVEAL: u32 = 20;
+const ID_CLEAR_SEARCH: u32 = 21;
 const ID_PREV: u32 = 30;
 const ID_SPEAK: u32 = 31;
-const ID_TOGGLE_MASTERED: u32 = 32;
 const ID_NEXT: u32 = 33;
 const ID_EXPORT_ANKI: u32 = 34;
+const ID_GRADE_AGAIN: u32 = 41;
+const ID_GRADE_HARD: u32 = 42;
+const ID_GRADE_GOOD: u32 = 43;
+const ID_GRADE_EASY: u32 = 44;
 
-const DEFAULT_HINT: &str = "快捷键：空格 显示/隐藏释义 · ← / → 切换词卡 · M 标记已掌握";
+const CTRL_ID_SEARCH: u16 = 200;
+const EN_CHANGE: u16 = 0x0300;
+const EM_SETCUEBANNER: u32 = 0x1501;
+
+const DEFAULT_HINT: &str = "快捷键：空格 翻转卡片 · 1~4 SM-2 记忆评分 · S 朗读发音 · ← / → 切换词卡";
 
 struct VocabReviewModel {
     store: Option<HistoryStore>,
     filter: VocabFilter,
-    cards: Vec<VocabCard>,
+    search_query: String,
+    ed_search: HWND,
+    cards: Vec<SrsVocabCard>,
     index: usize,
     parsed_card: Option<WordCardData>,
-    total_count: usize,
-    mastered_count: usize,
+    stats: VocabSrsStats,
     revealed: bool,
     def_box: RichEditBox,
     def_track: Option<D2D_RECT_F>,
@@ -53,7 +72,7 @@ struct VocabReviewModel {
 }
 
 impl VocabReviewModel {
-    fn layout_children(&self, hwnd: HWND, dpi: u32) {
+    fn layout_children(&self, hwnd: HWND, dpi: u32, font: Option<HFONT>) {
         let px = |v| scale_px(v, dpi);
         let mut rc = RECT::default();
         unsafe {
@@ -62,30 +81,51 @@ impl VocabReviewModel {
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
 
+        if !self.ed_search.0.is_null() {
+            let search_right = (cw - px(24) - px(72)).max(px(220));
+            unsafe {
+                if let Some(f) = font {
+                    SendMessageW(self.ed_search, WM_SETFONT, WPARAM(f.0 as usize), LPARAM(1));
+                }
+                let _ = MoveWindow(
+                    self.ed_search,
+                    px(36),
+                    px(74),
+                    (search_right - px(48)).max(120),
+                    px(20),
+                    true,
+                );
+            }
+        }
+
         let card_left = px(24);
         let card_right = cw - px(24);
-        let card_top = px(78);
-        let card_bot = ch - px(96);
+        let card_top = px(112);
+        let card_bot = ch - px(156);
 
         let area_left = card_left + px(22);
         let area_right = card_right - px(22);
-        let area_top = card_top + px(144);
-        let area_bot = card_bot - px(20);
+        let area_top = card_top + px(136);
+        let area_bot = card_bot - px(16);
 
         let bx = area_left + px(18);
-        let by = area_top + px(14);
+        let by = area_top + px(12);
         let bw = (area_right - area_left - px(36)).max(120);
-        let bh = (area_bot - area_top - px(28)).max(60);
+        let bh = (area_bot - area_top - px(24)).max(60);
         self.def_box.set_bounds(bx, by, bw, bh);
     }
 
-    fn current_card(&self) -> Option<&VocabCard> {
+    fn current_card(&self) -> Option<&SrsVocabCard> {
         self.cards.get(self.index)
     }
 
     fn sync_card_ui(&mut self) {
         if let Some(card) = self.cards.get(self.index) {
-            let (parsed, rich) = format_word_card_rich(&card.word, &card.definition, false, false);
+            let payload = card.effective_payload();
+            let (mut parsed, rich) = format_word_card_rich(&card.term, payload, false, false);
+            if parsed.phonetic.is_empty() && !card.phonetic.is_empty() {
+                parsed.phonetic = card.phonetic.clone();
+            }
             self.parsed_card = Some(parsed);
             self.def_box.set_rich_text(&rich);
             self.def_box.set_visible(self.revealed);
@@ -97,12 +137,10 @@ impl VocabReviewModel {
     }
 
     fn reload_cards(&mut self, preserve_id: Option<i64>) {
+        let now = now_unix_secs();
         if let Some(ref st) = self.store {
-            if let Ok((tot, mast)) = st.vocab_stats() {
-                self.total_count = tot;
-                self.mastered_count = mast;
-            }
-            match st.list_vocab_cards(self.filter) {
+            self.stats = st.vocab_srs_stats(now);
+            match st.list_srs_vocab_cards(self.filter, &self.search_query, now, 2000) {
                 Ok(list) => {
                     self.cards = list;
                     if let Some(pid) = preserve_id {
@@ -161,37 +199,77 @@ impl VocabReviewModel {
         self.def_box.set_visible(self.revealed);
     }
 
-    fn toggle_mastered(&mut self) {
+    fn rate_current(&mut self, grade: ReviewGrade) {
         let Some(card) = self.cards.get(self.index).cloned() else {
             return;
         };
-        let next_mastered = !card.mastered;
-        if let Some(ref st) = self.store {
-            if let Err(e) = st.set_mastered(card.id, next_mastered) {
-                self.status = e;
-                self.status_is_error = true;
-                return;
+        if !self.revealed {
+            self.revealed = true;
+            self.def_box.set_visible(true);
+            self.status = "已显示释义，请再次按 1~4 或点击下方评分按钮完成本次记忆评分。".into();
+            self.status_is_error = false;
+            return;
+        }
+        let now = now_unix_secs();
+        let preview = format_interval_preview(&card.srs, grade, now);
+        let updated_opt = if let Some(ref st) = self.store {
+            match st.record_vocab_review(card.id, grade, now) {
+                Ok(updated) => Some(updated),
+                Err(e) => {
+                    self.status = e;
+                    self.status_is_error = true;
+                    return;
+                }
             }
-        } else if let Some(c) = self.cards.get_mut(self.index) {
-            c.mastered = next_mastered;
-            if next_mastered {
-                self.mastered_count = (self.mastered_count + 1).min(self.total_count);
+        } else {
+            let next_srs = crate::core::srs::apply_sm2(&card.srs, grade, now);
+            let next_mastered = crate::core::srs::is_mastered(&next_srs);
+            let mut next = card.clone();
+            next.srs = next_srs;
+            next.mastered = next_mastered;
+            next.updated_at = now;
+            if let Some(slot) = self.cards.get_mut(self.index) {
+                *slot = next.clone();
+            }
+            Some(next)
+        };
+
+        if let Some(updated) = updated_opt {
+            self.status = format!(
+                "「{}」已评为 {} · 下次复习：{}后（难度 {:.2}）",
+                short_word(&updated.term, 24),
+                grade.label_zh(),
+                preview,
+                updated.srs.ease_factor
+            );
+            self.status_is_error = false;
+            self.revealed = false;
+
+            if self.store.is_some() {
+                // Reload from SQLite; if the card left the current filter (e.g. Due queue),
+                // keep the same index position so the next due card appears seamlessly.
+                let prev_len = self.cards.len();
+                let prev_idx = self.index;
+                self.reload_cards(None);
+                if self.cards.len() == prev_len && prev_len > 1 {
+                    self.index = (prev_idx + 1) % self.cards.len();
+                    self.sync_card_ui();
+                } else if !self.cards.is_empty() {
+                    self.index = prev_idx.min(self.cards.len() - 1);
+                    self.sync_card_ui();
+                }
             } else {
-                self.mastered_count = self.mastered_count.saturating_sub(1);
+                if self.cards.len() > 1 {
+                    self.index = (self.index + 1) % self.cards.len();
+                }
+                self.sync_card_ui();
             }
         }
-        self.status = if next_mastered {
-            format!("已将「{}」标记为已掌握。", short_word(&card.word, 24))
-        } else {
-            format!("已将「{}」标为待掌握。", short_word(&card.word, 24))
-        };
-        self.status_is_error = false;
-        self.reload_cards(Some(card.id));
     }
 
     fn speak_current(&mut self) {
         if let Some(card) = self.current_card() {
-            let word = card.word.trim().to_string();
+            let word = card.term.trim().to_string();
             if !word.is_empty() {
                 (self.on_speak)(&word);
                 self.status = format!("正在朗读「{}」…", short_word(&word, 24));
@@ -200,11 +278,26 @@ impl VocabReviewModel {
         }
     }
 
+    fn clear_search(&mut self) {
+        if self.search_query.is_empty() {
+            return;
+        }
+        self.search_query.clear();
+        if !self.ed_search.0.is_null() {
+            set_win_text(self.ed_search, "");
+        }
+        self.status = DEFAULT_HINT.into();
+        self.status_is_error = false;
+        self.reload_cards(None);
+    }
+
     fn export_anki(&mut self, hwnd: HWND) {
-        let export_cards: Vec<VocabCard> = if !self.cards.is_empty() {
+        let now = now_unix_secs();
+        let export_cards: Vec<SrsVocabCard> = if !self.cards.is_empty() {
             self.cards.clone()
         } else if let Some(ref st) = self.store {
-            st.list_vocab_cards(VocabFilter::All).unwrap_or_default()
+            st.list_srs_vocab_cards(VocabFilter::All, "", now, 10_000)
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -213,7 +306,7 @@ impl VocabReviewModel {
             return;
         }
         if let Some(dest) = pick_anki_export_file(hwnd) {
-            match export_anki_tsv(&dest, &export_cards) {
+            match export_srs_anki_tsv(&dest, &export_cards) {
                 Ok(n) => {
                     self.status = format!("已导出 {n} 张 Anki 闪卡。");
                     self.status_is_error = false;
@@ -234,6 +327,10 @@ impl VocabReviewModel {
             }
         }
     }
+
+    fn search_is_focused(&self) -> bool {
+        !self.ed_search.0.is_null() && unsafe { GetFocus() == self.ed_search }
+    }
 }
 
 fn short_word(s: &str, max_chars: usize) -> String {
@@ -250,6 +347,33 @@ fn short_word(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn grade_colors(grade: ReviewGrade, pal: &Palette) -> (u32, u32, u32) {
+    match grade {
+        ReviewGrade::Again => {
+            if pal.dark {
+                (0x3A1E20, 0x7F2F34, 0xFF6961)
+            } else {
+                (0xFEECEE, 0xF5B5B2, 0xC92A2A)
+            }
+        }
+        ReviewGrade::Hard => {
+            if pal.dark {
+                (0x3A2C16, 0x8A5D1E, 0xFFB340)
+            } else {
+                (0xFFF4E0, 0xF4CF8E, 0xB45309)
+            }
+        }
+        ReviewGrade::Good => (pal.accent_soft, pal.border_accent, pal.accent_text),
+        ReviewGrade::Easy => {
+            if pal.dark {
+                (0x163327, 0x246B45, pal.success)
+            } else {
+                (0xDCFCE7, 0x9BE0B4, 0x15803D)
+            }
+        }
+    }
+}
+
 impl FluentDialogModel for VocabReviewModel {
     fn paint(
         &mut self,
@@ -263,18 +387,19 @@ impl FluentDialogModel for VocabReviewModel {
         pressed: Option<u32>,
         hits: &mut Vec<HitBox<u32>>,
     ) {
+        let now = now_unix_secs();
         let pad_x = 24.0 * sc;
         let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
         let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
 
-        // --- Header: Title + Mastery Counter Pill + 3-Way Segmented Filter ---
+        // --- Header: Title + Live Due/Mastery Counter Pill + 4-Way SRS Filter ---
         c.draw_text(
             "生词本闪卡复习",
             D2D_RECT_F {
                 left: pad_x,
-                top: 16.0 * sc,
+                top: 14.0 * sc,
                 right: 162.0 * sc,
-                bottom: 46.0 * sc,
+                bottom: 44.0 * sc,
             },
             16.5 * sc,
             2,
@@ -283,52 +408,72 @@ impl FluentDialogModel for VocabReviewModel {
             false,
         );
 
-        let all_mastered = self.total_count > 0 && self.mastered_count >= self.total_count;
-        let counter_bg = if all_mastered {
-            if pal.dark { 0x163327 } else { 0xDCFCE7 }
-        } else {
-            pal.accent_soft
+        let seg_w = 336.0 * sc;
+        let seg_r = D2D_RECT_F {
+            left: w - pad_x - seg_w,
+            top: 14.0 * sc,
+            right: w - pad_x,
+            bottom: 46.0 * sc,
         };
-        let counter_fg = if all_mastered {
-            pal.success
+
+        let all_done = self.stats.total > 0 && self.stats.due_now == 0;
+        let (counter_bg, counter_fg, counter_txt) = if self.stats.total == 0 {
+            (pal.subtle, pal.muted, "共 0 张词卡".to_string())
+        } else if all_done {
+            (
+                if pal.dark { 0x163327 } else { 0xDCFCE7 },
+                pal.success,
+                format!(
+                    "今日已完成 · 已掌握 {} / {}",
+                    self.stats.mastered, self.stats.total
+                ),
+            )
         } else {
-            pal.accent_text
+            (
+                pal.accent_soft,
+                pal.accent_text,
+                format!(
+                    "待复习 {} · 已掌握 {} / {}",
+                    self.stats.due_now, self.stats.mastered, self.stats.total
+                ),
+            )
         };
         let counter_r = D2D_RECT_F {
-            left: 166.0 * sc,
-            top: 20.0 * sc,
-            right: 298.0 * sc,
-            bottom: 43.0 * sc,
+            left: 168.0 * sc,
+            top: 18.0 * sc,
+            right: (seg_r.left - 12.0 * sc).max(290.0 * sc),
+            bottom: 42.0 * sc,
         };
-        c.fill_round_rect(counter_r, 11.5 * sc, counter_bg, 1.0);
+        c.fill_round_rect(counter_r, 12.0 * sc, counter_bg, 1.0);
         c.draw_text(
-            &format!("已掌握 {} / {}", self.mastered_count, self.total_count),
+            &counter_txt,
             counter_r,
-            11.5 * sc,
+            11.2 * sc,
             1,
             1,
             counter_fg,
             false,
         );
 
-        // 3-way filter pills
-        let seg_w = 244.0 * sc;
-        let seg_r = D2D_RECT_F {
-            left: w - pad_x - seg_w,
-            top: 15.0 * sc,
-            right: w - pad_x,
-            bottom: 47.0 * sc,
-        };
+        // 4-way SRS segmented tabs (`待复习` / `学习中` / `已掌握` / `全部`)
         c.fill_round_rect(seg_r, 16.0 * sc, pal.subtle, 1.0);
         c.stroke_round_rect(seg_r, 16.0 * sc, pal.border, 1.0, 1.0);
 
+        let due_label = if self.stats.due_now > 99 {
+            "待复习 99+".to_string()
+        } else if self.stats.due_now > 0 {
+            format!("待复习 {}", self.stats.due_now)
+        } else {
+            "待复习".to_string()
+        };
         let filters = [
-            (ID_FILTER_UNMASTERED, VocabFilter::Unmastered, "待掌握"),
-            (ID_FILTER_ALL, VocabFilter::All, "全部"),
+            (ID_FILTER_DUE, VocabFilter::Due, due_label.as_str()),
+            (ID_FILTER_LEARNING, VocabFilter::Learning, "学习中"),
             (ID_FILTER_MASTERED, VocabFilter::Mastered, "已掌握"),
+            (ID_FILTER_ALL, VocabFilter::All, "全部"),
         ];
         let pill_pad = 3.0 * sc;
-        let each_w = (seg_w - pill_pad * 2.0) / 3.0;
+        let each_w = (seg_w - pill_pad * 2.0) / 4.0;
         for (idx, (fid, fval, label)) in filters.iter().enumerate() {
             let pr = D2D_RECT_F {
                 left: seg_r.left + pill_pad + (idx as f32) * each_w,
@@ -349,7 +494,7 @@ impl FluentDialogModel for VocabReviewModel {
             c.draw_text(
                 label,
                 pr,
-                11.5 * sc,
+                11.0 * sc,
                 if active { 1 } else { 0 },
                 1,
                 if active { pal.accent_ink } else { pal.ink },
@@ -365,14 +510,15 @@ impl FluentDialogModel for VocabReviewModel {
         // Mastery progress bar
         let prog_r = D2D_RECT_F {
             left: pad_x,
-            top: 58.0 * sc,
+            top: 54.0 * sc,
             right: w - pad_x,
-            bottom: 64.0 * sc,
+            bottom: 60.0 * sc,
         };
         c.fill_round_rect(prog_r, 3.0 * sc, pal.subtle, 1.0);
-        if self.total_count > 0 && self.mastered_count > 0 {
-            let frac = (self.mastered_count as f32 / self.total_count as f32).clamp(0.0, 1.0);
+        if self.stats.total > 0 && self.stats.mastered > 0 {
+            let frac = (self.stats.mastered as f32 / self.stats.total as f32).clamp(0.0, 1.0);
             let fill_w = ((prog_r.right - prog_r.left) * frac).max(6.0 * sc);
+            let all_mastered = self.stats.mastered >= self.stats.total;
             c.fill_round_rect(
                 D2D_RECT_F {
                     left: prog_r.left,
@@ -386,12 +532,52 @@ impl FluentDialogModel for VocabReviewModel {
             );
         }
 
+        // --- Search Bar Row ---
+        let search_top = 68.0 * sc;
+        let search_bot = 100.0 * sc;
+        let clear_w = 64.0 * sc;
+        let search_right = (w - pad_x - clear_w - 8.0 * sc).max(220.0 * sc);
+        draw_input_shell(
+            c,
+            D2D_RECT_F {
+                left: pad_x,
+                top: search_top,
+                right: search_right,
+                bottom: search_bot,
+            },
+            sc,
+            &pal,
+        );
+        let clear_r = D2D_RECT_F {
+            left: search_right + 8.0 * sc,
+            top: search_top,
+            right: w - pad_x,
+            bottom: search_bot,
+        };
+        let has_search = !self.search_query.trim().is_empty();
+        c.draw_pill_button(
+            clear_r,
+            "清除",
+            None,
+            BtnStyle::Secondary,
+            hover == Some(ID_CLEAR_SEARCH),
+            pressed == Some(ID_CLEAR_SEARCH),
+            !has_search,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: ID_CLEAR_SEARCH,
+            rect: clear_r,
+            enabled: has_search,
+        });
+
         // --- Center Elevated Fluent Flashcard ---
         let card_r = D2D_RECT_F {
             left: pad_x,
-            top: 78.0 * sc,
+            top: 112.0 * sc,
             right: w - pad_x,
-            bottom: h - 96.0 * sc,
+            bottom: h - 156.0 * sc,
         };
         let cur_mastered = self.current_card().is_some_and(|c| c.mastered);
         let card_border = if cur_mastered {
@@ -402,47 +588,77 @@ impl FluentDialogModel for VocabReviewModel {
         c.draw_card(card_r, 14.0 * sc, pal.card, card_border, pal.dark);
 
         if let Some(card) = self.cards.get(self.index).cloned() {
-            // Top meta strip inside card
-            let meta_y = card_r.top + 18.0 * sc;
+            // Top meta strip inside card: language, SRS status, interval badge, ease badge
+            let meta_y = card_r.top + 16.0 * sc;
             let meta_h = 24.0 * sc;
-            let lang_lbl = language_label(&card.target).unwrap_or(&card.target);
+            let mut mx = card_r.left + 22.0 * sc;
+
+            let lang_lbl = language_label(&card.target_lang).unwrap_or(&card.target_lang);
+            let lang_w = ((lang_lbl.chars().count() as f32) * 10.5 + 24.0).clamp(58.0, 96.0) * sc;
             let lang_r = D2D_RECT_F {
-                left: card_r.left + 22.0 * sc,
+                left: mx,
                 top: meta_y,
-                right: card_r.left + 110.0 * sc,
+                right: mx + lang_w,
                 bottom: meta_y + meta_h,
             };
             c.fill_round_rect(lang_r, 12.0 * sc, pal.subtle, 1.0);
             c.draw_text(lang_lbl, lang_r, 11.0 * sc, 1, 1, pal.muted, false);
+            mx = lang_r.right + 8.0 * sc;
 
-            let state_r = D2D_RECT_F {
-                left: lang_r.right + 8.0 * sc,
-                top: meta_y,
-                right: lang_r.right + 76.0 * sc,
-                bottom: meta_y + meta_h,
-            };
             let (st_bg, st_fg, st_txt) = if card.mastered {
                 (
                     if pal.dark { 0x163327 } else { 0xDCFCE7 },
                     pal.success,
-                    "已掌握",
+                    "已掌握".to_string(),
                 )
+            } else if is_due(&card.srs, now) {
+                (pal.accent_soft, pal.accent_text, format_due_status(&card.srs, now))
             } else {
-                (pal.accent_soft, pal.accent_text, "待掌握")
+                (pal.subtle, pal.muted, format_due_status(&card.srs, now))
+            };
+            let st_w = ((st_txt.chars().count() as f32) * 10.0 + 24.0).clamp(56.0, 108.0) * sc;
+            let state_r = D2D_RECT_F {
+                left: mx,
+                top: meta_y,
+                right: mx + st_w,
+                bottom: meta_y + meta_h,
             };
             c.fill_round_rect(state_r, 12.0 * sc, st_bg, 1.0);
-            c.draw_text(st_txt, state_r, 11.0 * sc, 1, 1, st_fg, false);
+            c.draw_text(&st_txt, state_r, 11.0 * sc, 1, 1, st_fg, false);
+            mx = state_r.right + 8.0 * sc;
 
-            let date_part = card.created_at.get(..10).unwrap_or("");
-            let pos_txt = if date_part.is_empty() {
-                format!("第 {} / {} 张", self.index + 1, self.cards.len())
+            // SM-2 interval badge
+            let ivl_txt = if card.srs.interval_days > 0 {
+                format!("间隔 {}天", card.srs.interval_days)
+            } else if card.srs.lapses > 0 {
+                format!("重学 · 遗忘{}", card.srs.lapses)
             } else {
-                format!(
-                    "{date_part} · 第 {} / {} 张",
-                    self.index + 1,
-                    self.cards.len()
-                )
+                "首次复习".to_string()
             };
+            let ivl_w = ((ivl_txt.chars().count() as f32) * 8.5 + 22.0).clamp(64.0, 118.0) * sc;
+            let ivl_r = D2D_RECT_F {
+                left: mx,
+                top: meta_y,
+                right: mx + ivl_w,
+                bottom: meta_y + meta_h,
+            };
+            c.fill_round_rect(ivl_r, 12.0 * sc, pal.subtle, 1.0);
+            c.draw_text(&ivl_txt, ivl_r, 10.5 * sc, 1, 1, pal.muted, false);
+            mx = ivl_r.right + 8.0 * sc;
+
+            // SM-2 ease factor badge
+            let ef_txt = format!("EF {:.2}", card.srs.ease_factor);
+            let ef_w = 64.0 * sc;
+            let ef_r = D2D_RECT_F {
+                left: mx,
+                top: meta_y,
+                right: mx + ef_w,
+                bottom: meta_y + meta_h,
+            };
+            c.fill_round_rect(ef_r, 12.0 * sc, pal.subtle, 1.0);
+            c.draw_text(&ef_txt, ef_r, 10.5 * sc, 1, 1, pal.muted, false);
+
+            let pos_txt = format!("第 {} / {} 张", self.index + 1, self.cards.len());
             let right_lim = if self.revealed {
                 let hide_r = D2D_RECT_F {
                     left: card_r.right - 22.0 * sc - 76.0 * sc,
@@ -470,49 +686,50 @@ impl FluentDialogModel for VocabReviewModel {
             } else {
                 card_r.right - 22.0 * sc
             };
-            c.draw_text(
-                &pos_txt,
-                D2D_RECT_F {
-                    left: state_r.right + 12.0 * sc,
-                    top: meta_y,
-                    right: right_lim,
-                    bottom: meta_y + meta_h,
-                },
-                11.5 * sc,
-                0,
-                2,
-                pal.muted,
-                false,
-            );
+            if ef_r.right + 10.0 * sc < right_lim {
+                c.draw_text(
+                    &pos_txt,
+                    D2D_RECT_F {
+                        left: ef_r.right + 10.0 * sc,
+                        top: meta_y,
+                        right: right_lim,
+                        bottom: meta_y + meta_h,
+                    },
+                    11.5 * sc,
+                    0,
+                    2,
+                    pal.muted,
+                    false,
+                );
+            }
 
             // Prominent large bold DirectWrite word/phrase + structured IPA/lemma/POS strip
-            // (reuses cached `WordCardData` parsed once when selecting the card in `sync_card_ui`).
             let fallback_parsed = WordCardData::default();
             let parsed = self.parsed_card.as_ref().unwrap_or(&fallback_parsed);
-            let word_clean = card.word.split_whitespace().collect::<Vec<_>>().join(" ");
+            let word_clean = card.term.split_whitespace().collect::<Vec<_>>().join(" ");
             let char_cnt = word_clean.chars().count();
             let has_meta = !parsed.phonetic.is_empty()
                 || !parsed.lemma.is_empty()
                 || !parsed.unique_pos_tags().is_empty();
             let word_sz = if char_cnt <= 18 {
-                if has_meta { 28.0 * sc } else { 34.0 * sc }
+                if has_meta { 27.0 * sc } else { 33.0 * sc }
             } else if char_cnt <= 30 {
-                23.0 * sc
+                22.0 * sc
             } else if char_cnt <= 46 {
-                19.0 * sc
+                18.5 * sc
             } else {
-                16.0 * sc
+                15.5 * sc
             };
             let word_bot = if has_meta {
-                card_r.top + 96.0 * sc
+                card_r.top + 92.0 * sc
             } else {
-                card_r.top + 122.0 * sc
+                card_r.top + 114.0 * sc
             };
             c.draw_text(
                 &word_clean,
                 D2D_RECT_F {
                     left: card_r.left + 26.0 * sc,
-                    top: card_r.top + 48.0 * sc,
+                    top: card_r.top + 44.0 * sc,
                     right: card_r.right - 26.0 * sc,
                     bottom: word_bot,
                 },
@@ -524,7 +741,7 @@ impl FluentDialogModel for VocabReviewModel {
             );
 
             if has_meta {
-                let row_y = card_r.top + 100.0 * sc;
+                let row_y = card_r.top + 94.0 * sc;
                 let row_h = 22.0 * sc;
                 let pos_tags = parsed.unique_pos_tags();
                 let mut total_w = 0.0f32;
@@ -561,14 +778,15 @@ impl FluentDialogModel for VocabReviewModel {
                     total_w += pw;
                     pos_widths.push(pw);
                 }
-                let mut mx = ((card_r.left + card_r.right - total_w) * 0.5).max(card_r.left + 20.0 * sc);
+                let mut px_cur =
+                    ((card_r.left + card_r.right - total_w) * 0.5).max(card_r.left + 20.0 * sc);
                 if ph_w > 0.0 {
                     c.draw_text(
                         &parsed.phonetic,
                         D2D_RECT_F {
-                            left: mx,
+                            left: px_cur,
                             top: row_y,
-                            right: mx + ph_w,
+                            right: px_cur + ph_w,
                             bottom: row_y + row_h,
                         },
                         12.0 * sc,
@@ -577,15 +795,15 @@ impl FluentDialogModel for VocabReviewModel {
                         pal.accent_text,
                         false,
                     );
-                    mx += ph_w + 8.0 * sc;
+                    px_cur += ph_w + 8.0 * sc;
                 }
                 if lem_w > 0.0 {
                     c.draw_text(
                         &lemma_txt,
                         D2D_RECT_F {
-                            left: mx,
+                            left: px_cur,
                             top: row_y,
-                            right: mx + lem_w,
+                            right: px_cur + lem_w,
                             bottom: row_y + row_h,
                         },
                         11.5 * sc,
@@ -594,18 +812,18 @@ impl FluentDialogModel for VocabReviewModel {
                         pal.muted,
                         false,
                     );
-                    mx += lem_w + 6.0 * sc;
+                    px_cur += lem_w + 6.0 * sc;
                 }
                 for (p, pw) in pos_tags.iter().zip(pos_widths.iter()) {
-                    if mx + pw > card_r.right - 20.0 * sc {
+                    if px_cur + pw > card_r.right - 20.0 * sc {
                         break;
                     }
                     let (bg, br, fg) = pos_badge_colors(p, pal.dark);
                     c.draw_tag_pill(
                         D2D_RECT_F {
-                            left: mx,
+                            left: px_cur,
                             top: row_y + 1.0 * sc,
-                            right: mx + *pw,
+                            right: px_cur + *pw,
                             bottom: row_y + row_h - 1.0 * sc,
                         },
                         p,
@@ -616,15 +834,15 @@ impl FluentDialogModel for VocabReviewModel {
                         true,
                         5.5 * sc,
                     );
-                    mx += *pw + 6.0 * sc;
+                    px_cur += *pw + 6.0 * sc;
                 }
             }
 
             c.draw_line(
                 card_r.left + 22.0 * sc,
-                card_r.top + 132.0 * sc,
+                card_r.top + 124.0 * sc,
                 card_r.right - 22.0 * sc,
-                card_r.top + 132.0 * sc,
+                card_r.top + 124.0 * sc,
                 hairline_rgb,
                 hairline_alpha,
                 1.0,
@@ -633,9 +851,9 @@ impl FluentDialogModel for VocabReviewModel {
             // Definition panel: masked prompt OR revealed RichEdit with Fluent overlay scrollbar
             let def_area = D2D_RECT_F {
                 left: card_r.left + 22.0 * sc,
-                top: card_r.top + 144.0 * sc,
+                top: card_r.top + 136.0 * sc,
                 right: card_r.right - 22.0 * sc,
-                bottom: card_r.bottom - 20.0 * sc,
+                bottom: card_r.bottom - 16.0 * sc,
             };
 
             if !self.revealed {
@@ -643,7 +861,6 @@ impl FluentDialogModel for VocabReviewModel {
                 c.fill_round_rect(def_area, 10.0 * sc, pal.subtle, 1.0);
                 c.stroke_round_rect(def_area, 10.0 * sc, pal.border, 0.85, 1.0);
 
-                // Subtle frosted/blurred placeholder lines behind the reveal prompt
                 let bar_w = (def_area.right - def_area.left - 80.0 * sc).max(80.0 * sc);
                 let cx = (def_area.left + def_area.right) * 0.5;
                 let cy = (def_area.top + def_area.bottom) * 0.5;
@@ -666,8 +883,7 @@ impl FluentDialogModel for VocabReviewModel {
                     }
                 }
 
-                // Centered reveal prompt button
-                let btn_w = 208.0 * sc;
+                let btn_w = 216.0 * sc;
                 let btn_h = 38.0 * sc;
                 let rev_r = D2D_RECT_F {
                     left: cx - btn_w * 0.5,
@@ -715,6 +931,106 @@ impl FluentDialogModel for VocabReviewModel {
                     self.def_track = None;
                 }
             }
+
+            // --- SM-2 4-Grade Rating Bar (below card, above status line) ---
+            let rate_top = h - 144.0 * sc;
+            let rate_bot = h - 90.0 * sc;
+            if self.revealed {
+                let gap = 10.0 * sc;
+                let pill_w = ((w - pad_x * 2.0) - gap * 3.0) / 4.0;
+                let grade_items = [
+                    (ID_GRADE_AGAIN, ReviewGrade::Again),
+                    (ID_GRADE_HARD, ReviewGrade::Hard),
+                    (ID_GRADE_GOOD, ReviewGrade::Good),
+                    (ID_GRADE_EASY, ReviewGrade::Easy),
+                ];
+                for (idx, (gid, grade)) in grade_items.iter().enumerate() {
+                    let gx = pad_x + (idx as f32) * (pill_w + gap);
+                    let gr = D2D_RECT_F {
+                        left: gx,
+                        top: rate_top,
+                        right: gx + pill_w,
+                        bottom: rate_bot,
+                    };
+                    let (base_bg, border_rgb, fg_rgb) = grade_colors(*grade, &pal);
+                    let fill_rgb = if pressed == Some(*gid) {
+                        if pal.dark {
+                            lighten_rgb(base_bg, 0.16)
+                        } else {
+                            darken_rgb(base_bg, 0.08)
+                        }
+                    } else if hover == Some(*gid) {
+                        if pal.dark {
+                            lighten_rgb(base_bg, 0.09)
+                        } else {
+                            darken_rgb(base_bg, 0.04)
+                        }
+                    } else {
+                        base_bg
+                    };
+                    c.fill_round_rect(gr, 10.0 * sc, fill_rgb, 1.0);
+                    c.stroke_round_rect(gr, 10.0 * sc, border_rgb, 1.0, 1.0);
+
+                    let title_lbl = format!("{}  {}", grade.shortcut_key(), grade.label_zh());
+                    let prev_lbl = format_interval_preview(&card.srs, *grade, now);
+                    c.draw_text(
+                        &title_lbl,
+                        D2D_RECT_F {
+                            left: gr.left + 6.0 * sc,
+                            top: gr.top + 6.0 * sc,
+                            right: gr.right - 6.0 * sc,
+                            bottom: gr.top + 28.0 * sc,
+                        },
+                        13.0 * sc,
+                        2,
+                        1,
+                        fg_rgb,
+                        false,
+                    );
+                    c.draw_text(
+                        &prev_lbl,
+                        D2D_RECT_F {
+                            left: gr.left + 6.0 * sc,
+                            top: gr.top + 28.0 * sc,
+                            right: gr.right - 6.0 * sc,
+                            bottom: gr.bottom - 5.0 * sc,
+                        },
+                        11.0 * sc,
+                        1,
+                        1,
+                        pal.muted,
+                        false,
+                    );
+                    hits.push(HitBox {
+                        id: *gid,
+                        rect: gr,
+                        enabled: true,
+                    });
+                }
+            } else {
+                let prompt_r = D2D_RECT_F {
+                    left: pad_x,
+                    top: rate_top + 6.0 * sc,
+                    right: w - pad_x,
+                    bottom: rate_bot - 6.0 * sc,
+                };
+                c.fill_round_rect(prompt_r, 10.0 * sc, pal.subtle, 0.85);
+                c.stroke_round_rect(prompt_r, 10.0 * sc, pal.border, 0.7, 1.0);
+                c.draw_text(
+                    "按 空格 键翻转卡片查看释义，再按 1（重来）/ 2（困难）/ 3（良好）/ 4（简单）安排下次复习",
+                    prompt_r,
+                    11.5 * sc,
+                    0,
+                    1,
+                    pal.muted,
+                    false,
+                );
+                hits.push(HitBox {
+                    id: ID_REVEAL,
+                    rect: prompt_r,
+                    enabled: true,
+                });
+            }
         } else {
             self.def_track = None;
             let cx = (card_r.left + card_r.right) * 0.5;
@@ -729,20 +1045,30 @@ impl FluentDialogModel for VocabReviewModel {
                 },
                 pal.muted,
             );
-            let (headline, sub) = if self.total_count == 0 {
+            let (headline, sub) = if !self.search_query.trim().is_empty() {
+                (
+                    "未找到匹配的生词卡",
+                    "请尝试更换关键词，或点击右上角「清除」恢复完整词表。",
+                )
+            } else if self.stats.total == 0 {
                 (
                     "生词本暂无词卡",
-                    "在主窗口或划词悬浮窗中查词后，生词卡会自动收录到这里。",
+                    "在主窗口或划词悬浮窗中查词或收藏短语后，词卡会自动收录到这里。",
                 )
-            } else if self.filter == VocabFilter::Unmastered {
+            } else if self.filter == VocabFilter::Due {
                 (
-                    "太棒了！当前生词已全部掌握",
-                    "可以切换到上方「全部」或「已掌握」继续巩固复习，或导出至 Anki。",
+                    "今日待复习词卡已全部完成！",
+                    "可以切换到上方「学习中」或「全部」继续巩固，或导出至 Anki。",
+                )
+            } else if self.filter == VocabFilter::Learning {
+                (
+                    "太棒了！所有词卡均已进入已掌握状态",
+                    "可以切换到「已掌握」或「全部」随时抽查巩固。",
                 )
             } else {
                 (
-                    "还没有标记为「已掌握」的词卡",
-                    "切换到「待掌握」或「全部」开始闪卡复习，按 M 键即可标记掌握。",
+                    "还没有达到「已掌握」的词卡",
+                    "通过 SM-2 间隔重复复习使间隔达到 21 天以上，词卡会自动晋升为已掌握。",
                 )
             };
             c.draw_text(
@@ -780,9 +1106,9 @@ impl FluentDialogModel for VocabReviewModel {
             &self.status,
             D2D_RECT_F {
                 left: pad_x,
-                top: h - 86.0 * sc,
+                top: h - 82.0 * sc,
                 right: w - pad_x,
-                bottom: h - 64.0 * sc,
+                bottom: h - 60.0 * sc,
             },
             11.0 * sc,
             0,
@@ -800,30 +1126,24 @@ impl FluentDialogModel for VocabReviewModel {
         let bh = 34.0 * sc;
         let has_card = self.current_card().is_some();
         let can_step = self.cards.len() > 1;
-        let has_any_vocab = self.total_count > 0 || !self.cards.is_empty();
+        let has_any_vocab = self.stats.total > 0 || !self.cards.is_empty();
 
         let b_prev = D2D_RECT_F {
             left: pad_x,
             top: by,
-            right: pad_x + 72.0 * sc,
+            right: pad_x + 74.0 * sc,
             bottom: by + bh,
         };
         let b_speak = D2D_RECT_F {
             left: b_prev.right + 10.0 * sc,
             top: by,
-            right: b_prev.right + 10.0 * sc + 78.0 * sc,
-            bottom: by + bh,
-        };
-        let b_master = D2D_RECT_F {
-            left: b_speak.right + 10.0 * sc,
-            top: by,
-            right: b_speak.right + 10.0 * sc + 120.0 * sc,
+            right: b_prev.right + 10.0 * sc + 92.0 * sc,
             bottom: by + bh,
         };
         let b_next = D2D_RECT_F {
-            left: b_master.right + 10.0 * sc,
+            left: b_speak.right + 10.0 * sc,
             top: by,
-            right: b_master.right + 10.0 * sc + 72.0 * sc,
+            right: b_speak.right + 10.0 * sc + 74.0 * sc,
             bottom: by + bh,
         };
 
@@ -840,22 +1160,6 @@ impl FluentDialogModel for VocabReviewModel {
             bottom: by + bh,
         };
 
-        let master_lbl = if cur_mastered {
-            "标为未掌握"
-        } else {
-            "标记已掌握"
-        };
-        let master_icon = if cur_mastered {
-            IconKind::StarFilled
-        } else {
-            IconKind::Star
-        };
-        let master_style = if cur_mastered {
-            BtnStyle::Secondary
-        } else {
-            BtnStyle::SoftAccent
-        };
-
         c.draw_pill_button(
             b_prev,
             "上一词",
@@ -869,22 +1173,11 @@ impl FluentDialogModel for VocabReviewModel {
         );
         c.draw_pill_button(
             b_speak,
-            "朗读",
+            "朗读 (S)",
             Some(IconKind::Speaker),
             BtnStyle::Secondary,
             hover == Some(ID_SPEAK),
             pressed == Some(ID_SPEAK),
-            !has_card,
-            dpi,
-            &pal,
-        );
-        c.draw_pill_button(
-            b_master,
-            master_lbl,
-            Some(master_icon),
-            master_style,
-            hover == Some(ID_TOGGLE_MASTERED),
-            pressed == Some(ID_TOGGLE_MASTERED),
             !has_card,
             dpi,
             &pal,
@@ -934,11 +1227,6 @@ impl FluentDialogModel for VocabReviewModel {
             enabled: has_card,
         });
         hits.push(HitBox {
-            id: ID_TOGGLE_MASTERED,
-            rect: b_master,
-            enabled: has_card,
-        });
-        hits.push(HitBox {
             id: ID_NEXT,
             rect: b_next,
             enabled: can_step,
@@ -956,23 +1244,66 @@ impl FluentDialogModel for VocabReviewModel {
     }
 
     fn on_click(&mut self, hwnd: HWND, id: u32, _anchor: D2D_RECT_F, _y: f32) -> bool {
+        // Return focus to dialog canvas after clicking any button so keyboard shortcuts work immediately.
+        if self.search_is_focused() {
+            unsafe {
+                let _ = SetFocus(hwnd);
+            }
+        }
         match id {
             ID_DONE => return true,
-            ID_FILTER_UNMASTERED => self.set_filter(VocabFilter::Unmastered),
-            ID_FILTER_ALL => self.set_filter(VocabFilter::All),
+            ID_FILTER_DUE => self.set_filter(VocabFilter::Due),
+            ID_FILTER_LEARNING => self.set_filter(VocabFilter::Learning),
             ID_FILTER_MASTERED => self.set_filter(VocabFilter::Mastered),
+            ID_FILTER_ALL => self.set_filter(VocabFilter::All),
+            ID_CLEAR_SEARCH => self.clear_search(),
             ID_REVEAL => self.toggle_reveal(),
             ID_PREV => self.step_card(-1),
             ID_NEXT => self.step_card(1),
             ID_SPEAK => self.speak_current(),
-            ID_TOGGLE_MASTERED => self.toggle_mastered(),
+            ID_GRADE_AGAIN => self.rate_current(ReviewGrade::Again),
+            ID_GRADE_HARD => self.rate_current(ReviewGrade::Hard),
+            ID_GRADE_GOOD => self.rate_current(ReviewGrade::Good),
+            ID_GRADE_EASY => self.rate_current(ReviewGrade::Easy),
             ID_EXPORT_ANKI => self.export_anki(hwnd),
             _ => {}
         }
         false
     }
 
-    fn on_key_down(&mut self, _hwnd: HWND, vk: u32) -> (bool, bool) {
+    fn on_command(&mut self, _hwnd: HWND, ctrl_id: u16, notify_code: u16) -> bool {
+        if ctrl_id == CTRL_ID_SEARCH && notify_code == EN_CHANGE && !self.ed_search.0.is_null() {
+            let next_q = get_win_text(self.ed_search);
+            if next_q != self.search_query {
+                self.search_query = next_q;
+                self.revealed = false;
+                self.reload_cards(None);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_key_down(&mut self, hwnd: HWND, vk: u32) -> (bool, bool) {
+        if self.search_is_focused() {
+            if vk == VK_RETURN.0 as u32 {
+                unsafe {
+                    let _ = SetFocus(hwnd);
+                }
+                return (true, false);
+            }
+            if vk == VK_ESCAPE.0 as u32 {
+                if !self.search_query.is_empty() {
+                    self.clear_search();
+                }
+                unsafe {
+                    let _ = SetFocus(hwnd);
+                }
+                return (true, false);
+            }
+            return (false, false);
+        }
+
         let ctrl_or_alt = unsafe {
             GetKeyState(VK_CONTROL.0 as i32) < 0 || GetKeyState(VK_MENU.0 as i32) < 0
         };
@@ -991,8 +1322,24 @@ impl FluentDialogModel for VocabReviewModel {
             self.step_card(1);
             return (true, false);
         }
-        if vk == b'M' as u32 {
-            self.toggle_mastered();
+        if vk == b'S' as u32 {
+            self.speak_current();
+            return (true, false);
+        }
+        if vk == b'1' as u32 || vk == VK_NUMPAD1.0 as u32 {
+            self.rate_current(ReviewGrade::Again);
+            return (true, false);
+        }
+        if vk == b'2' as u32 || vk == VK_NUMPAD2.0 as u32 {
+            self.rate_current(ReviewGrade::Hard);
+            return (true, false);
+        }
+        if vk == b'3' as u32 || vk == VK_NUMPAD3.0 as u32 {
+            self.rate_current(ReviewGrade::Good);
+            return (true, false);
+        }
+        if vk == b'4' as u32 || vk == VK_NUMPAD4.0 as u32 {
+            self.rate_current(ReviewGrade::Easy);
             return (true, false);
         }
         (false, false)
@@ -1032,8 +1379,8 @@ impl FluentDialogModel for VocabReviewModel {
         self.dragging_scroll = false;
     }
 
-    fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32, _font: HFONT) {
-        self.layout_children(hwnd, dpi);
+    fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32, font: HFONT) {
+        self.layout_children(hwnd, dpi, Some(font));
     }
 }
 
@@ -1045,23 +1392,55 @@ pub fn open_vocab_review_dialog<F>(
 ) where
     F: Fn(&str) + 'static,
 {
-    let (init_total, init_mastered) = store.vocab_stats().unwrap_or((0, 0));
-    let initial_filter = if init_total > 0 && init_mastered >= init_total {
-        VocabFilter::All
+    let now = now_unix_secs();
+    let init_stats = store.vocab_srs_stats(now);
+    let initial_filter = if init_stats.due_now > 0 {
+        VocabFilter::Due
+    } else if init_stats.learning > 0 {
+        VocabFilter::Learning
     } else {
-        VocabFilter::Unmastered
+        VocabFilter::All
     };
-    let fallback_cards = store.list_vocab_cards(initial_filter).unwrap_or_default();
+    let fallback_cards = store
+        .list_srs_vocab_cards(initial_filter, "", now, 2000)
+        .unwrap_or_default();
     let live_store = HistoryStore::open(Some(&store.path)).ok();
     let speak_cb: Box<dyn Fn(&str)> = Box::new(on_speak);
 
     run_fluent_dialog(
         owner,
         "生词本闪卡复习",
-        760,
-        584,
+        820,
+        650,
         palette,
-        move |hwnd, dpi, _font| {
+        move |hwnd, dpi, font| {
+            let px = |v| scale_px(v, dpi);
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut rc);
+            }
+            let cw = rc.right - rc.left;
+            let search_right = (cw - px(24) - px(72)).max(px(220));
+            let ed_search = create_fluent_edit(
+                hwnd,
+                "",
+                px(36),
+                px(74),
+                (search_right - px(48)).max(120),
+                px(20),
+                usize::from(CTRL_ID_SEARCH),
+                font,
+            );
+            let cue = HSTRING::from("搜索生词、音标或释义…");
+            unsafe {
+                SendMessageW(
+                    ed_search,
+                    EM_SETCUEBANNER,
+                    WPARAM(1),
+                    LPARAM(cue.as_ptr() as isize),
+                );
+            }
+
             let mut def_box = RichEditBox::create_with_scrollbar(
                 hwnd,
                 25,
@@ -1082,11 +1461,12 @@ pub fn open_vocab_review_dialog<F>(
             let mut model = VocabReviewModel {
                 store: live_store,
                 filter: initial_filter,
+                search_query: String::new(),
+                ed_search,
                 cards: fallback_cards,
                 index: 0,
                 parsed_card: None,
-                total_count: init_total,
-                mastered_count: init_mastered,
+                stats: init_stats,
                 revealed: false,
                 def_box,
                 def_track: None,
@@ -1095,7 +1475,7 @@ pub fn open_vocab_review_dialog<F>(
                 status_is_error: false,
                 on_speak: speak_cb,
             };
-            model.layout_children(hwnd, dpi);
+            model.layout_children(hwnd, dpi, Some(font));
             model.reload_cards(None);
             Box::new(model)
         },
@@ -1105,6 +1485,9 @@ pub fn open_vocab_review_dialog<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::srs::SrsState;
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use windows::core::w;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1112,7 +1495,7 @@ mod tests {
     };
 
     #[test]
-    fn sync_card_ui_caches_parsed_word_card_on_selection() {
+    fn sync_card_ui_caches_parsed_word_card_and_sm2_rating_works() {
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let parent = unsafe {
             CreateWindowExW(
@@ -1138,46 +1521,85 @@ mod tests {
         .expect("create def_box");
 
         let cards = vec![
-            VocabCard {
+            SrsVocabCard {
                 id: 1,
-                created_at: "2026-12-14T00:00:00Z".into(),
-                word: "serendipity".into(),
-                definition: "[音标] /ˌserənˈdɪpəti/\n[释义] n. 机缘巧合".into(),
-                target: "zh".into(),
+                term: "serendipity".into(),
+                normalized_term: "serendipity".into(),
+                source_lang: "en".into(),
+                target_lang: "zh".into(),
+                phonetic: "/ˌserənˈdɪpəti/".into(),
+                definition: "n. 机缘巧合".into(),
+                card_payload: "[音标] /ˌserənˈdɪpəti/\n[释义] n. 机缘巧合".into(),
+                source_translation_id: None,
+                srs: SrsState::default(),
                 mastered: false,
+                created_at: 1_700_000_000,
+                updated_at: 1_700_000_000,
             },
-            VocabCard {
+            SrsVocabCard {
                 id: 2,
-                created_at: "2026-12-14T00:01:00Z".into(),
-                word: "ephemeral".into(),
-                definition: "[音标] /ɪˈfemərəl/\n[释义] adj. 短暂的".into(),
-                target: "zh".into(),
+                term: "ephemeral".into(),
+                normalized_term: "ephemeral".into(),
+                source_lang: "en".into(),
+                target_lang: "zh".into(),
+                phonetic: "/ɪˈfemərəl/".into(),
+                definition: "adj. 短暂的".into(),
+                card_payload: "[音标] /ɪˈfemərəl/\n[释义] adj. 短暂的".into(),
+                source_translation_id: None,
+                srs: SrsState::default(),
                 mastered: false,
+                created_at: 1_700_000_060,
+                updated_at: 1_700_000_060,
             },
         ];
 
+        let spoken = Rc::new(RefCell::new(Vec::<String>::new()));
+        let spoken_cb = Rc::clone(&spoken);
+
         let mut model = VocabReviewModel {
             store: None,
-            filter: VocabFilter::Unmastered,
+            filter: VocabFilter::Due,
+            search_query: String::new(),
+            ed_search: HWND::default(),
             cards,
             index: 0,
             parsed_card: None,
-            total_count: 2,
-            mastered_count: 0,
+            stats: VocabSrsStats {
+                total: 2,
+                due_now: 2,
+                learning: 2,
+                mastered: 0,
+            },
             revealed: false,
             def_box,
             def_track: None,
             dragging_scroll: false,
             status: DEFAULT_HINT.into(),
             status_is_error: false,
-            on_speak: Box::new(|_| {}),
+            on_speak: Box::new(move |w| spoken_cb.borrow_mut().push(w.to_string())),
         };
         model.sync_card_ui();
         let p0 = model.parsed_card.as_ref().expect("card 0 parsed and cached");
         assert_eq!(p0.phonetic, "/ˌserənˈdɪpəti/");
         assert!(p0.unique_pos_tags().iter().any(|t| t == "n."));
 
-        model.step_card(1);
+        // `S` shortcut speaks current word
+        let (consumed, _) = model.on_key_down(parent, b'S' as u32);
+        assert!(consumed);
+        assert_eq!(spoken.borrow().as_slice(), &["serendipity".to_string()]);
+
+        // `Space` flips card, `3` rates Good and advances to card 1
+        let (c_space, _) = model.on_key_down(parent, VK_SPACE.0 as u32);
+        assert!(c_space);
+        assert!(model.revealed);
+
+        let (c_good, _) = model.on_key_down(parent, b'3' as u32);
+        assert!(c_good);
+        assert!(!model.revealed);
+        assert_eq!(model.index, 1);
+        assert_eq!(model.cards[0].srs.repetitions, 1);
+        assert_eq!(model.cards[0].srs.interval_days, 1);
+
         let p1 = model.parsed_card.as_ref().expect("card 1 parsed and cached");
         assert_eq!(p1.phonetic, "/ɪˈfemərəl/");
         assert!(p1.unique_pos_tags().iter().any(|t| t == "adj."));

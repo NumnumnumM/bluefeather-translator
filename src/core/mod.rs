@@ -13,6 +13,8 @@ pub mod markdown;
 pub mod model_manager;
 pub mod prompt;
 pub mod rich_text;
+pub mod srs;
+pub mod tm;
 pub mod updater;
 pub mod word_card;
 

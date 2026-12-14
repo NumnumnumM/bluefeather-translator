@@ -6,10 +6,15 @@ use crate::core::crypto::sha256_hex;
 use crate::core::glossary::Glossary;
 use crate::core::languages::language_label;
 use crate::core::rich_text::{ExportRichText, RichText};
-use crate::core::word_card::format_word_card_anki;
+use crate::core::srs::{
+    apply_sm2, is_mastered, ReviewGrade, SrsState, MASTERED_INTERVAL_DAYS, SECS_PER_DAY,
+};
+use crate::core::tm::{find_best_tm_match, normalize_for_tm, split_sentences, TmMatch};
+use crate::core::word_card::{format_word_card_anki, parse_word_card};
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::w;
@@ -18,11 +23,15 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub const MAX_HISTORY: usize = 1000;
 pub const MAX_CACHE: usize = 500;
+pub const MAX_TM_ENTRIES: usize = 10_000;
 const MAX_TEXT: usize = 200_000;
+const MAX_TM_FUZZY_SCAN: i64 = 500;
+const MAX_TM_SEGMENT_CHARS: usize = 2000;
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
+const SQLITE_NULL: c_int = 5;
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
@@ -63,7 +72,11 @@ struct SqliteApi {
         isize,
     ) -> c_int,
     bind_int64: unsafe extern "C" fn(*mut sqlite3_stmt, c_int, i64) -> c_int,
+    bind_double: unsafe extern "C" fn(*mut sqlite3_stmt, c_int, f64) -> c_int,
+    bind_null: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
     column_int64: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> i64,
+    column_double: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> f64,
+    column_type: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
     column_text: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> *const u8,
     column_bytes: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
     last_insert_rowid: unsafe extern "C" fn(*mut sqlite3) -> i64,
@@ -100,7 +113,11 @@ fn api() -> Result<&'static SqliteApi, String> {
                 finalize: load!("sqlite3_finalize"),
                 bind_text: load!("sqlite3_bind_text"),
                 bind_int64: load!("sqlite3_bind_int64"),
+                bind_double: load!("sqlite3_bind_double"),
+                bind_null: load!("sqlite3_bind_null"),
                 column_int64: load!("sqlite3_column_int64"),
+                column_double: load!("sqlite3_column_double"),
+                column_type: load!("sqlite3_column_type"),
                 column_text: load!("sqlite3_column_text"),
                 column_bytes: load!("sqlite3_column_bytes"),
                 last_insert_rowid: load!("sqlite3_last_insert_rowid"),
@@ -273,6 +290,27 @@ impl Stmt {
         Ok(())
     }
 
+    fn bind_f64(&self, idx: c_int, val: f64) -> Result<(), String> {
+        let a = api()?;
+        let rc = unsafe { (a.bind_double)(self.raw, idx, val) };
+        if rc != SQLITE_OK {
+            return Err("SQLite bind_double failed".into());
+        }
+        Ok(())
+    }
+
+    fn bind_opt_i64(&self, idx: c_int, val: Option<i64>) -> Result<(), String> {
+        let a = api()?;
+        let rc = match val {
+            Some(v) => unsafe { (a.bind_int64)(self.raw, idx, v) },
+            None => unsafe { (a.bind_null)(self.raw, idx) },
+        };
+        if rc != SQLITE_OK {
+            return Err("SQLite bind_opt_i64 failed".into());
+        }
+        Ok(())
+    }
+
     fn step(&self) -> Result<bool, String> {
         let a = api()?;
         let rc = unsafe { (a.step)(self.raw) };
@@ -285,6 +323,23 @@ impl Stmt {
 
     fn col_i64(&self, idx: c_int) -> i64 {
         api().map(|a| unsafe { (a.column_int64)(self.raw, idx) }).unwrap_or(0)
+    }
+
+    fn col_f64(&self, idx: c_int) -> f64 {
+        api()
+            .map(|a| unsafe { (a.column_double)(self.raw, idx) })
+            .unwrap_or(0.0)
+    }
+
+    fn col_opt_i64(&self, idx: c_int) -> Option<i64> {
+        let a = api().ok()?;
+        unsafe {
+            if (a.column_type)(self.raw, idx) == SQLITE_NULL {
+                None
+            } else {
+                Some((a.column_int64)(self.raw, idx))
+            }
+        }
     }
 
     fn col_str(&self, idx: c_int) -> String {
@@ -322,9 +377,12 @@ pub struct HistoryRecord {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VocabFilter {
+    Due,
     All,
-    Unmastered,
+    Learning,
     Mastered,
+    /// Legacy alias matching unmastered (`mastered == 0`) rows; kept for backwards compatibility.
+    Unmastered,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -335,6 +393,82 @@ pub struct VocabCard {
     pub target: String,
     pub mastered: bool,
     pub created_at: String,
+}
+
+/// Full SM-2 spaced repetition vocabulary card stored in the dedicated `vocab_cards` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SrsVocabCard {
+    pub id: i64,
+    pub term: String,
+    pub normalized_term: String,
+    pub source_lang: String,
+    pub target_lang: String,
+    pub phonetic: String,
+    pub definition: String,
+    pub card_payload: String,
+    pub source_translation_id: Option<i64>,
+    pub srs: SrsState,
+    pub mastered: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl SrsVocabCard {
+    /// Returns the richest available definition payload (`card_payload` if present, else `definition`).
+    pub fn effective_payload(&self) -> &str {
+        if !self.card_payload.trim().is_empty() {
+            &self.card_payload
+        } else {
+            &self.definition
+        }
+    }
+
+    /// Convert into the legacy `VocabCard` representation (e.g. for `export_anki_tsv`).
+    pub fn to_legacy_vocab_card(&self) -> VocabCard {
+        VocabCard {
+            id: self.id,
+            word: self.term.clone(),
+            definition: self.effective_payload().to_string(),
+            target: self.target_lang.clone(),
+            mastered: self.mastered,
+            created_at: unix_to_iso8601(self.created_at),
+        }
+    }
+}
+
+/// Input parameters for inserting or updating a vocabulary card in `vocab_cards`.
+#[derive(Debug, Clone, Default)]
+pub struct VocabCardUpsert<'a> {
+    pub term: &'a str,
+    pub source_lang: &'a str,
+    pub target_lang: &'a str,
+    pub phonetic: &'a str,
+    pub definition: &'a str,
+    pub card_payload: &'a str,
+    pub source_translation_id: Option<i64>,
+}
+
+/// Aggregate SM-2 vocabulary deck statistics at a given timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VocabSrsStats {
+    pub total: usize,
+    pub due_now: usize,
+    pub learning: usize,
+    pub mastered: usize,
+}
+
+/// Normalize a vocabulary term for unique indexing (`normalized_term`):
+/// trims outer whitespace, collapses internal whitespace runs, and lowercases ASCII.
+pub fn normalize_vocab_term(term: &str) -> String {
+    normalize_for_tm(term)
+}
+
+/// Current UTC Unix timestamp in seconds.
+pub fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 /// Build deterministic JSON with sorted keys and no spaces (matching Python's
@@ -446,11 +580,7 @@ fn segments_from_json(raw: &str) -> Vec<(RichText, RichText)> {
     out
 }
 
-fn utc_iso8601_now() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+fn unix_to_iso8601(secs: i64) -> String {
     // Civil date conversion (Howard Hinnant's algorithm)
     let z = secs.div_euclid(86400) + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -469,11 +599,240 @@ fn utc_iso8601_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}+00:00")
 }
 
+fn utc_iso8601_now() -> String {
+    unix_to_iso8601(now_unix_secs())
+}
+
+fn parse_iso8601_to_unix(raw: &str) -> Option<i64> {
+    let b = raw.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y: i64 = raw.get(0..4)?.parse().ok()?;
+    let m: u32 = raw.get(5..7)?.parse().ok()?;
+    let d: u32 = raw.get(8..10)?.parse().ok()?;
+    let hh: i64 = raw.get(11..13)?.parse().ok()?;
+    let mm: i64 = raw.get(14..16)?.parse().ok()?;
+    let ss: i64 = raw.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+        || !(0..=23).contains(&hh)
+        || !(0..=59).contains(&mm)
+        || !(0..=59).contains(&ss)
+    {
+        return None;
+    }
+    let adj_y = if m <= 2 { y - 1 } else { y };
+    let era = if adj_y >= 0 { adj_y } else { adj_y - 399 } / 400;
+    let yoe = (adj_y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + (doe as i64) - 719468;
+    Some(days * SECS_PER_DAY + hh * 3600 + mm * 60 + ss)
+}
+
 fn now_ns() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as i64
+}
+
+fn extract_vocab_fields(term: &str, raw_result: &str) -> (String, String) {
+    let parsed = parse_word_card(term, raw_result);
+    let brief = parsed.brief_summary();
+    let definition = if !brief.is_empty() {
+        brief
+    } else {
+        raw_result.trim().to_string()
+    };
+    (parsed.phonetic, definition)
+}
+
+fn migrate_legacy_vocab_cards(conn: &DbConn) -> Result<(), String> {
+    let now = now_unix_secs();
+    let mut rows = Vec::new();
+    {
+        let stmt = conn.prepare(
+            "SELECT id, created_at, source, result, target, mastered
+             FROM history
+             WHERE kind IN ('word', 'word_card')
+                OR (favourite = 1
+                    AND LENGTH(TRIM(source)) > 0
+                    AND LENGTH(TRIM(source)) <= 80
+                    AND INSTR(TRIM(source), CHAR(10)) = 0)
+             ORDER BY id DESC",
+        )?;
+        while stmt.step()? {
+            rows.push((
+                stmt.col_i64(0),
+                stmt.col_str(1),
+                stmt.col_str(2),
+                stmt.col_str(3),
+                stmt.col_str(4),
+                stmt.col_i64(5) != 0,
+            ));
+        }
+    }
+    if rows.is_empty() {
+        return Ok(());
+    }
+    conn.in_transaction(|| {
+        for (hist_id, created_iso, source, result, target, mastered) in rows {
+            let term = source.trim();
+            let norm = normalize_vocab_term(term);
+            if norm.is_empty() {
+                continue;
+            }
+            let target_lang = if target.trim().is_empty() {
+                "zh"
+            } else {
+                target.trim()
+            };
+            let (phonetic, definition) = extract_vocab_fields(term, &result);
+            let created_ts = parse_iso8601_to_unix(&created_iso).unwrap_or(now);
+            let (interval_days, repetitions, due_at, last_reviewed_at, mastered_int) = if mastered {
+                (
+                    i64::from(MASTERED_INTERVAL_DAYS),
+                    3i64,
+                    now.saturating_add(i64::from(MASTERED_INTERVAL_DAYS) * SECS_PER_DAY),
+                    now,
+                    1i64,
+                )
+            } else {
+                (0i64, 0i64, 0i64, 0i64, 0i64)
+            };
+            let ins = conn.prepare(
+                "INSERT OR IGNORE INTO vocab_cards (
+                    term, normalized_term, source_lang, target_lang,
+                    phonetic, definition, card_payload, source_translation_id,
+                    ease_factor, interval_days, repetitions, lapses,
+                    due_at, last_reviewed_at, mastered, created_at, updated_at
+                 ) VALUES (?, ?, '', ?, ?, ?, ?, ?, 2.5, ?, ?, 0, ?, ?, ?, ?, ?)",
+            )?;
+            ins.bind_text(1, term)?;
+            ins.bind_text(2, &norm)?;
+            ins.bind_text(3, target_lang)?;
+            ins.bind_text(4, &phonetic)?;
+            ins.bind_text(5, &definition)?;
+            ins.bind_text(6, &result)?;
+            ins.bind_opt_i64(7, Some(hist_id))?;
+            ins.bind_i64(8, interval_days)?;
+            ins.bind_i64(9, repetitions)?;
+            ins.bind_i64(10, due_at)?;
+            ins.bind_i64(11, last_reviewed_at)?;
+            ins.bind_i64(12, mastered_int)?;
+            ins.bind_i64(13, created_ts)?;
+            ins.bind_i64(14, now)?;
+            ins.step()?;
+        }
+        Ok(())
+    })
+}
+
+fn upsert_vocab_card_in_conn(
+    conn: &DbConn,
+    input: &VocabCardUpsert<'_>,
+    now_unix: i64,
+) -> Result<SrsVocabCard, String> {
+    let term = input.term.trim();
+    let norm = normalize_vocab_term(term);
+    if norm.is_empty() {
+        return Err("词条不能为空。".into());
+    }
+    let target_lang = if input.target_lang.trim().is_empty() {
+        "zh"
+    } else {
+        input.target_lang.trim()
+    };
+    let source_lang = input.source_lang.trim();
+    let raw_for_parse = if !input.card_payload.trim().is_empty() {
+        input.card_payload
+    } else {
+        input.definition
+    };
+    let (parsed_phonetic, parsed_def) = extract_vocab_fields(term, raw_for_parse);
+    let phonetic = if !input.phonetic.trim().is_empty() {
+        input.phonetic.trim().to_string()
+    } else {
+        parsed_phonetic
+    };
+    let definition = if !input.definition.trim().is_empty() {
+        input.definition.trim().to_string()
+    } else {
+        parsed_def
+    };
+    let card_payload = input.card_payload;
+
+    let stmt = conn.prepare(
+        "INSERT INTO vocab_cards (
+            term, normalized_term, source_lang, target_lang,
+            phonetic, definition, card_payload, source_translation_id,
+            ease_factor, interval_days, repetitions, lapses,
+            due_at, last_reviewed_at, mastered, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 2.5, 0, 0, 0, 0, 0, 0, ?, ?)
+         ON CONFLICT(normalized_term) DO UPDATE SET
+            term = excluded.term,
+            source_lang = CASE WHEN excluded.source_lang != '' THEN excluded.source_lang ELSE vocab_cards.source_lang END,
+            target_lang = excluded.target_lang,
+            phonetic = CASE WHEN excluded.phonetic != '' THEN excluded.phonetic ELSE vocab_cards.phonetic END,
+            definition = CASE WHEN excluded.definition != '' THEN excluded.definition ELSE vocab_cards.definition END,
+            card_payload = CASE WHEN excluded.card_payload != '' THEN excluded.card_payload ELSE vocab_cards.card_payload END,
+            source_translation_id = COALESCE(excluded.source_translation_id, vocab_cards.source_translation_id),
+            updated_at = excluded.updated_at",
+    )?;
+    stmt.bind_text(1, term)?;
+    stmt.bind_text(2, &norm)?;
+    stmt.bind_text(3, source_lang)?;
+    stmt.bind_text(4, target_lang)?;
+    stmt.bind_text(5, &phonetic)?;
+    stmt.bind_text(6, &definition)?;
+    stmt.bind_text(7, card_payload)?;
+    stmt.bind_opt_i64(8, input.source_translation_id)?;
+    stmt.bind_i64(9, now_unix)?;
+    stmt.bind_i64(10, now_unix)?;
+    stmt.step()?;
+
+    let sel = conn.prepare(
+        "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
+                definition, card_payload, source_translation_id,
+                ease_factor, interval_days, repetitions, lapses,
+                due_at, last_reviewed_at, mastered, created_at, updated_at
+         FROM vocab_cards
+         WHERE normalized_term = ?",
+    )?;
+    sel.bind_text(1, &norm)?;
+    if sel.step()? {
+        Ok(row_to_srs_vocab_card(&sel))
+    } else {
+        Err("保存生词卡失败。".into())
+    }
+}
+
+fn row_to_srs_vocab_card(stmt: &Stmt) -> SrsVocabCard {
+    SrsVocabCard {
+        id: stmt.col_i64(0),
+        term: stmt.col_str(1),
+        normalized_term: stmt.col_str(2),
+        source_lang: stmt.col_str(3),
+        target_lang: stmt.col_str(4),
+        phonetic: stmt.col_str(5),
+        definition: stmt.col_str(6),
+        card_payload: stmt.col_str(7),
+        source_translation_id: stmt.col_opt_i64(8),
+        srs: SrsState {
+            ease_factor: stmt.col_f64(9),
+            interval_days: stmt.col_i64(10).max(0) as u32,
+            repetitions: stmt.col_i64(11).max(0) as u32,
+            lapses: stmt.col_i64(12).max(0) as u32,
+            due_at: stmt.col_i64(13),
+            last_reviewed_at: stmt.col_i64(14),
+        },
+        mastered: stmt.col_i64(15) != 0,
+        created_at: stmt.col_i64(16),
+        updated_at: stmt.col_i64(17),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -485,6 +844,8 @@ pub struct HistoryStore {
     conn: Mutex<DbConn>,
     max_history: usize,
     max_cache: usize,
+    max_tm: usize,
+    last_tm_ns: AtomicI64,
 }
 
 impl HistoryStore {
@@ -525,7 +886,42 @@ impl HistoryStore {
                 accessed INTEGER NOT NULL,
                 segments TEXT NOT NULL DEFAULT '[]'
             );
-            CREATE INDEX IF NOT EXISTS cache_accessed ON cache(accessed);",
+            CREATE INDEX IF NOT EXISTS cache_accessed ON cache(accessed);
+            CREATE TABLE IF NOT EXISTS vocab_cards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                term TEXT NOT NULL,
+                normalized_term TEXT NOT NULL UNIQUE,
+                source_lang TEXT NOT NULL DEFAULT '',
+                target_lang TEXT NOT NULL DEFAULT 'zh',
+                phonetic TEXT NOT NULL DEFAULT '',
+                definition TEXT NOT NULL DEFAULT '',
+                card_payload TEXT NOT NULL DEFAULT '',
+                source_translation_id INTEGER,
+                ease_factor REAL NOT NULL DEFAULT 2.5,
+                interval_days INTEGER NOT NULL DEFAULT 0,
+                repetitions INTEGER NOT NULL DEFAULT 0,
+                lapses INTEGER NOT NULL DEFAULT 0,
+                due_at INTEGER NOT NULL DEFAULT 0,
+                last_reviewed_at INTEGER NOT NULL DEFAULT 0,
+                mastered INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_vocab_cards_due_at ON vocab_cards(due_at);
+            CREATE INDEX IF NOT EXISTS idx_vocab_cards_source_tx ON vocab_cards(source_translation_id);
+            CREATE TABLE IF NOT EXISTS translation_memory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                normalized_source TEXT NOT NULL,
+                source_text TEXT NOT NULL,
+                target_lang TEXT NOT NULL,
+                target_text TEXT NOT NULL,
+                tone TEXT NOT NULL DEFAULT 'standard',
+                hit_count INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(normalized_source, target_lang, tone)
+            );
+            CREATE INDEX IF NOT EXISTS idx_tm_lang_tone_updated
+                ON translation_memory(target_lang, tone, updated_at DESC);",
         )?;
         for table in ["history", "cache"] {
             let mut has_segments = false;
@@ -553,12 +949,36 @@ impl HistoryStore {
             "CREATE INDEX IF NOT EXISTS idx_history_kind_mastered ON history(kind, mastered);
              CREATE INDEX IF NOT EXISTS idx_history_kind_target_source ON history(kind, target, LOWER(TRIM(source)));",
         )?;
+        migrate_legacy_vocab_cards(&conn)?;
         Ok(Self {
             path,
             conn: Mutex::new(conn),
             max_history,
             max_cache,
+            max_tm: MAX_TM_ENTRIES,
+            last_tm_ns: AtomicI64::new(0),
         })
+    }
+
+    /// Override the maximum number of retained Translation Memory entries (default: `MAX_TM_ENTRIES`).
+    pub fn with_max_tm(mut self, max_tm: usize) -> Self {
+        self.max_tm = max_tm.max(1);
+        self
+    }
+
+    fn next_tm_timestamp(&self) -> i64 {
+        let now = now_ns();
+        loop {
+            let prev = self.last_tm_ns.load(Ordering::Relaxed);
+            let next = now.max(prev.saturating_add(1));
+            if self
+                .last_tm_ns
+                .compare_exchange(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return next;
+            }
+        }
     }
 
     pub fn record(
@@ -619,6 +1039,25 @@ impl HistoryStore {
             let check = conn.prepare("SELECT 1 FROM history WHERE id = ?")?;
             check.bind_i64(1, id)?;
             let retained = check.step()?;
+
+            // Automatically sync new word / word_card records into the dedicated SM-2 `vocab_cards` table.
+            if retained && matches!(kind, "word" | "word_card") {
+                let now = now_unix_secs();
+                let _ = upsert_vocab_card_in_conn(
+                    &conn,
+                    &VocabCardUpsert {
+                        term: &source.text,
+                        source_lang: "",
+                        target_lang: target,
+                        phonetic: "",
+                        definition: "",
+                        card_payload: &result.text,
+                        source_translation_id: Some(id),
+                    },
+                    now,
+                );
+            }
+
             Ok(if retained { Some(id) } else { None })
         })
     }
@@ -685,6 +1124,49 @@ impl HistoryStore {
         stmt.bind_i64(1, if enabled { 1 } else { 0 })?;
         stmt.bind_i64(2, id)?;
         stmt.step()?;
+        drop(stmt);
+
+        if enabled {
+            let sel = conn.prepare(
+                "SELECT source, result, target FROM history
+                 WHERE id = ?
+                   AND LENGTH(TRIM(source)) > 0
+                   AND LENGTH(TRIM(source)) <= 80
+                   AND INSTR(TRIM(source), CHAR(10)) = 0",
+            )?;
+            sel.bind_i64(1, id)?;
+            if sel.step()? {
+                let src = sel.col_str(0);
+                let res = sel.col_str(1);
+                let tgt = sel.col_str(2);
+                drop(sel);
+                let now = now_unix_secs();
+                let term = src.trim();
+                let norm = normalize_vocab_term(term);
+                if !norm.is_empty() {
+                    let (phonetic, definition) = extract_vocab_fields(term, &res);
+                    let tgt_lang = if tgt.trim().is_empty() { "zh" } else { tgt.trim() };
+                    let ins = conn.prepare(
+                        "INSERT OR IGNORE INTO vocab_cards (
+                            term, normalized_term, source_lang, target_lang,
+                            phonetic, definition, card_payload, source_translation_id,
+                            ease_factor, interval_days, repetitions, lapses,
+                            due_at, last_reviewed_at, mastered, created_at, updated_at
+                         ) VALUES (?, ?, '', ?, ?, ?, ?, ?, 2.5, 0, 0, 0, 0, 0, 0, ?, ?)",
+                    )?;
+                    ins.bind_text(1, term)?;
+                    ins.bind_text(2, &norm)?;
+                    ins.bind_text(3, tgt_lang)?;
+                    ins.bind_text(4, &phonetic)?;
+                    ins.bind_text(5, &definition)?;
+                    ins.bind_text(6, &res)?;
+                    ins.bind_opt_i64(7, Some(id))?;
+                    ins.bind_i64(8, now)?;
+                    ins.bind_i64(9, now)?;
+                    let _ = ins.step();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -710,7 +1192,7 @@ impl HistoryStore {
                  WHERE kind IN ('word', 'word_card')
                  ORDER BY id DESC"
             }
-            VocabFilter::Unmastered => {
+            VocabFilter::Unmastered | VocabFilter::Learning | VocabFilter::Due => {
                 "SELECT id, source, result, target, mastered, created_at
                  FROM history
                  WHERE kind IN ('word', 'word_card') AND mastered = 0
@@ -740,11 +1222,46 @@ impl HistoryStore {
 
     pub fn set_mastered(&self, id: i64, mastered: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        let stmt = conn.prepare("UPDATE history SET mastered = ? WHERE id = ?")?;
-        stmt.bind_i64(1, if mastered { 1 } else { 0 })?;
-        stmt.bind_i64(2, id)?;
-        stmt.step()?;
-        Ok(())
+        let now = now_unix_secs();
+        conn.in_transaction(|| {
+            let stmt = conn.prepare("UPDATE history SET mastered = ? WHERE id = ?")?;
+            stmt.bind_i64(1, if mastered { 1 } else { 0 })?;
+            stmt.bind_i64(2, id)?;
+            stmt.step()?;
+            drop(stmt);
+
+            // Keep linked `vocab_cards` row in sync with legacy mastered toggles.
+            if mastered {
+                let due_at = now.saturating_add(i64::from(MASTERED_INTERVAL_DAYS) * SECS_PER_DAY);
+                let sync = conn.prepare(
+                    "UPDATE vocab_cards
+                     SET mastered = 1,
+                         interval_days = MAX(interval_days, ?),
+                         due_at = MAX(due_at, ?),
+                         updated_at = ?
+                     WHERE source_translation_id = ?",
+                )?;
+                sync.bind_i64(1, i64::from(MASTERED_INTERVAL_DAYS))?;
+                sync.bind_i64(2, due_at)?;
+                sync.bind_i64(3, now)?;
+                sync.bind_i64(4, id)?;
+                sync.step()?;
+            } else {
+                let sync = conn.prepare(
+                    "UPDATE vocab_cards
+                     SET mastered = 0,
+                         interval_days = 0,
+                         due_at = MIN(due_at, ?),
+                         updated_at = ?
+                     WHERE source_translation_id = ?",
+                )?;
+                sync.bind_i64(1, now)?;
+                sync.bind_i64(2, now)?;
+                sync.bind_i64(3, id)?;
+                sync.step()?;
+            }
+            Ok(())
+        })
     }
 
     /// Look up the latest cached Word Card in SQLite (case-insensitive on trimmed term + target)
@@ -794,6 +1311,32 @@ impl HistoryStore {
         stmt.bind_text(2, &spans)?;
         stmt.bind_i64(3, id)?;
         stmt.step()?;
+        drop(stmt);
+
+        // Keep any linked `vocab_cards` row updated with deep-analysis payload.
+        let sel = conn.prepare("SELECT term FROM vocab_cards WHERE source_translation_id = ?")?;
+        sel.bind_i64(1, id)?;
+        if sel.step()? {
+            let term = sel.col_str(0);
+            drop(sel);
+            let (phonetic, definition) = extract_vocab_fields(&term, &result.text);
+            let now = now_unix_secs();
+            let upd = conn.prepare(
+                "UPDATE vocab_cards
+                 SET phonetic = CASE WHEN ? != '' THEN ? ELSE phonetic END,
+                     definition = ?,
+                     card_payload = ?,
+                     updated_at = ?
+                 WHERE source_translation_id = ?",
+            )?;
+            upd.bind_text(1, &phonetic)?;
+            upd.bind_text(2, &phonetic)?;
+            upd.bind_text(3, &definition)?;
+            upd.bind_text(4, &result.text)?;
+            upd.bind_i64(5, now)?;
+            upd.bind_i64(6, id)?;
+            let _ = upd.step();
+        }
         Ok(())
     }
 
@@ -887,6 +1430,461 @@ impl HistoryStore {
     pub fn clear_cache(&self) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         conn.exec("DELETE FROM cache")
+    }
+
+    // -----------------------------------------------------------------------
+    // Dedicated SM-2 `vocab_cards` API
+    // -----------------------------------------------------------------------
+
+    /// Insert or update a vocabulary card in the dedicated `vocab_cards` table.
+    /// Existing SM-2 scheduling state (`ease_factor`, `interval_days`, `repetitions`,
+    /// `lapses`, `due_at`, `last_reviewed_at`, `mastered`) is preserved on upsert.
+    pub fn upsert_vocab_card(
+        &self,
+        input: &VocabCardUpsert<'_>,
+        now_unix: i64,
+    ) -> Result<SrsVocabCard, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.in_transaction(|| upsert_vocab_card_in_conn(&conn, input, now_unix))
+    }
+
+    /// Fetch a single SM-2 vocabulary card by its primary key.
+    pub fn get_vocab_card(&self, card_id: i64) -> Result<Option<SrsVocabCard>, String> {
+        let conn = self.conn.lock().unwrap();
+        let stmt = conn.prepare(
+            "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
+                    definition, card_payload, source_translation_id,
+                    ease_factor, interval_days, repetitions, lapses,
+                    due_at, last_reviewed_at, mastered, created_at, updated_at
+             FROM vocab_cards
+             WHERE id = ?",
+        )?;
+        stmt.bind_i64(1, card_id)?;
+        if stmt.step()? {
+            Ok(Some(row_to_srs_vocab_card(&stmt)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Query SM-2 vocabulary cards from `vocab_cards` with filter, substring search,
+    /// current UTC timestamp (for `VocabFilter::Due`), and result limit.
+    pub fn list_srs_vocab_cards(
+        &self,
+        filter: VocabFilter,
+        search: &str,
+        now_unix: i64,
+        limit: usize,
+    ) -> Result<Vec<SrsVocabCard>, String> {
+        let q: String = search.trim().chars().take(500).collect();
+        let has_search = !q.is_empty();
+        let escaped = q
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let capped = limit.clamp(1, 10_000) as i64;
+
+        let conn = self.conn.lock().unwrap();
+        let (where_filter, order_by, bind_now) = match filter {
+            VocabFilter::Due => ("due_at <= ?", "due_at ASC, id DESC", true),
+            VocabFilter::Learning | VocabFilter::Unmastered => {
+                ("mastered = 0", "due_at ASC, id DESC", false)
+            }
+            VocabFilter::Mastered => ("mastered != 0", "updated_at DESC, id DESC", false),
+            VocabFilter::All => (
+                "1 = 1",
+                "CASE WHEN due_at <= ? THEN 0 ELSE 1 END ASC, due_at ASC, id DESC",
+                true,
+            ),
+        };
+
+        let search_clause = if has_search {
+            " AND (term LIKE ? ESCAPE '\\' OR normalized_term LIKE ? ESCAPE '\\' \
+              OR phonetic LIKE ? ESCAPE '\\' OR definition LIKE ? ESCAPE '\\' \
+              OR card_payload LIKE ? ESCAPE '\\')"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
+                    definition, card_payload, source_translation_id,
+                    ease_factor, interval_days, repetitions, lapses,
+                    due_at, last_reviewed_at, mastered, created_at, updated_at
+             FROM vocab_cards
+             WHERE {where_filter}{search_clause}
+             ORDER BY {order_by}
+             LIMIT ?"
+        );
+
+        let stmt = conn.prepare(&sql)?;
+        let mut idx = 1;
+        if filter == VocabFilter::Due {
+            stmt.bind_i64(idx, now_unix)?;
+            idx += 1;
+        }
+        if has_search {
+            for _ in 0..5 {
+                stmt.bind_text(idx, &pattern)?;
+                idx += 1;
+            }
+        }
+        if filter == VocabFilter::All && bind_now {
+            stmt.bind_i64(idx, now_unix)?;
+            idx += 1;
+        }
+        stmt.bind_i64(idx, capped)?;
+
+        let mut cards = Vec::new();
+        while stmt.step()? {
+            cards.push(row_to_srs_vocab_card(&stmt));
+        }
+        Ok(cards)
+    }
+
+    /// Return aggregate SM-2 deck counters (`total`, `due_now`, `learning`, `mastered`) at `now_unix`.
+    pub fn vocab_srs_stats(&self, now_unix: i64) -> VocabSrsStats {
+        let conn = self.conn.lock().unwrap();
+        let Ok(stmt) = conn.prepare(
+            "SELECT COUNT(*),
+                    COALESCE(SUM(CASE WHEN due_at <= ? THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN mastered = 0 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN mastered != 0 THEN 1 ELSE 0 END), 0)
+             FROM vocab_cards",
+        ) else {
+            return VocabSrsStats::default();
+        };
+        if stmt.bind_i64(1, now_unix).is_err() {
+            return VocabSrsStats::default();
+        }
+        if stmt.step().unwrap_or(false) {
+            VocabSrsStats {
+                total: stmt.col_i64(0).max(0) as usize,
+                due_now: stmt.col_i64(1).max(0) as usize,
+                learning: stmt.col_i64(2).max(0) as usize,
+                mastered: stmt.col_i64(3).max(0) as usize,
+            }
+        } else {
+            VocabSrsStats::default()
+        }
+    }
+
+    /// Apply an SM-2 review rating (`Again`/`Hard`/`Good`/`Easy`) to `card_id` at `now_unix`,
+    /// persist the new schedule, sync `mastered = interval_days >= 21`, and mirror `mastered`
+    /// to the linked legacy `history` record when `source_translation_id` is set.
+    pub fn record_vocab_review(
+        &self,
+        card_id: i64,
+        grade: ReviewGrade,
+        now_unix: i64,
+    ) -> Result<SrsVocabCard, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.in_transaction(|| {
+            let sel = conn.prepare(
+                "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
+                        definition, card_payload, source_translation_id,
+                        ease_factor, interval_days, repetitions, lapses,
+                        due_at, last_reviewed_at, mastered, created_at, updated_at
+                 FROM vocab_cards
+                 WHERE id = ?",
+            )?;
+            sel.bind_i64(1, card_id)?;
+            let mut card = if sel.step()? {
+                row_to_srs_vocab_card(&sel)
+            } else {
+                return Err("未找到对应的生词卡。".into());
+            };
+            drop(sel);
+
+            let next_srs = apply_sm2(&card.srs, grade, now_unix);
+            let next_mastered = is_mastered(&next_srs);
+
+            let upd = conn.prepare(
+                "UPDATE vocab_cards
+                 SET ease_factor = ?,
+                     interval_days = ?,
+                     repetitions = ?,
+                     lapses = ?,
+                     due_at = ?,
+                     last_reviewed_at = ?,
+                     mastered = ?,
+                     updated_at = ?
+                 WHERE id = ?",
+            )?;
+            upd.bind_f64(1, next_srs.ease_factor)?;
+            upd.bind_i64(2, i64::from(next_srs.interval_days))?;
+            upd.bind_i64(3, i64::from(next_srs.repetitions))?;
+            upd.bind_i64(4, i64::from(next_srs.lapses))?;
+            upd.bind_i64(5, next_srs.due_at)?;
+            upd.bind_i64(6, next_srs.last_reviewed_at)?;
+            upd.bind_i64(7, if next_mastered { 1 } else { 0 })?;
+            upd.bind_i64(8, now_unix)?;
+            upd.bind_i64(9, card_id)?;
+            upd.step()?;
+            drop(upd);
+
+            if let Some(tx_id) = card.source_translation_id {
+                let sync = conn.prepare("UPDATE history SET mastered = ? WHERE id = ?")?;
+                sync.bind_i64(1, if next_mastered { 1 } else { 0 })?;
+                sync.bind_i64(2, tx_id)?;
+                sync.step()?;
+            }
+
+            card.srs = next_srs;
+            card.mastered = next_mastered;
+            card.updated_at = now_unix;
+            Ok(card)
+        })
+    }
+
+    /// Delete a vocabulary card from `vocab_cards` by id.
+    pub fn delete_vocab_card(&self, card_id: i64) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let stmt = conn.prepare("DELETE FROM vocab_cards WHERE id = ?")?;
+        stmt.bind_i64(1, card_id)?;
+        stmt.step()?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Sentence-Level Translation Memory (`translation_memory`)
+    // -----------------------------------------------------------------------
+
+    /// Record sentence-level Translation Memory pairs for `(source, target, target_lang, tone)`.
+    /// Splits aligned sentences when source and target sentence counts match, and also stores
+    /// whole segments for short 1-3 sentence inputs. Prunes oldest entries beyond `max_tm`.
+    pub fn record_sentence_tm(
+        &self,
+        source: &str,
+        target: &str,
+        target_lang: &str,
+        tone: &str,
+    ) -> Result<usize, String> {
+        let src_trimmed = source.trim();
+        let tgt_trimmed = target.trim();
+        let lang = target_lang.trim();
+        if src_trimmed.is_empty() || tgt_trimmed.is_empty() || lang.is_empty() {
+            return Ok(0);
+        }
+        let tone_clean = if tone.trim().is_empty() {
+            "standard"
+        } else {
+            tone.trim()
+        };
+
+        let src_sents = split_sentences(src_trimmed);
+        let tgt_sents = split_sentences(tgt_trimmed);
+        let mut pairs: Vec<(String, String)> = Vec::new();
+
+        if !src_sents.is_empty() && src_sents.len() == tgt_sents.len() {
+            for (s, t) in src_sents.iter().zip(tgt_sents.iter()) {
+                pairs.push((s.clone(), t.clone()));
+            }
+            if src_sents.len() >= 2 && src_sents.len() <= 3 {
+                pairs.push((src_trimmed.to_string(), tgt_trimmed.to_string()));
+            }
+        } else if !src_sents.is_empty() && src_sents.len() <= 3 {
+            pairs.push((src_trimmed.to_string(), tgt_trimmed.to_string()));
+        } else {
+            return Ok(0);
+        }
+
+        let valid_pairs: Vec<(String, String, String)> = pairs
+            .into_iter()
+            .filter_map(|(s, t)| {
+                let s_t = s.trim();
+                let t_t = t.trim();
+                if s_t.is_empty()
+                    || t_t.is_empty()
+                    || s_t.chars().count() > MAX_TM_SEGMENT_CHARS
+                    || t_t.chars().count() > MAX_TM_SEGMENT_CHARS
+                {
+                    return None;
+                }
+                let norm = normalize_for_tm(s_t);
+                if norm.is_empty() {
+                    return None;
+                }
+                Some((norm, s_t.to_string(), t_t.to_string()))
+            })
+            .collect();
+
+        if valid_pairs.is_empty() {
+            return Ok(0);
+        }
+
+        let conn = self.conn.lock().unwrap();
+        let stored = valid_pairs.len();
+        conn.in_transaction(|| {
+            for (norm, src_text, tgt_text) in &valid_pairs {
+                let ts = self.next_tm_timestamp();
+                let ins = conn.prepare(
+                    "INSERT INTO translation_memory (
+                        normalized_source, source_text, target_lang, target_text, tone, hit_count, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, 1, ?)
+                     ON CONFLICT(normalized_source, target_lang, tone) DO UPDATE SET
+                        source_text = excluded.source_text,
+                        target_text = excluded.target_text,
+                        hit_count = translation_memory.hit_count + 1,
+                        updated_at = excluded.updated_at",
+                )?;
+                ins.bind_text(1, norm)?;
+                ins.bind_text(2, src_text)?;
+                ins.bind_text(3, lang)?;
+                ins.bind_text(4, tgt_text)?;
+                ins.bind_text(5, tone_clean)?;
+                ins.bind_i64(6, ts)?;
+                ins.step()?;
+            }
+
+            let trim = conn.prepare(
+                "DELETE FROM translation_memory WHERE id IN (
+                    SELECT id FROM translation_memory
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT -1 OFFSET ?
+                )",
+            )?;
+            trim.bind_i64(1, self.max_tm as i64)?;
+            trim.step()?;
+            Ok(stored)
+        })
+    }
+
+    /// Look up sentence-level Translation Memory matches for `text` in `(target_lang, tone)`.
+    /// Performs exact SQL index lookups per sentence first, then falls back to a bounded
+    /// recent-candidate fuzzy scan (`min_fuzzy`) only for sentences without an exact hit.
+    pub fn lookup_sentence_tm(
+        &self,
+        text: &str,
+        target_lang: &str,
+        tone: &str,
+        min_fuzzy: f64,
+    ) -> Vec<(String, TmMatch)> {
+        let trimmed = text.trim();
+        let lang = target_lang.trim();
+        if trimmed.is_empty() || lang.is_empty() {
+            return Vec::new();
+        }
+        let tone_clean = if tone.trim().is_empty() {
+            "standard"
+        } else {
+            tone.trim()
+        };
+        let sentences = split_sentences(trimmed);
+        if sentences.is_empty() {
+            return Vec::new();
+        }
+
+        let conn = self.conn.lock().unwrap();
+
+        let query_exact = |norm: &str| -> Option<TmMatch> {
+            let stmt = conn
+                .prepare(
+                    "SELECT source_text, target_text, hit_count
+                     FROM translation_memory
+                     WHERE normalized_source = ? AND target_lang = ? AND tone = ?
+                     LIMIT 1",
+                )
+                .ok()?;
+            stmt.bind_text(1, norm).ok()?;
+            stmt.bind_text(2, lang).ok()?;
+            stmt.bind_text(3, tone_clean).ok()?;
+            if stmt.step().unwrap_or(false) {
+                Some(TmMatch {
+                    source: stmt.col_str(0),
+                    target: stmt.col_str(1),
+                    score: 1.0,
+                    exact: true,
+                    hit_count: stmt.col_i64(2).max(1) as u32,
+                })
+            } else {
+                None
+            }
+        };
+
+        // 1. Exact SQL lookup per sentence
+        let mut slots: Vec<(String, Option<TmMatch>)> = Vec::with_capacity(sentences.len());
+        let mut any_miss = false;
+        for sent in sentences {
+            let norm = normalize_for_tm(&sent);
+            let exact = if norm.is_empty() {
+                None
+            } else {
+                query_exact(&norm)
+            };
+            if exact.is_none() {
+                any_miss = true;
+            }
+            slots.push((sent, exact));
+        }
+
+        // If a short 2-3 sentence segment wasn't fully covered sentence-by-sentence,
+        // check whether the whole segment itself has an exact stored TM entry.
+        if any_miss && slots.len() >= 2 && slots.len() <= 3 {
+            let whole_norm = normalize_for_tm(trimmed);
+            if !whole_norm.is_empty() {
+                if let Some(whole_hit) = query_exact(&whole_norm) {
+                    return vec![(trimmed.to_string(), whole_hit)];
+                }
+            }
+        }
+
+        // 2. Bounded recent-candidate fuzzy scan only for sentences that missed exact match
+        let threshold = min_fuzzy.clamp(0.0, 1.0);
+        if any_miss && threshold < 1.0 {
+            let mut candidates: Vec<(String, String, u32)> = Vec::new();
+            if let Ok(stmt) = conn.prepare(
+                "SELECT source_text, target_text, hit_count
+                 FROM translation_memory
+                 WHERE target_lang = ? AND tone = ?
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT ?",
+            ) {
+                if stmt.bind_text(1, lang).is_ok()
+                    && stmt.bind_text(2, tone_clean).is_ok()
+                    && stmt.bind_i64(3, MAX_TM_FUZZY_SCAN).is_ok()
+                {
+                    while stmt.step().unwrap_or(false) {
+                        candidates.push((
+                            stmt.col_str(0),
+                            stmt.col_str(1),
+                            stmt.col_i64(2).max(1) as u32,
+                        ));
+                    }
+                }
+            }
+            if !candidates.is_empty() {
+                for (sent, hit) in &mut slots {
+                    if hit.is_none() {
+                        *hit = find_best_tm_match(sent, &candidates, threshold);
+                    }
+                }
+            }
+        }
+
+        slots
+            .into_iter()
+            .filter_map(|(sent, m)| m.map(|tm| (sent, tm)))
+            .collect()
+    }
+
+    /// Return the total number of stored rows in `translation_memory`.
+    pub fn tm_entry_count(&self) -> usize {
+        let conn = self.conn.lock().unwrap();
+        let Ok(stmt) = conn.prepare("SELECT COUNT(*) FROM translation_memory") else {
+            return 0;
+        };
+        if stmt.step().unwrap_or(false) {
+            stmt.col_i64(0).max(0) as usize
+        } else {
+            0
+        }
+    }
+
+    /// Remove all entries from `translation_memory`.
+    pub fn clear_tm(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.exec("DELETE FROM translation_memory")
     }
 }
 
@@ -1050,6 +2048,12 @@ pub fn export_anki_tsv(path: &Path, cards: &[VocabCard]) -> Result<usize, String
     atomic_write_bytes(path, out.as_bytes())
         .map_err(|e| format!("无法写入 Anki 导出文件：{e}"))?;
     Ok(cards.len())
+}
+
+/// Export SM-2 `SrsVocabCard` entries as an Anki-compatible UTF-8 TSV file (no BOM).
+pub fn export_srs_anki_tsv(path: &Path, cards: &[SrsVocabCard]) -> Result<usize, String> {
+    let legacy: Vec<VocabCard> = cards.iter().map(SrsVocabCard::to_legacy_vocab_card).collect();
+    export_anki_tsv(path, &legacy)
 }
 
 #[cfg(test)]
