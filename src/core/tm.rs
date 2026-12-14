@@ -501,6 +501,28 @@ pub fn format_tm_prompt_hints(matches: &[TmMatch], max_hints: usize) -> String {
     )
 }
 
+/// Returns `true` when `matches` returned by `HistoryStore::lookup_sentence_tm` qualify
+/// for the 0ms exact Translation Memory fast-path:
+/// - Either every split sentence in `sentences` has an exact TM hit (`matches.len() == sentences.len()`),
+/// - Or a 2–3 sentence segment whose source/target sentence counts differed was stored & matched
+///   as a single whole-segment exact hit (`matches.len() == 1`, `exact == true`, normalized text equals `source_text`).
+pub fn is_exact_tm_hit(
+    source_text: &str,
+    sentences: &[String],
+    matches: &[(String, TmMatch)],
+    has_spans: bool,
+) -> bool {
+    if sentences.is_empty() || has_spans || matches.is_empty() {
+        return false;
+    }
+    let per_sentence_exact =
+        matches.len() == sentences.len() && matches.iter().all(|(_, m)| m.exact);
+    let whole_segment_exact = matches.len() == 1
+        && matches[0].1.exact
+        && normalize_for_tm(&matches[0].0) == normalize_for_tm(source_text);
+    per_sentence_exact || whole_segment_exact
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

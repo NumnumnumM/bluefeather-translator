@@ -20,7 +20,7 @@ use bluefeather_translator::core::prompt::{
 };
 use bluefeather_translator::core::rich_text::InlineStyle;
 use bluefeather_translator::core::srs::ReviewGrade;
-use bluefeather_translator::core::tm::{format_tm_prompt_hints, split_sentences};
+use bluefeather_translator::core::tm::{format_tm_prompt_hints, is_exact_tm_hit, split_sentences};
 use bluefeather_translator::platform::clipboard::dib_bytes_to_bgra;
 use bluefeather_translator::platform::screenshot::{
     composite_bgra_over_white_to_gray, decode_image_bytes_bgra, encode_bgra_to_png_bytes,
@@ -211,9 +211,27 @@ fn sentence_tm_exact_fast_path_fuzzy_hints_and_prompt_escaping() {
     let sents = split_sentences(query_exact);
     let exact_matches = store.lookup_sentence_tm(query_exact, "zh", "standard", 0.78);
     assert_eq!(exact_matches.len(), sents.len());
-    assert!(exact_matches.iter().all(|(_, m)| m.exact));
+    assert!(is_exact_tm_hit(query_exact, &sents, &exact_matches, false));
     assert_eq!(exact_matches[0].1.target, "请妥善保管 API 密钥。");
     assert_eq!(exact_matches[1].1.target, "模型在 GPU 上本地运行。");
+
+    // 1b. Whole-segment 2-to-1 sentence mismatch (2 EN sentences -> 1 ZH sentence) still hits 0ms exact TM fast path
+    let two_to_one_src = "Open the app. Click translate.";
+    let two_to_one_tgt = "打开应用后点击翻译。";
+    store
+        .record_sentence_tm(two_to_one_src, two_to_one_tgt, "zh", "standard")
+        .expect("record 2-to-1 tm");
+    let two_sents = split_sentences(two_to_one_src);
+    assert_eq!(two_sents.len(), 2);
+    let whole_matches = store.lookup_sentence_tm(two_to_one_src, "zh", "standard", 0.78);
+    assert_eq!(whole_matches.len(), 1);
+    assert!(whole_matches[0].1.exact);
+    assert!(
+        is_exact_tm_hit(two_to_one_src, &two_sents, &whole_matches, false),
+        "2-to-1 whole-segment exact TM hit must trigger 0ms fast path"
+    );
+    assert_eq!(whole_matches[0].1.target, two_to_one_tgt);
+    assert!(!is_exact_tm_hit(two_to_one_src, &two_sents, &whole_matches, true));
 
     // 2. Fuzzy TM match when sentence is slightly modified -> builds prompt hint safely
     store

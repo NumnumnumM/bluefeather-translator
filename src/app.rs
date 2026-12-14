@@ -33,7 +33,7 @@ use crate::core::prompt::{
     TranslationTone, WORD_PROMPT,
 };
 use crate::core::rich_text::RichText;
-use crate::core::tm::{format_tm_prompt_hints, split_sentences, TmMatch};
+use crate::core::tm::{format_tm_prompt_hints, is_exact_tm_hit, split_sentences, TmMatch};
 use crate::core::updater::{self, ReleaseInfo, DEFAULT_GITHUB_REPO};
 use crate::core::word_card::{format_word_card_rich, merge_deep_analysis};
 use crate::core::{APP_VERSION, CONTACT_EMAIL, PRODUCT_NAME};
@@ -925,10 +925,7 @@ fn run_translation_job(
     if job.tm_enabled && is_regular {
         let sentences = split_sentences(&source.text);
         let matches = history.lookup_sentence_tm(&source.text, &effective_target, &job.tone, 0.78);
-        let all_exact = !sentences.is_empty()
-            && source.spans.is_empty()
-            && matches.len() == sentences.len()
-            && matches.iter().all(|(_, m)| m.exact);
+        let all_exact = is_exact_tm_hit(&source.text, &sentences, &matches, !source.spans.is_empty());
         if all_exact {
             let joined = join_tm_targets(&source.text, &matches, &effective_target);
             let tm_rt = RichText::plain(joined);
@@ -1539,14 +1536,7 @@ impl App {
     }
 
     fn format_regular_result(&self, raw: &RichText, is_streaming: bool) -> RichText {
-        if self.preferences.markdown_render_enabled
-            && raw.spans.is_empty()
-            && has_markdown_syntax(&raw.text)
-        {
-            render_translation_markdown(&raw.text, is_streaming)
-        } else {
-            raw.clone()
-        }
+        format_regular_markdown(raw, self.preferences.markdown_render_enabled, is_streaming)
     }
 
     fn refresh_live_counts(&self) {
@@ -3124,6 +3114,7 @@ impl App {
                 self.main_is_word_card = false;
                 self.main_result = rt.clone();
                 let display = self.format_regular_result(&rt, false);
+                self.main_win.set_result_compact(false);
                 self.main_win.set_result_rich(&display);
                 self.main_win.with_state(|s| {
                     s.has_result = !rt.text.is_empty();
@@ -4073,6 +4064,7 @@ impl App {
                 self.main_is_polish = false;
                 self.main_is_word_card = false;
                 self.main_win.set_source_text("");
+                self.main_win.set_result_compact(false);
                 self.main_win.set_result_rich(&RichText::default());
                 self.main_win.with_state(|s| {
                     s.translating = false;
@@ -4101,6 +4093,7 @@ impl App {
                 self.main_is_polish = false;
                 self.main_is_word_card = false;
                 self.main_win.set_source_text(&next_src);
+                self.main_win.set_result_compact(false);
                 self.main_win.set_result_rich(&RichText::default());
                 self.main_win.with_state(|s| {
                     s.translating = false;
@@ -4132,6 +4125,7 @@ impl App {
                 {
                     self.apply_history_record(rec);
                 }
+                self.refresh_live_counts();
             }
             MainAction::OpenVocabReview => {
                 self.open_vocab_review(self.main_win.hwnd());
@@ -5196,6 +5190,14 @@ impl App {
             } => {
                 self.cancel_spotlight_job();
                 self.spotlight.hide();
+                self.cancel_popup_job();
+                self.popup_word_card_stack.clear();
+                self.popup_segments.clear();
+                self.popup_record_id = None;
+                self.popup_favourite = false;
+                self.popup_speaking = false;
+                self.popup_is_screenshot = false;
+                self.popup_last_badge = "已固定".into();
                 let mut pt = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
@@ -5211,6 +5213,8 @@ impl App {
                     false,
                 );
                 self.popup.set_target_code(&target);
+                self.popup.set_favourite_state(false);
+                self.popup.set_speaking_state(false);
                 self.popup.set_pinned(true);
                 let display = self.format_regular_result(&result, false);
                 self.popup
@@ -5233,7 +5237,16 @@ impl App {
                 self.main_is_polish = false;
                 self.main_is_word_card = false;
                 self.main_win.set_source_text(&source);
-                let display = self.format_regular_result(&self.main_result, false);
+                self.main_win.set_result_compact(false);
+                let display = if !result.spans.is_empty() {
+                    if self.preferences.markdown_render_enabled {
+                        result
+                    } else {
+                        RichText::plain(&result.text)
+                    }
+                } else {
+                    self.format_regular_result(&self.main_result, false)
+                };
                 self.main_win.set_result_rich(&display);
                 let lang_name = language_label(&target).unwrap_or("译文");
                 let has_res = !self.main_result.text.is_empty();
@@ -5454,6 +5467,7 @@ impl App {
         self.target_code = rec.target.clone();
 
         self.main_win.set_source_text(&rec.source.text);
+        self.main_win.set_result_compact(false);
         let display = self.format_regular_result(&rec.result, false);
         self.main_win.set_result_rich(&display);
         let lang_name = language_label(&rec.target).unwrap_or("译文");
@@ -5572,6 +5586,14 @@ fn should_intercept_popup_escape(
 
 fn should_hijack_ctrl_v_as_image_ocr(settings_open: bool, clipboard_has_text: bool) -> bool {
     !settings_open && !clipboard_has_text
+}
+
+fn format_regular_markdown(raw: &RichText, enabled: bool, is_streaming: bool) -> RichText {
+    if enabled && raw.spans.is_empty() && (is_streaming || has_markdown_syntax(&raw.text)) {
+        render_translation_markdown(&raw.text, is_streaming)
+    } else {
+        raw.clone()
+    }
 }
 
 fn shorten_label(s: &str, max_chars: usize) -> String {
@@ -6107,5 +6129,22 @@ mod tests {
             }
             _ => panic!("expected UiaRichResult"),
         }
+    }
+
+    #[test]
+    fn streaming_markdown_strips_dangling_markers_even_when_has_markdown_syntax_is_false() {
+        let partial_bold = RichText::plain("Hello **wor");
+        assert!(!has_markdown_syntax(&partial_bold.text));
+        let rendered = format_regular_markdown(&partial_bold, true, true);
+        assert_eq!(rendered.text, "Hello wor");
+
+        let partial_code = RichText::plain("Run `cargo");
+        assert!(!has_markdown_syntax(&partial_code.text));
+        let rendered_code = format_regular_markdown(&partial_code, true, true);
+        assert_eq!(rendered_code.text, "Run cargo");
+
+        // Disabled flag preserves raw text untouched
+        let disabled = format_regular_markdown(&partial_bold, false, true);
+        assert_eq!(disabled.text, "Hello **wor");
     }
 }
