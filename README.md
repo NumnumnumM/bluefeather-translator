@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.3.1** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.3.2** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -116,6 +116,13 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <sub><b>云端模型选择器</b> · 实时关键词检索、键盘上下导航与 Fluent 胶囊滚动条</sub>
 </p>
 
+## 2.3.2 稳定性与核心链路全面加固
+
+- **系统代理自动适配与 ≤10 ms 即时取消**：外部云端 API、在线更新与模型下载默认启用 Windows 系统自动代理（`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`，自动兼容 Clash / v2rayN / 企业代理，本地回环 `127.0.0.1`/`localhost` 保持直连），并在全链路（发送、读取及全部 4 条流式读取）支持毫秒级取消中断，彻底消除取消或退出卡顿。
+- **本地引擎与崩溃自诊加固**：修复中文用户名/GBK 路径下 Vulkan GPU 检测误回退纯 CPU 的问题；将 `llama-server.exe` 绑定至 Win32 Job Object（`KILL_ON_JOB_CLOSE`）防止异常退出后孤儿进程泄漏显存；新增 API Key 自动脱敏的崩溃落盘日志（`%LOCALAPPDATA%\Bluefeather-Translator\logs\crash.log`）；完善云端 SSE 兼容（长译文解耦 16 MiB 帧预算、无 `finish_reason` 的 `[DONE]`、透传 `temperature` 与 429/5xx 遵循 `Retry-After` 自动重试）。
+- **数据安全、模型下载与更新器防呆**：历史裁剪不再误删生词本词卡，也不再在收藏满 1,000 条后丢弃新译文；词卡「深度解析」完整保留 JSON/Markdown 原有释义与例句；模型下载替换前校验完整性与 `GGUF` 魔数并提供 `.bak` 回滚；在线更新优先直连 GitHub 校验 `SHA256SUMS.txt` 并严格 fail-closed；支持 `http://localhost`（Ollama/LM Studio），双语 Markdown 导出完整保留代码块与排版标记，修复中英混排技术句自动语言误判。
+- **Windows 系统集成与 UI 交互全面精修**：全局快捷键逐槽独立注册（单键冲突不再连坐其余 3 键）、录制时自动暂停全局拦截；截屏升级为单次全屏 BGRA 共享（覆盖层支持双击确认与右键重选、透明 PNG 白底合成、真实显示器 DPI 传参）；剪贴板排除 `Win+V` 污染、保护终端免受 `Ctrl+C` 误杀并放宽 UWP/WebView2 UIA；修复划词浮窗点下拉菜单误关、补齐 `Esc` 关闭、取消/报错保留底栏操作与缩放手柄，切主题/字号完整保留富文本样式，补齐全窗体 `WM_CAPTURECHANGED`、弹窗 `Tab` 焦点切换与 Win11 贴靠布局支持。
+
 ## 2.3.1 界面质感与丝滑流式体验升级
 
 - **苹果级极简质感打磨与全页面空间重构**：采用高雅中性灰边框、轻盈无边框悬停胶囊、统一 52px 顶栏、高光微细节与 60 FPS 丝滑悬停微动效；精细优化主窗口、设置 5 大栏目、划词浮窗及全部 10 个弹窗的边距、留白比例、滚轮裁剪与图文光学居中对齐。
@@ -161,7 +168,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 ## 安装
 
-下载 `Bluefeather-Translator-Setup-2.3.1.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
+下载 `Bluefeather-Translator-Setup-2.3.2.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
 
 - 安装时可选下载 Hy-MT2 1.8B Q4_K_M 模型（约 1.13 GB），或选择已有兼容 GGUF 文件。
 - 使用云端 API 时可跳过模型下载，在「设置 → 模型与提示词」填写 Base URL、模型 ID 和 API Key（Windows DPAPI 加密保存）。
