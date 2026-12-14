@@ -14,13 +14,13 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::UI::Controls::RichEdit::{
-    CFE_BOLD, CFE_ITALIC, CFE_UNDERLINE, CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE,
-    CFM_UNDERLINE, CHARFORMAT2W, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS,
-    EM_GETTEXTEX, EM_GETTEXTLENGTHEX, EM_REQUESTRESIZE, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT,
-    EM_SETEVENTMASK, EM_SETPARAFORMAT, EM_SETSCROLLPOS, EM_SETTEXTEX, ENM_CHANGE,
-    ENM_REQUESTRESIZE, EN_REQUESTRESIZE, GETTEXTEX, GETTEXTLENGTHEX, GTL_DEFAULT, GTL_NUMCHARS,
-    PARAFORMAT2, PFM_LINESPACING, PFM_SPACEAFTER, REQRESIZE, SCF_ALL, SCF_SELECTION, SETTEXTEX,
-    ST_DEFAULT,
+    CFE_AUTOBACKCOLOR, CFE_BOLD, CFE_ITALIC, CFE_STRIKEOUT, CFE_UNDERLINE, CFM_BACKCOLOR,
+    CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE, CFM_STRIKEOUT, CFM_UNDERLINE,
+    CHARFORMAT2W, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS, EM_GETTEXTEX,
+    EM_GETTEXTLENGTHEX, EM_REQUESTRESIZE, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK,
+    EM_SETPARAFORMAT, EM_SETSCROLLPOS, EM_SETTEXTEX, ENM_CHANGE, ENM_REQUESTRESIZE,
+    EN_REQUESTRESIZE, GETTEXTEX, GETTEXTLENGTHEX, GTL_DEFAULT, GTL_NUMCHARS, PARAFORMAT2,
+    PFM_LINESPACING, PFM_SPACEAFTER, REQRESIZE, SCF_ALL, SCF_SELECTION, SETTEXTEX, ST_DEFAULT,
 };
 use windows::Win32::UI::Controls::{
     EM_GETLINECOUNT, EM_POSFROMCHAR, EM_REPLACESEL, EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL, NMHDR,
@@ -502,6 +502,49 @@ fn default_semantic_colors(bg_rgb: u32) -> (u32, u32, u32) {
     } else {
         (0x1D4ED8, 0x64748B, 0x0369A1)
     }
+}
+
+#[derive(Clone, Copy)]
+struct SpanThemeColors {
+    code_bg: u32,
+    code_block_fg: u32,
+    code_block_bg: u32,
+    diff_add_fg: u32,
+    diff_add_bg: u32,
+    diff_del_fg: u32,
+    diff_del_bg: u32,
+}
+
+fn span_theme_colors(bg_rgb: u32) -> SpanThemeColors {
+    let is_dark = ((bg_rgb >> 16) & 0xFF) < 128;
+    if is_dark {
+        SpanThemeColors {
+            code_bg: blend_rgb(bg_rgb, 0x94A3B8, 0.16),
+            code_block_fg: 0xE2E8F0,
+            code_block_bg: blend_rgb(bg_rgb, 0x64748B, 0.14),
+            diff_add_fg: 0x6EE7B7,
+            diff_add_bg: 0x153B2B,
+            diff_del_fg: 0xFDA4AF,
+            diff_del_bg: 0x441B22,
+        }
+    } else {
+        SpanThemeColors {
+            code_bg: 0xEEF2F7,
+            code_block_fg: 0x1E293B,
+            code_block_bg: 0xF1F5F9,
+            diff_add_fg: 0x116329,
+            diff_add_bg: 0xDAFBE1,
+            diff_del_fg: 0xB91C1C,
+            diff_del_bg: 0xFFE4E6,
+        }
+    }
+}
+
+fn set_cf_face(cf: &mut CHARFORMAT2W, face: &str) {
+    cf.Base.szFaceName.fill(0);
+    let face_u16: Vec<u16> = face.encode_utf16().collect();
+    let copy_len = face_u16.len().min(cf.Base.szFaceName.len() - 1);
+    cf.Base.szFaceName[..copy_len].copy_from_slice(&face_u16[..copy_len]);
 }
 
 impl RichEditBox {
@@ -1008,13 +1051,19 @@ impl RichEditBox {
 
             let mut cf = CHARFORMAT2W::default();
             cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
-            cf.Base.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
+            cf.Base.dwMask = CFM_FACE
+                | CFM_SIZE
+                | CFM_COLOR
+                | CFM_BOLD
+                | CFM_ITALIC
+                | CFM_UNDERLINE
+                | CFM_STRIKEOUT
+                | CFM_BACKCOLOR;
             cf.Base.yHeight = self.font_pt.clamp(6, 36) * 20; // twips
             cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.fg_rgb));
-            cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(0);
-            let face_u16: Vec<u16> = self.font_family.encode_utf16().collect();
-            let copy_len = face_u16.len().min(cf.Base.szFaceName.len() - 1);
-            cf.Base.szFaceName[..copy_len].copy_from_slice(&face_u16[..copy_len]);
+            cf.Base.dwEffects = CFE_AUTOBACKCOLOR;
+            cf.crBackColor = COLORREF(rgb_to_colorref(self.bg_rgb));
+            set_cf_face(&mut cf, &self.font_family);
             SendMessageW(
                 self.hwnd,
                 EM_SETCHARFORMAT,
@@ -1081,27 +1130,53 @@ impl RichEditBox {
         }
     }
 
+    fn has_semantic_color(styles: InlineStyle) -> bool {
+        styles.contains(InlineStyle::DIFF_ADD)
+            || styles.contains(InlineStyle::DIFF_DEL)
+            || styles.contains(InlineStyle::ACCENT)
+            || styles.contains(InlineStyle::MUTED)
+            || styles.contains(InlineStyle::CODE)
+            || styles.contains(InlineStyle::CODE_BLOCK)
+    }
+
     fn span_target_rgb(&self, styles: InlineStyle) -> u32 {
-        if styles.contains(InlineStyle::ACCENT) {
+        let theme = span_theme_colors(self.bg_rgb);
+        if styles.contains(InlineStyle::DIFF_ADD) {
+            theme.diff_add_fg
+        } else if styles.contains(InlineStyle::DIFF_DEL) {
+            theme.diff_del_fg
+        } else if styles.contains(InlineStyle::ACCENT) {
             self.accent_rgb
         } else if styles.contains(InlineStyle::MUTED) {
             self.muted_rgb
         } else if styles.contains(InlineStyle::CODE) {
             self.code_rgb
+        } else if styles.contains(InlineStyle::CODE_BLOCK) {
+            theme.code_block_fg
         } else {
             self.fg_rgb
+        }
+    }
+
+    fn span_back_rgb(&self, styles: InlineStyle) -> Option<u32> {
+        let theme = span_theme_colors(self.bg_rgb);
+        if styles.contains(InlineStyle::DIFF_ADD) {
+            Some(theme.diff_add_bg)
+        } else if styles.contains(InlineStyle::DIFF_DEL) {
+            Some(theme.diff_del_bg)
+        } else if styles.contains(InlineStyle::CODE_BLOCK) {
+            Some(theme.code_block_bg)
+        } else if styles.contains(InlineStyle::CODE) {
+            Some(theme.code_bg)
+        } else {
+            None
         }
     }
 
     fn char_target_rgb(&self, char_idx: usize, spans: &[StyleSpan]) -> u32 {
         let mut rgb = self.fg_rgb;
         for sp in spans {
-            if sp.start <= char_idx
-                && char_idx < sp.end
-                && (sp.styles.contains(InlineStyle::ACCENT)
-                    || sp.styles.contains(InlineStyle::MUTED)
-                    || sp.styles.contains(InlineStyle::CODE))
-            {
+            if sp.start <= char_idx && char_idx < sp.end && Self::has_semantic_color(sp.styles) {
                 rgb = self.span_target_rgb(sp.styles);
             }
         }
@@ -1124,13 +1199,19 @@ impl RichEditBox {
         );
         let mut cf = CHARFORMAT2W::default();
         cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
-        cf.Base.dwMask = CFM_FACE | CFM_SIZE | CFM_COLOR | CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
+        cf.Base.dwMask = CFM_FACE
+            | CFM_SIZE
+            | CFM_COLOR
+            | CFM_BOLD
+            | CFM_ITALIC
+            | CFM_UNDERLINE
+            | CFM_STRIKEOUT
+            | CFM_BACKCOLOR;
         cf.Base.yHeight = self.font_pt.clamp(6, 36) * 20;
         cf.Base.crTextColor = COLORREF(rgb_to_colorref(color_rgb));
-        cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(0);
-        let face_u16: Vec<u16> = self.font_family.encode_utf16().collect();
-        let copy_len = face_u16.len().min(cf.Base.szFaceName.len() - 1);
-        cf.Base.szFaceName[..copy_len].copy_from_slice(&face_u16[..copy_len]);
+        cf.Base.dwEffects = CFE_AUTOBACKCOLOR;
+        cf.crBackColor = COLORREF(rgb_to_colorref(self.bg_rgb));
+        set_cf_face(&mut cf, &self.font_family);
         SendMessageW(
             self.hwnd,
             EM_SETCHARFORMAT,
@@ -1186,7 +1267,7 @@ impl RichEditBox {
             );
             let mut cf = CHARFORMAT2W::default();
             cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
-            let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE;
+            let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT;
             let mut eff = 0u32;
             if sp.styles.contains(InlineStyle::BOLD) || sp.styles.contains(InlineStyle::HEADING) {
                 eff |= CFE_BOLD.0;
@@ -1197,16 +1278,30 @@ impl RichEditBox {
             if sp.styles.contains(InlineStyle::UNDERLINE) {
                 eff |= CFE_UNDERLINE.0;
             }
+            if sp.styles.contains(InlineStyle::STRIKE) || sp.styles.contains(InlineStyle::DIFF_DEL)
+            {
+                eff |= CFE_STRIKEOUT.0;
+            }
+            if sp.styles.contains(InlineStyle::CODE) || sp.styles.contains(InlineStyle::CODE_BLOCK)
+            {
+                mask |= CFM_FACE;
+                set_cf_face(&mut cf, "Consolas");
+            }
             if sp.styles.contains(InlineStyle::HEADING) {
                 mask |= CFM_SIZE;
                 cf.Base.yHeight = (self.font_pt + 2).clamp(8, 36) * 20;
+            } else if sp.styles.contains(InlineStyle::CODE_BLOCK) {
+                mask |= CFM_SIZE;
+                cf.Base.yHeight =
+                    (((self.font_pt.clamp(6, 36) as f32) * 20.0 * 0.92).round() as i32).max(120);
             }
-            if sp.styles.contains(InlineStyle::ACCENT)
-                || sp.styles.contains(InlineStyle::MUTED)
-                || sp.styles.contains(InlineStyle::CODE)
-            {
+            if Self::has_semantic_color(sp.styles) {
                 mask |= CFM_COLOR;
                 cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.span_target_rgb(sp.styles)));
+            }
+            if let Some(back_rgb) = self.span_back_rgb(sp.styles) {
+                mask |= CFM_BACKCOLOR;
+                cf.crBackColor = COLORREF(rgb_to_colorref(back_rgb));
             }
             cf.Base.dwMask = mask;
             cf.Base.dwEffects = windows::Win32::UI::Controls::RichEdit::CFE_EFFECTS(eff);

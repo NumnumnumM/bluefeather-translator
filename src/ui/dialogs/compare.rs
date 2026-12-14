@@ -6,6 +6,8 @@
 use super::host::{
     draw_dropdown_pill, rect_contains, run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
 };
+use crate::core::diff::{render_side_by_side_diff_rich, DiffSummary};
+use crate::core::markdown::{has_markdown_syntax, render_translation_markdown};
 use crate::core::rich_text::RichText;
 use crate::platform::clipboard::copy_formatted_text;
 use crate::platform::theme::scale_px;
@@ -30,6 +32,7 @@ const ID_CLOSE: u32 = 2;
 const ID_TOGGLE_SOURCE: u32 = 10;
 const ID_PROFILE_PICKER: u32 = 11;
 const ID_RERUN: u32 = 12;
+const ID_TOGGLE_DIFF: u32 = 13;
 const ID_COPY: u32 = 20;
 
 #[derive(Debug, Clone)]
@@ -55,10 +58,13 @@ struct CompareModel {
     source_chars: usize,
     source_expanded: bool,
     primary_label: String,
+    primary_text: String,
     primary_chars: usize,
     profiles: Vec<String>,
     selected_profile: usize,
     review_text: String,
+    show_diff: bool,
+    diff_summary: Option<DiffSummary>,
     running: bool,
     started_at: Option<Instant>,
     elapsed_ms: Option<u64>,
@@ -172,6 +178,9 @@ impl CompareModel {
         self.elapsed_ms = None;
         self.error_msg = None;
         self.review_text.clear();
+        self.diff_summary = None;
+        self.primary_box
+            .set_rich_text(&render_compare_clean(&self.primary_text, false));
         self.review_revealer.reset();
         self.review_box.clear_fade();
         self.last_timer_tick = Some(Instant::now());
@@ -186,6 +195,28 @@ impl CompareModel {
         (self.run_review)(profile, cancel, tx);
         unsafe {
             let _ = SetTimer(hwnd, COMPARE_TIMER_ID, POLL_INTERVAL_MS, None);
+        }
+    }
+
+    fn apply_diff_mode_to_panes(&mut self) {
+        let has_valid_review =
+            !self.running && !self.review_text.trim().is_empty() && self.error_msg.is_none();
+        if !has_valid_review {
+            self.primary_box
+                .set_rich_text(&render_compare_clean(&self.primary_text, false));
+            return;
+        }
+        if self.show_diff {
+            let (left_rt, right_rt, summary) =
+                render_side_by_side_diff_rich(&self.primary_text, &self.review_text);
+            self.diff_summary = Some(summary);
+            self.primary_box.set_rich_text(&left_rt);
+            self.review_box.set_rich_text(&right_rt);
+        } else {
+            self.primary_box
+                .set_rich_text(&render_compare_clean(&self.primary_text, false));
+            self.review_box
+                .set_rich_text(&render_compare_clean(&self.review_text, false));
         }
     }
 
@@ -209,6 +240,29 @@ fn format_latency(ms: u64) -> String {
         format!("{:.2} s", ms as f64 / 1000.0)
     } else {
         format!("{ms} ms")
+    }
+}
+
+fn render_compare_clean(text: &str, streaming: bool) -> RichText {
+    if has_markdown_syntax(text)
+        || (streaming && (text.contains("```") || text.contains("**") || text.contains('`')))
+    {
+        render_translation_markdown(text, streaming)
+    } else {
+        RichText::plain(text)
+    }
+}
+
+fn format_diff_summary_pill(summary: DiffSummary) -> String {
+    if summary.identical {
+        "两版译文完全一致".into()
+    } else if summary.added_tokens == 0 && summary.deleted_tokens == 0 {
+        "差异：仅空白/排版微调".into()
+    } else {
+        format!(
+            "差异：+{} 处新增 · -{} 处删改",
+            summary.added_tokens, summary.deleted_tokens
+        )
     }
 }
 
@@ -246,18 +300,24 @@ impl FluentDialogModel for CompareModel {
         let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
         let hairline_alpha = if pal.dark { 0.075 } else { 0.065 };
 
-        // --- Header Strip: Title + Profile Selector + Rerun Button ---
+        // --- Header Strip: Title + Profile Selector + Diff Toggle + Rerun Button ---
         let rerun_r = D2D_RECT_F {
             left: w - pad_x - 102.0 * sc,
             top: 16.0 * sc,
             right: w - pad_x,
             bottom: 50.0 * sc,
         };
-        let prof_w = 280.0 * sc;
-        let prof_r = D2D_RECT_F {
-            left: (rerun_r.left - 10.0 * sc - prof_w).max(216.0 * sc),
+        let diff_r = D2D_RECT_F {
+            left: rerun_r.left - 10.0 * sc - 104.0 * sc,
             top: 16.0 * sc,
             right: rerun_r.left - 10.0 * sc,
+            bottom: 50.0 * sc,
+        };
+        let prof_w = 248.0 * sc;
+        let prof_r = D2D_RECT_F {
+            left: (diff_r.left - 10.0 * sc - prof_w).max(200.0 * sc),
+            top: 16.0 * sc,
+            right: diff_r.left - 10.0 * sc,
             bottom: 50.0 * sc,
         };
         c.draw_text(
@@ -293,6 +353,31 @@ impl FluentDialogModel for CompareModel {
             id: ID_PROFILE_PICKER,
             rect: prof_r,
             enabled: has_profiles,
+        });
+
+        c.draw_pill_button(
+            diff_r,
+            "差异高亮",
+            Some(if self.show_diff {
+                IconKind::Eye
+            } else {
+                IconKind::EyeOff
+            }),
+            if self.show_diff {
+                BtnStyle::SoftAccent
+            } else {
+                BtnStyle::Secondary
+            },
+            hover == Some(ID_TOGGLE_DIFF),
+            pressed == Some(ID_TOGGLE_DIFF),
+            false,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: ID_TOGGLE_DIFF,
+            rect: diff_r,
+            enabled: true,
         });
 
         c.draw_pill_button(
@@ -626,24 +711,53 @@ impl FluentDialogModel for CompareModel {
             bottom: by + bh,
         };
 
-        c.draw_text(
-            &self.status,
-            D2D_RECT_F {
-                left: pad_x,
-                top: by,
-                right: (b_copy.left - 14.0 * sc).max(160.0 * sc),
-                bottom: by + bh,
-            },
-            11.5 * sc,
-            0,
-            0,
-            if self.status_is_error {
-                pal.error
-            } else {
-                pal.muted
-            },
-            false,
-        );
+        let mut status_left = pad_x;
+        let status_right = (b_copy.left - 14.0 * sc).max(160.0 * sc);
+        if let Some(summary) = self.diff_summary {
+            if !self.running && self.error_msg.is_none() {
+                let badge_txt = format_diff_summary_pill(summary);
+                let max_badge_w = (status_right - pad_x).min(248.0 * sc).max(120.0 * sc);
+                let est_w = (badge_txt.chars().count() as f32 * 9.5 + 24.0) * sc;
+                let badge_w = est_w.clamp(124.0 * sc, max_badge_w);
+                let badge_r = D2D_RECT_F {
+                    left: pad_x,
+                    top: by + 4.0 * sc,
+                    right: pad_x + badge_w,
+                    bottom: by + bh - 4.0 * sc,
+                };
+                let (badge_bg, badge_fg) = if summary.identical {
+                    (if pal.dark { 0x163327 } else { 0xDCFCE7 }, pal.success)
+                } else if self.show_diff {
+                    (pal.accent_soft, pal.accent_text)
+                } else {
+                    (pal.subtle, pal.muted)
+                };
+                c.fill_round_rect(badge_r, 13.0 * sc, badge_bg, 1.0);
+                c.draw_text(&badge_txt, badge_r, 10.5 * sc, 1, 1, badge_fg, false);
+                status_left = badge_r.right + 10.0 * sc;
+            }
+        }
+
+        if status_right > status_left + 40.0 * sc {
+            c.draw_text(
+                &self.status,
+                D2D_RECT_F {
+                    left: status_left,
+                    top: by,
+                    right: status_right,
+                    bottom: by + bh,
+                },
+                11.5 * sc,
+                0,
+                0,
+                if self.status_is_error {
+                    pal.error
+                } else {
+                    pal.muted
+                },
+                false,
+            );
+        }
 
         c.draw_pill_button(
             b_copy,
@@ -721,6 +835,20 @@ impl FluentDialogModel for CompareModel {
             }
             ID_RERUN => {
                 self.start_review(hwnd);
+                false
+            }
+            ID_TOGGLE_DIFF => {
+                self.show_diff = !self.show_diff;
+                if self.running {
+                    self.status = if self.show_diff {
+                        "已开启差异高亮，复核完成后自动标注差异。".into()
+                    } else {
+                        "已关闭差异高亮，将显示纯净译文。".into()
+                    };
+                    self.status_is_error = false;
+                } else {
+                    self.apply_diff_mode_to_panes();
+                }
                 false
             }
             ID_COPY => {
@@ -807,7 +935,17 @@ impl FluentDialogModel for CompareModel {
                     self.review_text = text;
                     self.elapsed_ms = Some(elapsed_ms);
                     self.error_msg = None;
-                    let rt = RichText::plain(&self.review_text);
+                    let (left_diff, right_diff, summary) =
+                        render_side_by_side_diff_rich(&self.primary_text, &self.review_text);
+                    self.diff_summary = Some(summary);
+                    let rt = if self.show_diff {
+                        self.primary_box.set_rich_text(&left_diff);
+                        right_diff
+                    } else {
+                        self.primary_box
+                            .set_rich_text(&render_compare_clean(&self.primary_text, false));
+                        render_compare_clean(&self.review_text, false)
+                    };
                     self.review_revealer.finish(&rt);
                     self.review_box
                         .set_rich_text_animated(&rt, if was_streaming { 14.0 } else { 10.0 }, false);
@@ -822,6 +960,9 @@ impl FluentDialogModel for CompareModel {
                 Err(err) => {
                     self.review_revealer.reset();
                     self.review_box.clear_fade();
+                    self.diff_summary = None;
+                    self.primary_box
+                        .set_rich_text(&render_compare_clean(&self.primary_text, false));
                     self.error_msg = Some(err.clone());
                     self.review_box.set_plain(&format!("复核失败：{err}"));
                     self.status = format!("复核失败：{err}");
@@ -845,7 +986,7 @@ impl FluentDialogModel for CompareModel {
             }
             self.review_text = partial;
             self.review_revealer
-                .push_partial(&RichText::plain(&self.review_text));
+                .push_partial(&render_compare_clean(&self.review_text, true));
         }
 
         let mut revealed_more = false;
@@ -867,13 +1008,26 @@ impl FluentDialogModel for CompareModel {
             if self.review_text.trim().is_empty() {
                 self.review_revealer.reset();
                 self.review_box.clear_fade();
+                self.diff_summary = None;
+                self.primary_box
+                    .set_rich_text(&render_compare_clean(&self.primary_text, false));
                 let msg = "复核任务意外中断，请点击「重新复核」重试。".to_string();
                 self.error_msg = Some(msg.clone());
                 self.review_box.set_plain(&msg);
                 self.status = msg;
                 self.status_is_error = true;
             } else {
-                let rt = RichText::plain(&self.review_text);
+                let (left_diff, right_diff, summary) =
+                    render_side_by_side_diff_rich(&self.primary_text, &self.review_text);
+                self.diff_summary = Some(summary);
+                let rt = if self.show_diff {
+                    self.primary_box.set_rich_text(&left_diff);
+                    right_diff
+                } else {
+                    self.primary_box
+                        .set_rich_text(&render_compare_clean(&self.primary_text, false));
+                    render_compare_clean(&self.review_text, false)
+                };
                 self.review_revealer.finish(&rt);
                 self.review_box.set_rich_text_animated(&rt, 12.0, false);
                 let ms = self
@@ -1043,7 +1197,7 @@ where
                 false,
             )
             .unwrap();
-            primary_box.set_plain(&prim_res);
+            primary_box.set_rich_text(&render_compare_clean(&prim_res, false));
 
             let review_box = RichEditBox::create_with_scrollbar(
                 hwnd,
@@ -1065,10 +1219,13 @@ where
                 source_chars: src_chars,
                 source_expanded: false,
                 primary_label: prim_lbl,
+                primary_text: prim_res,
                 primary_chars: prim_chars,
                 profiles: profile_list,
                 selected_profile,
                 review_text: String::new(),
+                show_diff: true,
+                diff_summary: None,
                 running: false,
                 started_at: None,
                 elapsed_ms: None,
@@ -1136,5 +1293,36 @@ mod tests {
         let (paint_done, t_done) = should_repaint_compare_tick(false, Some(500), t1, false, false);
         assert!(!paint_done);
         assert_eq!(t_done, None);
+    }
+
+    #[test]
+    fn diff_summary_pill_formats_identical_and_changed_counts() {
+        assert_eq!(
+            format_diff_summary_pill(DiffSummary {
+                added_tokens: 0,
+                deleted_tokens: 0,
+                equal_tokens: 10,
+                identical: true,
+            }),
+            "两版译文完全一致"
+        );
+        assert_eq!(
+            format_diff_summary_pill(DiffSummary {
+                added_tokens: 6,
+                deleted_tokens: 4,
+                equal_tokens: 20,
+                identical: false,
+            }),
+            "差异：+6 处新增 · -4 处删改"
+        );
+        assert_eq!(
+            format_diff_summary_pill(DiffSummary {
+                added_tokens: 0,
+                deleted_tokens: 0,
+                equal_tokens: 8,
+                identical: false,
+            }),
+            "差异：仅空白/排版微调"
+        );
     }
 }

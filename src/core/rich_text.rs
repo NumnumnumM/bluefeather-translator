@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct InlineStyle(pub u8);
+pub struct InlineStyle(pub u16);
 
 impl InlineStyle {
     pub const NONE: Self = Self(0);
@@ -14,12 +14,16 @@ impl InlineStyle {
     pub const UNDERLINE: Self = Self(4);
     /// Standard inline text styles propagated across translated segments.
     pub const ALL: Self = Self(7);
-    /// Semantic display styles used by structured cards & Markdown rendering.
+    /// Semantic display styles used by structured cards, Markdown, and inline Diff rendering.
     pub const HEADING: Self = Self(8);
     pub const ACCENT: Self = Self(16);
     pub const MUTED: Self = Self(32);
     pub const CODE: Self = Self(64);
-    pub const ALL_DISPLAY: Self = Self(127);
+    pub const CODE_BLOCK: Self = Self(128);
+    pub const DIFF_ADD: Self = Self(256);
+    pub const DIFF_DEL: Self = Self(512);
+    pub const STRIKE: Self = Self(1024);
+    pub const ALL_DISPLAY: Self = Self(2047);
 
     pub fn is_empty(self) -> bool {
         self.0 == 0
@@ -46,6 +50,10 @@ impl InlineStyle {
             "accent" => Self::ACCENT,
             "muted" => Self::MUTED,
             "code" => Self::CODE,
+            "code_block" => Self::CODE_BLOCK,
+            "diff_add" => Self::DIFF_ADD,
+            "diff_del" => Self::DIFF_DEL,
+            "strike" => Self::STRIKE,
             _ => Self::NONE,
         }
     }
@@ -72,6 +80,18 @@ impl InlineStyle {
         }
         if self.contains(Self::CODE) {
             out.push("code");
+        }
+        if self.contains(Self::CODE_BLOCK) {
+            out.push("code_block");
+        }
+        if self.contains(Self::DIFF_ADD) {
+            out.push("diff_add");
+        }
+        if self.contains(Self::DIFF_DEL) {
+            out.push("diff_del");
+        }
+        if self.contains(Self::STRIKE) {
+            out.push("strike");
         }
         out
     }
@@ -119,7 +139,8 @@ impl RichText {
             return Self { text, spans: Vec::new() };
         }
         let char_len = text.chars().count();
-        const ALL_BITS: [(usize, InlineStyle); 7] = [
+        const NUM_BITS: usize = 11;
+        const ALL_BITS: [(usize, InlineStyle); NUM_BITS] = [
             (0, InlineStyle::BOLD),
             (1, InlineStyle::ITALIC),
             (2, InlineStyle::UNDERLINE),
@@ -127,8 +148,12 @@ impl RichText {
             (4, InlineStyle::ACCENT),
             (5, InlineStyle::MUTED),
             (6, InlineStyle::CODE),
+            (7, InlineStyle::CODE_BLOCK),
+            (8, InlineStyle::DIFF_ADD),
+            (9, InlineStyle::DIFF_DEL),
+            (10, InlineStyle::STRIKE),
         ];
-        let mut boundaries: BTreeMap<usize, [i32; 7]> = BTreeMap::new();
+        let mut boundaries: BTreeMap<usize, [i32; NUM_BITS]> = BTreeMap::new();
         for span in raw_spans {
             let start = span.start.min(char_len);
             let end = span.end.min(char_len);
@@ -137,14 +162,14 @@ impl RichText {
             }
             for (bit, flag) in ALL_BITS {
                 if span.styles.contains(flag) {
-                    boundaries.entry(start).or_insert([0; 7])[bit] += 1;
-                    boundaries.entry(end).or_insert([0; 7])[bit] -= 1;
+                    boundaries.entry(start).or_insert([0; NUM_BITS])[bit] += 1;
+                    boundaries.entry(end).or_insert([0; NUM_BITS])[bit] -= 1;
                 }
             }
         }
 
         let mut spans: Vec<StyleSpan> = Vec::new();
-        let mut active = [0i32; 7];
+        let mut active = [0i32; NUM_BITS];
         let mut prev = 0usize;
         for (idx, delta) in boundaries {
             let mut st = InlineStyle::NONE;
@@ -164,8 +189,8 @@ impl RichText {
                     spans.push(StyleSpan::new(prev, idx, st));
                 }
             }
-            for i in 0..7 {
-                active[i] += delta[i];
+            for (act, d) in active.iter_mut().zip(delta.iter()) {
+                *act += *d;
             }
             prev = idx;
         }
@@ -338,4 +363,57 @@ pub fn char_range_to_bytes(text: &str, char_start: usize, char_end: usize) -> (u
 
 pub fn byte_to_char_offset(text: &str, byte_idx: usize) -> usize {
     text[..byte_idx.min(text.len())].chars().count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_inline_style_bits_names_and_db_roundtrip() {
+        assert_eq!(InlineStyle::BOLD.0, 1);
+        assert_eq!(InlineStyle::ITALIC.0, 2);
+        assert_eq!(InlineStyle::UNDERLINE.0, 4);
+        assert_eq!(InlineStyle::HEADING.0, 8);
+        assert_eq!(InlineStyle::ACCENT.0, 16);
+        assert_eq!(InlineStyle::MUTED.0, 32);
+        assert_eq!(InlineStyle::CODE.0, 64);
+        assert_eq!(InlineStyle::CODE_BLOCK.0, 128);
+        assert_eq!(InlineStyle::DIFF_ADD.0, 256);
+        assert_eq!(InlineStyle::DIFF_DEL.0, 512);
+        assert_eq!(InlineStyle::STRIKE.0, 1024);
+        assert_eq!(InlineStyle::ALL_DISPLAY.0, 2047);
+
+        let all_names = InlineStyle::ALL_DISPLAY.to_names();
+        assert_eq!(
+            all_names,
+            vec![
+                "bold",
+                "italic",
+                "underline",
+                "heading",
+                "accent",
+                "muted",
+                "code",
+                "code_block",
+                "diff_add",
+                "diff_del",
+                "strike",
+            ]
+        );
+        assert_eq!(InlineStyle::from_names(all_names), InlineStyle::ALL_DISPLAY);
+
+        let rt = RichText::new(
+            "code add del strike",
+            vec![
+                StyleSpan::new(0, 4, InlineStyle::CODE_BLOCK),
+                StyleSpan::new(5, 8, InlineStyle::DIFF_ADD),
+                StyleSpan::new(9, 12, InlineStyle::DIFF_DEL.union(InlineStyle::STRIKE)),
+                StyleSpan::new(13, 19, InlineStyle::STRIKE),
+            ],
+        );
+        let json = rt.spans_to_json();
+        let restored = RichText::from_db(rt.text.clone(), &json, 1000).unwrap();
+        assert_eq!(restored, rt);
+    }
 }
