@@ -5,4 +5,5 @@ pub mod overlay;
 pub mod palette;
 pub mod popup;
 pub mod richedit;
+pub mod snip_pin;
 pub mod spotlight;

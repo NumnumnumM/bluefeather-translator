@@ -14,6 +14,7 @@ use crate::core::word_card::{
     extract_drill_chips, format_word_card_plain_copy, format_word_card_rich, DrillChip,
     DrillChipKind, WordCardData,
 };
+use crate::platform::clipboard::copy_formatted_text;
 use crate::platform::theme::{
     decorate_window, monitor_at, scale_px, set_window_border_color, MonitorMetrics,
 };
@@ -23,6 +24,8 @@ use crate::ui::d2d::{
 use crate::ui::palette::Palette;
 use crate::ui::richedit::{handle_request_resize_notify, RichEditBox, StreamRevealer};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR};
@@ -39,16 +42,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible,
-    KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    GetAncestor, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TrackPopupMenuEx, GWL_EXSTYLE, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENWSE,
-    LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_CAPTURECHANGED,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NOTIFY, WM_PAINT,
-    WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TrackPopupMenuEx, GA_ROOT, GWL_EXSTYLE, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_TOPALIGN, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const MA_NOACTIVATE: isize = 3;
@@ -56,10 +60,26 @@ const TIMER_ANIM: usize = 901;
 const TIMER_FADE: usize = 902;
 const TIMER_BADGE_HIDE: usize = 2;
 const TIMER_TOOLTIP: usize = 3;
+const TIMER_COPY_FEEDBACK: usize = 4;
+const TIMER_SRC_COPY_FEEDBACK: usize = 5;
 const BADGE_IDLE_INITIAL_MS: u32 = 4500;
 const BADGE_IDLE_LEAVE_MS: u32 = 2500;
 const TOOLTIP_DELAY_MS: u32 = 400;
+const FORKED_COPY_FEEDBACK_MS: u32 = 1600;
 const POPUP_FADE_SECS: f32 = 0.11;
+
+/// Maximum number of concurrent forked pinned translation popups kept alive.
+/// When exceeded, the oldest pinned popup is cleanly closed to keep memory & desktop tidy.
+pub const MAX_PINNED_POPUPS: usize = 8;
+
+/// Handle tracking a forked pinned popup window and its owned child/tooltip HWNDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedPopupHandle {
+    pub hwnd: HWND,
+    pub result_hwnd: HWND,
+    pub orig_hwnd: HWND,
+    pub tooltip_hwnd: HWND,
+}
 
 /// Natural angular frequency (rad/s) for critically damped popup height/width elongation.
 /// Settles ~98% in ~240ms with silky ease-in/out acceleration and mathematically zero overshoot.
@@ -230,6 +250,12 @@ enum PopupHit {
     MoreMenu,
     GripBR,
     GripTL,
+    GripTR,
+    GripBL,
+    GripL,
+    GripR,
+    GripT,
+    GripB,
     DragHeader,
     ResultScroll,
     OrigScroll,
@@ -257,6 +283,8 @@ struct PopupInner {
     pub source_hwnd: isize,
     pub dismiss_on_focus_loss: bool,
     pub pinned: bool,
+    is_forked: bool,
+    pinned_pool: Weak<RefCell<Vec<PinnedPopupHandle>>>,
     show_original: bool,
     pub selection: RichText,
     pub result: RichText,
@@ -300,7 +328,7 @@ struct PopupInner {
     hover: Option<PopupHit>,
     pressed: Option<PopupHit>,
     tooltip_ready: bool,
-    on_action: Option<Box<dyn Fn(PopupAction)>>,
+    on_action: Rc<dyn Fn(PopupAction)>,
 }
 
 struct PopupTooltipState {
@@ -360,25 +388,117 @@ impl PopupTooltipState {
 }
 
 thread_local! {
-    static POPUP_INST: RefCell<Option<PopupInner>> = const { RefCell::new(None) };
-    static POPUP_TOOLTIP: RefCell<Option<PopupTooltipState>> = const { RefCell::new(None) };
-    static PLACING_POPUP: Cell<bool> = const { Cell::new(false) };
-    static PENDING_DPI_DISCARD: Cell<bool> = const { Cell::new(false) };
+    static POPUP_MAP: RefCell<HashMap<isize, Rc<RefCell<PopupInner>>>> = RefCell::new(HashMap::new());
+    static POPUP_TOOLTIPS: RefCell<HashMap<isize, PopupTooltipState>> = RefCell::new(HashMap::new());
+    static PLACING_POPUP_HWND: Cell<isize> = const { Cell::new(0) };
+    static PENDING_DPI_DISCARD_HWND: Cell<isize> = const { Cell::new(0) };
 }
 
-struct PlacingGuard(bool);
+struct PlacingGuard(isize);
 
 impl PlacingGuard {
-    fn enter() -> Self {
-        let prev = PLACING_POPUP.with(|f| f.replace(true));
+    fn enter(hwnd: HWND) -> Self {
+        let prev = PLACING_POPUP_HWND.with(|f| f.replace(hwnd.0 as isize));
         Self(prev)
     }
 }
 
 impl Drop for PlacingGuard {
     fn drop(&mut self) {
-        PLACING_POPUP.with(|f| f.set(self.0));
+        PLACING_POPUP_HWND.with(|f| f.set(self.0));
     }
+}
+
+fn is_placing_hwnd(hwnd: HWND) -> bool {
+    let key = hwnd.0 as isize;
+    key != 0 && PLACING_POPUP_HWND.with(|f| f.get() == key)
+}
+
+fn take_pending_dpi_discard(hwnd: HWND) -> bool {
+    let key = hwnd.0 as isize;
+    PENDING_DPI_DISCARD_HWND.with(|f| {
+        if f.get() == key && key != 0 {
+            f.set(0);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+fn popup_rc(hwnd: HWND) -> Option<Rc<RefCell<PopupInner>>> {
+    let key = hwnd.0 as isize;
+    if key == 0 {
+        return None;
+    }
+    POPUP_MAP.with(|m| m.try_borrow().ok().and_then(|map| map.get(&key).cloned()))
+}
+
+fn destroy_popup_window_cleanly(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    let key = hwnd.0 as isize;
+    POPUP_MAP.with(|m| {
+        if let Ok(mut map) = m.try_borrow_mut() {
+            map.remove(&key);
+        }
+    });
+}
+
+/// Shift `candidate` in diagonal cascade steps (`step_px`) when its top-left corner sits
+/// within `threshold_px` of any existing pinned card, clamping cleanly inside `work`.
+pub fn cascade_avoid_overlap(
+    candidate: RECT,
+    existing: &[RECT],
+    work: RECT,
+    step_px: i32,
+    threshold_px: i32,
+) -> RECT {
+    if existing.is_empty() {
+        return candidate;
+    }
+    let w = (candidate.right - candidate.left).max(1);
+    let h = (candidate.bottom - candidate.top).max(1);
+    let step = step_px.max(8);
+    let thresh = threshold_px.max(4);
+    let margin = 10;
+    let min_x = work.left + margin;
+    let max_x = (work.right - margin - w).max(min_x);
+    let min_y = work.top + margin;
+    let max_y = (work.bottom - margin - h).max(min_y);
+
+    let mut cur = candidate;
+    for _ in 0..=MAX_PINNED_POPUPS {
+        let overlaps = existing.iter().any(|r| {
+            (cur.left - r.left).abs() < thresh && (cur.top - r.top).abs() < thresh
+        });
+        if !overlaps {
+            return cur;
+        }
+        let mut nx = cur.left + step;
+        let mut ny = cur.top + step;
+        if nx > max_x {
+            nx = min_x + ((nx - min_x) % (step * 3).max(1));
+        }
+        if ny > max_y {
+            ny = min_y + ((ny - min_y) % (step * 3).max(1));
+        }
+        nx = nx.clamp(min_x, max_x);
+        ny = ny.clamp(min_y, max_y);
+        cur = RECT {
+            left: nx,
+            top: ny,
+            right: nx + w,
+            bottom: ny + h,
+        };
+    }
+    cur
 }
 
 static POPUP_CLASS: OnceLock<()> = OnceLock::new();
@@ -397,24 +517,6 @@ fn create_popup_tooltip_window(owner: HWND, palette: Palette, dpi: u32) -> HWND 
         };
         let _ = RegisterClassExW(&wc);
     });
-
-    // Clean up any stale tooltip window from an un-destroyed previous instance.
-    let stale_hwnd = POPUP_TOOLTIP.with(|c| {
-        c.try_borrow_mut()
-            .ok()
-            .and_then(|mut b| b.take())
-            .map(|mut old| {
-                old.surface.discard();
-                old.hwnd
-            })
-    });
-    if let Some(old_h) = stale_hwnd {
-        unsafe {
-            if !old_h.0.is_null() && IsWindow(old_h).as_bool() {
-                let _ = DestroyWindow(old_h);
-            }
-        }
-    }
 
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let hwnd = unsafe {
@@ -435,16 +537,19 @@ fn create_popup_tooltip_window(owner: HWND, palette: Palette, dpi: u32) -> HWND 
         .unwrap_or_default()
     };
     if !hwnd.0.is_null() {
-        POPUP_TOOLTIP.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                *b = Some(PopupTooltipState {
-                    hwnd,
-                    surface: D2dSurface::new(hwnd),
-                    text: String::new(),
-                    palette,
-                    dpi,
-                    visible: false,
-                });
+        POPUP_TOOLTIPS.with(|c| {
+            if let Ok(mut map) = c.try_borrow_mut() {
+                map.insert(
+                    hwnd.0 as isize,
+                    PopupTooltipState {
+                        hwnd,
+                        surface: D2dSurface::new(hwnd),
+                        text: String::new(),
+                        palette,
+                        dpi,
+                        visible: false,
+                    },
+                );
             }
         });
     }
@@ -457,6 +562,7 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let key = hwnd.0 as isize;
     match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
         WM_NOTIFY => {
@@ -467,12 +573,10 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
         WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
         WM_ERASEBKGND => return LRESULT(1),
         WM_DPICHANGED => {
-            POPUP_TOOLTIP.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(t) = b.as_mut() {
-                        if t.hwnd == hwnd {
-                            t.surface.discard();
-                        }
+            POPUP_TOOLTIPS.with(|c| {
+                if let Ok(mut map) = c.try_borrow_mut() {
+                    if let Some(t) = map.get_mut(&key) {
+                        t.surface.discard();
                     }
                 }
             });
@@ -481,12 +585,10 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            POPUP_TOOLTIP.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(t) = b.as_mut() {
-                        if t.hwnd == hwnd {
-                            t.surface.resize(w, h);
-                        }
+            POPUP_TOOLTIPS.with(|c| {
+                if let Ok(mut map) = c.try_borrow_mut() {
+                    if let Some(t) = map.get_mut(&key) {
+                        t.surface.resize(w, h);
                     }
                 }
             });
@@ -495,12 +597,10 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
         WM_PRINTCLIENT => {
             let hdc = HDC(wparam.0 as _);
             if !hdc.0.is_null() {
-                POPUP_TOOLTIP.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(t) = b.as_mut() {
-                            if t.hwnd == hwnd {
-                                t.paint(hdc);
-                            }
+                POPUP_TOOLTIPS.with(|c| {
+                    if let Ok(mut map) = c.try_borrow_mut() {
+                        if let Some(t) = map.get_mut(&key) {
+                            t.paint(hdc);
                         }
                     }
                 });
@@ -510,12 +610,10 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            POPUP_TOOLTIP.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(t) = b.as_mut() {
-                        if t.hwnd == hwnd {
-                            t.paint(hdc);
-                        }
+            POPUP_TOOLTIPS.with(|c| {
+                if let Ok(mut map) = c.try_borrow_mut() {
+                    if let Some(t) = map.get_mut(&key) {
+                        t.paint(hdc);
                     }
                 }
             });
@@ -523,12 +621,10 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
-            POPUP_TOOLTIP.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if b.as_ref().is_some_and(|t| t.hwnd == hwnd) {
-                        if let Some(mut old) = b.take() {
-                            old.surface.discard();
-                        }
+            POPUP_TOOLTIPS.with(|c| {
+                if let Ok(mut map) = c.try_borrow_mut() {
+                    if let Some(mut old) = map.remove(&key) {
+                        old.surface.discard();
                     }
                 }
             });
@@ -539,8 +635,175 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+fn create_popup_window(
+    palette: Palette,
+    display: DisplaySettings,
+    target_code: String,
+    recent_target_languages: Vec<String>,
+    on_action: Rc<dyn Fn(PopupAction)>,
+    pinned_pool: Weak<RefCell<Vec<PinnedPopupHandle>>>,
+) -> Result<(HWND, PinnedPopupHandle), String> {
+    POPUP_CLASS.get_or_init(|| unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(popup_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: w!("BluefeatherSelectionPopup"),
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+    });
+
+    let mon = monitor_at(0, 0);
+    let init_sz = scale_px(display.button_px(), mon.dpi).max(1);
+    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            w!("BluefeatherSelectionPopup"),
+            w!("划词翻译浮窗"),
+            WS_POPUP | WS_CLIPCHILDREN,
+            mon.work.left,
+            mon.work.top,
+            init_sz,
+            init_sz,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )
+        .map_err(|_| "无法创建划词浮窗。".to_string())?
+    };
+    let result_box = match RichEditBox::create_with_scrollbar(
+        hwnd,
+        201,
+        true,
+        palette.card,
+        palette.ink,
+        &display.font_family,
+        display.font_size,
+        display.spacing,
+        false,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(e);
+        }
+    };
+    let orig_box = match RichEditBox::create_with_scrollbar(
+        hwnd,
+        202,
+        true,
+        palette.subtle,
+        palette.muted,
+        &display.font_family,
+        (display.font_size - 1).max(9),
+        (display.spacing / 2).clamp(0, 12),
+        false,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            return Err(e);
+        }
+    };
+    result_box.set_visible(false);
+    orig_box.set_visible(false);
+    let tooltip_hwnd = create_popup_tooltip_window(hwnd, palette, mon.dpi);
+    let handle = PinnedPopupHandle {
+        hwnd,
+        result_hwnd: result_box.hwnd,
+        orig_hwnd: orig_box.hwnd,
+        tooltip_hwnd,
+    };
+
+    let inner = PopupInner {
+        hwnd,
+        tooltip_hwnd,
+        surface: D2dSurface::new(hwnd),
+        result_box,
+        orig_box,
+        palette,
+        display,
+        dpi: mon.dpi,
+        monitor: mon,
+        mode: PopupMode::Hidden,
+        anchor: POINT { x: 0, y: 0 },
+        source_hwnd: 0,
+        dismiss_on_focus_loss: true,
+        pinned: false,
+        is_forked: false,
+        pinned_pool,
+        show_original: false,
+        selection: RichText::default(),
+        result: RichText::default(),
+        heading: "译文".into(),
+        status: String::new(),
+        status_error: false,
+        result_is_error: false,
+        running: false,
+        anim_start: Instant::now(),
+        fade_start: None,
+        latency_badge: String::new(),
+        target_code,
+        recent_target_languages,
+        copy_feedback: false,
+        source_copied_feedback: false,
+        menu_open: false,
+        is_screenshot: false,
+        is_word_card: false,
+        word_card_can_back: false,
+        word_card_deep_loading: false,
+        word_card_raw: String::new(),
+        word_card_data: None,
+        word_card_drill_chips: Vec::new(),
+        has_segments: false,
+        is_favourite: false,
+        speaking: false,
+        manual_bounds: None,
+        auto_orig_box_h: 0,
+        revealer: StreamRevealer::new(),
+        last_anim_tick: None,
+        anim_running: false,
+        anim_spring: None,
+        last_applied_bounds: None,
+        target_bounds: None,
+        bounds_gliding: false,
+        drag_kind: None,
+        res_scroll_track: None,
+        orig_scroll_track: None,
+        overflow_chips: Vec::new(),
+        hits: Vec::new(),
+        hover: None,
+        pressed: None,
+        tooltip_ready: false,
+        on_action,
+    };
+    POPUP_MAP.with(|m| {
+        m.borrow_mut()
+            .insert(hwnd.0 as isize, Rc::new(RefCell::new(inner)));
+    });
+    Ok((hwnd, handle))
+}
+
 pub struct SelectionPopup {
-    hwnd: HWND,
+    active_hwnd: Cell<HWND>,
+    pinned_windows: Rc<RefCell<Vec<PinnedPopupHandle>>>,
+    on_action: Rc<dyn Fn(PopupAction)>,
+}
+
+impl Drop for SelectionPopup {
+    fn drop(&mut self) {
+        self.close_all_pinned();
+        destroy_popup_window_cleanly(self.active_hwnd.get());
+    }
 }
 
 impl SelectionPopup {
@@ -548,358 +811,485 @@ impl SelectionPopup {
     where
         F: Fn(PopupAction) + 'static,
     {
-        POPUP_CLASS.get_or_init(|| unsafe {
-            let hinst = GetModuleHandleW(None).unwrap_or_default();
-            let wc = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                lpfnWndProc: Some(popup_wnd_proc),
-                hInstance: hinst.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: w!("BluefeatherSelectionPopup"),
-                ..Default::default()
-            };
-            let _ = RegisterClassExW(&wc);
-        });
-
-        let mon = monitor_at(0, 0);
-        let init_sz = scale_px(display.button_px(), mon.dpi).max(1);
-        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-                w!("BluefeatherSelectionPopup"),
-                w!("划词翻译浮窗"),
-                WS_POPUP | WS_CLIPCHILDREN,
-                mon.work.left,
-                mon.work.top,
-                init_sz,
-                init_sz,
-                HWND::default(),
-                None,
-                hinst,
-                None,
-            )
-            .map_err(|_| "无法创建划词浮窗。".to_string())?
-        };
-        let result_box = RichEditBox::create_with_scrollbar(
-            hwnd,
-            201,
-            true,
-            palette.card,
-            palette.ink,
-            &display.font_family,
-            display.font_size,
-            display.spacing,
-            false,
-        )?;
-        let orig_box = RichEditBox::create_with_scrollbar(
-            hwnd,
-            202,
-            true,
-            palette.subtle,
-            palette.muted,
-            &display.font_family,
-            (display.font_size - 1).max(9),
-            (display.spacing / 2).clamp(0, 12),
-            false,
-        )?;
-        result_box.set_visible(false);
-        orig_box.set_visible(false);
-        let tooltip_hwnd = create_popup_tooltip_window(hwnd, palette, mon.dpi);
-
-        let inner = PopupInner {
-            hwnd,
-            tooltip_hwnd,
-            surface: D2dSurface::new(hwnd),
-            result_box,
-            orig_box,
+        let on_action: Rc<dyn Fn(PopupAction)> = Rc::new(on_action);
+        let pinned_windows = Rc::new(RefCell::new(Vec::new()));
+        let (hwnd, _) = create_popup_window(
             palette,
             display,
-            dpi: mon.dpi,
-            monitor: mon,
-            mode: PopupMode::Hidden,
-            anchor: POINT { x: 0, y: 0 },
-            source_hwnd: 0,
-            dismiss_on_focus_loss: true,
-            pinned: false,
-            show_original: false,
-            selection: RichText::default(),
-            result: RichText::default(),
-            heading: "译文".into(),
-            status: String::new(),
-            status_error: false,
-            result_is_error: false,
-            running: false,
-            anim_start: Instant::now(),
-            fade_start: None,
-            latency_badge: String::new(),
-            target_code: "auto".into(),
-            recent_target_languages: Vec::new(),
-            copy_feedback: false,
-            source_copied_feedback: false,
-            menu_open: false,
-            is_screenshot: false,
-            is_word_card: false,
-            word_card_can_back: false,
-            word_card_deep_loading: false,
-            word_card_raw: String::new(),
-            word_card_data: None,
-            word_card_drill_chips: Vec::new(),
-            has_segments: false,
-            is_favourite: false,
-            speaking: false,
-            manual_bounds: None,
-            auto_orig_box_h: 0,
-            revealer: StreamRevealer::new(),
-            last_anim_tick: None,
-            anim_running: false,
-            anim_spring: None,
-            last_applied_bounds: None,
-            target_bounds: None,
-            bounds_gliding: false,
-            drag_kind: None,
-            res_scroll_track: None,
-            orig_scroll_track: None,
-            overflow_chips: Vec::new(),
-            hits: Vec::new(),
-            hover: None,
-            pressed: None,
-            tooltip_ready: false,
-            on_action: Some(Box::new(on_action)),
+            "auto".into(),
+            Vec::new(),
+            Rc::clone(&on_action),
+            Rc::downgrade(&pinned_windows),
+        )?;
+        Ok(Self {
+            active_hwnd: Cell::new(hwnd),
+            pinned_windows,
+            on_action,
+        })
+    }
+
+    fn active_rc(&self) -> Option<Rc<RefCell<PopupInner>>> {
+        popup_rc(self.active_hwnd.get())
+    }
+
+    fn prune_closed_pinned(&self) {
+        if let Ok(mut pool) = self.pinned_windows.try_borrow_mut() {
+            pool.retain(|h| {
+                !h.hwnd.0.is_null()
+                    && unsafe { IsWindow(h.hwnd).as_bool() }
+                    && popup_rc(h.hwnd).is_some()
+            });
+        }
+    }
+
+    /// If the active popup is currently showing a pinned card, detach it into the independent
+    /// pinned window pool (capped at [`MAX_PINNED_POPUPS`], evicting the oldest if full) and
+    /// create a brand-new active popup window inheriting theme/display/target settings.
+    ///
+    /// Returns `true` if a fork occurred, `false` otherwise.
+    pub fn fork_pinned_if_needed(&self) -> bool {
+        let old_hwnd = self.active_hwnd.get();
+        let Some(old_rc) = popup_rc(old_hwnd) else {
+            return false;
         };
-        POPUP_INST.with(|c| *c.borrow_mut() = Some(inner));
-        Ok(Self { hwnd })
-    }
-
-    pub fn hwnd(&self) -> HWND {
-        self.hwnd
-    }
-
-    pub fn tooltip_hwnd(&self) -> HWND {
-        POPUP_INST.with(|c| {
-            c.try_borrow()
-                .ok()
-                .and_then(|b| b.as_ref().map(|p| p.tooltip_hwnd))
-                .unwrap_or_default()
-        })
-    }
-
-    pub fn is_visible(&self) -> bool {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .is_some_and(|p| p.mode != PopupMode::Hidden)
-        })
-    }
-
-    pub fn is_pinned(&self) -> bool {
-        POPUP_INST.with(|c| c.borrow().as_ref().is_some_and(|p| p.pinned))
-    }
-
-    pub fn source_hwnd(&self) -> isize {
-        POPUP_INST.with(|c| c.borrow().as_ref().map_or(0, |p| p.source_hwnd))
-    }
-
-    pub fn dismiss_on_focus_loss(&self) -> bool {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .is_some_and(|p| p.dismiss_on_focus_loss)
-        })
-    }
-
-    pub fn is_dragging(&self) -> bool {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .is_some_and(|p| p.drag_kind.is_some() || p.menu_open)
-        })
-    }
-
-    pub fn set_target_code(&self, code: &str) {
-        POPUP_INST.with(|c| {
-            if let Some(p) = c.borrow_mut().as_mut() {
-                p.target_code = code.to_string();
-                p.repaint();
+        let snapshot = {
+            let Ok(p) = old_rc.try_borrow() else {
+                return false;
+            };
+            if p.mode != PopupMode::Card || !p.pinned {
+                return false;
             }
-        });
-    }
+            (
+                p.palette,
+                p.display.clone(),
+                p.target_code.clone(),
+                p.recent_target_languages.clone(),
+                PinnedPopupHandle {
+                    hwnd: p.hwnd,
+                    result_hwnd: p.result_box.hwnd,
+                    orig_hwnd: p.orig_box.hwnd,
+                    tooltip_hwnd: p.tooltip_hwnd,
+                },
+            )
+        };
+        let (palette, display, target_code, recent_langs, old_handle) = snapshot;
 
-    pub fn target_code(&self) -> String {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|p| p.target_code.clone())
-                .unwrap_or_else(|| "auto".into())
-        })
-    }
+        // Create the replacement active popup BEFORE detaching the pinned card so any rare
+        // Win32 creation failure leaves the existing card completely intact.
+        let Ok((new_hwnd, _)) = create_popup_window(
+            palette,
+            display,
+            target_code,
+            recent_langs,
+            Rc::clone(&self.on_action),
+            Rc::downgrade(&self.pinned_windows),
+        ) else {
+            return false;
+        };
 
-    pub fn set_recent_target_languages(&self, recent: Vec<String>) {
-        POPUP_INST.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                if let Some(p) = b.as_mut() {
-                    p.recent_target_languages = recent;
-                }
+        // Mark the old window as an independent forked pinned card.
+        if let Ok(mut old_p) = old_rc.try_borrow_mut() {
+            old_p.is_forked = true;
+            old_p.pinned = true;
+            old_p.dismiss_on_focus_loss = false;
+            old_p.running = false;
+            old_p.stop_anim();
+            old_p.hide_tooltip();
+        }
+        set_window_border_color(old_hwnd, Some(palette.accent));
+        unsafe {
+            let _ = InvalidateRect(old_hwnd, None, false);
+        }
+
+        self.prune_closed_pinned();
+        let evicted = {
+            let mut pool = self.pinned_windows.borrow_mut();
+            pool.push(old_handle);
+            if pool.len() > MAX_PINNED_POPUPS {
+                Some(pool.remove(0))
+            } else {
+                None
             }
-        });
+        };
+        if let Some(oldest) = evicted {
+            destroy_popup_window_cleanly(oldest.hwnd);
+        }
+
+        self.active_hwnd.set(new_hwnd);
+        true
     }
 
-    pub fn set_source_copied_feedback(&self, active: bool) {
-        POPUP_INST.with(|c| {
-            if let Some(p) = c.borrow_mut().as_mut() {
-                p.source_copied_feedback = active;
-                p.repaint();
+    /// Number of currently live forked pinned popups.
+    pub fn pinned_count(&self) -> usize {
+        self.prune_closed_pinned();
+        self.pinned_windows.borrow().len()
+    }
+
+    /// Snapshot of live forked pinned popup HWNDs (oldest to newest).
+    pub fn pinned_hwnds(&self) -> Vec<HWND> {
+        self.prune_closed_pinned();
+        self.pinned_windows.borrow().iter().map(|h| h.hwnd).collect()
+    }
+
+    /// Programmatically pin or unpin the active popup (updates DWM accent rim + visual badge).
+    pub fn set_pinned(&self, pinned: bool) {
+        let Some(rc) = self.active_rc() else {
+            return;
+        };
+        let chrome = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return;
+            };
+            p.pinned = pinned;
+            let border = if p.mode == PopupMode::Badge {
+                None
+            } else if pinned {
+                Some(p.palette.accent)
+            } else {
+                Some(p.palette.border)
+            };
+            Some((p.hwnd, p.mode != PopupMode::Hidden, border))
+        };
+        if let Some((hwnd, visible, border)) = chrome {
+            if visible {
+                set_window_border_color(hwnd, border);
             }
-        });
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+        }
     }
 
-    pub fn contains_point(&self, x: i32, y: i32) -> bool {
-        if !self.is_visible() {
+    /// Close a specific forked pinned popup by HWND. Returns `true` if found and destroyed.
+    pub fn close_pinned(&self, hwnd: HWND) -> bool {
+        let found = {
+            let mut pool = self.pinned_windows.borrow_mut();
+            if let Some(pos) = pool.iter().position(|h| h.hwnd == hwnd) {
+                pool.remove(pos);
+                true
+            } else {
+                false
+            }
+        };
+        if found {
+            destroy_popup_window_cleanly(hwnd);
+        }
+        found
+    }
+
+    /// Close and destroy every forked pinned popup cleanly.
+    pub fn close_all_pinned(&self) {
+        let handles: Vec<PinnedPopupHandle> = {
+            let mut pool = self.pinned_windows.borrow_mut();
+            std::mem::take(&mut *pool)
+        };
+        for h in handles {
+            destroy_popup_window_cleanly(h.hwnd);
+        }
+    }
+
+    /// Returns `true` if `hwnd` belongs to the active popup or any forked pinned popup
+    /// (including their child `RichEditBox`es and floating tooltip windows).
+    pub fn contains_hwnd(&self, hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
             return false;
         }
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
-            return false;
-        }
-        x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
-    }
-
-    pub fn selection(&self) -> RichText {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|p| p.selection.clone())
-                .unwrap_or_default()
-        })
-    }
-
-    pub fn result(&self) -> RichText {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|p| {
-                    if p.is_word_card && !p.word_card_raw.is_empty() {
-                        RichText::plain(format_word_card_plain_copy(
-                            &p.selection.text,
-                            &p.word_card_raw,
-                        ))
-                    } else {
-                        p.result.clone()
-                    }
-                })
-                .unwrap_or_default()
-        })
-    }
-
-    pub fn is_word_card(&self) -> bool {
-        POPUP_INST.with(|c| c.borrow().as_ref().is_some_and(|p| p.is_word_card))
-    }
-
-    pub fn word_card_raw(&self) -> String {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map(|p| p.word_card_raw.clone())
-                .unwrap_or_default()
-        })
-    }
-
-    pub fn word_card_data(&self) -> Option<WordCardData> {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .and_then(|p| p.word_card_data.clone())
-        })
-    }
-
-    pub fn set_word_card_mode(&self, enabled: bool, can_back: bool) {
-        let should_redraw = POPUP_INST.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                if let Some(p) = b.as_mut() {
-                    p.is_word_card = enabled;
-                    p.word_card_can_back = can_back;
-                    p.word_card_deep_loading = false;
-                    if !enabled {
-                        p.word_card_raw.clear();
-                        p.word_card_data = None;
-                        p.word_card_drill_chips.clear();
-                    } else if p.word_card_data.is_none() && !p.selection.text.trim().is_empty() {
-                        p.word_card_data = Some(WordCardData {
-                            headword: p.selection.text.trim().to_string(),
-                            raw_fallback: true,
-                            ..Default::default()
-                        });
-                    }
-                    p.result_box.set_compact_spacing(enabled);
-                    if p.mode == PopupMode::Card {
-                        p.place_window();
+        let root = unsafe {
+            let anc = GetAncestor(hwnd, GA_ROOT);
+            if anc.0.is_null() { hwnd } else { anc }
+        };
+        let active = self.active_hwnd.get();
+        if !active.0.is_null() {
+            if hwnd == active || root == active {
+                return true;
+            }
+            if let Some(rc) = popup_rc(active) {
+                if let Ok(p) = rc.try_borrow() {
+                    if hwnd == p.result_box.hwnd
+                        || hwnd == p.orig_box.hwnd
+                        || hwnd == p.tooltip_hwnd
+                    {
                         return true;
                     }
                 }
             }
+        }
+        self.prune_closed_pinned();
+        let handles: Vec<PinnedPopupHandle> = self.pinned_windows.borrow().clone();
+        handles.iter().any(|h| {
+            hwnd == h.hwnd
+                || root == h.hwnd
+                || hwnd == h.result_hwnd
+                || hwnd == h.orig_hwnd
+                || hwnd == h.tooltip_hwnd
+        })
+    }
+
+    /// Handle `Esc` pressed while `focused_hwnd` (or a child RichEdit inside it) has focus.
+    /// If it belongs to a forked pinned popup, closes ONLY that pinned window and returns `true`.
+    pub fn handle_escape_for_hwnd(&self, focused_hwnd: HWND) -> bool {
+        if focused_hwnd.0.is_null() {
+            return false;
+        }
+        let root = unsafe {
+            let anc = GetAncestor(focused_hwnd, GA_ROOT);
+            if anc.0.is_null() { focused_hwnd } else { anc }
+        };
+        self.prune_closed_pinned();
+        let target = {
+            let pool = self.pinned_windows.borrow();
+            pool.iter()
+                .find(|h| {
+                    focused_hwnd == h.hwnd
+                        || root == h.hwnd
+                        || focused_hwnd == h.result_hwnd
+                        || focused_hwnd == h.orig_hwnd
+                })
+                .map(|h| h.hwnd)
+        };
+        if let Some(h) = target {
+            self.close_pinned(h);
+            true
+        } else {
             false
-        });
-        if should_redraw {
-            sync_redraw_popup(self.hwnd);
+        }
+    }
+
+    /// Update theme palette on BOTH the active popup and all forked pinned popups.
+    pub fn update_theme(&self, palette: Palette) {
+        self.set_theme(palette);
+    }
+
+    /// Update display typography/spacing settings on BOTH the active popup and all forked pinned popups.
+    pub fn update_display_settings(&self, display: DisplaySettings) {
+        self.set_display(display);
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.active_hwnd.get()
+    }
+
+    pub fn tooltip_hwnd(&self) -> HWND {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.tooltip_hwnd))
+            .unwrap_or_default()
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.mode != PopupMode::Hidden))
+            .unwrap_or(false)
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.pinned))
+            .unwrap_or(false)
+    }
+
+    pub fn source_hwnd(&self) -> isize {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.source_hwnd))
+            .unwrap_or(0)
+    }
+
+    pub fn dismiss_on_focus_loss(&self) -> bool {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.dismiss_on_focus_loss))
+            .unwrap_or(false)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        let active_drag = self
+            .active_rc()
+            .and_then(|rc| {
+                rc.try_borrow()
+                    .ok()
+                    .map(|p| p.drag_kind.is_some() || p.menu_open)
+            })
+            .unwrap_or(false);
+        if active_drag {
+            return true;
+        }
+        self.prune_closed_pinned();
+        let hwnds: Vec<HWND> = self.pinned_windows.borrow().iter().map(|h| h.hwnd).collect();
+        hwnds.into_iter().any(|h| {
+            popup_rc(h)
+                .and_then(|rc| {
+                    rc.try_borrow()
+                        .ok()
+                        .map(|p| p.drag_kind.is_some() || p.menu_open)
+                })
+                .unwrap_or(false)
+        })
+    }
+
+    pub fn set_target_code(&self, code: &str) {
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                p.target_code = code.to_string();
+                p.repaint();
+            }
+        }
+    }
+
+    pub fn target_code(&self) -> String {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.target_code.clone()))
+            .unwrap_or_else(|| "auto".into())
+    }
+
+    pub fn set_recent_target_languages(&self, recent: Vec<String>) {
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                p.recent_target_languages = recent;
+            }
+        }
+    }
+
+    pub fn set_source_copied_feedback(&self, active: bool) {
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                p.source_copied_feedback = active;
+                p.repaint();
+            }
+        }
+    }
+
+    pub fn contains_point(&self, x: i32, y: i32) -> bool {
+        let rect_contains = |hwnd: HWND| -> bool {
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rc) }.is_err() {
+                return false;
+            }
+            x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+        };
+        if self.is_visible() && rect_contains(self.active_hwnd.get()) {
+            return true;
+        }
+        self.prune_closed_pinned();
+        let hwnds: Vec<HWND> = self.pinned_windows.borrow().iter().map(|h| h.hwnd).collect();
+        hwnds
+            .into_iter()
+            .any(|h| unsafe { IsWindowVisible(h).as_bool() } && rect_contains(h))
+    }
+
+    pub fn selection(&self) -> RichText {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.selection.clone()))
+            .unwrap_or_default()
+    }
+
+    pub fn result(&self) -> RichText {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.effective_result()))
+            .unwrap_or_default()
+    }
+
+    pub fn is_word_card(&self) -> bool {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.is_word_card))
+            .unwrap_or(false)
+    }
+
+    pub fn word_card_raw(&self) -> String {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.word_card_raw.clone()))
+            .unwrap_or_default()
+    }
+
+    pub fn word_card_data(&self) -> Option<WordCardData> {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().and_then(|p| p.word_card_data.clone()))
+    }
+
+    pub fn set_word_card_mode(&self, enabled: bool, can_back: bool) {
+        let Some(rc) = self.active_rc() else {
+            return;
+        };
+        let should_place = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return;
+            };
+            p.is_word_card = enabled;
+            p.word_card_can_back = can_back;
+            p.word_card_deep_loading = false;
+            if !enabled {
+                p.word_card_raw.clear();
+                p.word_card_data = None;
+                p.word_card_drill_chips.clear();
+            } else if p.word_card_data.is_none() && !p.selection.text.trim().is_empty() {
+                p.word_card_data = Some(WordCardData {
+                    headword: p.selection.text.trim().to_string(),
+                    raw_fallback: true,
+                    ..Default::default()
+                });
+            }
+            p.result_box.set_compact_spacing(enabled);
+            p.mode == PopupMode::Card
+        };
+        if should_place {
+            place_popup_window(&rc);
+            sync_redraw_popup(self.active_hwnd.get());
         }
     }
 
     pub fn set_word_card_can_back(&self, can_back: bool) {
-        POPUP_INST.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                if let Some(p) = b.as_mut() {
-                    if p.word_card_can_back != can_back {
-                        p.word_card_can_back = can_back;
-                        p.repaint();
-                    }
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                if p.word_card_can_back != can_back {
+                    p.word_card_can_back = can_back;
+                    p.repaint();
                 }
             }
-        });
+        }
     }
 
     pub fn set_word_card_deep_loading(&self, loading: bool, status: &str) {
-        let should_redraw = POPUP_INST.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                if let Some(p) = b.as_mut() {
-                    p.word_card_deep_loading = loading;
-                    p.running = loading;
-                    if loading {
-                        p.anim_start = Instant::now();
-                        p.status = status.to_string();
-                        p.status_error = false;
-                        p.start_anim();
-                    } else {
-                        p.stop_anim();
-                        if !status.is_empty() {
-                            p.status = status.to_string();
-                        } else {
-                            p.status.clear();
-                        }
-                    }
-                    p.place_window();
-                    return true;
+        let Some(rc) = self.active_rc() else {
+            return;
+        };
+        let updated = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return;
+            };
+            p.word_card_deep_loading = loading;
+            p.running = loading;
+            if loading {
+                p.anim_start = Instant::now();
+                p.status = status.to_string();
+                p.status_error = false;
+                p.start_anim();
+            } else {
+                p.stop_anim();
+                if !status.is_empty() {
+                    p.status = status.to_string();
+                } else {
+                    p.status.clear();
                 }
             }
-            false
-        });
-        if should_redraw {
-            sync_redraw_popup(self.hwnd);
+            true
+        };
+        if updated {
+            place_popup_window(&rc);
+            sync_redraw_popup(self.active_hwnd.get());
         }
     }
 
     pub fn anchor(&self) -> POINT {
-        POPUP_INST.with(|c| {
-            c.borrow()
-                .as_ref()
-                .map_or(POINT::default(), |p| p.anchor)
-        })
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.anchor))
+            .unwrap_or_default()
     }
 
     pub fn offer_badge(&self, text: RichText, source_hwnd: isize, x: i32, y: i32) {
-        let should_redraw = POPUP_INST.with(|c| {
-            let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else {
-                return false;
+        let _ = self.fork_pinned_if_needed();
+        let Some(rc) = self.active_rc() else {
+            return;
+        };
+        let ok = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return;
             };
             p.reset_state();
             let _ = p.stop_fade_in();
@@ -911,12 +1301,12 @@ impl SelectionPopup {
             p.mode = PopupMode::Badge;
             p.result_box.set_visible(false);
             p.orig_box.set_visible(false);
-            p.place_window();
             p.start_badge_hide_timer(BADGE_IDLE_INITIAL_MS);
             true
-        });
-        if should_redraw {
-            sync_redraw_popup(self.hwnd);
+        };
+        if ok {
+            place_popup_window(&rc);
+            sync_redraw_popup(self.active_hwnd.get());
         }
     }
 
@@ -932,10 +1322,13 @@ impl SelectionPopup {
         is_screenshot: bool,
         dismiss_on_focus_loss: bool,
     ) {
-        let should_redraw = POPUP_INST.with(|c| {
-            let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else {
-                return false;
+        let _ = self.fork_pinned_if_needed();
+        let Some(rc) = self.active_rc() else {
+            return;
+        };
+        let ok = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return;
             };
             let was_card = p.mode == PopupMode::Card;
             p.stop_anim();
@@ -978,7 +1371,8 @@ impl SelectionPopup {
             p.bounds_gliding = false;
             p.result_box.set_compact_spacing(false);
             p.sync_editors();
-            p.result_box.set_text_color(p.palette.muted);
+            let muted = p.palette.muted;
+            p.result_box.set_text_color(muted);
             p.result_box.set_plain(status);
             p.result_box.set_visible(true);
             p.orig_box.set_visible(false);
@@ -986,60 +1380,61 @@ impl SelectionPopup {
                 p.start_fade_in();
             }
             p.start_anim();
-            p.place_window();
             true
-        });
-        if should_redraw {
-            sync_redraw_popup(self.hwnd);
+        };
+        if ok {
+            place_popup_window(&rc);
+            sync_redraw_popup(self.active_hwnd.get());
         }
     }
 
     pub fn update_waiting(&self, status: &str) {
-        POPUP_INST.with(|c| {
-            let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else { return };
-            p.status = status.to_string();
-            if p.result.text.is_empty() {
-                p.result_box.set_plain(status);
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                p.status = status.to_string();
+                if p.result.text.is_empty() {
+                    p.result_box.set_plain(status);
+                }
+                p.repaint();
             }
-            p.repaint();
-        });
+        }
     }
 
     pub fn update_progress(&self, partial: &RichText, status: &str) {
-        POPUP_INST.with(|c| {
-            let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else { return };
-            p.status = status.to_string();
-            p.status_error = false;
-            p.result_is_error = false;
-            let formatted = if p.is_word_card {
-                p.word_card_raw = partial.text.clone();
-                let (data, formatted) =
-                    format_word_card_rich(&p.selection.text, &partial.text, false, true);
-                p.word_card_data = Some(data);
-                p.result = formatted.clone();
-                formatted
-            } else {
-                p.result = partial.clone();
-                format_popup_rich(partial)
-            };
-            if !p.revealer.is_active() {
-                p.result_box.set_text_color(p.palette.ink);
-                p.result_box.set_plain("");
-            } else {
-                p.result_box.set_text_color(p.palette.ink);
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                p.status = status.to_string();
+                p.status_error = false;
+                p.result_is_error = false;
+                let formatted = if p.is_word_card {
+                    p.word_card_raw = partial.text.clone();
+                    let (data, formatted) =
+                        format_word_card_rich(&p.selection.text, &partial.text, false, true);
+                    p.word_card_data = Some(data);
+                    p.result = formatted.clone();
+                    formatted
+                } else {
+                    p.result = partial.clone();
+                    format_popup_rich(partial)
+                };
+                let ink = p.palette.ink;
+                if !p.revealer.is_active() {
+                    p.result_box.set_text_color(ink);
+                    p.result_box.set_plain("");
+                } else {
+                    p.result_box.set_text_color(ink);
+                }
+                p.revealer.push_partial(&formatted);
+                let follow_bottom = !p.auto_fit_without_scroll();
+                if let Some(first_slice) = p.revealer.advance(0.016) {
+                    p.result_box
+                        .set_rich_text_animated(&first_slice, 0.0, follow_bottom);
+                }
+                p.update_stream_target_bounds();
+                p.start_anim();
+                p.repaint();
             }
-            p.revealer.push_partial(&formatted);
-            let follow_bottom = !p.auto_fit_without_scroll();
-            if let Some(first_slice) = p.revealer.advance(0.016) {
-                p.result_box
-                    .set_rich_text_animated(&first_slice, 0.0, follow_bottom);
-            }
-            p.update_stream_target_bounds();
-            p.start_anim();
-            p.repaint();
-        });
+        }
     }
 
     pub fn complete(
@@ -1050,10 +1445,12 @@ impl SelectionPopup {
         has_segments: bool,
         heading_override: Option<&str>,
     ) {
-        let should_sync_redraw = POPUP_INST.with(|c| {
-            let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else {
-                return false;
+        let Some(rc) = self.active_rc() else {
+            return;
+        };
+        let (should_place, should_sync_redraw) = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return;
             };
             let was_streaming = p.revealer.is_active();
             p.running = false;
@@ -1072,15 +1469,15 @@ impl SelectionPopup {
                     p.status.clear();
                     p.status_error = false;
                     p.result_is_error = true;
-                    p.result_box.set_text_color(p.palette.error);
+                    let err_col = p.palette.error;
+                    p.result_box.set_text_color(err_col);
                     p.result_box.set_plain(&result.text);
                 } else {
                     p.status = result.text.clone();
                     p.status_error = true;
                     p.result_is_error = false;
                 }
-                p.place_window();
-                true
+                (true, true)
             } else {
                 p.status.clear();
                 p.status_error = false;
@@ -1099,12 +1496,13 @@ impl SelectionPopup {
                     p.result = result.clone();
                     format_popup_rich(result)
                 };
+                let ink = p.palette.ink;
                 if !was_streaming {
                     // Replace "正在翻译…" placeholder cleanly before fading in the final result
-                    p.result_box.set_text_color(p.palette.ink);
+                    p.result_box.set_text_color(ink);
                     p.result_box.set_plain("");
                 } else {
-                    p.result_box.set_text_color(p.palette.ink);
+                    p.result_box.set_text_color(ink);
                 }
                 p.revealer.finish(&formatted);
                 let stagger = if was_streaming { 14.0 } else { 10.0 };
@@ -1132,7 +1530,7 @@ impl SelectionPopup {
                             p.stop_anim();
                         }
                     }
-                    true
+                    (false, true)
                 } else {
                     p.anim_spring = None;
                     p.target_bounds = None;
@@ -1142,21 +1540,25 @@ impl SelectionPopup {
                     } else {
                         p.stop_anim();
                     }
-                    p.place_window();
-                    true
+                    (true, true)
                 }
             }
-        });
+        };
+        if should_place {
+            place_popup_window(&rc);
+        }
         if should_sync_redraw {
-            sync_redraw_popup(self.hwnd);
+            sync_redraw_popup(self.active_hwnd.get());
         }
     }
 
     pub fn set_cancelled(&self) {
-        let should_redraw = POPUP_INST.with(|c| {
-            let mut borrow = c.borrow_mut();
-            let Some(p) = borrow.as_mut() else {
-                return false;
+        let Some(rc) = self.active_rc() else {
+            return;
+        };
+        let ok = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return;
             };
             p.stop_anim();
             p.running = false;
@@ -1170,97 +1572,431 @@ impl SelectionPopup {
                 p.status.clear();
                 p.status_error = false;
                 p.result_is_error = false;
-                p.result_box.set_text_color(p.palette.muted);
+                let muted = p.palette.muted;
+                p.result_box.set_text_color(muted);
                 p.result_box.set_plain("已取消翻译。");
             } else {
                 p.status = "已取消翻译。".into();
                 p.status_error = false;
                 p.result_is_error = false;
             }
-            p.place_window();
             true
-        });
-        if should_redraw {
-            sync_redraw_popup(self.hwnd);
+        };
+        if ok {
+            place_popup_window(&rc);
+            sync_redraw_popup(self.active_hwnd.get());
         }
     }
 
     pub fn set_copied_feedback(&self, active: bool) {
-        POPUP_INST.with(|c| {
-            if let Some(p) = c.borrow_mut().as_mut() {
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
                 p.copy_feedback = active;
                 p.repaint();
             }
-        });
+        }
     }
 
     pub fn set_favourite_state(&self, fav: bool) {
-        POPUP_INST.with(|c| {
-            if let Some(p) = c.borrow_mut().as_mut() {
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
                 p.is_favourite = fav;
                 p.repaint();
             }
-        });
+        }
     }
 
     pub fn set_speaking_state(&self, speaking: bool) {
-        POPUP_INST.with(|c| {
-            if let Some(p) = c.borrow_mut().as_mut() {
+        if let Some(rc) = self.active_rc() {
+            if let Ok(mut p) = rc.try_borrow_mut() {
                 p.speaking = speaking;
                 p.repaint();
             }
-        });
+        }
     }
 
     pub fn set_theme(&self, palette: Palette) {
-        POPUP_INST.with(|c| {
-            if let Some(p) = c.borrow_mut().as_mut() {
+        self.prune_closed_pinned();
+        let mut all_hwnds = vec![self.active_hwnd.get()];
+        all_hwnds.extend(self.pinned_windows.borrow().iter().map(|h| h.hwnd));
+        for hwnd in all_hwnds {
+            let Some(rc) = popup_rc(hwnd) else {
+                continue;
+            };
+            let chrome = {
+                let Ok(mut p) = rc.try_borrow_mut() else {
+                    continue;
+                };
                 p.hide_tooltip();
                 p.palette = palette;
                 p.sync_editors();
                 if p.mode != PopupMode::Hidden {
-                    let is_badge = p.mode == PopupMode::Badge;
-                    decorate_window(p.hwnd, palette.dark, None, None, false, false);
-                    set_window_border_color(
-                        p.hwnd,
-                        if is_badge {
-                            None
-                        } else {
-                            Some(palette.border)
-                        },
-                    );
-                    p.repaint();
+                    let border = if p.mode == PopupMode::Badge {
+                        None
+                    } else if p.pinned {
+                        Some(palette.accent)
+                    } else {
+                        Some(palette.border)
+                    };
+                    Some((p.hwnd, border))
+                } else {
+                    None
+                }
+            };
+            if let Some((h, border)) = chrome {
+                decorate_window(h, palette.dark, None, None, false, false);
+                set_window_border_color(h, border);
+                unsafe {
+                    let _ = InvalidateRect(h, None, false);
                 }
             }
-        });
+        }
     }
 
     pub fn set_display(&self, display: DisplaySettings) {
-        let should_redraw = POPUP_INST.with(|c| {
-            if let Some(p) = c.borrow_mut().as_mut() {
+        self.prune_closed_pinned();
+        let mut all_hwnds = vec![self.active_hwnd.get()];
+        all_hwnds.extend(self.pinned_windows.borrow().iter().map(|h| h.hwnd));
+        for hwnd in all_hwnds {
+            let Some(rc) = popup_rc(hwnd) else {
+                continue;
+            };
+            let should_place = {
+                let Ok(mut p) = rc.try_borrow_mut() else {
+                    continue;
+                };
                 p.hide_tooltip();
-                p.display = display;
+                p.display = display.clone();
                 p.sync_editors();
-                if p.mode != PopupMode::Hidden {
-                    p.place_window();
-                    return true;
-                }
+                p.mode != PopupMode::Hidden
+            };
+            if should_place {
+                place_popup_window(&rc);
+                sync_redraw_popup(hwnd);
             }
-            false
-        });
-        if should_redraw {
-            sync_redraw_popup(self.hwnd);
         }
     }
 
     pub fn dismiss(&self) {
-        POPUP_INST.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                if let Some(p) = b.as_mut() {
-                    p.dismiss_internal();
+        if let Some(rc) = self.active_rc() {
+            dismiss_popup_rc(&rc);
+        }
+    }
+}
+
+fn dismiss_popup_rc(inst: &Rc<RefCell<PopupInner>>) {
+    let hwnd = {
+        let Ok(mut p) = inst.try_borrow_mut() else {
+            return;
+        };
+        p.reset_state();
+        p.surface.discard();
+        p.hwnd
+    };
+    unsafe {
+        if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn step_anim_rc(inst: &Rc<RefCell<PopupInner>>) -> bool {
+    let plan = {
+        let Ok(mut p) = inst.try_borrow_mut() else {
+            return false;
+        };
+        let now = Instant::now();
+        let raw_dt = p
+            .last_anim_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.016);
+        let dt = raw_dt.clamp(0.004, 0.05);
+        let bounds_dt = raw_dt.clamp(0.004, 0.50);
+        p.last_anim_tick = Some(now);
+
+        let mut revealed_more = false;
+        if p.revealer.has_pending() {
+            let follow_bottom = !p.auto_fit_without_scroll();
+            if let Some(next_slice) = p.revealer.advance(dt) {
+                p.result_box
+                    .set_rich_text_animated(&next_slice, 0.0, follow_bottom);
+                revealed_more = true;
+            }
+        }
+        if revealed_more {
+            p.update_stream_target_bounds();
+        }
+
+        let fading = p.result_box.tick_fade();
+        let mut bounds_moving = false;
+        let mut pending_bounds: Option<(HWND, RECT)> = None;
+        if p.mode == PopupMode::Card && p.manual_bounds.is_none() {
+            if let (Some(mut spring), Some(tgt)) = (p.anim_spring, p.target_bounds) {
+                let (next_rect, moving) = spring.step_toward(tgt, bounds_dt, BOUNDS_SPRING_OMEGA);
+                p.anim_spring = Some(spring);
+                bounds_moving = moving;
+                p.bounds_gliding = moving;
+                if p.last_applied_bounds != Some(next_rect) {
+                    if p.fade_start.is_some() {
+                        let _ = p.stop_fade_in();
+                    }
+                    p.last_applied_bounds = Some(next_rect);
+                    pending_bounds = Some((p.hwnd, next_rect));
+                }
+            } else {
+                p.bounds_gliding = false;
+            }
+        } else {
+            p.bounds_gliding = false;
+        }
+
+        if pending_bounds.is_none() && (p.running || revealed_more || bounds_moving) {
+            p.repaint();
+        } else if !p.running && !fading && !p.revealer.has_pending() && !bounds_moving {
+            p.stop_anim();
+        }
+        pending_bounds
+    };
+
+    let Some((hwnd, bounds)) = plan else {
+        return false;
+    };
+    let w = (bounds.right - bounds.left).max(1);
+    let h = (bounds.bottom - bounds.top).max(1);
+    {
+        let _placing = PlacingGuard::enter(hwnd);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                bounds.left,
+                bounds.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+    if let Ok(mut p) = inst.try_borrow_mut() {
+        p.surface.resize(w as u32, h as u32);
+        p.layout_children_opts(w, h, true);
+    }
+    true
+}
+
+fn show_tooltip_for_hover_rc(inst: &Rc<RefCell<PopupInner>>) {
+    let tip_plan = {
+        let Ok(mut p) = inst.try_borrow_mut() else {
+            return;
+        };
+        if p.mode != PopupMode::Card || p.drag_kind.is_some() || p.menu_open {
+            p.hide_tooltip();
+            return;
+        }
+        let Some(hov) = p.hover else {
+            p.hide_tooltip();
+            return;
+        };
+        let Some(tip_text) = popup_hit_tooltip(hov, p.pinned, p.show_original, p.copy_feedback) else {
+            p.hide_tooltip();
+            return;
+        };
+        let Some(hb) = p.hits.iter().find(|hb| hb.id == hov && hb.enabled).copied() else {
+            p.hide_tooltip();
+            return;
+        };
+        let tip_hwnd = p.tooltip_hwnd;
+        if tip_hwnd.0.is_null() || !unsafe { IsWindow(tip_hwnd).as_bool() } {
+            return;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        unsafe {
+            let _ = ClientToScreen(p.hwnd, &mut origin);
+        }
+        let anchor_cx = origin.x + ((hb.rect.left + hb.rect.right) * 0.5).round() as i32;
+        let anchor_cy = origin.y + ((hb.rect.top + hb.rect.bottom) * 0.5).round() as i32;
+        let mon = monitor_at(anchor_cx, anchor_cy);
+        let screen_r = compute_popup_tooltip_screen_rect(
+            hb.rect,
+            origin,
+            mon.work,
+            tip_text,
+            p.dpi,
+        );
+        p.tooltip_ready = true;
+        (tip_hwnd, screen_r, tip_text.to_string(), p.dpi, p.palette)
+    };
+
+    let (tip_hwnd, screen_r, tip_text, dpi, palette) = tip_plan;
+    let w = (screen_r.right - screen_r.left).max(1);
+    let h = (screen_r.bottom - screen_r.top).max(1);
+    let tip_key = tip_hwnd.0 as isize;
+    POPUP_TOOLTIPS.with(|c| {
+        if let Ok(mut map) = c.try_borrow_mut() {
+            if let Some(t) = map.get_mut(&tip_key) {
+                if t.dpi != dpi {
+                    t.surface.discard();
+                }
+                t.dpi = dpi;
+                t.palette = palette;
+                t.text = tip_text;
+                t.visible = true;
+            }
+        }
+    });
+    decorate_window(tip_hwnd, palette.dark, None, None, true, false);
+    set_window_border_color(tip_hwnd, Some(palette.border));
+    unsafe {
+        let _ = SetWindowPos(
+            tip_hwnd,
+            HWND_TOPMOST,
+            screen_r.left,
+            screen_r.top,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
+    POPUP_TOOLTIPS.with(|c| {
+        if let Ok(mut map) = c.try_borrow_mut() {
+            if let Some(t) = map.get_mut(&tip_key) {
+                t.surface.resize(w as u32, h as u32);
+            }
+        }
+    });
+    unsafe {
+        let _ = InvalidateRect(tip_hwnd, None, false);
+        let _ = UpdateWindow(tip_hwnd);
+    }
+}
+
+fn place_popup_window(inst: &Rc<RefCell<PopupInner>>) {
+    // Collect visible pinned card rects before borrowing `inst` mutably so auto-placed
+    // new cards cascade cleanly instead of burying an existing pinned card.
+    let pinned_rects: Vec<RECT> = {
+        let pool_opt = inst
+            .try_borrow()
+            .ok()
+            .and_then(|p| {
+                if !p.is_forked && p.mode == PopupMode::Card && p.manual_bounds.is_none() {
+                    p.pinned_pool.upgrade().map(|pool| (p.hwnd, pool))
+                } else {
+                    None
+                }
+            });
+        if let Some((self_hwnd, pool)) = pool_opt {
+            let handles: Vec<HWND> = pool
+                .try_borrow()
+                .ok()
+                .map(|v| v.iter().map(|h| h.hwnd).collect())
+                .unwrap_or_default();
+            let mut rects = Vec::with_capacity(handles.len());
+            for h in handles {
+                if h != self_hwnd && unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() } {
+                    let mut rc = RECT::default();
+                    if unsafe { GetWindowRect(h, &mut rc) }.is_ok() {
+                        rects.push(rc);
+                    }
                 }
             }
-        });
+            rects
+        } else {
+            Vec::new()
+        }
+    };
+
+    let plan = {
+        let Ok(mut p) = inst.try_borrow_mut() else {
+            return;
+        };
+        let work = p.monitor.work;
+        let gap = p.px(10);
+        let bounds = match p.mode {
+            PopupMode::Hidden => return,
+            PopupMode::Badge => {
+                let sz = p.px(p.display.button_px());
+                let mut x = p.anchor.x + p.px(12);
+                let mut y = p.anchor.y + p.px(14);
+                x = x.clamp(work.left + gap, (work.right - sz - gap).max(work.left));
+                if y + sz + gap > work.bottom {
+                    y = p.anchor.y - sz - gap;
+                }
+                y = y.clamp(work.top + gap, (work.bottom - sz - gap).max(work.top));
+                let b = RECT {
+                    left: x,
+                    top: y,
+                    right: x + sz,
+                    bottom: y + sz,
+                };
+                p.last_applied_bounds = Some(b);
+                b
+            }
+            PopupMode::Card => {
+                let mut b = p.compute_card_bounds();
+                if p.manual_bounds.is_none() && !pinned_rects.is_empty() {
+                    let step = p.px(28);
+                    let thresh = p.px(20);
+                    b = cascade_avoid_overlap(b, &pinned_rects, work, step, thresh);
+                }
+                p.anim_spring = Some(SpringBounds::from_rect(b));
+                p.target_bounds = Some(b);
+                p.last_applied_bounds = Some(b);
+                p.bounds_gliding = false;
+                b
+            }
+        };
+        let border = if p.mode == PopupMode::Badge {
+            None
+        } else if p.pinned {
+            Some(p.palette.accent)
+        } else {
+            Some(p.palette.border)
+        };
+        (p.hwnd, bounds, p.palette.dark, border)
+    };
+
+    let (hwnd, bounds, is_dark, border) = plan;
+    let w = (bounds.right - bounds.left).max(1);
+    let h = (bounds.bottom - bounds.top).max(1);
+    decorate_window(hwnd, is_dark, None, None, false, false);
+    set_window_border_color(hwnd, border);
+    PENDING_DPI_DISCARD_HWND.with(|f| {
+        if f.get() == hwnd.0 as isize {
+            f.set(0);
+        }
+    });
+    {
+        let _placing = PlacingGuard::enter(hwnd);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                bounds.left,
+                bounds.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    if take_pending_dpi_discard(hwnd) {
+        if let Ok(mut p) = inst.try_borrow_mut() {
+            p.surface.discard();
+        }
+        decorate_window(hwnd, is_dark, None, None, false, false);
+        set_window_border_color(hwnd, border);
+    }
+    if let Ok(mut p) = inst.try_borrow_mut() {
+        p.surface.resize(w as u32, h as u32);
+        p.layout_children_opts(w, h, true);
+        if p.mode == PopupMode::Card && p.manual_bounds.is_none() {
+            if p.result_box.scroll_state().is_none() {
+                p.result_box.scroll_to_top();
+            }
+            if p.show_original && p.orig_box.scroll_state().is_none() {
+                p.orig_box.scroll_to_top();
+            }
+        }
     }
 }
 
@@ -1269,11 +2005,26 @@ impl PopupInner {
         scale_px(logical, self.dpi)
     }
 
-    fn dismiss_internal(&mut self) {
-        self.reset_state();
-        self.surface.discard();
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
+    fn effective_result(&self) -> RichText {
+        if self.is_word_card && !self.word_card_raw.is_empty() {
+            RichText::plain(format_word_card_plain_copy(
+                &self.selection.text,
+                &self.word_card_raw,
+            ))
+        } else {
+            self.result.clone()
+        }
+    }
+
+    fn speakable_text(&self) -> String {
+        if self.is_word_card {
+            self.word_card_data
+                .as_ref()
+                .map(|d| d.headword.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| self.selection.text.clone())
+        } else {
+            self.effective_result().text
         }
     }
 
@@ -1282,6 +2033,10 @@ impl PopupInner {
         let _ = self.stop_fade_in();
         self.stop_badge_hide_timer();
         self.hide_tooltip();
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_COPY_FEEDBACK);
+            let _ = KillTimer(self.hwnd, TIMER_SRC_COPY_FEEDBACK);
+        }
         self.mode = PopupMode::Hidden;
         self.dismiss_on_focus_loss = true;
         self.pinned = false;
@@ -1392,54 +2147,6 @@ impl PopupInner {
         self.last_anim_tick = None;
     }
 
-    fn step_anim(&mut self) -> bool {
-        let now = Instant::now();
-        let raw_dt = self
-            .last_anim_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(0.016);
-        let dt = raw_dt.clamp(0.004, 0.05);
-        let bounds_dt = raw_dt.clamp(0.004, 0.50);
-        self.last_anim_tick = Some(now);
-
-        let mut revealed_more = false;
-        if self.revealer.has_pending() {
-            let follow_bottom = !self.auto_fit_without_scroll();
-            if let Some(next_slice) = self.revealer.advance(dt) {
-                self.result_box
-                    .set_rich_text_animated(&next_slice, 0.0, follow_bottom);
-                revealed_more = true;
-            }
-        }
-        if revealed_more {
-            self.update_stream_target_bounds();
-        }
-
-        let fading = self.result_box.tick_fade();
-        let mut bounds_moving = false;
-        let mut bounds_applied = false;
-        if self.mode == PopupMode::Card && self.manual_bounds.is_none() {
-            if let (Some(mut spring), Some(tgt)) = (self.anim_spring, self.target_bounds) {
-                let (next_rect, moving) = spring.step_toward(tgt, bounds_dt, BOUNDS_SPRING_OMEGA);
-                self.anim_spring = Some(spring);
-                bounds_moving = moving;
-                self.bounds_gliding = moving;
-                bounds_applied = self.apply_animated_card_bounds(next_rect);
-            } else {
-                self.bounds_gliding = false;
-            }
-        } else {
-            self.bounds_gliding = false;
-        }
-
-        if !bounds_applied && (self.running || revealed_more || bounds_moving) {
-            self.repaint();
-        } else if !self.running && !fading && !self.revealer.has_pending() && !bounds_moving {
-            self.stop_anim();
-        }
-        bounds_applied
-    }
-
     fn set_layered_style(&self, enable: bool) -> bool {
         unsafe {
             let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
@@ -1518,11 +2225,12 @@ impl PopupInner {
         self.tooltip_ready = false;
         let tip_hwnd = self.tooltip_hwnd;
         if !tip_hwnd.0.is_null() {
-            let was_visible = POPUP_TOOLTIP.with(|c| {
+            let tip_key = tip_hwnd.0 as isize;
+            let was_visible = POPUP_TOOLTIPS.with(|c| {
                 c.try_borrow_mut()
                     .ok()
-                    .and_then(|mut b| {
-                        b.as_mut().map(|t| {
+                    .and_then(|mut map| {
+                        map.get_mut(&tip_key).map(|t| {
                             let v = t.visible;
                             t.visible = false;
                             v
@@ -1537,84 +2245,6 @@ impl PopupInner {
                     }
                 }
             }
-        }
-    }
-
-    fn show_tooltip_for_hover(&mut self) {
-        if self.mode != PopupMode::Card || self.drag_kind.is_some() || self.menu_open {
-            self.hide_tooltip();
-            return;
-        }
-        let Some(hov) = self.hover else {
-            self.hide_tooltip();
-            return;
-        };
-        let Some(tip_text) = popup_hit_tooltip(hov, self.pinned, self.show_original, self.copy_feedback) else {
-            self.hide_tooltip();
-            return;
-        };
-        let Some(hb) = self.hits.iter().find(|hb| hb.id == hov && hb.enabled).copied() else {
-            self.hide_tooltip();
-            return;
-        };
-        let tip_hwnd = self.tooltip_hwnd;
-        if tip_hwnd.0.is_null() || !unsafe { IsWindow(tip_hwnd).as_bool() } {
-            return;
-        }
-        let mut origin = POINT { x: 0, y: 0 };
-        unsafe {
-            let _ = ClientToScreen(self.hwnd, &mut origin);
-        }
-        let anchor_cx = origin.x + ((hb.rect.left + hb.rect.right) * 0.5).round() as i32;
-        let anchor_cy = origin.y + ((hb.rect.top + hb.rect.bottom) * 0.5).round() as i32;
-        let mon = monitor_at(anchor_cx, anchor_cy);
-        let screen_r = compute_popup_tooltip_screen_rect(
-            hb.rect,
-            origin,
-            mon.work,
-            tip_text,
-            self.dpi,
-        );
-        let w = (screen_r.right - screen_r.left).max(1);
-        let h = (screen_r.bottom - screen_r.top).max(1);
-
-        self.tooltip_ready = true;
-        POPUP_TOOLTIP.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                if let Some(t) = b.as_mut() {
-                    if t.dpi != self.dpi {
-                        t.surface.discard();
-                    }
-                    t.dpi = self.dpi;
-                    t.palette = self.palette;
-                    t.text = tip_text.to_string();
-                    t.visible = true;
-                }
-            }
-        });
-        decorate_window(tip_hwnd, self.palette.dark, None, None, true, false);
-        set_window_border_color(tip_hwnd, Some(self.palette.border));
-        unsafe {
-            let _ = SetWindowPos(
-                tip_hwnd,
-                HWND_TOPMOST,
-                screen_r.left,
-                screen_r.top,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-        POPUP_TOOLTIP.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                if let Some(t) = b.as_mut() {
-                    t.surface.resize(w as u32, h as u32);
-                }
-            }
-        });
-        unsafe {
-            let _ = InvalidateRect(tip_hwnd, None, false);
-            let _ = UpdateWindow(tip_hwnd);
         }
     }
 
@@ -1802,118 +2432,6 @@ impl PopupInner {
         self.target_bounds = Some(next);
     }
 
-    fn apply_animated_card_bounds(&mut self, bounds: RECT) -> bool {
-        if self.last_applied_bounds == Some(bounds) {
-            return false;
-        }
-        // Never resize a WS_EX_LAYERED window with child HWNDs (causes DWM redirection
-        // surface reallocation flicker). If elongation starts before the 110ms fade-in
-        // finishes, promote cleanly to a native hardware-composited HWND first.
-        if self.fade_start.is_some() {
-            let _ = self.stop_fade_in();
-        }
-        let w = (bounds.right - bounds.left).max(1);
-        let h = (bounds.bottom - bounds.top).max(1);
-        self.last_applied_bounds = Some(bounds);
-        {
-            let _placing = PlacingGuard::enter();
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    bounds.left,
-                    bounds.top,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
-            }
-        }
-        self.surface.resize(w as u32, h as u32);
-        self.layout_children_opts(w, h, true);
-        true
-    }
-
-    fn place_window(&mut self) {
-        let work = self.monitor.work;
-        let gap = self.px(10);
-
-        let bounds = match self.mode {
-            PopupMode::Hidden => return,
-            PopupMode::Badge => {
-                let sz = self.px(self.display.button_px());
-                let mut x = self.anchor.x + self.px(12);
-                let mut y = self.anchor.y + self.px(14);
-                x = x.clamp(work.left + gap, (work.right - sz - gap).max(work.left));
-                if y + sz + gap > work.bottom {
-                    y = self.anchor.y - sz - gap;
-                }
-                y = y.clamp(work.top + gap, (work.bottom - sz - gap).max(work.top));
-                let b = RECT {
-                    left: x,
-                    top: y,
-                    right: x + sz,
-                    bottom: y + sz,
-                };
-                self.last_applied_bounds = Some(b);
-                b
-            }
-            PopupMode::Card => {
-                let b = self.compute_card_bounds();
-                self.anim_spring = Some(SpringBounds::from_rect(b));
-                self.target_bounds = Some(b);
-                self.last_applied_bounds = Some(b);
-                self.bounds_gliding = false;
-                b
-            }
-        };
-
-        let w = (bounds.right - bounds.left).max(1);
-        let h = (bounds.bottom - bounds.top).max(1);
-        let is_badge = self.mode == PopupMode::Badge;
-        let apply_chrome = || {
-            decorate_window(self.hwnd, self.palette.dark, None, None, false, false);
-            set_window_border_color(
-                self.hwnd,
-                if is_badge {
-                    None
-                } else {
-                    Some(self.palette.border)
-                },
-            );
-        };
-        apply_chrome();
-        PENDING_DPI_DISCARD.with(|f| f.set(false));
-        {
-            let _placing = PlacingGuard::enter();
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    bounds.left,
-                    bounds.top,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            }
-        }
-        if PENDING_DPI_DISCARD.with(|f| f.replace(false)) {
-            self.surface.discard();
-            apply_chrome();
-        }
-        self.surface.resize(w as u32, h as u32);
-        self.layout_children_opts(w, h, true);
-        if self.mode == PopupMode::Card && self.manual_bounds.is_none() {
-            if self.result_box.scroll_state().is_none() {
-                self.result_box.scroll_to_top();
-            }
-            if self.show_original && self.orig_box.scroll_state().is_none() {
-                self.orig_box.scroll_to_top();
-            }
-        }
-    }
-
     fn layout_children(&mut self, w: i32, h: i32) {
         self.layout_children_opts(w, h, false);
     }
@@ -1994,6 +2512,7 @@ impl PopupInner {
         let hover = self.hover;
         let pressed = self.pressed;
         let pinned = self.pinned;
+        let is_forked = self.is_forked;
         let show_original = self.show_original;
         let heading = self.heading.clone();
         let status = self.status.clone();
@@ -2200,7 +2719,8 @@ impl PopupInner {
             });
             rx = orig_r.left - 4.0 * sc;
 
-            let pin_w = 56.0 * sc;
+            let pin_label = if pinned { "已固定" } else { "固定" };
+            let pin_w = if pinned { 64.0 * sc } else { 56.0 * sc };
             let pin_r = D2D_RECT_F {
                 left: rx - pin_w,
                 top: btn_y,
@@ -2209,10 +2729,10 @@ impl PopupInner {
             };
             c.draw_pill_button(
                 pin_r,
-                "固定",
+                pin_label,
                 Some(IconKind::Pin),
                 if pinned {
-                    BtnStyle::SoftAccent
+                    BtnStyle::Primary
                 } else {
                     BtnStyle::Borderless
                 },
@@ -2229,35 +2749,42 @@ impl PopupInner {
             });
             rx = pin_r.left - 4.0 * sc;
 
-            // In-place target language switcher pill (`自动 ▾` / `简中 ▾` / `英语 ▾`)
-            let lang_label = format!("{target_pill} ▾");
-            let lang_w = ((target_pill.chars().count() as f32) * 11.5 + 24.0).clamp(52.0, 76.0) * sc;
-            let lang_r = D2D_RECT_F {
-                left: rx - lang_w,
-                top: btn_y,
-                right: rx,
-                bottom: btn_y + btn_h,
+            // In-place target language switcher pill (`自动 ▾` / `简中 ▾` / `英语 ▾`) on active popup
+            let header_controls_left = if !is_forked {
+                let lang_label = format!("{target_pill} ▾");
+                let lang_w = ((target_pill.chars().count() as f32) * 11.5 + 24.0)
+                    .clamp(52.0, 76.0)
+                    * sc;
+                let lang_r = D2D_RECT_F {
+                    left: rx - lang_w,
+                    top: btn_y,
+                    right: rx,
+                    bottom: btn_y + btn_h,
+                };
+                c.draw_pill_button(
+                    lang_r,
+                    &lang_label,
+                    None,
+                    BtnStyle::Secondary,
+                    hover == Some(PopupHit::TargetLang),
+                    pressed == Some(PopupHit::TargetLang),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                new_hits.push(HitBox {
+                    id: PopupHit::TargetLang,
+                    rect: lang_r,
+                    enabled: true,
+                });
+                lang_r.left
+            } else {
+                pin_r.left
             };
-            c.draw_pill_button(
-                lang_r,
-                &lang_label,
-                None,
-                BtnStyle::Secondary,
-                hover == Some(PopupHit::TargetLang),
-                pressed == Some(PopupHit::TargetLang),
-                false,
-                dpi,
-                &pal,
-            );
-            new_hits.push(HitBox {
-                id: PopupHit::TargetLang,
-                rect: lang_r,
-                enabled: true,
-            });
 
             // Heading text + optional Word Card back button + draggable header region
             let mut title_left = logo_r.right + 7.0 * sc;
-            if is_wc && wc_can_back {
+            if !is_forked && is_wc && wc_can_back {
                 let back_r = D2D_RECT_F {
                     left: logo_r.right + 5.0 * sc,
                     top: btn_y,
@@ -2282,7 +2809,7 @@ impl PopupInner {
                 });
                 title_left = back_r.right + 4.0 * sc;
             }
-            let title_right = (lang_r.left - 6.0 * sc).max(title_left);
+            let title_right = (header_controls_left - 6.0 * sc).max(title_left);
             if title_right - title_left >= 8.0 * sc {
                 let title_r = D2D_RECT_F {
                     left: title_left,
@@ -2297,7 +2824,7 @@ impl PopupInner {
                 rect: D2D_RECT_F {
                     left: 0.0,
                     top: 0.0,
-                    right: lang_r.left.max(title_left),
+                    right: header_controls_left.max(title_left),
                     bottom: head_h,
                 },
                 enabled: true,
@@ -2601,7 +3128,9 @@ impl PopupInner {
                     c.draw_line(0.0, fy, w, fy, hairline_rgb, hairline_alpha, 1.0);
                     let chip_h = 26.0 * sc;
                     let cy = fy + (foot_h - chip_h) * 0.5;
-                    let eligible = if is_wc {
+                    let eligible = if is_forked {
+                        collect_forked_footer_chips(is_scr, has_sel, src_copied)
+                    } else if is_wc {
                         let has_deep = wc_data
                             .as_ref()
                             .is_some_and(WordCardData::has_deep_analysis);
@@ -2721,9 +3250,10 @@ impl PopupInner {
                 PopupFooterMode::Minimal => {}
             }
 
-            // Always expose bottom-right and top-left resize grips in Card mode
-            // (including loading, streaming, cancelled, and error states).
+            // Always expose corner & edge resize grips in Card mode
+            // (including loading, streaming, cancelled, error, and forked pinned cards).
             let gsz = 14.0 * sc;
+            let edge = 5.0 * sc;
             let br = D2D_RECT_F {
                 left: w - gsz,
                 top: h - gsz,
@@ -2744,6 +3274,66 @@ impl PopupInner {
                     top: 0.0,
                     right: 11.0 * sc,
                     bottom: 11.0 * sc,
+                },
+                enabled: true,
+            });
+            new_hits.push(HitBox {
+                id: PopupHit::GripTR,
+                rect: D2D_RECT_F {
+                    left: (w - 8.0 * sc).max(0.0),
+                    top: 0.0,
+                    right: w,
+                    bottom: 8.0 * sc,
+                },
+                enabled: true,
+            });
+            new_hits.push(HitBox {
+                id: PopupHit::GripBL,
+                rect: D2D_RECT_F {
+                    left: 0.0,
+                    top: (h - 12.0 * sc).max(0.0),
+                    right: 12.0 * sc,
+                    bottom: h,
+                },
+                enabled: true,
+            });
+            new_hits.push(HitBox {
+                id: PopupHit::GripL,
+                rect: D2D_RECT_F {
+                    left: 0.0,
+                    top: 11.0 * sc,
+                    right: edge,
+                    bottom: (h - 12.0 * sc).max(11.0 * sc),
+                },
+                enabled: true,
+            });
+            new_hits.push(HitBox {
+                id: PopupHit::GripR,
+                rect: D2D_RECT_F {
+                    left: (w - edge).max(0.0),
+                    top: 8.0 * sc,
+                    right: w,
+                    bottom: (h - gsz).max(8.0 * sc),
+                },
+                enabled: true,
+            });
+            new_hits.push(HitBox {
+                id: PopupHit::GripT,
+                rect: D2D_RECT_F {
+                    left: 11.0 * sc,
+                    top: 0.0,
+                    right: (w - 8.0 * sc).max(11.0 * sc),
+                    bottom: 4.0 * sc,
+                },
+                enabled: true,
+            });
+            new_hits.push(HitBox {
+                id: PopupHit::GripB,
+                rect: D2D_RECT_F {
+                    left: 12.0 * sc,
+                    top: (h - edge).max(0.0),
+                    right: (w - gsz).max(12.0 * sc),
+                    bottom: h,
                 },
                 enabled: true,
             });
@@ -2800,20 +3390,23 @@ impl PopupInner {
                 }
             }
 
-            // Crisp Apple neutral outer rim + subtle Dark specular top highlight
+            // Crisp Apple neutral outer rim (accent-tinted when pinned) + subtle Dark specular top highlight
             let card_bounds = D2D_RECT_F {
                 left: 0.5,
                 top: 0.5,
                 right: (w - 0.5).max(1.0),
                 bottom: (h - 0.5).max(1.0),
             };
-            c.stroke_round_rect(
-                card_bounds,
-                8.0 * sc,
-                if pal.dark { 0xFFFFFF } else { 0x000000 },
-                if pal.dark { 0.12 } else { 0.09 },
-                1.0,
-            );
+            let (rim_rgb, rim_alpha, rim_w) = if pinned {
+                (pal.accent, if pal.dark { 0.65 } else { 0.55 }, 1.25)
+            } else {
+                (
+                    if pal.dark { 0xFFFFFF } else { 0x000000 },
+                    if pal.dark { 0.12 } else { 0.09 },
+                    1.0,
+                )
+            };
+            c.stroke_round_rect(card_bounds, 8.0 * sc, rim_rgb, rim_alpha, rim_w);
             if pal.dark && w > 24.0 * sc {
                 c.draw_line(
                     8.0 * sc,
@@ -2834,12 +3427,44 @@ impl PopupInner {
     }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<PopupHit> {
-        // Test interactive controls before DragHeader
+        let is_grip = |id: PopupHit| {
+            matches!(
+                id,
+                PopupHit::GripBR
+                    | PopupHit::GripTL
+                    | PopupHit::GripTR
+                    | PopupHit::GripBL
+                    | PopupHit::GripL
+                    | PopupHit::GripR
+                    | PopupHit::GripT
+                    | PopupHit::GripB
+            )
+        };
+        let is_corner_grip = |id: PopupHit| {
+            matches!(
+                id,
+                PopupHit::GripBR | PopupHit::GripTL | PopupHit::GripTR | PopupHit::GripBL
+            )
+        };
+        // 1. Test interactive controls (buttons, chips, scrollbars, badge) first
         for hb in &self.hits {
-            if hb.id != PopupHit::DragHeader && hb.contains(x, y) {
+            if hb.id != PopupHit::DragHeader && !is_grip(hb.id) && hb.contains(x, y) {
                 return Some(hb.id);
             }
         }
+        // 2. Test corner resize grips
+        for hb in &self.hits {
+            if is_corner_grip(hb.id) && hb.contains(x, y) {
+                return Some(hb.id);
+            }
+        }
+        // 3. Test edge resize grips
+        for hb in &self.hits {
+            if is_grip(hb.id) && !is_corner_grip(hb.id) && hb.contains(x, y) {
+                return Some(hb.id);
+            }
+        }
+        // 4. Test DragHeader last
         for hb in &self.hits {
             if hb.id == PopupHit::DragHeader && hb.contains(x, y) {
                 return Some(hb.id);
@@ -2849,6 +3474,23 @@ impl PopupInner {
     }
 }
 
+fn is_drag_hit(hit: PopupHit) -> bool {
+    matches!(
+        hit,
+        PopupHit::DragHeader
+            | PopupHit::GripBR
+            | PopupHit::GripTL
+            | PopupHit::GripTR
+            | PopupHit::GripBL
+            | PopupHit::GripL
+            | PopupHit::GripR
+            | PopupHit::GripT
+            | PopupHit::GripB
+            | PopupHit::ResultScroll
+            | PopupHit::OrigScroll
+    )
+}
+
 unsafe extern "system" fn popup_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2856,7 +3498,16 @@ unsafe extern "system" fn popup_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE),
+        WM_MOUSEACTIVATE => {
+            let is_forked = popup_rc(hwnd)
+                .and_then(|rc| rc.try_borrow().ok().map(|p| p.is_forked))
+                .unwrap_or(false);
+            if is_forked {
+                // Allow forked pinned cards to take keyboard focus on click so Esc closes that card directly.
+                return LRESULT(1); // MA_ACTIVATE
+            }
+            return LRESULT(MA_NOACTIVATE);
+        }
         WM_NOTIFY => {
             if handle_request_resize_notify(lparam) {
                 return LRESULT(0);
@@ -2864,104 +3515,110 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_KEYDOWN => {
             if wparam.0 == VK_ESCAPE.0 as usize {
-                let mut emit = None;
-                POPUP_INST.with(|c| {
-                    if let Ok(b) = c.try_borrow() {
-                        if let Some(p) = b.as_ref() {
-                            if p.on_action.is_some() {
-                                emit = Some(PopupAction::Close);
-                            }
-                        }
+                if let Some(rc) = popup_rc(hwnd) {
+                    let is_forked = rc.try_borrow().ok().is_some_and(|p| p.is_forked);
+                    if is_forked {
+                        destroy_popup_window_cleanly(hwnd);
+                    } else {
+                        dispatch_popup_action(&rc, PopupAction::Close);
                     }
-                });
-                if let Some(act) = emit {
-                    dispatch_popup_action(act);
                 }
                 return LRESULT(0);
             }
         }
         WM_TIMER => {
             if wparam.0 == TIMER_FADE {
-                let needs_sync_redraw = POPUP_INST.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(p) = b.as_mut() {
+                let needs_sync_redraw = popup_rc(hwnd)
+                    .and_then(|rc| {
+                        rc.try_borrow_mut().ok().map(|mut p| {
                             if let Some(start) = p.fade_start {
                                 let t = (start.elapsed().as_secs_f32() / POPUP_FADE_SECS)
                                     .clamp(0.0, 1.0);
                                 if t >= 1.0 {
-                                    return p.stop_fade_in();
+                                    p.stop_fade_in()
                                 } else {
                                     let eased = 1.0 - (1.0 - t).powi(3);
                                     let alpha = (48.0 + 207.0 * eased).round() as u8;
                                     p.set_alpha(alpha);
+                                    false
                                 }
                             } else {
-                                return p.stop_fade_in();
+                                p.stop_fade_in()
                             }
-                        }
-                    }
-                    false
-                });
+                        })
+                    })
+                    .unwrap_or(false);
                 if needs_sync_redraw {
                     sync_redraw_popup(hwnd);
                 }
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_ANIM {
-                let needs_sync_redraw = POPUP_INST.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(p) = b.as_mut() {
-                            return p.step_anim();
-                        }
-                    }
-                    false
-                });
+                let needs_sync_redraw = popup_rc(hwnd)
+                    .map(|rc| step_anim_rc(&rc))
+                    .unwrap_or(false);
                 if needs_sync_redraw {
                     sync_redraw_popup(hwnd);
                 }
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_BADGE_HIDE {
-                POPUP_INST.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(p) = b.as_mut() {
+                if let Some(rc) = popup_rc(hwnd) {
+                    let should_dismiss = {
+                        rc.try_borrow_mut().ok().is_some_and(|p| {
                             p.stop_badge_hide_timer();
-                            if p.mode == PopupMode::Badge
+                            p.mode == PopupMode::Badge
                                 && p.hover != Some(PopupHit::Badge)
                                 && p.pressed != Some(PopupHit::Badge)
                                 && !p.menu_open
-                            {
-                                p.dismiss_internal();
-                            }
-                        }
+                        })
+                    };
+                    if should_dismiss {
+                        dismiss_popup_rc(&rc);
                     }
-                });
+                }
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_TOOLTIP {
-                POPUP_INST.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(p) = b.as_mut() {
-                            p.stop_tooltip_timer();
-                            p.show_tooltip_for_hover();
-                        }
+                if let Some(rc) = popup_rc(hwnd) {
+                    if let Ok(p) = rc.try_borrow_mut() {
+                        p.stop_tooltip_timer();
                     }
-                });
+                    show_tooltip_for_hover_rc(&rc);
+                }
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_COPY_FEEDBACK {
+                let _ = KillTimer(hwnd, TIMER_COPY_FEEDBACK);
+                if let Some(rc) = popup_rc(hwnd) {
+                    if let Ok(mut p) = rc.try_borrow_mut() {
+                        p.copy_feedback = false;
+                        p.repaint();
+                    }
+                }
+                return LRESULT(0);
+            }
+            if wparam.0 == TIMER_SRC_COPY_FEEDBACK {
+                let _ = KillTimer(hwnd, TIMER_SRC_COPY_FEEDBACK);
+                if let Some(rc) = popup_rc(hwnd) {
+                    if let Ok(mut p) = rc.try_borrow_mut() {
+                        p.source_copied_feedback = false;
+                        p.repaint();
+                    }
+                }
                 return LRESULT(0);
             }
         }
         WM_CAPTURECHANGED => {
-            POPUP_INST.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(p) = b.as_mut() {
-                        let had_drag = p.drag_kind.take().is_some();
-                        let had_pressed = p.pressed.take().is_some();
-                        if had_drag || had_pressed {
-                            p.repaint();
-                        }
+            if let Some(rc) = popup_rc(hwnd) {
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    let had_drag = p.drag_kind.take().is_some();
+                    let had_pressed = p.pressed.take().is_some();
+                    if had_drag || had_pressed {
+                        p.repaint();
                     }
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -2971,45 +3628,42 @@ unsafe extern "system" fn popup_wnd_proc(
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
             let _ = ScreenToClient(hwnd, &mut pt);
-            let handled = POPUP_INST.with(|c| {
-                let Ok(mut b) = c.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(p) = b.as_mut() else {
-                    return false;
-                };
-                if p.mode != PopupMode::Card {
-                    return false;
-                }
-                p.hide_tooltip();
-                let fx = pt.x as f32;
-                let fy = pt.y as f32;
-                let use_orig = if p.show_original && !p.selection.text.is_empty() {
-                    let mut wp = RECT::default();
-                    let mut ob = RECT::default();
-                    let _ = GetWindowRect(hwnd, &mut wp);
-                    let _ = GetWindowRect(p.orig_box.hwnd, &mut ob);
-                    let sc = p.dpi as f32 / 96.0;
-                    let orig_region = D2D_RECT_F {
-                        left: 0.0,
-                        top: (ob.top - wp.top) as f32 - 22.0 * sc,
-                        right: (wp.right - wp.left) as f32,
-                        bottom: (ob.bottom - wp.top) as f32 + 6.0 * sc,
+            let handled = popup_rc(hwnd)
+                .and_then(|rc| {
+                    let mut p = rc.try_borrow_mut().ok()?;
+                    if p.mode != PopupMode::Card {
+                        return Some(false);
+                    }
+                    p.hide_tooltip();
+                    let fx = pt.x as f32;
+                    let fy = pt.y as f32;
+                    let use_orig = if p.show_original && !p.selection.text.is_empty() {
+                        let mut wp = RECT::default();
+                        let mut ob = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut wp);
+                        let _ = GetWindowRect(p.orig_box.hwnd, &mut ob);
+                        let sc = p.dpi as f32 / 96.0;
+                        let orig_region = D2D_RECT_F {
+                            left: 0.0,
+                            top: (ob.top - wp.top) as f32 - 22.0 * sc,
+                            right: (wp.right - wp.left) as f32,
+                            bottom: (ob.bottom - wp.top) as f32 + 6.0 * sc,
+                        };
+                        wheel_target_is_orig(fx, fy, Some(orig_region), p.orig_scroll_track)
+                    } else {
+                        false
                     };
-                    wheel_target_is_orig(fx, fy, Some(orig_region), p.orig_scroll_track)
-                } else {
-                    false
-                };
-                let changed = if use_orig {
-                    p.orig_box.scroll_by_wheel(delta)
-                } else {
-                    p.result_box.scroll_by_wheel(delta)
-                };
-                if changed {
-                    p.repaint();
-                }
-                true
-            });
+                    let changed = if use_orig {
+                        p.orig_box.scroll_by_wheel(delta)
+                    } else {
+                        p.result_box.scroll_by_wheel(delta)
+                    };
+                    if changed {
+                        p.repaint();
+                    }
+                    Some(true)
+                })
+                .unwrap_or(false);
             if handled {
                 return LRESULT(0);
             }
@@ -3017,26 +3671,25 @@ unsafe extern "system" fn popup_wnd_proc(
         WM_DPICHANGED => {
             let new_dpi = ((wparam.0 & 0xFFFF) as u32).max(72);
             let suggested = *(lparam.0 as *const RECT);
-            if PLACING_POPUP.with(|f| f.get()) {
-                // Programmatic `place_window()` already computed exact physical bounds
+            if is_placing_hwnd(hwnd) {
+                // Programmatic `place_popup_window()` already computed exact physical bounds
                 // for the destination monitor's DPI; never let Windows' stale `suggested`
                 // rect overwrite it synchronously inside `SetWindowPos`.
-                PENDING_DPI_DISCARD.with(|f| f.set(true));
+                PENDING_DPI_DISCARD_HWND.with(|f| f.set(hwnd.0 as isize));
                 return LRESULT(0);
             }
-            let should_sync_redraw = POPUP_INST.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(p) = b.as_mut() {
+            if let Some(rc) = popup_rc(hwnd) {
+                let should_place = {
+                    rc.try_borrow_mut().ok().is_some_and(|mut p| {
                         p.hide_tooltip();
                         p.dpi = new_dpi;
                         p.surface.discard();
                         match p.mode {
-                            PopupMode::Hidden => {}
+                            PopupMode::Hidden => false,
                             PopupMode::Badge => {
                                 p.monitor = monitor_at(p.anchor.x, p.anchor.y);
                                 p.dpi = new_dpi;
-                                p.place_window();
-                                return true;
+                                true
                             }
                             PopupMode::Card => {
                                 let cx = (suggested.left + suggested.right) / 2;
@@ -3046,61 +3699,55 @@ unsafe extern "system" fn popup_wnd_proc(
                                 if p.manual_bounds.is_some() {
                                     p.manual_bounds = Some(suggested);
                                 }
-                                p.place_window();
-                                return true;
+                                true
                             }
                         }
-                    }
+                    })
+                };
+                if should_place {
+                    place_popup_window(&rc);
+                    sync_redraw_popup(hwnd);
                 }
-                false
-            });
-            if should_sync_redraw {
-                sync_redraw_popup(hwnd);
             }
             return LRESULT(0);
         }
         WM_SIZE => {
-            if PLACING_POPUP.with(|f| f.get()) {
+            if is_placing_hwnd(hwnd) {
                 return LRESULT(0);
             }
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            POPUP_INST.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(p) = b.as_mut() {
-                        p.surface.resize(w, h);
-                        p.layout_children(w as i32, h as i32);
-                    }
+            if let Some(rc) = popup_rc(hwnd) {
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    p.surface.resize(w, h);
+                    p.layout_children(w as i32, h as i32);
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PRINTCLIENT => {
             let hdc = HDC(wparam.0 as _);
             if !hdc.0.is_null() {
-                POPUP_INST.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(p) = b.as_mut() {
-                            p.paint(hdc);
-                        }
+                if let Some(rc) = popup_rc(hwnd) {
+                    if let Ok(mut p) = rc.try_borrow_mut() {
+                        p.paint(hdc);
                     }
-                });
+                }
             }
             return LRESULT(0);
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let painted = POPUP_INST.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(p) = b.as_mut() {
+            let painted = popup_rc(hwnd)
+                .and_then(|rc| {
+                    rc.try_borrow_mut().ok().map(|mut p| {
                         p.paint(hdc);
-                        return true;
-                    }
-                }
-                false
-            });
+                        true
+                    })
+                })
+                .unwrap_or(false);
             let _ = EndPaint(hwnd, &ps);
             if !painted {
                 // Never silently validate an unpainted surface if a reentrant borrow ever occurs
@@ -3109,13 +3756,13 @@ unsafe extern "system" fn popup_wnd_proc(
             return LRESULT(0);
         }
         WM_SETCURSOR => {
-            let hit = POPUP_INST.with(|c| {
-                c.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().and_then(|p| p.hover))
-            });
+            let hit = popup_rc(hwnd)
+                .and_then(|rc| rc.try_borrow().ok().and_then(|p| p.hover));
             let cursor_id = match hit {
                 Some(PopupHit::GripBR | PopupHit::GripTL) => IDC_SIZENWSE,
+                Some(PopupHit::GripTR | PopupHit::GripBL) => IDC_SIZENESW,
+                Some(PopupHit::GripL | PopupHit::GripR) => IDC_SIZEWE,
+                Some(PopupHit::GripT | PopupHit::GripB) => IDC_SIZENS,
                 Some(PopupHit::DragHeader) | None => IDC_ARROW,
                 Some(_) => IDC_HAND,
             };
@@ -3135,307 +3782,382 @@ unsafe extern "system" fn popup_wnd_proc(
             };
             let _ = TrackMouseEvent(&mut tme);
 
-            let should_sync_redraw = POPUP_INST.with(|c| {
-                let Ok(mut borrow) = c.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(p) = borrow.as_mut() else {
-                    return false;
-                };
-                if let Some((kind, start_pt, orig_rc)) = p.drag_kind {
-                    p.hide_tooltip();
-                    if matches!(kind, PopupHit::ResultScroll | PopupHit::OrigScroll) {
-                        let track_opt = if kind == PopupHit::ResultScroll {
-                            p.res_scroll_track
-                        } else {
-                            p.orig_scroll_track
-                        };
-                        if let Some(tr) = track_opt {
-                            let h_tr = (tr.bottom - tr.top).max(1.0);
-                            let frac = ((y - tr.top) / h_tr).clamp(0.0, 1.0);
-                            if kind == PopupHit::ResultScroll {
-                                p.result_box.scroll_to_fraction(frac);
+            if let Some(rc) = popup_rc(hwnd) {
+                let should_place = {
+                    rc.try_borrow_mut().ok().is_some_and(|mut p| {
+                        if let Some((kind, start_pt, orig_rc)) = p.drag_kind {
+                            p.hide_tooltip();
+                            if matches!(kind, PopupHit::ResultScroll | PopupHit::OrigScroll) {
+                                let track_opt = if kind == PopupHit::ResultScroll {
+                                    p.res_scroll_track
+                                } else {
+                                    p.orig_scroll_track
+                                };
+                                if let Some(tr) = track_opt {
+                                    let h_tr = (tr.bottom - tr.top).max(1.0);
+                                    let frac = ((y - tr.top) / h_tr).clamp(0.0, 1.0);
+                                    if kind == PopupHit::ResultScroll {
+                                        p.result_box.scroll_to_fraction(frac);
+                                    } else {
+                                        p.orig_box.scroll_to_fraction(frac);
+                                    }
+                                    p.repaint();
+                                }
+                                return false;
+                            }
+                            let mut cur = POINT::default();
+                            let _ = GetCursorPos(&mut cur);
+                            let dx = cur.x - start_pt.x;
+                            let dy = cur.y - start_pt.y;
+                            let work = p.monitor.work;
+                            let min_w = p.px(POPUP_CARD_MIN_W);
+                            let min_h = p.px(110);
+                            let next = match kind {
+                                PopupHit::DragHeader => RECT {
+                                    left: orig_rc.left + dx,
+                                    top: orig_rc.top + dy,
+                                    right: orig_rc.right + dx,
+                                    bottom: orig_rc.bottom + dy,
+                                },
+                                PopupHit::GripBR => RECT {
+                                    left: orig_rc.left,
+                                    top: orig_rc.top,
+                                    right: (orig_rc.right + dx).max(orig_rc.left + min_w).min(work.right - 8),
+                                    bottom: (orig_rc.bottom + dy).max(orig_rc.top + min_h).min(work.bottom - 8),
+                                },
+                                PopupHit::GripTL => RECT {
+                                    left: (orig_rc.left + dx).min(orig_rc.right - min_w).max(work.left + 8),
+                                    top: (orig_rc.top + dy).min(orig_rc.bottom - min_h).max(work.top + 8),
+                                    right: orig_rc.right,
+                                    bottom: orig_rc.bottom,
+                                },
+                                PopupHit::GripTR => RECT {
+                                    left: orig_rc.left,
+                                    top: (orig_rc.top + dy).min(orig_rc.bottom - min_h).max(work.top + 8),
+                                    right: (orig_rc.right + dx).max(orig_rc.left + min_w).min(work.right - 8),
+                                    bottom: orig_rc.bottom,
+                                },
+                                PopupHit::GripBL => RECT {
+                                    left: (orig_rc.left + dx).min(orig_rc.right - min_w).max(work.left + 8),
+                                    top: orig_rc.top,
+                                    right: orig_rc.right,
+                                    bottom: (orig_rc.bottom + dy).max(orig_rc.top + min_h).min(work.bottom - 8),
+                                },
+                                PopupHit::GripL => RECT {
+                                    left: (orig_rc.left + dx).min(orig_rc.right - min_w).max(work.left + 8),
+                                    top: orig_rc.top,
+                                    right: orig_rc.right,
+                                    bottom: orig_rc.bottom,
+                                },
+                                PopupHit::GripR => RECT {
+                                    left: orig_rc.left,
+                                    top: orig_rc.top,
+                                    right: (orig_rc.right + dx).max(orig_rc.left + min_w).min(work.right - 8),
+                                    bottom: orig_rc.bottom,
+                                },
+                                PopupHit::GripT => RECT {
+                                    left: orig_rc.left,
+                                    top: (orig_rc.top + dy).min(orig_rc.bottom - min_h).max(work.top + 8),
+                                    right: orig_rc.right,
+                                    bottom: orig_rc.bottom,
+                                },
+                                PopupHit::GripB => RECT {
+                                    left: orig_rc.left,
+                                    top: orig_rc.top,
+                                    right: orig_rc.right,
+                                    bottom: (orig_rc.bottom + dy).max(orig_rc.top + min_h).min(work.bottom - 8),
+                                },
+                                _ => orig_rc,
+                            };
+                            if kind == PopupHit::DragHeader {
+                                let cx = (next.left + next.right) / 2;
+                                let cy = (next.top + next.bottom) / 2;
+                                let next_mon = monitor_at(cx, cy);
+                                if next_mon.dpi != p.dpi {
+                                    let old_dpi = p.dpi.max(72) as f64;
+                                    let new_dpi = next_mon.dpi.max(72) as f64;
+                                    let ratio = new_dpi / old_dpi;
+                                    let new_w = (((next.right - next.left).max(1) as f64) * ratio)
+                                        .round() as i32;
+                                    let new_h = (((next.bottom - next.top).max(1) as f64) * ratio)
+                                        .round() as i32;
+                                    let rel_x = ((cur.x - next.left) as f64) * ratio;
+                                    let rel_y = ((cur.y - next.top) as f64) * ratio;
+                                    let left = ((cur.x as f64) - rel_x).round() as i32;
+                                    let top = ((cur.y as f64) - rel_y).round() as i32;
+                                    let scaled = RECT {
+                                        left,
+                                        top,
+                                        right: left + new_w.max(scale_px(POPUP_CARD_MIN_W, next_mon.dpi)),
+                                        bottom: top + new_h.max(scale_px(110, next_mon.dpi)),
+                                    };
+                                    p.monitor = next_mon;
+                                    p.dpi = next_mon.dpi;
+                                    p.surface.discard();
+                                    p.drag_kind = Some((kind, cur, scaled));
+                                    p.manual_bounds = Some(scaled);
+                                } else {
+                                    p.monitor = next_mon;
+                                    p.manual_bounds = Some(next);
+                                }
                             } else {
-                                p.orig_box.scroll_to_fraction(frac);
+                                p.manual_bounds = Some(next);
+                            }
+                            return true;
+                        }
+                        let next_hover = p.hit_test(x, y);
+                        if next_hover != p.hover {
+                            p.hover = next_hover;
+                            p.hide_tooltip();
+                            if p.mode == PopupMode::Badge && next_hover == Some(PopupHit::Badge) {
+                                p.stop_badge_hide_timer();
+                            }
+                            if p.mode == PopupMode::Card && p.drag_kind.is_none() && !p.menu_open {
+                                if let Some(hit) = next_hover {
+                                    if popup_hit_tooltip(
+                                        hit,
+                                        p.pinned,
+                                        p.show_original,
+                                        p.copy_feedback,
+                                    )
+                                    .is_some()
+                                    {
+                                        p.start_tooltip_timer();
+                                    }
+                                }
                             }
                             p.repaint();
                         }
-                        return false;
-                    }
-                    let mut cur = POINT::default();
-                    let _ = GetCursorPos(&mut cur);
-                    let dx = cur.x - start_pt.x;
-                    let dy = cur.y - start_pt.y;
-                    let work = p.monitor.work;
-                    let min_w = p.px(POPUP_CARD_MIN_W);
-                    let min_h = p.px(110);
-                    let next = match kind {
-                        PopupHit::DragHeader => RECT {
-                            left: orig_rc.left + dx,
-                            top: orig_rc.top + dy,
-                            right: orig_rc.right + dx,
-                            bottom: orig_rc.bottom + dy,
-                        },
-                        PopupHit::GripBR => RECT {
-                            left: orig_rc.left,
-                            top: orig_rc.top,
-                            right: (orig_rc.right + dx).max(orig_rc.left + min_w).min(work.right - 8),
-                            bottom: (orig_rc.bottom + dy).max(orig_rc.top + min_h).min(work.bottom - 8),
-                        },
-                        PopupHit::GripTL => RECT {
-                            left: (orig_rc.left + dx).min(orig_rc.right - min_w).max(work.left + 8),
-                            top: (orig_rc.top + dy).min(orig_rc.bottom - min_h).max(work.top + 8),
-                            right: orig_rc.right,
-                            bottom: orig_rc.bottom,
-                        },
-                        _ => orig_rc,
-                    };
-                    if kind == PopupHit::DragHeader {
-                        let cx = (next.left + next.right) / 2;
-                        let cy = (next.top + next.bottom) / 2;
-                        let next_mon = monitor_at(cx, cy);
-                        if next_mon.dpi != p.dpi {
-                            let old_dpi = p.dpi.max(72) as f64;
-                            let new_dpi = next_mon.dpi.max(72) as f64;
-                            let ratio = new_dpi / old_dpi;
-                            let new_w = (((next.right - next.left).max(1) as f64) * ratio)
-                                .round() as i32;
-                            let new_h = (((next.bottom - next.top).max(1) as f64) * ratio)
-                                .round() as i32;
-                            let rel_x = ((cur.x - next.left) as f64) * ratio;
-                            let rel_y = ((cur.y - next.top) as f64) * ratio;
-                            let left = ((cur.x as f64) - rel_x).round() as i32;
-                            let top = ((cur.y as f64) - rel_y).round() as i32;
-                            let scaled = RECT {
-                                left,
-                                top,
-                                right: left + new_w.max(scale_px(POPUP_CARD_MIN_W, next_mon.dpi)),
-                                bottom: top + new_h.max(scale_px(110, next_mon.dpi)),
-                            };
-                            p.monitor = next_mon;
-                            p.dpi = next_mon.dpi;
-                            p.surface.discard();
-                            p.drag_kind = Some((kind, cur, scaled));
-                            p.manual_bounds = Some(scaled);
-                        } else {
-                            p.monitor = next_mon;
-                            p.manual_bounds = Some(next);
-                        }
-                    } else {
-                        p.manual_bounds = Some(next);
-                    }
-                    p.place_window();
-                    return true;
+                        false
+                    })
+                };
+                if should_place {
+                    place_popup_window(&rc);
+                    sync_redraw_popup(hwnd);
                 }
-                let next_hover = p.hit_test(x, y);
-                if next_hover != p.hover {
-                    p.hover = next_hover;
-                    p.hide_tooltip();
-                    if p.mode == PopupMode::Badge && next_hover == Some(PopupHit::Badge) {
-                        p.stop_badge_hide_timer();
-                    }
-                    if p.mode == PopupMode::Card && p.drag_kind.is_none() && !p.menu_open {
-                        if let Some(hit) = next_hover {
-                            if popup_hit_tooltip(
-                                hit,
-                                p.pinned,
-                                p.show_original,
-                                p.copy_feedback,
-                            )
-                            .is_some()
-                            {
-                                p.start_tooltip_timer();
-                            }
-                        }
-                    }
-                    p.repaint();
-                }
-                false
-            });
-            if should_sync_redraw {
-                sync_redraw_popup(hwnd);
             }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            POPUP_INST.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(p) = b.as_mut() {
-                        let need_repaint = p.hover.is_some();
-                        p.hover = None;
-                        p.hide_tooltip();
-                        if p.mode == PopupMode::Badge {
-                            p.start_badge_hide_timer(BADGE_IDLE_LEAVE_MS);
-                        }
-                        if need_repaint {
-                            p.repaint();
-                        }
+            if let Some(rc) = popup_rc(hwnd) {
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    let need_repaint = p.hover.is_some();
+                    p.hover = None;
+                    p.hide_tooltip();
+                    if p.mode == PopupMode::Badge {
+                        p.start_badge_hide_timer(BADGE_IDLE_LEAVE_MS);
+                    }
+                    if need_repaint {
+                        p.repaint();
                     }
                 }
-            });
+            }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            POPUP_INST.with(|c| {
-                let Ok(mut borrow) = c.try_borrow_mut() else {
-                    return;
-                };
-                let Some(p) = borrow.as_mut() else { return };
-                p.hide_tooltip();
-                if p.mode == PopupMode::Badge {
-                    p.stop_badge_hide_timer();
-                }
-                let hit = p.hit_test(x, y);
-                p.pressed = hit;
-                if matches!(
-                    hit,
-                    Some(
-                        PopupHit::DragHeader
-                            | PopupHit::GripBR
-                            | PopupHit::GripTL
-                            | PopupHit::ResultScroll
-                            | PopupHit::OrigScroll
-                    )
-                ) {
-                    let kind = hit.unwrap();
-                    if matches!(kind, PopupHit::ResultScroll | PopupHit::OrigScroll) {
-                        let track_opt = if kind == PopupHit::ResultScroll {
-                            p.res_scroll_track
-                        } else {
-                            p.orig_scroll_track
-                        };
-                        if let Some(tr) = track_opt {
-                            let h_tr = (tr.bottom - tr.top).max(1.0);
-                            let frac = ((y - tr.top) / h_tr).clamp(0.0, 1.0);
-                            if kind == PopupHit::ResultScroll {
-                                p.result_box.scroll_to_fraction(frac);
+            let need_capture = popup_rc(hwnd)
+                .and_then(|rc| {
+                    let mut p = rc.try_borrow_mut().ok()?;
+                    p.hide_tooltip();
+                    if p.mode == PopupMode::Badge {
+                        p.stop_badge_hide_timer();
+                    }
+                    let hit = p.hit_test(x, y);
+                    p.pressed = hit;
+                    let capture = if let Some(kind) = hit.filter(|&h| is_drag_hit(h)) {
+                        if matches!(kind, PopupHit::ResultScroll | PopupHit::OrigScroll) {
+                            let track_opt = if kind == PopupHit::ResultScroll {
+                                p.res_scroll_track
                             } else {
-                                p.orig_box.scroll_to_fraction(frac);
+                                p.orig_scroll_track
+                            };
+                            if let Some(tr) = track_opt {
+                                let h_tr = (tr.bottom - tr.top).max(1.0);
+                                let frac = ((y - tr.top) / h_tr).clamp(0.0, 1.0);
+                                if kind == PopupHit::ResultScroll {
+                                    p.result_box.scroll_to_fraction(frac);
+                                } else {
+                                    p.orig_box.scroll_to_fraction(frac);
+                                }
                             }
                         }
-                    }
-                    let mut pt = POINT::default();
-                    let mut rc = RECT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    let _ = GetWindowRect(hwnd, &mut rc);
-                    p.drag_kind = Some((kind, pt, rc));
-                    SetCapture(hwnd);
-                }
-                p.repaint();
-            });
+                        let mut pt = POINT::default();
+                        let mut rc_win = RECT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = GetWindowRect(hwnd, &mut rc_win);
+                        p.drag_kind = Some((kind, pt, rc_win));
+                        true
+                    } else {
+                        false
+                    };
+                    p.repaint();
+                    Some(capture)
+                })
+                .unwrap_or(false);
+            if need_capture {
+                SetCapture(hwnd);
+            }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let Some(rc) = popup_rc(hwnd) else {
+                return LRESULT(0);
+            };
             let mut action: Option<PopupAction> = None;
             let mut pending_lang_menu: Option<(D2D_RECT_F, String, Vec<String>)> = None;
             let mut pending_more_menu: Option<(D2D_RECT_F, Vec<PopupHit>, bool, bool, bool)> = None;
             let mut pending_polish_menu: Option<D2D_RECT_F> = None;
-            let mut sync_redraw_lbuttonup = false;
+            let mut place_and_redraw = false;
             let mut ended_drag = false;
-            POPUP_INST.with(|c| {
-                let Ok(mut borrow) = c.try_borrow_mut() else {
-                    return;
-                };
-                let Some(p) = borrow.as_mut() else { return };
+            let mut destroy_this_pinned = false;
+            let mut forked_copy_result: Option<RichText> = None;
+            let mut forked_copy_source: Option<RichText> = None;
+            let mut update_border_color: Option<Option<u32>> = None;
+
+            if let Ok(mut p) = rc.try_borrow_mut() {
                 if p.drag_kind.take().is_some() {
                     p.pressed = None;
                     p.repaint();
                     ended_drag = true;
-                    return;
-                }
-                let prev = p.pressed.take();
-                let hit = p.hit_test(x, y);
-                if prev.is_some() && prev == hit {
-                    match hit.unwrap() {
-                        PopupHit::Badge => action = Some(PopupAction::TriggerTranslate),
-                        PopupHit::TargetLang => {
-                            if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::TargetLang).copied() {
-                                p.menu_open = true;
-                                p.hide_tooltip();
-                                pending_lang_menu = Some((
-                                    hb.rect,
-                                    p.target_code.clone(),
-                                    p.recent_target_languages.clone(),
-                                ));
-                            }
-                        }
-                        PopupHit::Pin => {
-                            p.pinned = !p.pinned;
-                            if !p.pinned {
-                                let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-                                if !fg.0.is_null() {
-                                    p.source_hwnd = fg.0 as isize;
+                } else {
+                    let prev = p.pressed.take();
+                    let hit = p.hit_test(x, y);
+                    if prev.is_some() && prev == hit {
+                        let is_forked = p.is_forked;
+                        match hit.unwrap() {
+                            PopupHit::Badge => action = Some(PopupAction::TriggerTranslate),
+                            PopupHit::TargetLang if !is_forked => {
+                                if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::TargetLang).copied() {
+                                    p.menu_open = true;
+                                    p.hide_tooltip();
+                                    pending_lang_menu = Some((
+                                        hb.rect,
+                                        p.target_code.clone(),
+                                        p.recent_target_languages.clone(),
+                                    ));
                                 }
                             }
-                            p.repaint();
-                        }
-                        PopupHit::Original => {
-                            if !p.selection.text.is_empty() {
-                                p.show_original = !p.show_original;
-                                if p.show_original {
-                                    let formatted = format_popup_rich(&p.selection);
-                                    p.orig_box.set_rich_text(&formatted);
+                            PopupHit::Pin => {
+                                if is_forked {
+                                    destroy_this_pinned = true;
+                                } else {
+                                    p.pinned = !p.pinned;
+                                    if !p.pinned {
+                                        let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                                        if !fg.0.is_null() {
+                                            p.source_hwnd = fg.0 as isize;
+                                        }
+                                    }
+                                    let border = if p.pinned {
+                                        Some(p.palette.accent)
+                                    } else {
+                                        Some(p.palette.border)
+                                    };
+                                    update_border_color = Some(border);
+                                    p.repaint();
                                 }
-                                p.place_window();
-                                sync_redraw_lbuttonup = true;
                             }
-                        }
-                        PopupHit::Copy => action = Some(PopupAction::Copy),
-                        PopupHit::CopySource => action = Some(PopupAction::CopySource),
-                        PopupHit::Close => action = Some(PopupAction::Close),
-                        PopupHit::Cancel => action = Some(PopupAction::Cancel),
-                        PopupHit::EditSource => action = Some(PopupAction::EditSource),
-                        PopupHit::WordCard => action = Some(PopupAction::WordCard),
-                        PopupHit::BackToTranslation => {
-                            action = Some(PopupAction::BackToTranslation)
-                        }
-                        PopupHit::WordCardDeep => action = Some(PopupAction::WordCardDeep),
-                        PopupHit::WordCardRefresh => action = Some(PopupAction::WordCardRefresh),
-                        PopupHit::WordCardBack => action = Some(PopupAction::WordCardBack),
-                        PopupHit::WordSpeakHead => {
-                            let term = p
-                                .word_card_data
-                                .as_ref()
-                                .map(|d| d.headword.clone())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or_else(|| p.selection.text.trim().to_string());
-                            if !term.is_empty() {
-                                action = Some(PopupAction::SpeakText(term));
+                            PopupHit::Original => {
+                                if !p.selection.text.is_empty() {
+                                    p.show_original = !p.show_original;
+                                    if p.show_original {
+                                        let formatted = format_popup_rich(&p.selection);
+                                        p.orig_box.set_rich_text(&formatted);
+                                    }
+                                    place_and_redraw = true;
+                                }
                             }
-                        }
-                        PopupHit::WordSpeakExample => {
-                            if let Some(ex) = p
-                                .word_card_data
-                                .as_ref()
-                                .and_then(|d| d.examples.first())
-                                .map(|e| e.sentence.clone())
-                                .filter(|s| !s.trim().is_empty())
-                            {
-                                action = Some(PopupAction::SpeakText(ex));
+                            PopupHit::Copy => {
+                                if is_forked {
+                                    let res = p.effective_result();
+                                    if !res.text.is_empty() {
+                                        forked_copy_result = Some(res);
+                                    }
+                                } else {
+                                    action = Some(PopupAction::Copy);
+                                }
                             }
-                        }
-                        PopupHit::DrillChip(idx) => {
-                            if let Some(chip) = p.word_card_drill_chips.get(idx as usize) {
-                                action = Some(PopupAction::WordCardDrill(chip.term.clone()));
+                            PopupHit::CopySource => {
+                                if is_forked {
+                                    if !p.selection.text.is_empty() {
+                                        forked_copy_source = Some(p.selection.clone());
+                                    }
+                                } else {
+                                    action = Some(PopupAction::CopySource);
+                                }
                             }
-                        }
-                        PopupHit::Aligned => action = Some(PopupAction::AlignedReading),
-                        PopupHit::Favourite => action = Some(PopupAction::ToggleFavourite),
-                        PopupHit::Speech => action = Some(PopupAction::ToggleSpeech),
-                        PopupHit::Compare => action = Some(PopupAction::CompareReview),
-                        PopupHit::Polish => {
-                            if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::Polish).copied() {
-                                p.menu_open = true;
-                                p.hide_tooltip();
-                                pending_polish_menu = Some(hb.rect);
+                            PopupHit::Close => {
+                                if is_forked {
+                                    destroy_this_pinned = true;
+                                } else {
+                                    action = Some(PopupAction::Close);
+                                }
                             }
-                        }
-                        PopupHit::MoreMenu
-                            if !p.overflow_chips.is_empty() => {
+                            PopupHit::Cancel if !is_forked => action = Some(PopupAction::Cancel),
+                            PopupHit::EditSource if !is_forked => action = Some(PopupAction::EditSource),
+                            PopupHit::WordCard if !is_forked => action = Some(PopupAction::WordCard),
+                            PopupHit::BackToTranslation if !is_forked => {
+                                action = Some(PopupAction::BackToTranslation)
+                            }
+                            PopupHit::WordCardDeep if !is_forked => action = Some(PopupAction::WordCardDeep),
+                            PopupHit::WordCardRefresh if !is_forked => {
+                                action = Some(PopupAction::WordCardRefresh)
+                            }
+                            PopupHit::WordCardBack if !is_forked => action = Some(PopupAction::WordCardBack),
+                            PopupHit::WordSpeakHead => {
+                                let term = p
+                                    .word_card_data
+                                    .as_ref()
+                                    .map(|d| d.headword.clone())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| p.selection.text.trim().to_string());
+                                if !term.is_empty() {
+                                    action = Some(PopupAction::SpeakText(term));
+                                }
+                            }
+                            PopupHit::WordSpeakExample => {
+                                if let Some(ex) = p
+                                    .word_card_data
+                                    .as_ref()
+                                    .and_then(|d| d.examples.first())
+                                    .map(|e| e.sentence.clone())
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    action = Some(PopupAction::SpeakText(ex));
+                                }
+                            }
+                            PopupHit::DrillChip(idx) if !is_forked => {
+                                if let Some(chip) = p.word_card_drill_chips.get(idx as usize) {
+                                    action = Some(PopupAction::WordCardDrill(chip.term.clone()));
+                                }
+                            }
+                            PopupHit::Aligned if !is_forked => action = Some(PopupAction::AlignedReading),
+                            PopupHit::Favourite if !is_forked => {
+                                action = Some(PopupAction::ToggleFavourite)
+                            }
+                            PopupHit::Speech => {
+                                if is_forked {
+                                    let txt = p.speakable_text();
+                                    if !txt.trim().is_empty() {
+                                        action = Some(PopupAction::SpeakText(txt));
+                                    }
+                                } else {
+                                    action = Some(PopupAction::ToggleSpeech);
+                                }
+                            }
+                            PopupHit::Compare if !is_forked => action = Some(PopupAction::CompareReview),
+                            PopupHit::Polish if !is_forked => {
+                                if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::Polish).copied() {
+                                    p.menu_open = true;
+                                    p.hide_tooltip();
+                                    pending_polish_menu = Some(hb.rect);
+                                }
+                            }
+                            PopupHit::MoreMenu if !is_forked && !p.overflow_chips.is_empty() => {
                                 if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::MoreMenu).copied()
                                 {
                                     p.menu_open = true;
@@ -3449,33 +4171,62 @@ unsafe extern "system" fn popup_wnd_proc(
                                     ));
                                 }
                             }
-                        _ => {}
+                            _ => {}
+                        }
+                    } else {
+                        p.repaint();
                     }
-                } else {
-                    p.repaint();
                 }
-            });
+            }
+
             if ended_drag {
                 let _ = ReleaseCapture();
                 return LRESULT(0);
             }
-            if sync_redraw_lbuttonup {
+            if destroy_this_pinned {
+                destroy_popup_window_cleanly(hwnd);
+                return LRESULT(0);
+            }
+            if let Some(border) = update_border_color {
+                set_window_border_color(hwnd, border);
+            }
+            if let Some(res) = forked_copy_result {
+                if copy_formatted_text(hwnd, &res).is_ok() {
+                    if let Ok(mut p) = rc.try_borrow_mut() {
+                        p.copy_feedback = true;
+                        p.repaint();
+                    }
+                    let _ = SetTimer(hwnd, TIMER_COPY_FEEDBACK, FORKED_COPY_FEEDBACK_MS, None);
+                }
+            }
+            if let Some(sel) = forked_copy_source {
+                if copy_formatted_text(hwnd, &sel).is_ok() {
+                    if let Ok(mut p) = rc.try_borrow_mut() {
+                        p.source_copied_feedback = true;
+                        p.repaint();
+                    }
+                    let _ = SetTimer(
+                        hwnd,
+                        TIMER_SRC_COPY_FEEDBACK,
+                        FORKED_COPY_FEEDBACK_MS,
+                        None,
+                    );
+                }
+            }
+            if place_and_redraw {
+                place_popup_window(&rc);
                 sync_redraw_popup(hwnd);
             }
 
             if let Some((anchor, cur_code, recent)) = pending_lang_menu {
                 let picked = show_target_lang_menu(hwnd, anchor, &cur_code, &recent);
-                POPUP_INST.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(p) = b.as_mut() {
-                            p.menu_open = false;
-                            if let Some(ref code) = picked {
-                                p.target_code = code.clone();
-                            }
-                            p.repaint();
-                        }
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    p.menu_open = false;
+                    if let Some(ref code) = picked {
+                        p.target_code = code.clone();
                     }
-                });
+                    p.repaint();
+                }
                 if let Some(code) = picked {
                     action = Some(PopupAction::ChangeTarget(code));
                 }
@@ -3487,14 +4238,10 @@ unsafe extern "system" fn popup_wnd_proc(
                 if picked == Some(PopupHit::Polish) {
                     pending_polish_menu = Some(anchor);
                 } else {
-                    POPUP_INST.with(|c| {
-                        if let Ok(mut b) = c.try_borrow_mut() {
-                            if let Some(p) = b.as_mut() {
-                                p.menu_open = false;
-                                p.repaint();
-                            }
-                        }
-                    });
+                    if let Ok(mut p) = rc.try_borrow_mut() {
+                        p.menu_open = false;
+                        p.repaint();
+                    }
                     if let Some(chosen) = picked {
                         action = overflow_hit_to_action(chosen);
                     }
@@ -3503,42 +4250,47 @@ unsafe extern "system" fn popup_wnd_proc(
 
             if let Some(anchor) = pending_polish_menu {
                 let picked = show_polish_menu(hwnd, anchor);
-                POPUP_INST.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(p) = b.as_mut() {
-                            p.menu_open = false;
-                            p.repaint();
-                        }
-                    }
-                });
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    p.menu_open = false;
+                    p.repaint();
+                }
                 if let Some(code) = picked {
                     action = Some(PopupAction::Polish(code));
                 }
             }
 
             if let Some(act) = action {
-                dispatch_popup_action(act);
+                dispatch_popup_action(&rc, act);
             }
             return LRESULT(0);
         }
         WM_DESTROY => {
-            let tip_hwnd = POPUP_INST.with(|c| {
-                c.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut b| {
-                        b.as_mut().and_then(|p| {
-                            if p.hwnd == hwnd {
-                                p.hide_tooltip();
-                                let h = p.tooltip_hwnd;
-                                p.tooltip_hwnd = HWND::default();
-                                Some(h)
-                            } else {
-                                None
-                            }
-                        })
-                    })
-                    .unwrap_or_default()
-            });
+            let key = hwnd.0 as isize;
+            let removed = POPUP_MAP.with(|m| m.try_borrow_mut().ok().and_then(|mut map| map.remove(&key)));
+            let (tip_hwnd, pool_opt) = if let Some(rc) = removed {
+                let mut tip = HWND::default();
+                let mut pool = None;
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    p.stop_anim();
+                    let _ = p.stop_fade_in();
+                    p.stop_badge_hide_timer();
+                    p.hide_tooltip();
+                    let _ = KillTimer(hwnd, TIMER_COPY_FEEDBACK);
+                    let _ = KillTimer(hwnd, TIMER_SRC_COPY_FEEDBACK);
+                    p.surface.discard();
+                    tip = p.tooltip_hwnd;
+                    p.tooltip_hwnd = HWND::default();
+                    pool = p.pinned_pool.upgrade();
+                }
+                (tip, pool)
+            } else {
+                (HWND::default(), None)
+            };
+            if let Some(pool) = pool_opt {
+                if let Ok(mut v) = pool.try_borrow_mut() {
+                    v.retain(|h| h.hwnd != hwnd);
+                }
+            }
             if !tip_hwnd.0.is_null() && IsWindow(tip_hwnd).as_bool() {
                 let _ = DestroyWindow(tip_hwnd);
             }
@@ -3601,6 +4353,29 @@ struct FooterChipLayout {
 
 fn chip_width(label: &str, sc: f32) -> f32 {
     (label.chars().count() as f32 * 11.5 + 32.0) * sc
+}
+
+fn collect_forked_footer_chips(
+    is_scr: bool,
+    has_sel: bool,
+    src_copied: bool,
+) -> Vec<FooterChipSpec> {
+    let mut chips = Vec::with_capacity(2);
+    if is_scr && has_sel {
+        chips.push(FooterChipSpec {
+            id: PopupHit::CopySource,
+            label: if src_copied { "已复原文" } else { "复制原文" },
+            icon: IconKind::Copy,
+            active: src_copied,
+        });
+    }
+    chips.push(FooterChipSpec {
+        id: PopupHit::Speech,
+        label: "朗读",
+        icon: IconKind::Speaker,
+        active: false,
+    });
+    chips
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4147,23 +4922,10 @@ fn show_polish_menu(hwnd: HWND, anchor: D2D_RECT_F) -> Option<String> {
     }
 }
 
-fn dispatch_popup_action(act: PopupAction) {
-    let cb = POPUP_INST.with(|c| {
-        c.try_borrow_mut()
-            .ok()
-            .and_then(|mut b| b.as_mut().and_then(|p| p.on_action.take()))
-    });
+fn dispatch_popup_action(inst: &Rc<RefCell<PopupInner>>, act: PopupAction) {
+    let cb = inst.try_borrow().ok().map(|p| Rc::clone(&p.on_action));
     if let Some(f) = cb {
         f(act);
-        POPUP_INST.with(|c| {
-            if let Ok(mut b) = c.try_borrow_mut() {
-                if let Some(p) = b.as_mut() {
-                    if p.on_action.is_none() {
-                        p.on_action = Some(f);
-                    }
-                }
-            }
-        });
     }
 }
 
@@ -4171,6 +4933,18 @@ fn dispatch_popup_action(act: PopupAction) {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    fn with_popup<R>(hwnd: HWND, f: impl FnOnce(&PopupInner) -> R) -> R {
+        let rc = popup_rc(hwnd).expect("popup HWND missing from POPUP_MAP");
+        let b = rc.borrow();
+        f(&b)
+    }
+
+    fn with_popup_mut<R>(hwnd: HWND, f: impl FnOnce(&mut PopupInner) -> R) -> R {
+        let rc = popup_rc(hwnd).expect("popup HWND missing from POPUP_MAP");
+        let mut b = rc.borrow_mut();
+        f(&mut b)
+    }
 
     fn rect(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
         D2D_RECT_F {
@@ -4347,9 +5121,7 @@ mod tests {
         let hwnd = popup.hwnd();
 
         popup.set_recent_target_languages(vec!["ja".into(), "en".into()]);
-        POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        with_popup(hwnd, |p| {
             assert_eq!(p.recent_target_languages, vec!["ja".to_string(), "en".to_string()]);
         });
 
@@ -4373,8 +5145,8 @@ mod tests {
         unsafe {
             SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_TOOLTIP), LPARAM(0));
         }
-        POPUP_INST.with(|c| {
-            assert!(!c.borrow().as_ref().unwrap().tooltip_ready);
+        with_popup(hwnd, |p| {
+            assert!(!p.tooltip_ready);
         });
 
         // Mouse leave clears hover -> TIMER_BADGE_HIDE now auto-dismisses cleanly
@@ -4488,9 +5260,7 @@ mod tests {
         pump();
 
         // Find the rendered Copy button HitBox and hover it -> fire TIMER_TOOLTIP
-        let copy_pt = POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        let copy_pt = with_popup(hwnd, |p| {
             let hb = p.hits.iter().find(|h| h.id == PopupHit::Copy && h.enabled).unwrap();
             (
                 ((hb.rect.left + hb.rect.right) * 0.5) as i32,
@@ -4650,9 +5420,7 @@ mod tests {
 
         // Inspect synchronously before pumping OS WM_TIMER messages (which may already have
         // queued on busy CI runners): revealer must pace gradually and start soft ink fade-in.
-        let (initial_shown, has_fade, is_running_timer) = POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        let (initial_shown, has_fade, is_running_timer) = with_popup(hwnd, |p| {
             (
                 p.result_box.get_text().chars().count(),
                 p.result_box.has_active_fade(),
@@ -4676,7 +5444,7 @@ mod tests {
             }
             pump();
         }
-        let mid_shown = POPUP_INST.with(|c| c.borrow().as_ref().unwrap().result_box.get_text().chars().count());
+        let mid_shown = with_popup(hwnd, |p| p.result_box.get_text().chars().count());
         assert!(
             mid_shown > initial_shown,
             "stream revealer must advance smoothly on TIMER_ANIM: initial={initial_shown}, mid={mid_shown}"
@@ -4686,7 +5454,7 @@ mod tests {
         let final_txt = format!("{burst}最终完成。");
         popup.complete(&RichText::plain(&final_txt), false, "260 ms", false, None);
         pump();
-        let shown_on_complete = POPUP_INST.with(|c| c.borrow().as_ref().unwrap().result_box.get_text());
+        let shown_on_complete = with_popup(hwnd, |p| p.result_box.get_text());
         assert_eq!(shown_on_complete, final_txt);
 
         // Wait past fade + stagger window and tick TIMER_ANIM -> fade must finish and stop timer (0% idle CPU)
@@ -4696,9 +5464,7 @@ mod tests {
             SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
         }
         pump();
-        let (fade_after, timer_after) = POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        let (fade_after, timer_after) = with_popup(hwnd, |p| {
             (p.result_box.has_active_fade(), p.anim_running)
         });
         assert!(!fade_after, "all fade cohorts must settle cleanly to full ink");
@@ -4844,10 +5610,8 @@ mod tests {
             let _ = KillTimer(hwnd, TIMER_ANIM);
         }
         for _ in 0..40 {
-            POPUP_INST.with(|c| {
-                if let Some(p) = c.borrow_mut().as_mut() {
-                    p.last_anim_tick = Some(Instant::now() - std::time::Duration::from_millis(16));
-                }
+            with_popup_mut(hwnd, |p| {
+                p.last_anim_tick = Some(Instant::now() - std::time::Duration::from_millis(16));
             });
             unsafe {
                 SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
@@ -4872,9 +5636,7 @@ mod tests {
             }
             // Verify result_box stays pinned at scroll y == 0 (no vertical line-1 bounce)
             // and never drifts wider than the popup window during measurement probes.
-            POPUP_INST.with(|c| {
-                let b = c.borrow();
-                let p = b.as_ref().unwrap();
+            with_popup(hwnd, |p| {
                 let mut sp = POINT::default();
                 unsafe {
                     SendMessageW(
@@ -4928,9 +5690,7 @@ mod tests {
             SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
         }
         pump();
-        let (gliding_after, timer_after, ex_final) = POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        let (gliding_after, timer_after, ex_final) = with_popup(hwnd, |p| {
             (
                 p.bounds_gliding,
                 p.anim_running,
@@ -5012,9 +5772,7 @@ mod tests {
             let _ = UpdateWindow(hwnd);
         }
         pump();
-        POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        with_popup(hwnd, |p| {
             assert!(
                 p.hits.iter().any(|h| h.id == PopupHit::GripBR),
                 "GripBR must be emitted during loading state"
@@ -5036,9 +5794,7 @@ mod tests {
             let _ = UpdateWindow(hwnd);
         }
         pump();
-        POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        with_popup(hwnd, |p| {
             assert!(!p.status.is_empty(), "status should show cancellation message");
             assert!(
                 p.hits.iter().any(|h| h.id == PopupHit::Favourite),
@@ -5064,9 +5820,7 @@ mod tests {
             let _ = UpdateWindow(hwnd);
         }
         pump();
-        POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        with_popup(hwnd, |p| {
             assert!(p.status_error);
             assert!(p.hits.iter().any(|h| h.id == PopupHit::Favourite));
             assert!(p.hits.iter().any(|h| h.id == PopupHit::GripBR));
@@ -5075,9 +5829,8 @@ mod tests {
 
         // 4. Narrow min width (340 logical px) + "已复制" must preserve positive DragHeader width
         popup.set_copied_feedback(true);
-        POPUP_INST.with(|c| {
-            let mut b = c.borrow_mut();
-            let p = b.as_mut().unwrap();
+        let rc_inst = popup_rc(hwnd).unwrap();
+        with_popup_mut(hwnd, |p| {
             let min_w = p.px(POPUP_CARD_MIN_W);
             let min_h = p.px(180);
             p.manual_bounds = Some(RECT {
@@ -5086,16 +5839,14 @@ mod tests {
                 right: 100 + min_w,
                 bottom: 100 + min_h,
             });
-            p.place_window();
-            p.repaint();
         });
+        place_popup_window(&rc_inst);
+        with_popup(hwnd, |p| p.repaint());
         unsafe {
             let _ = UpdateWindow(hwnd);
         }
         pump();
-        POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        with_popup(hwnd, |p| {
             let drag = p
                 .hits
                 .iter()
@@ -5120,9 +5871,7 @@ mod tests {
         });
 
         // 5. WM_CAPTURECHANGED clears wedged drag_kind & pressed so is_dragging() recovers
-        POPUP_INST.with(|c| {
-            let mut b = c.borrow_mut();
-            let p = b.as_mut().unwrap();
+        with_popup_mut(hwnd, |p| {
             p.drag_kind = Some((
                 PopupHit::DragHeader,
                 POINT { x: 120, y: 120 },
@@ -5144,9 +5893,7 @@ mod tests {
             !popup.is_dragging(),
             "WM_CAPTURECHANGED must clear drag_kind so is_dragging() never wedges"
         );
-        POPUP_INST.with(|c| {
-            let b = c.borrow();
-            let p = b.as_ref().unwrap();
+        with_popup(hwnd, |p| {
             assert!(p.pressed.is_none(), "WM_CAPTURECHANGED must clear pressed");
         });
 
