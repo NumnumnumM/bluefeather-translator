@@ -1,8 +1,12 @@
 //! Interactive Shortcut Recorder & Shortcut-Only Application Rules dialog
-//! (`快捷键与应用规则`) supporting all 4 global hotkeys with live key-combo recording.
+//! (`快捷键与应用规则`) supporting all 5 global hotkeys (including Spotlight Quick
+//! Translation Bar) with live key-combo recording, conflict detection, and defaults.
 
 use super::host::{draw_input_shell, pick_exe_files, rect_contains, run_fluent_dialog, FluentDialogModel};
 use crate::core::config::{is_valid_exe_name, Hotkey, InteractionSettings};
+use crate::platform::hotkeys::{
+    default_spotlight_hotkey, hotkey_from_live_key_extended, hotkeys_equal,
+};
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
@@ -19,20 +23,43 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 struct InteractionModel {
-    hotkeys: [Hotkey; 4],
+    hotkeys: [Hotkey; 5],
     recording: Option<usize>,
     apps_box: RichEditBox,
     apps_track: Option<D2D_RECT_F>,
     error: String,
-    out: Rc<RefCell<Option<InteractionSettings>>>,
+    out: Rc<RefCell<Option<(InteractionSettings, Hotkey)>>>,
 }
 
-const HOTKEY_LABELS: [&str; 4] = [
+const HOTKEY_LABELS: [&str; 5] = [
     "划词翻译",
     "截屏翻译",
     "原地替换翻译",
     "截屏识字（仅复制）",
+    "聚光灯快译",
 ];
+
+fn default_five_hotkeys() -> [Hotkey; 5] {
+    let def = InteractionSettings::default();
+    [
+        def.selection,
+        def.screenshot,
+        def.replace_selection,
+        def.ocr_only,
+        default_spotlight_hotkey(),
+    ]
+}
+
+fn has_duplicate_hotkeys_5(hotkeys: &[Hotkey; 5]) -> bool {
+    for i in 0..hotkeys.len() {
+        for j in (i + 1)..hotkeys.len() {
+            if hotkeys_equal(&hotkeys[i], &hotkeys[j]) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 impl InteractionModel {
     fn layout_children(&self, hwnd: HWND, dpi: u32) {
@@ -43,7 +70,7 @@ impl InteractionModel {
         }
         let cw = rc.right - rc.left;
         let ch = rc.bottom - rc.top;
-        let card2_top = px(262);
+        let card2_top = px(304);
         let box_top = card2_top + px(74);
         let box_bot = ch - px(106);
         let box_h = (box_bot - box_top).max(px(48));
@@ -52,15 +79,8 @@ impl InteractionModel {
     }
 
     fn validate_duplicates(&mut self) -> bool {
-        let candidate = InteractionSettings {
-            selection: self.hotkeys[0].clone(),
-            screenshot: self.hotkeys[1].clone(),
-            replace_selection: self.hotkeys[2].clone(),
-            ocr_only: self.hotkeys[3].clone(),
-            shortcut_only: BTreeSet::new(),
-        };
-        if candidate.has_duplicate_hotkeys() {
-            self.error = "4 组全局快捷键不能重复，请为冲突项录制其他按键。".into();
+        if has_duplicate_hotkeys_5(&self.hotkeys) {
+            self.error = "5 组全局快捷键不能重复，请为冲突项录制其他按键。".into();
             false
         } else {
             self.error.clear();
@@ -84,13 +104,15 @@ impl InteractionModel {
             }
             set.insert(t.to_lowercase());
         }
-        *self.out.borrow_mut() = Some(InteractionSettings {
+        let settings = InteractionSettings {
             selection: self.hotkeys[0].clone(),
             screenshot: self.hotkeys[1].clone(),
             replace_selection: self.hotkeys[2].clone(),
             ocr_only: self.hotkeys[3].clone(),
             shortcut_only: set,
-        });
+        };
+        let spotlight = self.hotkeys[4].clone();
+        *self.out.borrow_mut() = Some((settings, spotlight));
         true
     }
 }
@@ -110,12 +132,12 @@ impl FluentDialogModel for InteractionModel {
     ) {
         let pad_x = 24.0 * sc;
 
-        // Card 1: Interactive Shortcut Recorder (4 global hotkeys)
+        // Card 1: Interactive Shortcut Recorder (5 global hotkeys)
         let c1 = D2D_RECT_F {
             left: pad_x,
             top: 18.0 * sc,
             right: w - pad_x,
-            bottom: 248.0 * sc,
+            bottom: 290.0 * sc,
         };
         c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
@@ -155,7 +177,7 @@ impl FluentDialogModel for InteractionModel {
             enabled: true,
         });
 
-        for i in 0..4 {
+        for i in 0..5 {
             let y = c1.top + 50.0 * sc + (i as f32) * 42.0 * sc;
             c.draw_text(
                 HOTKEY_LABELS[i],
@@ -179,7 +201,7 @@ impl FluentDialogModel for InteractionModel {
             };
             let id = 10 + i as u32;
             let is_rec = self.recording == Some(i);
-            let is_dup = (0..4).any(|j| j != i && self.hotkeys[j] == self.hotkeys[i]);
+            let is_dup = (0..5).any(|j| j != i && hotkeys_equal(&self.hotkeys[j], &self.hotkeys[i]));
             let bg = if is_rec {
                 pal.accent_soft
             } else if hover == Some(id) {
@@ -257,7 +279,7 @@ impl FluentDialogModel for InteractionModel {
         // Card 2: Shortcut-only apps
         let c2 = D2D_RECT_F {
             left: pad_x,
-            top: 262.0 * sc,
+            top: 304.0 * sc,
             right: w - pad_x,
             bottom: h - 80.0 * sc,
         };
@@ -400,7 +422,7 @@ impl FluentDialogModel for InteractionModel {
 
     fn on_click(&mut self, hwnd: HWND, id: u32, _anchor: D2D_RECT_F, _y: f32) -> bool {
         match id {
-            10..=13 => {
+            10..=14 => {
                 let idx = (id - 10) as usize;
                 self.recording = if self.recording == Some(idx) {
                     None
@@ -413,8 +435,7 @@ impl FluentDialogModel for InteractionModel {
                 false
             }
             4 => {
-                let def = InteractionSettings::default();
-                self.hotkeys = [def.selection, def.screenshot, def.replace_selection, def.ocr_only];
+                self.hotkeys = default_five_hotkeys();
                 self.recording = None;
                 self.error.clear();
                 false
@@ -453,12 +474,12 @@ impl FluentDialogModel for InteractionModel {
         let alt = down(VK_MENU);
         let shift = down(VK_SHIFT);
         let win = down(VK_LWIN) || down(VK_RWIN);
-        if let Some(hk) = Hotkey::from_live_key(ctrl, alt, shift, win, vk) {
+        if let Some(hk) = hotkey_from_live_key_extended(ctrl, alt, shift, win, vk) {
             self.hotkeys[idx] = hk;
             self.recording = None;
             let _ = self.validate_duplicates();
         } else {
-            self.error = "请按 Ctrl / Alt / Win 搭配字母、数字或 F1–F12。".into();
+            self.error = "请按 Ctrl / Alt / Win 搭配字母、数字、Space 或 F1–F12。".into();
         }
         (true, false)
     }
@@ -521,11 +542,15 @@ fn merge_exe_lines(existing: &str, picked: &[String]) -> String {
     out.join("\n")
 }
 
-pub fn open_interaction_dialog(
+/// Open the interactive shortcut & app-rules dialog editing all 5 global hotkeys
+/// (including the 5th「聚光灯快译」Spotlight shortcut) with live conflict detection
+/// and restore-default support.
+pub fn open_interaction_dialog_with_spotlight(
     owner: HWND,
     current: &InteractionSettings,
+    current_spotlight: &Hotkey,
     palette: Palette,
-) -> Option<InteractionSettings> {
+) -> Option<(InteractionSettings, Hotkey)> {
     let result = Rc::new(RefCell::new(None));
     let out = Rc::clone(&result);
     let init_hotkeys = [
@@ -533,6 +558,7 @@ pub fn open_interaction_dialog(
         current.screenshot.clone(),
         current.replace_selection.clone(),
         current.ocr_only.clone(),
+        current_spotlight.clone(),
     ];
     let apps_init = current
         .shortcut_only
@@ -541,7 +567,7 @@ pub fn open_interaction_dialog(
         .collect::<Vec<_>>()
         .join("\n");
 
-    run_fluent_dialog(owner, "快捷键与应用规则", 610, 566, palette, move |hwnd, dpi, _font| {
+    run_fluent_dialog(owner, "快捷键与应用规则", 610, 608, palette, move |hwnd, dpi, _font| {
         let mut apps_box = RichEditBox::create_with_scrollbar(
             hwnd,
             23,
@@ -571,6 +597,16 @@ pub fn open_interaction_dialog(
     val
 }
 
+/// Backwards-compatible 4-hotkey wrapper used by legacy callers.
+pub fn open_interaction_dialog(
+    owner: HWND,
+    current: &InteractionSettings,
+    palette: Palette,
+) -> Option<InteractionSettings> {
+    open_interaction_dialog_with_spotlight(owner, current, &default_spotlight_hotkey(), palette)
+        .map(|(settings, _)| settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,5 +623,26 @@ mod tests {
             ],
         );
         assert_eq!(merged, "MsEdge.exe\nnotepad.exe\ncode.exe\nwt.exe");
+    }
+
+    #[test]
+    fn five_hotkey_defaults_and_duplicate_detection_cover_spotlight_slot() {
+        assert_eq!(HOTKEY_LABELS[4], "聚光灯快译");
+        let defaults = default_five_hotkeys();
+        assert_eq!(defaults[4].label(), "Ctrl + Alt + Space");
+        assert!(!has_duplicate_hotkeys_5(&defaults));
+
+        // Colliding Spotlight with Selection is detected immediately
+        let mut dup = defaults.clone();
+        dup[4] = dup[0].clone();
+        assert!(has_duplicate_hotkeys_5(&dup));
+
+        // Case-insensitive Space collision detection
+        let mut space_dup = defaults;
+        space_dup[0] = Hotkey {
+            modifiers: vec!["Alt".into(), "Ctrl".into()],
+            key: "SPACE".into(),
+        };
+        assert!(has_duplicate_hotkeys_5(&space_dup));
     }
 }

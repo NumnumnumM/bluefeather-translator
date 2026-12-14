@@ -5,3 +5,4 @@ pub mod overlay;
 pub mod palette;
 pub mod popup;
 pub mod richedit;
+pub mod spotlight;

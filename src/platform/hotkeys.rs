@@ -10,7 +10,7 @@ use crate::core::rich_text::RichText;
 use crate::platform::clipboard::{
     capture_foreground_selection, capture_foreground_selection_with_hwnd,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PeekMessageW,
@@ -28,20 +28,133 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_HOTKEY, WM_QUIT,
 };
 
+/// Default global shortcut for the Spotlight Quick Translation Bar.
+/// Uses the `Ctrl+Alt+*` family so it never clashes with `Alt+Space` (system menu)
+/// or `Ctrl+Space` (IME toggle).
+pub const DEFAULT_SPOTLIGHT_HOTKEY: &str = "Ctrl+Alt+Space";
+
 const ID_SELECTION: i32 = 1;
 const ID_SCREENSHOT: i32 = 2;
 const ID_REPLACE: i32 = 3;
 const ID_OCR_ONLY: i32 = 4;
+const ID_SPOTLIGHT: i32 = 5;
 const WM_HOTKEY_CMD: u32 = WM_APP + 10;
 const CMD_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Identifies one of the 4 global hotkey slots managed by [`HotkeyManager`].
+/// Build the default Spotlight hotkey (`Ctrl + Alt + Space`).
+pub fn default_spotlight_hotkey() -> Hotkey {
+    Hotkey {
+        modifiers: vec!["Ctrl".into(), "Alt".into()],
+        key: "Space".into(),
+    }
+}
+
+/// Resolve the Win32 virtual-key code for `hk`, extending [`Hotkey::vk`] with
+/// `Space` (`VK_SPACE = 0x20`) while preserving `A-Z`, `0-9`, and `F1-F24`.
+pub fn hotkey_vk(hk: &Hotkey) -> u32 {
+    if hk.key.eq_ignore_ascii_case("space") {
+        VK_SPACE.0 as u32
+    } else {
+        hk.vk()
+    }
+}
+
+/// Parse a hotkey string supporting everything [`Hotkey::parse`] accepts plus
+/// `Space` (normalized to `"Space"`) and `F1-F24`.
+pub fn parse_hotkey_extended(value: &str) -> Result<Hotkey, String> {
+    let parts: Vec<String> = value
+        .split('+')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .collect();
+    if parts.len() < 2 {
+        return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字、Space 或 F1–F12。".into());
+    }
+    let raw_key = parts.last().unwrap();
+    let canonical_key = if raw_key == "space" {
+        "Space".to_string()
+    } else {
+        let key_upper = raw_key.to_ascii_uppercase();
+        let key_ok = (key_upper.len() == 1
+            && (key_upper.as_bytes()[0].is_ascii_uppercase()
+                || key_upper.as_bytes()[0].is_ascii_digit()))
+            || (key_upper.starts_with('F')
+                && key_upper[1..]
+                    .parse::<u32>()
+                    .is_ok_and(|n| (1..=24).contains(&n)));
+        if !key_ok {
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字、Space 或 F1–F12。".into());
+        }
+        key_upper
+    };
+
+    let mod_parts = &parts[..parts.len() - 1];
+    let mut seen = BTreeSet::new();
+    for m in mod_parts {
+        if !matches!(m.as_str(), "ctrl" | "alt" | "shift" | "win") || !seen.insert(m.as_str()) {
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字、Space 或 F1–F12。".into());
+        }
+    }
+    if !seen.contains("ctrl") && !seen.contains("alt") && !seen.contains("win") {
+        return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字、Space 或 F1–F12。".into());
+    }
+    let ordered = ["Ctrl", "Alt", "Shift", "Win"]
+        .iter()
+        .filter(|m| seen.contains(m.to_ascii_lowercase().as_str()))
+        .map(|m| (*m).to_string())
+        .collect();
+    Ok(Hotkey {
+        modifiers: ordered,
+        key: canonical_key,
+    })
+}
+
+/// Construct a validated [`Hotkey`] from live Win32 keyboard state, extending
+/// [`Hotkey::from_live_key`] to also accept `VK_SPACE` (`0x20`).
+pub fn hotkey_from_live_key_extended(
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    vk: u32,
+) -> Option<Hotkey> {
+    if vk == VK_SPACE.0 as u32 {
+        if !ctrl && !alt && !win {
+            return None;
+        }
+        let mut modifiers = Vec::new();
+        if ctrl {
+            modifiers.push("Ctrl".into());
+        }
+        if alt {
+            modifiers.push("Alt".into());
+        }
+        if shift {
+            modifiers.push("Shift".into());
+        }
+        if win {
+            modifiers.push("Win".into());
+        }
+        return Some(Hotkey {
+            modifiers,
+            key: "Space".into(),
+        });
+    }
+    Hotkey::from_live_key(ctrl, alt, shift, win, vk)
+}
+
+/// Case- and modifier-order-insensitive equality check for two [`Hotkey`]s.
+pub fn hotkeys_equal(a: &Hotkey, b: &Hotkey) -> bool {
+    a.win32_modifiers() == b.win32_modifiers() && hotkey_vk(a) == hotkey_vk(b)
+}
+
+/// Identifies one of the global hotkey slots managed by [`HotkeyManager`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySlot {
     Selection,
     Screenshot,
     ReplaceSelection,
     OcrOnly,
+    Spotlight,
 }
 
 impl HotkeySlot {
@@ -51,7 +164,60 @@ impl HotkeySlot {
             Self::Screenshot => "截屏翻译",
             Self::ReplaceSelection => "选区译文替换",
             Self::OcrOnly => "截屏识字（仅复制）",
+            Self::Spotlight => "聚光灯快译",
         }
+    }
+}
+
+/// Combined binding configuration for the 4 legacy slots plus the optional 5th
+/// Spotlight Quick Translation Bar slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyBindingSet {
+    pub interaction: InteractionSettings,
+    pub spotlight: Option<Hotkey>,
+}
+
+impl HotkeyBindingSet {
+    /// Wrap legacy 4-slot [`InteractionSettings`] without registering the 5th slot.
+    pub fn from_interaction(interaction: InteractionSettings) -> Self {
+        Self {
+            interaction,
+            spotlight: None,
+        }
+    }
+
+    /// Combine 4-slot [`InteractionSettings`] with an explicit 5th Spotlight shortcut.
+    pub fn with_spotlight(interaction: InteractionSettings, spotlight: Hotkey) -> Self {
+        Self {
+            interaction,
+            spotlight: Some(spotlight),
+        }
+    }
+
+    /// Combine 4-slot [`InteractionSettings`] with the default Spotlight shortcut (`Ctrl+Alt+Space`).
+    pub fn with_default_spotlight(interaction: InteractionSettings) -> Self {
+        Self::with_spotlight(interaction, default_spotlight_hotkey())
+    }
+
+    /// Check whether any two configured slots in this binding set collide.
+    pub fn has_duplicate_hotkeys(&self) -> bool {
+        let mut all: Vec<&Hotkey> = vec![
+            &self.interaction.selection,
+            &self.interaction.screenshot,
+            &self.interaction.replace_selection,
+            &self.interaction.ocr_only,
+        ];
+        if let Some(ref sp) = self.spotlight {
+            all.push(sp);
+        }
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                if hotkeys_equal(all[i], all[j]) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -62,7 +228,7 @@ pub struct HotkeyConflict {
     pub label: String,
 }
 
-/// Outcome of independently registering all 4 global hotkey slots.
+/// Outcome of independently registering all configured global hotkey slots.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HotkeyRegistrationReport {
     pub registered: Vec<HotkeySlot>,
@@ -99,9 +265,78 @@ pub enum HotkeyEvent {
     ReplaceError { message: String, x: i32, y: i32 },
 }
 
+/// Extended global hotkey action enum covering all 5 slots, including [`HotkeyAction::Spotlight`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyAction {
+    Selection { text: RichText, x: i32, y: i32 },
+    SelectionError { message: String, x: i32, y: i32 },
+    Screenshot,
+    OcrOnly,
+    ReplaceSelection { text: RichText, target_hwnd: isize, x: i32, y: i32 },
+    ReplaceError { message: String, x: i32, y: i32 },
+    Spotlight { x: i32, y: i32 },
+}
+
+impl From<HotkeyEvent> for HotkeyAction {
+    fn from(ev: HotkeyEvent) -> Self {
+        match ev {
+            HotkeyEvent::Selection { text, x, y } => Self::Selection { text, x, y },
+            HotkeyEvent::SelectionError { message, x, y } => Self::SelectionError { message, x, y },
+            HotkeyEvent::Screenshot => Self::Screenshot,
+            HotkeyEvent::OcrOnly => Self::OcrOnly,
+            HotkeyEvent::ReplaceSelection {
+                text,
+                target_hwnd,
+                x,
+                y,
+            } => Self::ReplaceSelection {
+                text,
+                target_hwnd,
+                x,
+                y,
+            },
+            HotkeyEvent::ReplaceError { message, x, y } => Self::ReplaceError { message, x, y },
+        }
+    }
+}
+
+impl TryFrom<HotkeyAction> for HotkeyEvent {
+    type Error = HotkeyAction;
+
+    fn try_from(act: HotkeyAction) -> Result<Self, Self::Error> {
+        match act {
+            HotkeyAction::Selection { text, x, y } => Ok(Self::Selection { text, x, y }),
+            HotkeyAction::SelectionError { message, x, y } => {
+                Ok(Self::SelectionError { message, x, y })
+            }
+            HotkeyAction::Screenshot => Ok(Self::Screenshot),
+            HotkeyAction::OcrOnly => Ok(Self::OcrOnly),
+            HotkeyAction::ReplaceSelection {
+                text,
+                target_hwnd,
+                x,
+                y,
+            } => Ok(Self::ReplaceSelection {
+                text,
+                target_hwnd,
+                x,
+                y,
+            }),
+            HotkeyAction::ReplaceError { message, x, y } => {
+                Ok(Self::ReplaceError { message, x, y })
+            }
+            other @ HotkeyAction::Spotlight { .. } => Err(other),
+        }
+    }
+}
+
 enum HotkeyCmd {
     Reconfigure {
         settings: Box<InteractionSettings>,
+        reply: mpsc::Sender<HotkeyRegistrationReport>,
+    },
+    ReconfigureBindings {
+        bindings: Box<HotkeyBindingSet>,
         reply: mpsc::Sender<HotkeyRegistrationReport>,
     },
     Suspend {
@@ -136,14 +371,48 @@ impl HotkeyManager {
         Self::start_with_report(settings, on_event).map(|(mgr, _)| mgr)
     }
 
-    /// Start the global hotkey thread and immediately return both the manager and its
-    /// initial [`HotkeyRegistrationReport`].
+    /// Start the global hotkey thread (legacy 4 slots) and immediately return both
+    /// the manager and its initial [`HotkeyRegistrationReport`].
     pub fn start_with_report<F>(
         settings: InteractionSettings,
         on_event: F,
     ) -> Result<(Self, HotkeyRegistrationReport), String>
     where
         F: Fn(HotkeyEvent) + Send + 'static,
+    {
+        Self::start_with_bindings(HotkeyBindingSet::from_interaction(settings), move |act| {
+            if let Ok(ev) = HotkeyEvent::try_from(act) {
+                on_event(ev);
+            }
+        })
+    }
+
+    /// Start the global hotkey thread with an optional 5th Spotlight slot and receive
+    /// unified [`HotkeyAction`] callbacks (including [`HotkeyAction::Spotlight`]).
+    pub fn start_with_spotlight<F>(
+        settings: InteractionSettings,
+        spotlight: Option<Hotkey>,
+        on_action: F,
+    ) -> Result<(Self, HotkeyRegistrationReport), String>
+    where
+        F: Fn(HotkeyAction) + Send + 'static,
+    {
+        Self::start_with_bindings(
+            HotkeyBindingSet {
+                interaction: settings,
+                spotlight,
+            },
+            on_action,
+        )
+    }
+
+    /// Start the global hotkey thread from a [`HotkeyBindingSet`] (4 or 5 independent slots).
+    pub fn start_with_bindings<F>(
+        bindings: HotkeyBindingSet,
+        on_action: F,
+    ) -> Result<(Self, HotkeyRegistrationReport), String>
+    where
+        F: Fn(HotkeyAction) + Send + 'static,
     {
         let (ready_tx, ready_rx) =
             mpsc::channel::<Result<(u32, HotkeyRegistrationReport), String>>();
@@ -177,7 +446,7 @@ impl HotkeyManager {
                 )
                 .unwrap_or_default();
 
-                let mut active = settings;
+                let mut active = bindings;
                 let initial_report = register_independent(hwnd, &active);
                 *report_bg.lock().unwrap_or_else(|e| e.into_inner()) = initial_report.clone();
                 let _ = ready_tx.send(Ok((tid, initial_report)));
@@ -192,12 +461,12 @@ impl HotkeyManager {
                                 let mut pt = POINT::default();
                                 let _ = GetCursorPos(&mut pt);
                                 match capture_foreground_selection(hwnd) {
-                                    Ok(text) => on_event(HotkeyEvent::Selection {
+                                    Ok(text) => on_action(HotkeyAction::Selection {
                                         text,
                                         x: pt.x,
                                         y: pt.y,
                                     }),
-                                    Err(message) => on_event(HotkeyEvent::SelectionError {
+                                    Err(message) => on_action(HotkeyAction::SelectionError {
                                         message,
                                         x: pt.x,
                                         y: pt.y,
@@ -205,29 +474,34 @@ impl HotkeyManager {
                                 }
                             }
                             ID_SCREENSHOT => {
-                                on_event(HotkeyEvent::Screenshot);
+                                on_action(HotkeyAction::Screenshot);
                             }
                             ID_OCR_ONLY => {
-                                on_event(HotkeyEvent::OcrOnly);
+                                on_action(HotkeyAction::OcrOnly);
                             }
                             ID_REPLACE => {
                                 let mut pt = POINT::default();
                                 let _ = GetCursorPos(&mut pt);
                                 match capture_foreground_selection_with_hwnd(hwnd) {
                                     Ok((text, target_hwnd)) => {
-                                        on_event(HotkeyEvent::ReplaceSelection {
+                                        on_action(HotkeyAction::ReplaceSelection {
                                             text,
                                             target_hwnd: target_hwnd.0 as isize,
                                             x: pt.x,
                                             y: pt.y,
                                         })
                                     }
-                                    Err(message) => on_event(HotkeyEvent::ReplaceError {
+                                    Err(message) => on_action(HotkeyAction::ReplaceError {
                                         message,
                                         x: pt.x,
                                         y: pt.y,
                                     }),
                                 }
+                            }
+                            ID_SPOTLIGHT => {
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                on_action(HotkeyAction::Spotlight { x: pt.x, y: pt.y });
                             }
                             _ => {}
                         }
@@ -242,7 +516,21 @@ impl HotkeyManager {
                             };
                             match cmd {
                                 HotkeyCmd::Reconfigure { settings, reply } => {
-                                    active = *settings;
+                                    active.interaction = *settings;
+                                    let report = if suspended_bg.load(Ordering::Acquire) {
+                                        unregister_all(hwnd);
+                                        HotkeyRegistrationReport::default()
+                                    } else {
+                                        unregister_all(hwnd);
+                                        let r = register_independent(hwnd, &active);
+                                        *report_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            r.clone();
+                                        r
+                                    };
+                                    let _ = reply.send(report);
+                                }
+                                HotkeyCmd::ReconfigureBindings { bindings, reply } => {
+                                    active = *bindings;
                                     let report = if suspended_bg.load(Ordering::Acquire) {
                                         unregister_all(hwnd);
                                         HotkeyRegistrationReport::default()
@@ -348,7 +636,8 @@ impl HotkeyManager {
         self.suspended.load(Ordering::Acquire)
     }
 
-    /// Re-register all 4 hotkeys independently and return the detailed conflict report.
+    /// Re-register the 4 legacy hotkeys (preserving any existing Spotlight binding)
+    /// independently and return the detailed conflict report.
     pub fn reconfigure_with_report(
         &self,
         settings: InteractionSettings,
@@ -356,6 +645,33 @@ impl HotkeyManager {
         self.send_cmd(
             |reply| HotkeyCmd::Reconfigure {
                 settings: Box::new(settings),
+                reply,
+            },
+            "更新快捷键超时。",
+        )
+    }
+
+    /// Re-register all 5 hotkeys (4 legacy + optional Spotlight) independently and
+    /// return the detailed conflict report.
+    pub fn reconfigure_with_spotlight(
+        &self,
+        settings: InteractionSettings,
+        spotlight: Option<Hotkey>,
+    ) -> Result<HotkeyRegistrationReport, String> {
+        self.reconfigure_bindings(HotkeyBindingSet {
+            interaction: settings,
+            spotlight,
+        })
+    }
+
+    /// Re-register from a [`HotkeyBindingSet`] independently and return the detailed conflict report.
+    pub fn reconfigure_bindings(
+        &self,
+        bindings: HotkeyBindingSet,
+    ) -> Result<HotkeyRegistrationReport, String> {
+        self.send_cmd(
+            |reply| HotkeyCmd::ReconfigureBindings {
+                bindings: Box::new(bindings),
                 reply,
             },
             "更新快捷键超时。",
@@ -385,24 +701,34 @@ impl HotkeyManager {
 }
 
 unsafe fn unregister_all(hwnd: HWND) {
-    for id in [ID_SELECTION, ID_SCREENSHOT, ID_REPLACE, ID_OCR_ONLY] {
+    for id in [
+        ID_SELECTION,
+        ID_SCREENSHOT,
+        ID_REPLACE,
+        ID_OCR_ONLY,
+        ID_SPOTLIGHT,
+    ] {
         let _ = UnregisterHotKey(hwnd, id);
     }
 }
 
-fn register_entries_with<F>(
-    s: &InteractionSettings,
+fn register_bindings_with<F>(
+    bindings: &HotkeyBindingSet,
     mut register_one: F,
 ) -> HotkeyRegistrationReport
 where
     F: FnMut(i32, &Hotkey) -> bool,
 {
-    let entries = [
-        (ID_SELECTION, HotkeySlot::Selection, &s.selection),
-        (ID_SCREENSHOT, HotkeySlot::Screenshot, &s.screenshot),
-        (ID_REPLACE, HotkeySlot::ReplaceSelection, &s.replace_selection),
-        (ID_OCR_ONLY, HotkeySlot::OcrOnly, &s.ocr_only),
-    ];
+    let s = &bindings.interaction;
+    let mut entries: Vec<(i32, HotkeySlot, &Hotkey)> = Vec::with_capacity(5);
+    entries.push((ID_SELECTION, HotkeySlot::Selection, &s.selection));
+    entries.push((ID_SCREENSHOT, HotkeySlot::Screenshot, &s.screenshot));
+    entries.push((ID_REPLACE, HotkeySlot::ReplaceSelection, &s.replace_selection));
+    entries.push((ID_OCR_ONLY, HotkeySlot::OcrOnly, &s.ocr_only));
+    if let Some(ref sp) = bindings.spotlight {
+        entries.push((ID_SPOTLIGHT, HotkeySlot::Spotlight, sp));
+    }
+
     let mut report = HotkeyRegistrationReport::default();
     for (id, slot, hk) in entries {
         if register_one(id, hk) {
@@ -417,9 +743,26 @@ where
     report
 }
 
-unsafe fn register_independent(hwnd: HWND, s: &InteractionSettings) -> HotkeyRegistrationReport {
-    register_entries_with(s, |id, hk| {
-        RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(hk.win32_modifiers()), hk.vk()).is_ok()
+#[cfg(test)]
+fn register_entries_with<F>(
+    s: &InteractionSettings,
+    register_one: F,
+) -> HotkeyRegistrationReport
+where
+    F: FnMut(i32, &Hotkey) -> bool,
+{
+    register_bindings_with(&HotkeyBindingSet::from_interaction(s.clone()), register_one)
+}
+
+unsafe fn register_independent(hwnd: HWND, bindings: &HotkeyBindingSet) -> HotkeyRegistrationReport {
+    register_bindings_with(bindings, |id, hk| {
+        RegisterHotKey(
+            hwnd,
+            id,
+            HOT_KEY_MODIFIERS(hk.win32_modifiers()),
+            hotkey_vk(hk),
+        )
+        .is_ok()
     })
 }
 
@@ -539,5 +882,40 @@ mod tests {
             .expect("reconfigure_with_report should succeed");
         assert_eq!(reconf.registered.len() + reconf.conflicts.len(), 4);
         assert_eq!(mgr.last_report(), reconf);
+    }
+
+    #[test]
+    fn default_spotlight_hotkey_space_vk_parsing_and_five_slot_conflict_isolation() {
+        let def = default_spotlight_hotkey();
+        let parsed = parse_hotkey_extended(DEFAULT_SPOTLIGHT_HOTKEY).expect("parse default");
+        assert_eq!(def, parsed);
+        assert_eq!(parsed.label(), "Ctrl + Alt + Space");
+        assert_eq!(hotkey_vk(&parsed), VK_SPACE.0 as u32);
+        assert_eq!(
+            hotkey_from_live_key_extended(true, true, false, false, VK_SPACE.0 as u32),
+            Some(def.clone())
+        );
+        // Bare Space or Shift+Space without Ctrl/Alt/Win is rejected
+        assert!(hotkey_from_live_key_extended(false, false, false, false, VK_SPACE.0 as u32).is_none());
+        assert!(hotkey_from_live_key_extended(false, false, true, false, VK_SPACE.0 as u32).is_none());
+        assert!(parse_hotkey_extended("Space").is_err());
+        assert!(parse_hotkey_extended("Shift+Space").is_err());
+
+        // 5-slot duplicate detection catches Spotlight colliding with another slot
+        let mut bindings = HotkeyBindingSet::with_default_spotlight(InteractionSettings::default());
+        assert!(!bindings.has_duplicate_hotkeys());
+        bindings.spotlight = Some(bindings.interaction.selection.clone());
+        assert!(bindings.has_duplicate_hotkeys());
+
+        // Conflict on Spotlight slot never disables the other 4 slots
+        let bindings_ok = HotkeyBindingSet::with_default_spotlight(InteractionSettings::default());
+        let report = register_bindings_with(&bindings_ok, |id, _hk| id != ID_SPOTLIGHT);
+        assert_eq!(report.registered.len(), 4);
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.conflicts[0].slot, HotkeySlot::Spotlight);
+        assert_eq!(report.conflicts[0].label, "Ctrl + Alt + Space");
+        let summary = report.conflict_summary().expect("conflict summary");
+        assert!(summary.contains("聚光灯快译"));
+        assert!(summary.contains("Ctrl + Alt + Space"));
     }
 }
