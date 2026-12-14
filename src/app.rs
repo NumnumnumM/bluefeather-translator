@@ -1522,10 +1522,12 @@ impl App {
         }
         let bridge = self.bridge.clone();
         let proxy_mode = ProxyMode::from_pref(&self.preferences.proxy_mode);
+        let update_mirror = self.preferences.update_mirror.clone();
         let _ = thread::Builder::new().name("update-check".into()).spawn(move || {
-            let res = updater::check_latest_release_with_proxy(
+            let res = updater::check_latest_release_with_options(
                 DEFAULT_GITHUB_REPO,
                 APP_VERSION,
+                &update_mirror,
                 proxy_mode,
             );
             bridge.send(AppEvent::UpdateChecked {

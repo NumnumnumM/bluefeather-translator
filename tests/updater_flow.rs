@@ -9,9 +9,10 @@
 use bluefeather_translator::core::config::{load_preferences, save_preferences, Preferences};
 use bluefeather_translator::core::crypto::Sha256Hasher;
 use bluefeather_translator::core::updater::{
-    apply_hot_swap_exe, apply_mirror_url, can_hot_swap_exe, cleanup_stale_update_files,
-    download_update_asset, parse_github_release_json, should_auto_check_updates,
-    validate_update_mirror, UpdateAsset, UpdateAssetKind, AUTO_CHECK_INTERVAL_SECS,
+    apply_hot_swap_exe, apply_mirror_url, can_hot_swap_exe, check_latest_release_pipeline,
+    cleanup_stale_update_files, download_update_asset, parse_github_release_json,
+    should_auto_check_updates, validate_update_mirror, UpdateAsset, UpdateAssetKind,
+    AUTO_CHECK_INTERVAL_SECS,
 };
 use bluefeather_translator::platform::winhttp::HttpClient;
 use std::fs;
@@ -325,4 +326,204 @@ fn preferences_updater_fields_roundtrip_mirror_validation_and_release_asset_sele
     assert!(info.checksums_url.is_some());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn spawn_custom_http_server(
+    handler: impl Fn(&str) -> String + Send + 'static,
+    max_requests: usize,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            let req_path = req_text
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let resp = handler(req_path);
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://127.0.0.1:{}", addr.port()), handle)
+}
+
+#[test]
+fn check_latest_release_pipeline_falls_back_from_api_403_to_web_expanded_assets() {
+    let h_exe = "cce04dd3590257f0f485249f66d89c8d45c68ec1c53b3a54d5fd4a426c6c24cf";
+    let h_setup = "771dcb21b38cb2295b4e8283838273bdaaaba4e724bc44aeadf7f1d94581755c";
+    let expanded_html = format!(
+        r#"<ul>
+            <li><a href="/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/Bluefeather-Translator.exe">exe</a><span>sha256:{h_exe}</span><span>1.49 MB</span></li>
+            <li><a href="/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/Bluefeather-Translator-Setup-2.3.2.exe">setup</a><span>sha256:{h_setup}</span><span>28.9 MB</span></li>
+            <li><a href="/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/SHA256SUMS.txt">sums</a><span>198 Bytes</span></li>
+        </ul>"#
+    );
+
+    // 1) Older version (2.3.1): API returns 403 -> web 302 -> expanded_assets 200 -> returns v2.3.2
+    // 2) Current version (2.3.2): API returns 403 -> web 302 -> short-circuits Ok(None) without expanded_assets
+    let (base, srv) = spawn_custom_http_server(
+        move |path| match path {
+            "/api/repos/NumnumnumM/bluefeather-translator/releases/latest" => {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 12\r\nConnection: close\r\n\r\nrate limited"
+                    .to_string()
+            }
+            "/web/NumnumnumM/bluefeather-translator/releases/latest" => {
+                "HTTP/1.1 302 Found\r\nLocation: https://github.com/NumnumnumM/bluefeather-translator/releases/tag/v2.3.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            "/web/NumnumnumM/bluefeather-translator/releases/expanded_assets/v2.3.2" => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                expanded_html.len(),
+                expanded_html
+            ),
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        },
+        5,
+    );
+
+    let client = HttpClient::new().expect("WinHTTP client");
+    let api_base = format!("{base}/api");
+    let web_base = format!("{base}/web");
+
+    let info = check_latest_release_pipeline(
+        "NumnumnumM/bluefeather-translator",
+        "2.3.1",
+        &api_base,
+        &web_base,
+        "",
+        &client,
+        None,
+    )
+    .expect("web fallback must recover from API 403 rate limit")
+    .expect("v2.3.2 must be detected as newer than 2.3.1");
+
+    assert_eq!(info.version, "2.3.2");
+    assert_eq!(info.hot_swap_sha256.as_deref(), Some(h_exe));
+    assert_eq!(info.installer_sha256.as_deref(), Some(h_setup));
+    assert!(info.checksums_url.is_some());
+
+    let up_to_date = check_latest_release_pipeline(
+        "NumnumnumM/bluefeather-translator",
+        "2.3.2",
+        &api_base,
+        &web_base,
+        "",
+        &client,
+        None,
+    )
+    .expect("same version via web fallback must succeed");
+    assert!(up_to_date.is_none());
+
+    let _ = srv.join();
+}
+
+#[test]
+fn check_latest_release_pipeline_falls_back_to_mirror_redirect_and_sha256sums() {
+    let h_exe = "cce04dd3590257f0f485249f66d89c8d45c68ec1c53b3a54d5fd4a426c6c24cf";
+    let h_setup = "771dcb21b38cb2295b4e8283838273bdaaaba4e724bc44aeadf7f1d94581755c";
+    let sums = format!(
+        "{h_exe}  Bluefeather-Translator.exe\n{h_setup}  Bluefeather-Translator-Setup-2.3.2.exe\n"
+    );
+
+    let (base, srv) = spawn_custom_http_server(
+        move |path| match path {
+            "/mirror/https://github.com/NumnumnumM/bluefeather-translator/releases/latest" => {
+                "HTTP/1.1 302 Found\r\nLocation: /mirror/https://github.com/NumnumnumM/bluefeather-translator/releases/tag/v2.3.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            "/mirror/https://github.com/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/SHA256SUMS.txt" => {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sums.len(),
+                    sums
+                )
+            }
+            _ => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        },
+        6,
+    );
+
+    let client = HttpClient::new().expect("WinHTTP client");
+    let mirror = format!("{base}/mirror/");
+    let info = check_latest_release_pipeline(
+        "NumnumnumM/bluefeather-translator",
+        "2.3.1",
+        &format!("{base}/api"),
+        &format!("{base}/web"),
+        &mirror,
+        &client,
+        None,
+    )
+    .expect("mirror redirect + SHA256SUMS fallback must succeed when API and direct web fail")
+    .expect("v2.3.2 must be detected via mirror");
+
+    assert_eq!(info.version, "2.3.2");
+    assert_eq!(info.hot_swap_sha256.as_deref(), Some(h_exe));
+    assert_eq!(info.installer_sha256.as_deref(), Some(h_setup));
+
+    let _ = srv.join();
+}
+
+#[test]
+fn check_latest_release_pipeline_accepts_web_json_response_and_direct_sums_fallback() {
+    let h_exe = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let sums = format!("{h_exe}  Bluefeather-Translator.exe\n");
+    let web_json = r#"{"id":1,"tag_name":"v2.3.3"}"#;
+
+    let (base, srv) = spawn_custom_http_server(
+        move |path| match path {
+            "/api/repos/NumnumnumM/bluefeather-translator/releases/latest" => {
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            "/web/NumnumnumM/bluefeather-translator/releases/latest" => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                web_json.len(),
+                web_json
+            ),
+            "/web/NumnumnumM/bluefeather-translator/releases/expanded_assets/v2.3.3" => {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            }
+            "/web/NumnumnumM/bluefeather-translator/releases/download/v2.3.3/SHA256SUMS.txt" => {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    sums.len(),
+                    sums
+                )
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        },
+        4,
+    );
+
+    let client = HttpClient::new().expect("WinHTTP client");
+    let info = check_latest_release_pipeline(
+        "NumnumnumM/bluefeather-translator",
+        "2.3.2",
+        &format!("{base}/api"),
+        &format!("{base}/web"),
+        "",
+        &client,
+        None,
+    )
+    .expect("web JSON + SHA256SUMS fallback must succeed")
+    .expect("v2.3.3 must be detected");
+
+    assert_eq!(info.version, "2.3.3");
+    assert_eq!(info.hot_swap_sha256.as_deref(), Some(h_exe));
+    assert!(info.installer_url.is_none());
+
+    let _ = srv.join();
 }

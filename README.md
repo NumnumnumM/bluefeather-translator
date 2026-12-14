@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.3.2** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.3.3** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -116,6 +116,11 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <sub><b>云端模型选择器</b> · 实时关键词检索、键盘上下导航与 Fluent 胶囊滚动条</sub>
 </p>
 
+## 2.3.3 在线更新多通道容错与代理回退
+
+- **更新检查四层容错链**：检查更新优先按当前系统代理（`ProxyMode::Auto`）访问 GitHub REST API；遇到共享代理 IP 触发 `HTTP 403/429` 限流或代理异常时，自动回退直连 API，继而无速率限制的 GitHub 网页通道（`releases/latest` 重定向 + `expanded_assets` 内联 SHA-256 摘要），并在已配置更新镜像时支持镜像 `302` 跳转 + `SHA256SUMS.txt` 兜底检查，彻底解决开代理限流或直连超时导致的检查失败。
+- **更新下载代理/直连自动回退**：下载更新程序与 `SHA256SUMS.txt` 校验文件时，如 `ProxyMode::Auto` 遭遇传输超时或代理中断，自动在同一目标 URL 上回退直连重试一次，并严格保持直连 GitHub 校验优先、PE 文件头检测与 fail-closed SHA-256 完整性校验。
+
 ## 2.3.2 稳定性与核心链路全面加固
 
 - **系统代理自动适配与 ≤10 ms 即时取消**：外部云端 API、在线更新与模型下载默认启用 Windows 系统自动代理（`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`，自动兼容 Clash / v2rayN / 企业代理，本地回环 `127.0.0.1`/`localhost` 保持直连），并在全链路（发送、读取及全部 4 条流式读取）支持毫秒级取消中断，彻底消除取消或退出卡顿。
@@ -168,7 +173,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 ## 安装
 
-下载 `Bluefeather-Translator-Setup-2.3.2.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
+下载 `Bluefeather-Translator-Setup-2.3.3.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
 
 - 安装时可选下载 Hy-MT2 1.8B Q4_K_M 模型（约 1.13 GB），或选择已有兼容 GGUF 文件。
 - 使用云端 API 时可跳过模型下载，在「设置 → 模型与提示词」填写 Base URL、模型 ID 和 API Key（Windows DPAPI 加密保存）。

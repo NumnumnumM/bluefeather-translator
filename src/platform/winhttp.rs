@@ -19,8 +19,8 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
     WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE,
-    WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER,
-    WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
+    WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// Proxy policy for an [`HttpClient`] session.
@@ -296,7 +296,7 @@ fn open_winhttp_session(access_type: WINHTTP_ACCESS_TYPE) -> Option<WinHttpHandl
 }
 
 unsafe fn query_header_string(req: *mut c_void, query_flag: u32) -> Option<String> {
-    let mut buf = [0u16; 256];
+    let mut buf = [0u16; 2048];
     let mut bytes = (buf.len() * 2) as u32;
     if WinHttpQueryHeaders(
         req,
@@ -461,6 +461,18 @@ impl HttpClient {
         cancel: Option<&'c AtomicBool>,
     ) -> Result<HttpResponseStream<'c>, HttpError> {
         self.send_request("GET", url, headers, None, timeout_ms, cancel, true)
+    }
+
+    /// Perform an HTTP/HTTPS GET with redirects disabled so callers can inspect `3xx` `Location`
+    /// headers directly (e.g. GitHub `/releases/latest` -> `/releases/tag/<tag>` redirects).
+    pub fn get_no_redirect<'c>(
+        &self,
+        url: &ParsedUrl,
+        headers: &[(&str, String)],
+        timeout_ms: u32,
+        cancel: Option<&'c AtomicBool>,
+    ) -> Result<HttpResponseStream<'c>, HttpError> {
+        self.send_request("GET", url, headers, None, timeout_ms, cancel, false)
     }
 
     pub fn post_stream<'c>(
@@ -662,6 +674,7 @@ impl HttpClient {
             .and_then(|s| s.parse::<u64>().ok());
         let retry_after = unsafe { query_header_string(h, WINHTTP_QUERY_RETRY_AFTER) };
         let content_range = unsafe { query_header_string(h, WINHTTP_QUERY_CONTENT_RANGE) };
+        let location = unsafe { query_header_string(h, WINHTTP_QUERY_LOCATION) };
 
         Ok(HttpResponseStream {
             req,
@@ -671,6 +684,7 @@ impl HttpClient {
             content_length,
             retry_after,
             content_range,
+            location,
             cancel,
             buf: [0u8; 4096],
             pos: 0,
@@ -688,6 +702,7 @@ pub struct HttpResponseStream<'c> {
     pub content_length: Option<u64>,
     pub retry_after: Option<String>,
     pub content_range: Option<String>,
+    pub location: Option<String>,
     cancel: Option<&'c AtomicBool>,
     buf: [u8; 4096],
     pos: usize,
@@ -1176,6 +1191,31 @@ mod tests {
         let bytes = resp2.read_bounded(1024, None).unwrap();
         assert_eq!(bytes, b"abcd");
 
+        let _ = server.join();
+    }
+
+    #[test]
+    fn get_no_redirect_captures_302_location_header_without_following() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://github.com/NumnumnumM/bluefeather-translator/releases/tag/v2.3.2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = HttpClient::new().unwrap();
+        let url = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/releases/latest")).unwrap();
+        let resp = client.get_no_redirect(&url, &[], 5000, None).unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(
+            resp.location.as_deref(),
+            Some("https://github.com/NumnumnumM/bluefeather-translator/releases/tag/v2.3.2")
+        );
+        drop(resp);
         let _ = server.join();
     }
 }
