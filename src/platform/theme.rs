@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
     REG_VALUE_TYPE,
@@ -163,12 +163,23 @@ pub fn decorate_window(
 ) {
     unsafe {
         let dark_val: u32 = if dark { 1 } else { 0 };
-        let _ = DwmSetWindowAttribute(
+        // Attribute 20 (`DWMWA_USE_IMMERSIVE_DARK_MODE`) works on Win10 2004+ / Win11;
+        // fall back to attribute 19 on Win10 1903-1909 builds when 20 fails.
+        if DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &dark_val as *const u32 as *const c_void,
             std::mem::size_of::<u32>() as u32,
-        );
+        )
+        .is_err()
+        {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWINDOWATTRIBUTE(19),
+                &dark_val as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
         // DWMWCP_ROUND (2) for windows, DWMWCP_ROUNDSMALL (3) for compact popups
         let corner: u32 = if compact { 3 } else { 2 };
         let _ = DwmSetWindowAttribute(
@@ -223,6 +234,65 @@ pub fn set_window_border_color(hwnd: HWND, border_rgb: Option<u32>) {
     }
 }
 
+#[repr(C)]
+struct RtlOsVersionInfoW {
+    dw_os_version_info_size: u32,
+    dw_major_version: u32,
+    dw_minor_version: u32,
+    dw_build_number: u32,
+    dw_platform_id: u32,
+    sz_csd_version: [u16; 128],
+}
+
+type FnRtlGetVersion = unsafe extern "system" fn(*mut RtlOsVersionInfoW) -> i32;
+
+static WINDOWS_VERSION: OnceLock<(u32, u32, u32)> = OnceLock::new();
+
+/// Query the true Windows `(major, minor, build)` version directly from `ntdll.dll!RtlGetVersion`
+/// (unaffected by compatibility shims).
+pub fn windows_version() -> (u32, u32, u32) {
+    *WINDOWS_VERSION.get_or_init(|| unsafe {
+        let hmod = GetModuleHandleW(w!("ntdll.dll"))
+            .or_else(|_| LoadLibraryW(w!("ntdll.dll")));
+        let Ok(hmod) = hmod else {
+            return (0, 0, 0);
+        };
+        let Some(proc_addr) = GetProcAddress(hmod, windows::core::s!("RtlGetVersion")) else {
+            return (0, 0, 0);
+        };
+        let rtl_get_version: FnRtlGetVersion = std::mem::transmute(proc_addr);
+        let mut info = RtlOsVersionInfoW {
+            dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+            dw_major_version: 0,
+            dw_minor_version: 0,
+            dw_build_number: 0,
+            dw_platform_id: 0,
+            sz_csd_version: [0u16; 128],
+        };
+        if rtl_get_version(&mut info) == 0 {
+            (
+                info.dw_major_version,
+                info.dw_minor_version,
+                info.dw_build_number,
+            )
+        } else {
+            (0, 0, 0)
+        }
+    })
+}
+
+/// Return the true Windows OS build number from `RtlGetVersion` (e.g. `19045` or `22631`).
+pub fn windows_build_number() -> u32 {
+    windows_version().2
+}
+
+/// Undocumented `uxtheme.dll` ordinals `#133` (`AllowDarkModeForWindow`), `#135`
+/// (`SetPreferredAppMode`), and `#136` (`FlushMenuThemes`) only have the stable 1903+
+/// signatures on Windows 10 build 18362 and newer.
+pub fn supports_uxtheme_dark_ordinals(major: u32, build: u32) -> bool {
+    major > 10 || (major == 10 && build >= 18362)
+}
+
 type FnSetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
 type FnFlushMenuThemes = unsafe extern "system" fn();
 type FnAllowDarkModeForWindow = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
@@ -247,6 +317,19 @@ fn uxtheme() -> &'static UxThemeApi {
                 set_theme: None,
             };
         };
+        let set_theme = GetProcAddress(hmod, windows::core::s!("SetWindowTheme"))
+            .map(|p| std::mem::transmute::<_, FnSetWindowTheme>(p));
+
+        let (major, _minor, build) = windows_version();
+        if !supports_uxtheme_dark_ordinals(major, build) {
+            return UxThemeApi {
+                set_preferred: None,
+                flush_menu: None,
+                allow_dark: None,
+                set_theme,
+            };
+        }
+
         // Ordinal 135: SetPreferredAppMode(AllowDark = 1, ForceDark = 2, ForceLight = 3)
         let set_preferred = GetProcAddress(hmod, windows::core::PCSTR(135usize as *const u8))
             .map(|p| std::mem::transmute::<_, FnSetPreferredAppMode>(p));
@@ -264,8 +347,6 @@ fn uxtheme() -> &'static UxThemeApi {
         // Ordinal 133: AllowDarkModeForWindow
         let allow_dark = GetProcAddress(hmod, windows::core::PCSTR(133usize as *const u8))
             .map(|p| std::mem::transmute::<_, FnAllowDarkModeForWindow>(p));
-        let set_theme = GetProcAddress(hmod, windows::core::s!("SetWindowTheme"))
-            .map(|p| std::mem::transmute::<_, FnSetWindowTheme>(p));
         UxThemeApi {
             set_preferred,
             flush_menu,
@@ -304,7 +385,7 @@ pub fn apply_dark_control_theme(hwnd: HWND, dark: bool) {
             let _ = allow(hwnd, BOOL(if dark { 1 } else { 0 }));
         }
         if let Some(set_theme) = api.set_theme {
-            let theme = if dark {
+            let theme = if dark && api.allow_dark.is_some() {
                 w!("DarkMode_Explorer")
             } else {
                 w!("Explorer")
@@ -383,5 +464,26 @@ mod tests {
         // Unknown values fall back to following the system theme.
         sync_app_theme_mode("invalid-mode");
         assert_eq!(is_effective_dark_mode(), is_system_dark_mode());
+    }
+
+    #[test]
+    fn rtl_get_version_and_uxtheme_ordinal_guard_check_build_18362() {
+        let (major, _minor, build) = windows_version();
+        assert!(major >= 10, "expected Windows 10+, got major={major}");
+        assert!(build >= 10240, "expected valid Windows build, got {build}");
+        assert_eq!(windows_build_number(), build);
+
+        // Pre-1903 builds (Win7, Win8.1, Win10 1607 LTSC, Win10 1809) MUST NOT load ordinals #133/#135/#136
+        assert!(!supports_uxtheme_dark_ordinals(6, 7601));
+        assert!(!supports_uxtheme_dark_ordinals(6, 9600));
+        assert!(!supports_uxtheme_dark_ordinals(10, 14393));
+        assert!(!supports_uxtheme_dark_ordinals(10, 17763));
+        assert!(!supports_uxtheme_dark_ordinals(10, 18361));
+
+        // Win10 1903 (18362)+ and Win11 (22000+) support them safely
+        assert!(supports_uxtheme_dark_ordinals(10, 18362));
+        assert!(supports_uxtheme_dark_ordinals(10, 19045));
+        assert!(supports_uxtheme_dark_ordinals(10, 22631));
+        assert!(supports_uxtheme_dark_ordinals(11, 1));
     }
 }

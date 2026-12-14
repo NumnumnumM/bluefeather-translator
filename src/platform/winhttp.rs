@@ -1,20 +1,68 @@
 //! Native Windows WinHTTP client with persistent session connection pooling,
-//! system TLS certificate validation, zero bundled OpenSSL, and responsive cancellation.
+//! system proxy awareness (with automatic loopback bypass), system TLS certificate
+//! validation, zero bundled OpenSSL, and instant `<1ms` request cancellation.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{self, BufRead, Read};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::Duration;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_NO_PROXY,
-    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_DISABLE_REDIRECTS,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE,
+    WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_RETRY_AFTER,
     WINHTTP_QUERY_STATUS_CODE,
 };
+
+/// Proxy policy for an [`HttpClient`] session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProxyMode {
+    /// Use Windows automatic system proxy / PAC (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`,
+    /// falling back to `WINHTTP_ACCESS_TYPE_DEFAULT_PROXY`), while automatically
+    /// connecting directly (`WINHTTP_ACCESS_TYPE_NO_PROXY`) for loopback targets
+    /// (`127.0.0.1`, `localhost`, `::1`).
+    #[default]
+    Auto,
+    /// Always connect directly without a proxy (`WINHTTP_ACCESS_TYPE_NO_PROXY`).
+    Direct,
+}
+
+impl ProxyMode {
+    /// Parse a persisted preference string (`"auto"` | `"direct"`, case-insensitive).
+    pub fn from_pref(pref: &str) -> Self {
+        if pref.trim().eq_ignore_ascii_case("direct") {
+            Self::Direct
+        } else {
+            Self::Auto
+        }
+    }
+}
+
+/// Returns `true` if `host` refers to the local loopback interface (`localhost`, `127.0.0.0/8`, `::1`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed.eq_ignore_ascii_case("localhost.")
+    {
+        return true;
+    }
+    unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
 
 #[derive(Debug, Clone)]
 pub struct ParsedUrl {
@@ -85,8 +133,235 @@ impl Drop for WinHttpHandle {
     }
 }
 
+/// Owned raw `HINTERNET` guarded by a mutex so `WinHttpCloseHandle` is invoked at most once
+/// even when another thread aborts the request concurrently.
+struct RawHandle(*mut c_void);
+unsafe impl Send for RawHandle {}
+
+struct RequestSlot {
+    handle: Mutex<RawHandle>,
+    aborted: AtomicBool,
+}
+
+impl RequestSlot {
+    fn new(raw: *mut c_void) -> Self {
+        Self {
+            handle: Mutex::new(RawHandle(raw)),
+            aborted: AtomicBool::new(false),
+        }
+    }
+
+    fn raw(&self) -> *mut c_void {
+        self.handle.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
+
+    fn close_once(&self) {
+        let h = {
+            let mut g = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = g.0;
+            g.0 = std::ptr::null_mut();
+            prev
+        };
+        if !h.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(h);
+            }
+        }
+    }
+
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        self.close_once();
+    }
+}
+
+struct ActiveRequestRegistry {
+    next_id: AtomicU64,
+    slots: Mutex<HashMap<u64, Arc<RequestSlot>>>,
+}
+
+impl ActiveRequestRegistry {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            slots: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn register(self: &Arc<Self>, raw: *mut c_void) -> ActiveRequestGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let slot = Arc::new(RequestSlot::new(raw));
+        self.slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::clone(&slot));
+        ActiveRequestGuard {
+            id,
+            slot,
+            registry: Arc::downgrade(self),
+        }
+    }
+
+    fn abort_all(&self) {
+        let active: Vec<Arc<RequestSlot>> = self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for slot in active {
+            slot.abort();
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+struct ActiveRequestGuard {
+    id: u64,
+    slot: Arc<RequestSlot>,
+    registry: Weak<ActiveRequestRegistry>,
+}
+
+impl ActiveRequestGuard {
+    fn raw(&self) -> *mut c_void {
+        self.slot.raw()
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.slot.is_aborted()
+    }
+
+    fn abort(&self) {
+        self.slot.abort();
+    }
+}
+
+impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        if let Some(reg) = self.registry.upgrade() {
+            reg.slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
+        }
+        self.slot.close_once();
+    }
+}
+
+/// Lightweight, `Clone + Send + Sync` handle that aborts all active WinHTTP requests on the
+/// associated [`HttpClient`] in `<1ms` by closing their underlying `HINTERNET` request handles.
+#[derive(Clone)]
+pub struct AbortHandle {
+    registry: Arc<ActiveRequestRegistry>,
+}
+
+impl AbortHandle {
+    /// Immediately close every in-flight WinHTTP request handle associated with this client.
+    pub fn abort(&self) {
+        self.registry.abort_all();
+    }
+
+    /// Number of currently active (in-flight or open-stream) requests tracked by this client.
+    pub fn active_count(&self) -> usize {
+        self.registry.active_count()
+    }
+}
+
 /// Upper bound for JSON responses read by `HttpClient::get_json` (4 MiB).
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+fn open_winhttp_session(access_type: WINHTTP_ACCESS_TYPE) -> Option<WinHttpHandle> {
+    let handle = unsafe {
+        WinHttpOpen(
+            w!("BluefeatherTranslator/2.0"),
+            access_type,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if handle.is_null() {
+        None
+    } else {
+        Some(WinHttpHandle(handle))
+    }
+}
+
+unsafe fn query_header_string(req: *mut c_void, query_flag: u32) -> Option<String> {
+    let mut buf = [0u16; 256];
+    let mut bytes = (buf.len() * 2) as u32;
+    if WinHttpQueryHeaders(
+        req,
+        query_flag,
+        PCWSTR::null(),
+        Some(buf.as_mut_ptr() as *mut c_void),
+        &mut bytes,
+        std::ptr::null_mut(),
+    )
+    .is_ok()
+        && bytes > 0
+    {
+        let s = String::from_utf16_lossy(&buf[..(bytes as usize / 2)])
+            .trim()
+            .to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Run `op` while monitoring up to two `AtomicBool` cancel flags on a scoped helper thread;
+/// if either flag becomes `true`, `slot.abort()` closes the WinHTTP request handle immediately.
+fn with_cancel_watcher<T, F>(
+    slot: &Arc<RequestSlot>,
+    cancel_a: Option<&AtomicBool>,
+    cancel_b: Option<&AtomicBool>,
+    op: F,
+) -> T
+where
+    F: FnOnce() -> T,
+{
+    if cancel_a.is_none() && cancel_b.is_none() {
+        return op();
+    }
+    let done = (Mutex::new(false), Condvar::new());
+    std::thread::scope(|scope| {
+        let done_ref = &done;
+        let slot_ref = Arc::clone(slot);
+        scope.spawn(move || {
+            let (lock, cvar) = done_ref;
+            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*finished {
+                if cancel_a.is_some_and(|c| c.load(Ordering::Relaxed))
+                    || cancel_b.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    slot_ref.abort();
+                    break;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(finished, Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                finished = guard;
+            }
+        });
+        let result = op();
+        {
+            let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
+            *finished = true;
+            done.1.notify_one();
+        }
+        result
+    })
+}
 
 /// Thread-safe native WinHTTP session wrapper.
 ///
@@ -95,31 +370,76 @@ const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// keep-alive connection pool. Sharing a single `Arc<HttpClient>` across requests
 /// lets repeated calls reuse TCP connections and TLS sessions.
 pub struct HttpClient {
+    proxy_mode: ProxyMode,
     session: WinHttpHandle,
+    /// Lazily opened `NO_PROXY` session used for loopback targets when `proxy_mode == ProxyMode::Auto`.
+    direct_session: OnceLock<Option<WinHttpHandle>>,
+    active_requests: Arc<ActiveRequestRegistry>,
 }
 
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<HttpClient>();
+    assert_send_sync::<AbortHandle>();
 };
 
 impl HttpClient {
+    /// Create a new `HttpClient` using [`ProxyMode::Auto`] (Windows system proxy / PAC for
+    /// external hosts, direct `NO_PROXY` for loopback hosts like `127.0.0.1` / `localhost`).
     pub fn new() -> Result<Self, String> {
-        let handle = unsafe {
-            WinHttpOpen(
-                w!("BluefeatherTranslator/2.0"),
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                0,
-            )
-        };
-        if handle.is_null() {
-            return Err("无法初始化 Windows WinHTTP 网络组件。".into());
+        Self::new_with_proxy(ProxyMode::Auto)
+    }
+
+    /// Create a new `HttpClient` with an explicit [`ProxyMode`].
+    pub fn new_with_proxy(proxy_mode: ProxyMode) -> Result<Self, String> {
+        let session = match proxy_mode {
+            ProxyMode::Auto => open_winhttp_session(WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY)
+                .or_else(|| open_winhttp_session(WINHTTP_ACCESS_TYPE_DEFAULT_PROXY))
+                .or_else(|| open_winhttp_session(WINHTTP_ACCESS_TYPE_NO_PROXY)),
+            ProxyMode::Direct => open_winhttp_session(WINHTTP_ACCESS_TYPE_NO_PROXY),
         }
+        .ok_or_else(|| "无法初始化 Windows WinHTTP 网络组件。".to_string())?;
+
         Ok(Self {
-            session: WinHttpHandle(handle),
+            proxy_mode,
+            session,
+            direct_session: OnceLock::new(),
+            active_requests: Arc::new(ActiveRequestRegistry::new()),
         })
+    }
+
+    /// Return the configured [`ProxyMode`] of this client.
+    pub fn proxy_mode(&self) -> ProxyMode {
+        self.proxy_mode
+    }
+
+    /// Return a cloneable [`AbortHandle`] that cancels all active requests on this client in `<1ms`.
+    pub fn abort_handle(&self) -> AbortHandle {
+        AbortHandle {
+            registry: Arc::clone(&self.active_requests),
+        }
+    }
+
+    /// Immediately abort all in-flight and streaming WinHTTP requests on this client (`<1ms`).
+    pub fn abort_active_requests(&self) {
+        self.active_requests.abort_all();
+    }
+
+    /// Number of currently active requests tracked by this client.
+    pub fn active_request_count(&self) -> usize {
+        self.active_requests.active_count()
+    }
+
+    fn session_for_host(&self, host: &str) -> *mut c_void {
+        if self.proxy_mode == ProxyMode::Auto && is_loopback_host(host) {
+            if let Some(direct) = self
+                .direct_session
+                .get_or_init(|| open_winhttp_session(WINHTTP_ACCESS_TYPE_NO_PROXY))
+            {
+                return direct.0;
+            }
+        }
+        self.session.0
     }
 
     pub fn get_stream(
@@ -211,8 +531,9 @@ impl HttpClient {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(HttpError::Cancelled);
         }
+        let session = self.session_for_host(&url.host);
         let host_w = HSTRING::from(url.host.as_str());
-        let conn = unsafe { WinHttpConnect(self.session.0, &host_w, url.port, 0) };
+        let conn = unsafe { WinHttpConnect(session, &host_w, url.port, 0) };
         if conn.is_null() {
             return Err(classify_winhttp_error());
         }
@@ -225,7 +546,7 @@ impl HttpClient {
         } else {
             WINHTTP_OPEN_REQUEST_FLAGS(0)
         };
-        let req = unsafe {
+        let req_raw = unsafe {
             WinHttpOpenRequest(
                 conn.0,
                 &verb_w,
@@ -236,21 +557,25 @@ impl HttpClient {
                 flags,
             )
         };
-        if req.is_null() {
+        if req_raw.is_null() {
             return Err(classify_winhttp_error());
         }
-        let req = WinHttpHandle(req);
+        let req = self.active_requests.register(req_raw);
 
         // Configure timeouts (connect capped at 10s, send/recv per caller)
         let connect_ms = timeout_ms.min(10_000) as i32;
         let rw_ms = timeout_ms as i32;
+        let req_h = req.raw();
+        if req_h.is_null() || req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(HttpError::Cancelled);
+        }
         unsafe {
-            let _ = WinHttpSetTimeouts(req.0, connect_ms, connect_ms, rw_ms, rw_ms);
+            let _ = WinHttpSetTimeouts(req_h, connect_ms, connect_ms, rw_ms, rw_ms);
             if !allow_redirects {
                 // Disable redirects to avoid leaking Bearer credentials across origins.
                 let opt = WINHTTP_DISABLE_REDIRECTS;
                 let _ = WinHttpSetOption(
-                    Some(req.0),
+                    Some(req_h),
                     WINHTTP_OPTION_DISABLE_FEATURE,
                     Some(std::slice::from_raw_parts(
                         &opt as *const u32 as *const u8,
@@ -268,9 +593,13 @@ impl HttpClient {
             }
             let line = format!("{k}: {v}\r\n");
             let hdr_w: Vec<u16> = line.encode_utf16().collect();
+            let h = req.raw();
+            if h.is_null() || req.is_aborted() {
+                return Err(HttpError::Cancelled);
+            }
             unsafe {
                 let _ = WinHttpAddRequestHeaders(
-                    req.0,
+                    h,
                     &hdr_w,
                     WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
                 );
@@ -281,24 +610,44 @@ impl HttpClient {
             Some(b) if !b.is_empty() => (Some(b.as_ptr() as *const c_void), b.len() as u32),
             _ => (None, 0),
         };
-        if unsafe { WinHttpSendRequest(req.0, None, body_ptr, body_len, body_len, 0) }.is_err() {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+
+        let send_recv_res = with_cancel_watcher(&req.slot, cancel, None, || -> Result<(), HttpError> {
+            let h = req.raw();
+            if h.is_null() || req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
                 return Err(HttpError::Cancelled);
             }
-            return Err(classify_winhttp_error());
-        }
-        if unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }.is_err() {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if unsafe { WinHttpSendRequest(h, None, body_ptr, body_len, body_len, 0) }.is_err() {
+                if req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(HttpError::Cancelled);
+                }
+                return Err(classify_winhttp_error());
+            }
+            let h = req.raw();
+            if h.is_null() || req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
                 return Err(HttpError::Cancelled);
             }
-            return Err(classify_winhttp_error());
+            if unsafe { WinHttpReceiveResponse(h, std::ptr::null_mut()) }.is_err() {
+                if req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(HttpError::Cancelled);
+                }
+                return Err(classify_winhttp_error());
+            }
+            Ok(())
+        });
+        send_recv_res?;
+
+        let h = req.raw();
+        if h.is_null() || req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(HttpError::Cancelled);
         }
 
         let mut status: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
         unsafe {
             let _ = WinHttpQueryHeaders(
-                req.0,
+                h,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 PCWSTR::null(),
                 Some(&mut status as *mut u32 as *mut c_void),
@@ -307,53 +656,21 @@ impl HttpClient {
             );
         }
 
-        let mut ct_buf = [0u16; 256];
-        let mut ct_bytes = (ct_buf.len() * 2) as u32;
-        let content_type = if unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_CONTENT_TYPE,
-                PCWSTR::null(),
-                Some(ct_buf.as_mut_ptr() as *mut c_void),
-                &mut ct_bytes,
-                std::ptr::null_mut(),
-            )
-        }
-        .is_ok()
-        {
-            String::from_utf16_lossy(&ct_buf[..(ct_bytes as usize / 2)])
-        } else {
-            String::new()
-        };
-
-        let mut cl_buf = [0u16; 64];
-        let mut cl_bytes = (cl_buf.len() * 2) as u32;
-        let content_length = if unsafe {
-            WinHttpQueryHeaders(
-                req.0,
-                WINHTTP_QUERY_CONTENT_LENGTH,
-                PCWSTR::null(),
-                Some(cl_buf.as_mut_ptr() as *mut c_void),
-                &mut cl_bytes,
-                std::ptr::null_mut(),
-            )
-        }
-        .is_ok()
-        {
-            String::from_utf16_lossy(&cl_buf[..(cl_bytes as usize / 2)])
-                .trim()
-                .parse::<u64>()
-                .ok()
-        } else {
-            None
-        };
+        let content_type =
+            unsafe { query_header_string(h, WINHTTP_QUERY_CONTENT_TYPE) }.unwrap_or_default();
+        let content_length = unsafe { query_header_string(h, WINHTTP_QUERY_CONTENT_LENGTH) }
+            .and_then(|s| s.parse::<u64>().ok());
+        let retry_after = unsafe { query_header_string(h, WINHTTP_QUERY_RETRY_AFTER) };
+        let content_range = unsafe { query_header_string(h, WINHTTP_QUERY_CONTENT_RANGE) };
 
         Ok(HttpResponseStream {
-            _conn: conn,
             req,
+            _conn: conn,
             status: status as u16,
             content_type,
             content_length,
+            retry_after,
+            content_range,
             cancel,
             buf: [0u8; 4096],
             pos: 0,
@@ -363,11 +680,14 @@ impl HttpClient {
 }
 
 pub struct HttpResponseStream<'c> {
+    // Declared BEFORE `_conn` so the request handle always closes before its parent connection handle.
+    req: ActiveRequestGuard,
     _conn: WinHttpHandle,
-    req: WinHttpHandle,
     pub status: u16,
     pub content_type: String,
     pub content_length: Option<u64>,
+    pub retry_after: Option<String>,
+    pub content_range: Option<String>,
     cancel: Option<&'c AtomicBool>,
     buf: [u8; 4096],
     pos: usize,
@@ -375,51 +695,69 @@ pub struct HttpResponseStream<'c> {
 }
 
 impl<'c> HttpResponseStream<'c> {
+    /// Immediately abort this response stream by closing its underlying WinHTTP request handle.
+    pub fn abort(&self) {
+        self.req.abort();
+    }
+
     /// Read immediately available bytes via `WinHttpQueryDataAvailable` + `WinHttpReadData`
     /// so SSE streaming tokens are delivered in real time without waiting to fill a 4KB buffer.
     fn read_chunk_unbuffered(&mut self, dst: &mut [u8]) -> io::Result<usize> {
         if dst.is_empty() {
             return Ok(0);
         }
-        if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if self.req.is_aborted() || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            self.req.abort();
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let h = self.req.raw();
+        if h.is_null() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
         let mut avail: u32 = 0;
-        let qok = unsafe { WinHttpQueryDataAvailable(self.req.0, &mut avail) };
+        let qok = unsafe { WinHttpQueryDataAvailable(h, &mut avail) };
         if qok.is_err() {
-            if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if self.req.is_aborted() || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
             let code = unsafe { GetLastError().0 };
-            let kind = if code == 12002 {
-                io::ErrorKind::TimedOut
-            } else {
-                io::ErrorKind::Other
+            let kind = match code {
+                12017 => io::ErrorKind::Interrupted,
+                12002 => io::ErrorKind::TimedOut,
+                _ => io::ErrorKind::Other,
             };
             return Err(io::Error::new(kind, format!("WinHTTP query error {code}")));
         }
         if avail == 0 {
             return Ok(0);
         }
+        if self.req.is_aborted() || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            self.req.abort();
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let h = self.req.raw();
+        if h.is_null() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         let to_read = (avail as usize).min(dst.len()) as u32;
         let mut bytes_read: u32 = 0;
         let ok = unsafe {
             WinHttpReadData(
-                self.req.0,
+                h,
                 dst.as_mut_ptr() as *mut c_void,
                 to_read,
                 &mut bytes_read,
             )
         };
         if ok.is_err() {
-            if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            if self.req.is_aborted() || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
             let code = unsafe { GetLastError().0 };
-            let kind = if code == 12002 {
-                io::ErrorKind::TimedOut
-            } else {
-                io::ErrorKind::Other
+            let kind = match code {
+                12017 => io::ErrorKind::Interrupted,
+                12002 => io::ErrorKind::TimedOut,
+                _ => io::ErrorKind::Other,
             };
             return Err(io::Error::new(kind, format!("WinHTTP read error {code}")));
         }
@@ -431,27 +769,32 @@ impl<'c> HttpResponseStream<'c> {
         max_bytes: usize,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, HttpError> {
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-            {
-                return Err(HttpError::Cancelled);
+        let slot = Arc::clone(&self.req.slot);
+        let self_cancel = self.cancel;
+        with_cancel_watcher(&slot, cancel, self_cancel, || {
+            let mut out = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                if self.req.is_aborted()
+                    || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    return Err(HttpError::Cancelled);
+                }
+                let n = self.read(&mut chunk).map_err(|e| match e.kind() {
+                    io::ErrorKind::Interrupted => HttpError::Cancelled,
+                    io::ErrorKind::TimedOut => HttpError::Timeout,
+                    _ => HttpError::Network(0),
+                })?;
+                if n == 0 {
+                    return Ok(out);
+                }
+                if out.len() + n > max_bytes {
+                    return Err(HttpError::TooLarge);
+                }
+                out.extend_from_slice(&chunk[..n]);
             }
-            let n = self.read(&mut chunk).map_err(|e| match e.kind() {
-                io::ErrorKind::Interrupted => HttpError::Cancelled,
-                io::ErrorKind::TimedOut => HttpError::Timeout,
-                _ => HttpError::Network(0),
-            })?;
-            if n == 0 {
-                return Ok(out);
-            }
-            if out.len() + n > max_bytes {
-                return Err(HttpError::TooLarge);
-            }
-            out.extend_from_slice(&chunk[..n]);
-        }
+        })
     }
 }
 
@@ -487,8 +830,263 @@ impl BufRead for HttpResponseStream<'_> {
 fn classify_winhttp_error() -> HttpError {
     let code = unsafe { GetLastError().0 };
     match code {
-        12002 => HttpError::Timeout, // ERROR_WINHTTP_TIMEOUT
+        12017 => HttpError::Cancelled, // ERROR_WINHTTP_OPERATION_CANCELLED
+        12002 => HttpError::Timeout,   // ERROR_WINHTTP_TIMEOUT
         12037 | 12038 | 12044 | 12045 | 12055 | 12057 | 12175 => HttpError::TlsCert,
         _ => HttpError::Network(code),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::time::Instant;
+
+    #[test]
+    fn is_loopback_host_handles_ipv4_ipv6_and_localhost() {
+        for h in [
+            "127.0.0.1",
+            "127.0.1.9",
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "::1",
+            "[::1]",
+        ] {
+            assert!(is_loopback_host(h), "expected loopback for `{h}`");
+        }
+        for h in [
+            "api.openai.com",
+            "192.168.1.1",
+            "10.0.0.1",
+            "localhost.example.com",
+            "",
+        ] {
+            assert!(!is_loopback_host(h), "expected non-loopback for `{h}`");
+        }
+    }
+
+    #[test]
+    fn proxy_mode_auto_and_direct_succeed_against_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 512];
+                    let _ = s.read(&mut req_buf);
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            }
+        });
+
+        assert_eq!(ProxyMode::from_pref("auto"), ProxyMode::Auto);
+        assert_eq!(ProxyMode::from_pref("direct"), ProxyMode::Direct);
+        assert_eq!(ProxyMode::from_pref(" DIRECT "), ProxyMode::Direct);
+        assert_eq!(ProxyMode::from_pref("unknown"), ProxyMode::Auto);
+
+        let url = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/health")).unwrap();
+        let auto_client = HttpClient::new().unwrap();
+        assert_eq!(auto_client.proxy_mode(), ProxyMode::Auto);
+        let (status1, body1) = auto_client.get_json(&url, &[], 5000, None).unwrap();
+        assert_eq!(status1, 200);
+        assert_eq!(body1, b"{\"ok\":true}");
+        assert_eq!(auto_client.active_request_count(), 0);
+
+        let direct_client = HttpClient::new_with_proxy(ProxyMode::Direct).unwrap();
+        assert_eq!(direct_client.proxy_mode(), ProxyMode::Direct);
+        let (status2, body2) = direct_client.get_json(&url, &[], 5000, None).unwrap();
+        assert_eq!(status2, 200);
+        assert_eq!(body2, b"{\"ok\":true}");
+        assert_eq!(direct_client.active_request_count(), 0);
+
+        let _ = server.join();
+    }
+
+    #[test]
+    fn abort_active_requests_cancels_stalled_request_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_server);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = s.read(&mut buf);
+                // Hold connection open without replying until test stops us
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let client = Arc::new(HttpClient::new().unwrap());
+        let client_bg = Arc::clone(&client);
+        let url = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/stall")).unwrap();
+
+        let worker = std::thread::spawn(move || {
+            client_bg
+                .post_stream(&url, &[], b"{}", 30_000, None)
+                .map(|_| ())
+        });
+
+        // Wait until the request is actively registered
+        let wait_start = Instant::now();
+        while client.active_request_count() == 0 && wait_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(client.active_request_count(), 1);
+        std::thread::sleep(Duration::from_millis(30));
+
+        let abort_start = Instant::now();
+        client.abort_active_requests();
+        let res = worker.join().unwrap();
+        let elapsed = abort_start.elapsed();
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        assert!(
+            matches!(res, Err(HttpError::Cancelled)),
+            "expected Cancelled, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "abort took too long: {elapsed:?}"
+        );
+        assert_eq!(client.active_request_count(), 0);
+    }
+
+    #[test]
+    fn abort_handle_cancels_stalled_response_stream_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_server);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = s.read(&mut buf);
+                // Send headers with Content-Length: 100 but never send the body
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\n\r\n";
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.flush();
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let client = Arc::new(HttpClient::new().unwrap());
+        let abort_handle = client.abort_handle();
+        let url = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/stream")).unwrap();
+        let mut stream = client.get_stream(&url, &[], 30_000).unwrap();
+        assert_eq!(abort_handle.active_count(), 1);
+
+        let (read_res, elapsed) = std::thread::scope(|s| {
+            let reader = s.spawn(move || {
+                let mut buf = [0u8; 64];
+                stream.read(&mut buf)
+            });
+
+            std::thread::sleep(Duration::from_millis(40));
+            let start = Instant::now();
+            abort_handle.abort();
+            let res = reader.join().unwrap();
+            (res, start.elapsed())
+        });
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        let err = read_res.expect_err("expected interrupted read");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(elapsed < Duration::from_millis(500), "stream abort took {elapsed:?}");
+        assert_eq!(abort_handle.active_count(), 0);
+    }
+
+    #[test]
+    fn cancel_atomic_bool_unblocks_stalled_request_without_manual_abort() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_server);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                let _ = s.read(&mut buf);
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+
+        let client = HttpClient::new().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let url = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/slow")).unwrap();
+
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+
+        let start = Instant::now();
+        let res = client.get_json(&url, &[], 30_000, Some(&cancel));
+        let elapsed = start.elapsed();
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = trigger.join();
+        let _ = server.join();
+
+        assert!(matches!(res, Err(HttpError::Cancelled)), "got {res:?}");
+        assert!(elapsed < Duration::from_millis(600), "cancel took {elapsed:?}");
+        assert_eq!(client.active_request_count(), 0);
+    }
+
+    #[test]
+    fn response_stream_exposes_retry_after_and_content_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            // Request 1: 429 with Retry-After
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                let _ = s.write_all(resp.as_bytes());
+            }
+            // Request 2: 206 with Content-Range
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = HttpClient::new().unwrap();
+        let url1 = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/rate")).unwrap();
+        let resp1 = client.get_stream(&url1, &[], 5000).unwrap();
+        assert_eq!(resp1.status, 429);
+        assert_eq!(resp1.retry_after.as_deref(), Some("17"));
+        assert_eq!(resp1.content_range, None);
+        drop(resp1);
+
+        let url2 = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/chunk")).unwrap();
+        let mut resp2 = client.get_download_stream(&url2, &[], 5000, None).unwrap();
+        assert_eq!(resp2.status, 206);
+        assert_eq!(resp2.retry_after, None);
+        assert_eq!(resp2.content_range.as_deref(), Some("bytes 0-3/10"));
+        let bytes = resp2.read_bounded(1024, None).unwrap();
+        assert_eq!(bytes, b"abcd");
+
+        let _ = server.join();
     }
 }

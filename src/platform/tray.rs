@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetMenuDefaultItem, TrackPopupMenuEx, UnregisterClassW, HICON,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_CHECKED, MF_SEPARATOR,
     MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 65;
@@ -70,6 +70,7 @@ struct TrayState {
     taskbar_created: u32,
     startup_enabled: Arc<AtomicBool>,
     selection_enabled: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     pending_tooltip: Arc<Mutex<String>>,
     callback: Arc<dyn Fn(TrayEvent)>,
 }
@@ -84,7 +85,7 @@ unsafe extern "system" fn tray_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_TRAY_SHUTDOWN {
+    if msg == WM_TRAY_SHUTDOWN || msg == WM_CLOSE {
         PostQuitMessage(0);
         return LRESULT(0);
     }
@@ -217,9 +218,15 @@ unsafe extern "system" fn tray_wnd_proc(
 
     if let Some(ev) = action {
         let cb = TRAY_STATE.with(|c| {
-            c.try_borrow()
-                .ok()
-                .and_then(|b| b.as_ref().map(|s| Arc::clone(&s.callback)))
+            c.try_borrow().ok().and_then(|b| {
+                b.as_ref().and_then(|s| {
+                    if s.shutting_down.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        Some(Arc::clone(&s.callback))
+                    }
+                })
+            })
         });
         if let Some(cb) = cb {
             cb(ev);
@@ -234,6 +241,7 @@ pub struct TrayIcon {
     hwnd: isize,
     startup_enabled: Arc<AtomicBool>,
     selection_enabled: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     pending_tooltip: Arc<Mutex<String>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -251,6 +259,8 @@ impl TrayIcon {
         let startup_bg = Arc::clone(&startup_flag);
         let selection_flag = Arc::new(AtomicBool::new(true));
         let selection_bg = Arc::clone(&selection_flag);
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let shutting_down_bg = Arc::clone(&shutting_down);
         let tooltip_cell = Arc::new(Mutex::new(PRODUCT_NAME.to_string()));
         let tooltip_bg = Arc::clone(&tooltip_cell);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
@@ -355,6 +365,7 @@ impl TrayIcon {
                             taskbar_created,
                             startup_enabled: startup_bg,
                             selection_enabled: selection_bg,
+                            shutting_down: shutting_down_bg,
                             pending_tooltip: tooltip_bg,
                             callback: Arc::new(callback),
                         });
@@ -389,6 +400,7 @@ impl TrayIcon {
             hwnd,
             startup_enabled: startup_flag,
             selection_enabled: selection_flag,
+            shutting_down,
             pending_tooltip: tooltip_cell,
             worker: Some(worker),
         })
@@ -429,11 +441,20 @@ impl TrayIcon {
 
 impl Drop for TrayIcon {
     fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
         if self.hwnd != 0 {
             unsafe {
+                // Cancel any active TrackPopupMenuEx modal menu loop BEFORE closing so
+                // shutting down while the tray menu is open never hangs `worker.join()`.
                 let _ = PostMessageW(
                     HWND(self.hwnd as _),
-                    WM_TRAY_SHUTDOWN,
+                    WM_CANCELMODE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                let _ = PostMessageW(
+                    HWND(self.hwnd as _),
+                    WM_CLOSE,
                     WPARAM(0),
                     LPARAM(0),
                 );
@@ -480,5 +501,18 @@ mod tests {
                 assert_eq!(res, LRESULT(0));
             }
         });
+    }
+
+    #[test]
+    fn tray_wnd_proc_handles_wm_close_and_cancel_mode_cleanly() {
+        // Run on a dedicated thread so PostQuitMessage(0) does not affect other tests' queues.
+        std::thread::spawn(|| unsafe {
+            let res_cancel = tray_wnd_proc(HWND::default(), WM_CANCELMODE, WPARAM(0), LPARAM(0));
+            assert_eq!(res_cancel, LRESULT(0));
+            let res_close = tray_wnd_proc(HWND::default(), WM_CLOSE, WPARAM(0), LPARAM(0));
+            assert_eq!(res_close, LRESULT(0));
+        })
+        .join()
+        .unwrap();
     }
 }

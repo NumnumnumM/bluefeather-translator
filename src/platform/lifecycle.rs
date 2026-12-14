@@ -2,7 +2,12 @@
 //! and Windows Startup folder `.lnk` registration with legacy `Run` migration.
 
 use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::core::{w, HSTRING, Interface, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, LocalFree, HANDLE, HLOCAL, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -25,6 +30,301 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Startup, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DONT_VERIFY,
     SLGP_RAWPATH,
 };
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+
+const MAX_CRASH_LOG_BYTES: u64 = 512 * 1024;
+static CRASH_HOOK_ONCE: Once = Once::new();
+
+/// Path to the persistent panic/crash log (`%LOCALAPPDATA%\Bluefeather-Translator\logs\crash.log`).
+pub fn crash_log_path() -> PathBuf {
+    crate::core::config::app_data_dir()
+        .join("logs")
+        .join("crash.log")
+}
+
+/// Retry `std::fs::rename` briefly to ride out transient antivirus / OneDrive sharing violations.
+pub fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    const BACKOFF_MS: [u64; 5] = [15, 30, 50, 80, 120];
+    let mut last_err = match fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    for delay_ms in BACKOFF_MS {
+        let retryable = matches!(last_err.raw_os_error(), Some(5 | 32 | 33))
+            || last_err.kind() == io::ErrorKind::PermissionDenied;
+        if !retryable {
+            return Err(last_err);
+        }
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn format_utc_timestamp(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (Gregorian UTC date from Unix day count).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn is_secret_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+/// Redact API keys, Bearer tokens, and authorization headers from diagnostic text.
+pub fn redact_sensitive(input: &str) -> String {
+    // Pass 1: redact `Bearer <token>` (case-insensitive).
+    let mut pass1 = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok
+            && i + 7 <= bytes.len()
+            && input.is_char_boundary(i)
+            && input.is_char_boundary(i + 7)
+            && input[i..i + 7].eq_ignore_ascii_case("bearer ")
+        {
+            pass1.push_str(&input[i..i + 7]);
+            i += 7;
+            while i < bytes.len() && bytes[i] == b' ' {
+                pass1.push(' ');
+                i += 1;
+            }
+            let start = i;
+            while i < bytes.len() && is_secret_token_byte(bytes[i]) {
+                i += 1;
+            }
+            if i > start {
+                pass1.push_str("[REDACTED]");
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        pass1.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Pass 2: redact known API key prefixes (`sk-`, `sk_`, `gsk_`, `xai-`, `AIza`, `hf_`,
+    // `ghp_`, `gho_`, `ghu_`, `ghs_`, `github_pat_`) followed by >= 8 token chars.
+    const PREFIXES: &[&str] = &[
+        "github_pat_",
+        "sk-",
+        "sk_",
+        "gsk_",
+        "xai-",
+        "AIza",
+        "hf_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+    ];
+    let mut pass2 = String::with_capacity(pass1.len());
+    let b2 = pass1.as_bytes();
+    let mut j = 0usize;
+    while j < b2.len() {
+        let prev_ok = j == 0 || !b2[j - 1].is_ascii_alphanumeric();
+        let mut matched = false;
+        if prev_ok && pass1.is_char_boundary(j) {
+            for &pfx in PREFIXES {
+                if pass1[j..].starts_with(pfx) {
+                    let mut end = j + pfx.len();
+                    while end < b2.len() && is_secret_token_byte(b2[end]) {
+                        end += 1;
+                    }
+                    if end - (j + pfx.len()) >= 8 {
+                        pass2.push_str("[REDACTED_KEY]");
+                        j = end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch = pass1[j..].chars().next().unwrap();
+        pass2.push(ch);
+        j += ch.len_utf8();
+    }
+
+    // Pass 3: redact key-value pairs like `"api_key": "..."`, `api_key=...`, `x-api-key: ...`.
+    const KV_KEYS: &[&str] = &["x-api-key", "api_key", "api-key", "apikey", "authorization"];
+    let mut out = String::with_capacity(pass2.len());
+    let b3 = pass2.as_bytes();
+    let mut k = 0usize;
+    while k < b3.len() {
+        let prev_ok = k == 0 || !b3[k - 1].is_ascii_alphanumeric();
+        let mut matched = false;
+        if prev_ok && pass2.is_char_boundary(k) {
+            for &key in KV_KEYS {
+                let klen = key.len();
+                if k + klen <= b3.len()
+                    && pass2.is_char_boundary(k + klen)
+                    && pass2[k..k + klen].eq_ignore_ascii_case(key)
+                {
+                    let mut pos = k + klen;
+                    // Optional closing quote on JSON key name.
+                    if pos < b3.len() && matches!(b3[pos], b'"' | b'\'') {
+                        pos += 1;
+                    }
+                    while pos < b3.len() && matches!(b3[pos], b' ' | b'\t') {
+                        pos += 1;
+                    }
+                    if pos < b3.len() && matches!(b3[pos], b':' | b'=') {
+                        pos += 1;
+                        while pos < b3.len() && matches!(b3[pos], b' ' | b'\t') {
+                            pos += 1;
+                        }
+                        let quote = if pos < b3.len() && matches!(b3[pos], b'"' | b'\'') {
+                            let q = b3[pos];
+                            pos += 1;
+                            Some(q)
+                        } else {
+                            None
+                        };
+                        let val_start = pos;
+                        let val_end = if let Some(q) = quote {
+                            let mut e = pos;
+                            while e < b3.len() && b3[e] != q && b3[e] != b'\n' && b3[e] != b'\r' {
+                                e += 1;
+                            }
+                            e
+                        } else {
+                            let mut e = pos;
+                            while e < b3.len()
+                                && !b3[e].is_ascii_whitespace()
+                                && !matches!(b3[e], b',' | b'}' | b']' | b';' | b'"' | b'\'')
+                            {
+                                e += 1;
+                            }
+                            e
+                        };
+                        if val_end > val_start {
+                            let val_str = &pass2[val_start..val_end];
+                            if !val_str.contains("[REDACTED")
+                                && !val_str.eq_ignore_ascii_case("bearer")
+                            {
+                                out.push_str(&pass2[k..val_start]);
+                                out.push_str("[REDACTED]");
+                                k = val_end;
+                                matched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        let ch = pass2[k..].chars().next().unwrap();
+        out.push(ch);
+        k += ch.len_utf8();
+    }
+    out
+}
+
+fn rotated_backup_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("crash.log");
+    let rotated = format!("{name}.1");
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(rotated),
+        _ => PathBuf::from(rotated),
+    }
+}
+
+fn append_crash_entry_to(path: &Path, entry: &str, max_bytes: u64) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        let len = meta.len();
+        if len > 0 && (len >= max_bytes || len.saturating_add(entry.len() as u64) > max_bytes) {
+            let backup = rotated_backup_path(path);
+            let _ = fs::remove_file(&backup);
+            if rename_with_retry(path, &backup).is_err() {
+                let _ = fs::File::create(path);
+            }
+        }
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    file.write_all(entry.as_bytes())?;
+    file.flush()?;
+    Ok(())
+}
+
+fn format_panic_entry(info: &PanicHookInfo<'_>) -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts = format_utc_timestamp(secs);
+    let version = crate::core::APP_VERSION;
+    let pid = std::process::id();
+    let thread_name = std::thread::current()
+        .name()
+        .unwrap_or("unnamed")
+        .to_string();
+    let location = match info.location() {
+        Some(loc) => format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+        None => "<unknown>".to_string(),
+    };
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    };
+    let safe_msg = redact_sensitive(&payload).replace(['\r', '\n'], " ");
+    format!(
+        "[{ts}] v{version} pid={pid} thread={thread_name} location={location} panic={safe_msg}\n"
+    )
+}
+
+/// Install a lightweight process-wide panic hook that appends an API-key-redacted crash record
+/// to `%LOCALAPPDATA%\Bluefeather-Translator\logs\crash.log` (rotated around 512 KB).
+///
+/// Safe under `panic = "abort"` and idempotent if called more than once.
+pub fn install_crash_hook() {
+    CRASH_HOOK_ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let entry = format_panic_entry(info);
+            let path = crash_log_path();
+            let _ = append_crash_entry_to(&path, &entry, MAX_CRASH_LOG_BYTES);
+            prev(info);
+        }));
+    });
+}
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_NAME: &str = "Bluefeather-Translator";
@@ -110,6 +410,7 @@ impl SingleInstance {
     pub fn notify_primary(&self) {
         if !self.show_event.is_invalid() {
             unsafe {
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
                 let _ = SetEvent(self.show_event);
             }
         }
@@ -359,7 +660,7 @@ impl StartupRegistration {
                 return Err("保存 Windows 开机启动快捷方式失败。".into());
             }
         }
-        if std::fs::rename(&temp, path).is_err() {
+        if rename_with_retry(&temp, path).is_err() {
             let _ = std::fs::remove_file(&temp);
             return Err("替换 Windows 开机启动快捷方式失败。".into());
         }
@@ -446,5 +747,97 @@ impl StartupRegistration {
             Self::delete_reg_value(RUN_KEY, LEGACY_STARTUP_NAME);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_utc_timestamp_formats_epoch_and_modern_dates() {
+        assert_eq!(format_utc_timestamp(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_704_067_200), "2024-01-01T00:00:00Z");
+        assert_eq!(format_utc_timestamp(1_797_230_087), "2026-12-14T06:34:47Z");
+    }
+
+    #[test]
+    fn redact_sensitive_strips_api_keys_bearer_and_json_fields() {
+        let raw = "请求失败 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig \
+                   key=sk-proj-1234567890abcdef {\"api_key\": \"AIzaSyA1234567890abcdef\"} \
+                   normal=disk-1234567890 中文保留";
+        let redacted = redact_sensitive(raw);
+        assert!(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!redacted.contains("sk-proj-1234567890abcdef"));
+        assert!(!redacted.contains("AIzaSyA1234567890abcdef"));
+        assert!(redacted.contains("Bearer [REDACTED]"));
+        assert!(redacted.contains("[REDACTED_KEY]"));
+        assert!(redacted.contains("disk-1234567890"));
+        assert!(redacted.contains("中文保留"));
+
+        let kv = "api_key=customsecret987654, x-api-key: my-secret-header-token";
+        let kv_redacted = redact_sensitive(kv);
+        assert!(!kv_redacted.contains("customsecret987654"));
+        assert!(!kv_redacted.contains("my-secret-header-token"));
+        assert!(kv_redacted.contains("api_key=[REDACTED]"));
+        assert!(kv_redacted.contains("x-api-key: [REDACTED]"));
+    }
+
+    #[test]
+    fn crash_log_appends_and_rotates_at_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "bf-crash-log-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let log = dir.join("logs").join("crash.log");
+        let entry1 = format!("[t1] {}\n", "A".repeat(80));
+        let entry2 = format!("[t2] {}\n", "B".repeat(80));
+        let entry3 = format!("[t3] {}\n", "C".repeat(80));
+
+        // Cap at 120 bytes so entry2 triggers rotation of entry1 to crash.log.1
+        append_crash_entry_to(&log, &entry1, 120).unwrap();
+        assert_eq!(fs::read_to_string(&log).unwrap(), entry1);
+
+        append_crash_entry_to(&log, &entry2, 120).unwrap();
+        let backup = rotated_backup_path(&log);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), entry1);
+        assert_eq!(fs::read_to_string(&log).unwrap(), entry2);
+
+        append_crash_entry_to(&log, &entry3, 120).unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), entry2);
+        assert_eq!(fs::read_to_string(&log).unwrap(), entry3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_with_retry_replaces_file_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "bf-rename-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let src = dir.join("a.tmp");
+        let dst = dir.join("b.lnk");
+        fs::write(&src, b"new-content").unwrap();
+        fs::write(&dst, b"old-content").unwrap();
+        rename_with_retry(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-content");
+        assert!(!src.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crash_log_path_ends_with_logs_crash_log() {
+        let p = crash_log_path();
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("crash.log"));
+        assert_eq!(
+            p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()),
+            Some("logs")
+        );
     }
 }

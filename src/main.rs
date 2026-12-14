@@ -3,7 +3,9 @@
 use bluefeather_translator::app;
 use bluefeather_translator::core::updater::cleanup_stale_update_files;
 use bluefeather_translator::core::PRODUCT_NAME;
-use bluefeather_translator::platform::lifecycle::{SingleInstance, StartupRegistration};
+use bluefeather_translator::platform::lifecycle::{
+    install_crash_hook, SingleInstance, StartupRegistration,
+};
 use bluefeather_translator::ui::dialogs::show_error;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::HiDpi::{
@@ -11,6 +13,8 @@ use windows::Win32::UI::HiDpi::{
 };
 
 fn main() {
+    install_crash_hook();
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }

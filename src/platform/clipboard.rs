@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Gdi::{
     HMETAFILE,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
-    GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
@@ -52,9 +52,72 @@ const BI_BITFIELDS_U32: u32 = 3;
 const BI_ALPHABITFIELDS_U32: u32 = 6;
 
 static CF_HTML_ID: OnceLock<u32> = OnceLock::new();
+static CF_PNG_ID: OnceLock<u32> = OnceLock::new();
+static CF_EXCLUDE_MONITOR_ID: OnceLock<u32> = OnceLock::new();
+static CF_CAN_INCLUDE_HISTORY_ID: OnceLock<u32> = OnceLock::new();
+static CF_CAN_UPLOAD_CLOUD_ID: OnceLock<u32> = OnceLock::new();
 
 fn cf_html() -> u32 {
     *CF_HTML_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("HTML Format")) })
+}
+
+fn cf_png() -> u32 {
+    *CF_PNG_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
+}
+
+fn cf_exclude_monitor() -> u32 {
+    *CF_EXCLUDE_MONITOR_ID.get_or_init(|| unsafe {
+        RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"))
+    })
+}
+
+fn cf_can_include_history() -> u32 {
+    *CF_CAN_INCLUDE_HISTORY_ID
+        .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) })
+}
+
+fn cf_can_upload_cloud() -> u32 {
+    *CF_CAN_UPLOAD_CLOUD_ID
+        .get_or_init(|| unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) })
+}
+
+/// Returns `true` if `exe_name` belongs to a Windows terminal emulator where synthesizing
+/// `Ctrl+C` would send `SIGINT` and terminate running foreground commands.
+pub fn is_terminal_process_name(exe_name: &str) -> bool {
+    matches!(
+        exe_name.trim().to_ascii_lowercase().as_str(),
+        "windowsterminal.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "conhost.exe"
+            | "mintty.exe"
+    )
+}
+
+unsafe fn set_clipboard_exclusion_markers() {
+    let zero_dword = 0u32.to_le_bytes();
+    for fmt in [
+        cf_exclude_monitor(),
+        cf_can_include_history(),
+        cf_can_upload_cloud(),
+    ] {
+        if fmt == 0 {
+            continue;
+        }
+        if let Ok(h) = alloc_global(&zero_dword) {
+            if SetClipboardData(fmt, HANDLE(h.0)).is_err() {
+                let _ = GlobalFree(h);
+            }
+        }
+    }
+}
+
+fn is_exclusion_marker_format(fmt: u32) -> bool {
+    fmt != 0
+        && (fmt == cf_exclude_monitor()
+            || fmt == cf_can_include_history()
+            || fmt == cf_can_upload_cloud())
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +490,11 @@ fn alloc_global(bytes: &[u8]) -> Result<HGLOBAL, String> {
     }
 }
 
-pub fn copy_formatted_text(hwnd: HWND, content: &RichText) -> Result<(), String> {
+fn copy_formatted_text_internal(
+    hwnd: HWND,
+    content: &RichText,
+    exclude_from_history: bool,
+) -> Result<(), String> {
     let mut wide: Vec<u16> = content
         .text
         .replace("\r\n", "\n")
@@ -454,6 +521,9 @@ pub fn copy_formatted_text(hwnd: HWND, content: &RichText) -> Result<(), String>
                     let _ = GlobalFree(h_html);
                 }
             }
+            if exclude_from_history {
+                set_clipboard_exclusion_markers();
+            }
         }
         Ok(())
     })();
@@ -461,6 +531,17 @@ pub fn copy_formatted_text(hwnd: HWND, content: &RichText) -> Result<(), String>
         let _ = CloseClipboard();
     }
     res
+}
+
+pub fn copy_formatted_text(hwnd: HWND, content: &RichText) -> Result<(), String> {
+    copy_formatted_text_internal(hwnd, content, false)
+}
+
+/// Write temporary clipboard text tagged with Windows clipboard-history / cloud-sync exclusion
+/// markers (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`,
+/// `CanUploadToCloudClipboard = 0`) so transient operations never pollute `Win+V`.
+pub fn copy_formatted_text_ephemeral(hwnd: HWND, content: &RichText) -> Result<(), String> {
+    copy_formatted_text_internal(hwnd, content, true)
 }
 
 fn display_format_kind(fmt: u32) -> u32 {
@@ -514,29 +595,23 @@ fn backup_clipboard() -> Result<HashMap<u32, HANDLE>, String> {
                 }
                 break;
             }
-            if fmt == CF_OWNERDISPLAY || (0x0200..=0x03FF).contains(&fmt) {
-                for (f, h) in duplicates {
-                    free_duplicate(f, h);
-                }
-                return Err("原剪贴板包含无法保留的应用专用格式。可以手动复制并粘贴待译文字。".into());
+            // Skip owner-display, private app formats, and transient history-exclusion markers
+            // individually instead of aborting the whole capture.
+            if fmt == CF_OWNERDISPLAY
+                || (0x0200..=0x03FF).contains(&fmt)
+                || is_exclusion_marker_format(fmt)
+            {
+                continue;
             }
             SetLastError(WIN32_ERROR(0));
             let Ok(data) = GetClipboardData(fmt) else {
-                if GetLastError().0 == 0 && fmt >= 0xC000 {
-                    let mut name = [0u16; 256];
-                    let n = GetClipboardFormatNameW(fmt, &mut name);
-                    if n > 0
-                        && String::from_utf16_lossy(&name[..n as usize])
-                            == "EnterpriseDataProtectionId"
-                    {
-                        continue;
-                    }
-                }
-                for (f, h) in duplicates {
-                    free_duplicate(f, h);
-                }
-                return Err("暂时无法备份原剪贴板。可以重试，或手动复制并粘贴待译文字。".into());
+                // Delayed-render / virtual / protected formats (e.g. Excel, Office, Photoshop,
+                // EnterpriseDataProtectionId) can legally return NULL; skip just this format.
+                continue;
             };
+            if data.is_invalid() {
+                continue;
+            }
             let kind = display_format_kind(fmt);
             let dup = if kind == CF_ENHMETAFILE {
                 let h = CopyEnhMetaFileW(HENHMETAFILE(data.0), None);
@@ -545,10 +620,8 @@ fn backup_clipboard() -> Result<HashMap<u32, HANDLE>, String> {
                 OleDuplicateData(data, CLIPBOARD_FORMAT(kind as u16), GMEM_MOVEABLE)
             };
             if dup.is_invalid() {
-                for (f, h) in duplicates {
-                    free_duplicate(f, h);
-                }
-                return Err("暂时无法备份原剪贴板。可以重试，或手动复制并粘贴待译文字。".into());
+                // Skip individual unduplicatable private/delayed formats rather than aborting.
+                continue;
             }
             duplicates.insert(fmt, dup);
         }
@@ -567,6 +640,9 @@ fn restore_clipboard(mut duplicates: HashMap<u32, HANDLE>) {
                     }
                 }
             }
+            // Mark the restored snapshot as excluded so Win+V and Cloud Clipboard do not
+            // record a duplicate entry whenever we restore the user's prior clipboard.
+            set_clipboard_exclusion_markers();
         }
         for (fmt, h) in duplicates {
             free_duplicate(fmt, h);
@@ -685,6 +761,13 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
     if target.0.is_null() || target_pid == std::process::id() {
         return Err("请先在目标应用中选中要翻译的文字。".into());
     }
+    let fg_app = crate::platform::theme::application_name(target);
+    if is_terminal_process_name(&fg_app) {
+        return Err(
+            "当前焦点位于终端窗口，为避免发送 Ctrl+C 中断正在运行的命令，已取消自动复制。请手动复制后粘贴翻译。"
+                .into(),
+        );
+    }
 
     open_clipboard_retry(owner_hwnd)?;
     let backup = backup_clipboard();
@@ -717,20 +800,32 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
     let deadline = Instant::now() + Duration::from_millis(850);
     let mut copied: Option<RichText> = None;
     let mut seq_after = seq_before;
+    let mut last_seq_checked = seq_before;
 
     while Instant::now() < deadline {
         let now_seq = unsafe { GetClipboardSequenceNumber() };
         if now_seq != seq_before {
             seq_after = now_seq;
-            let clip_owner_pid = window_pid(unsafe { GetClipboardOwner().unwrap_or_default() });
-            if (clip_owner_pid == 0 || clip_owner_pid == target_pid)
-                && open_clipboard_retry(owner_hwnd).is_ok() {
+            // Wait for CF_UNICODETEXT to actually be populated rather than breaking right after
+            // an app's EmptyClipboard() call bumps the sequence number.
+            let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() };
+            if has_text && now_seq != last_seq_checked {
+                let clip_owner_pid =
+                    window_pid(unsafe { GetClipboardOwner().unwrap_or_default() });
+                if clip_owner_pid != std::process::id()
+                    && open_clipboard_retry(owner_hwnd).is_ok()
+                {
                     copied = read_clipboard_rich();
+                    seq_after = unsafe { GetClipboardSequenceNumber() };
                     unsafe {
                         let _ = CloseClipboard();
                     }
-                    break;
+                    last_seq_checked = seq_after;
+                    if copied.is_some() {
+                        break;
+                    }
                 }
+            }
         }
         std::thread::sleep(Duration::from_millis(12));
     }
@@ -782,7 +877,7 @@ pub fn paste_replacement_to_foreground(
     }
     let duplicates = backup?;
 
-    if let Err(e) = copy_formatted_text(owner_hwnd, &RichText::plain(replacement)) {
+    if let Err(e) = copy_formatted_text_ephemeral(owner_hwnd, &RichText::plain(replacement)) {
         for (f, h) in duplicates {
             free_duplicate(f, h);
         }
@@ -867,6 +962,18 @@ fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
 }
 
 #[inline]
+fn blend_channel_over_white(c: u8, a: u8) -> u8 {
+    if a == 255 {
+        c
+    } else if a == 0 {
+        255
+    } else {
+        let a32 = a as u32;
+        ((c as u32 * a32 + 255 * (255 - a32) + 127) / 255) as u8
+    }
+}
+
+#[inline]
 fn rgb_to_gray(r: u8, g: u8, b: u8) -> u8 {
     ((29u32 * b as u32 + 150u32 * g as u32 + 77u32 * r as u32) >> 8) as u8
 }
@@ -903,9 +1010,16 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
     let height = abs_height as i32;
 
     // Color masks live at bytes 40..52 for BITMAPINFOHEADER+BI_BITFIELDS AND inside
-    // BITMAPV2/V3/V4/V5 headers at the exact same offsets (40..52).
-    let (r_mask, g_mask, b_mask, extra_mask_bytes) = match compression {
-        BI_RGB_U32 => (0x00FF_0000u32, 0x0000_FF00u32, 0x0000_00FFu32, 0usize),
+    // BITMAPV2/V3/V4/V5 headers at the exact same offsets (40..52), with alpha mask at 52..56.
+    let (r_mask, g_mask, b_mask, a_mask, extra_mask_bytes) = match compression {
+        BI_RGB_U32 => {
+            let a = if header_size >= 56 && dib.len() >= 56 {
+                read_le_u32(dib, 52)
+            } else {
+                0
+            };
+            (0x00FF_0000u32, 0x0000_FF00u32, 0x0000_00FFu32, a, 0usize)
+        }
         BI_BITFIELDS_U32 | BI_ALPHABITFIELDS_U32 => {
             if bpp != 32 {
                 return Err("暂不支持该位深的位域图像格式。".into());
@@ -927,6 +1041,12 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
             if r == 0 && g == 0 && b == 0 {
                 return Err("剪贴板图像色彩掩码无效。".into());
             }
+            let a = if (compression == BI_ALPHABITFIELDS_U32 || header_size >= 56) && dib.len() >= 56
+            {
+                read_le_u32(dib, 52)
+            } else {
+                0
+            };
             let extra = if header_size == 40 {
                 if compression == BI_ALPHABITFIELDS_U32 {
                     16
@@ -936,7 +1056,7 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
             } else {
                 0
             };
-            (r, g, b, extra)
+            (r, g, b, a, extra)
         }
         _ => return Err("暂不支持该压缩格式的剪贴板图像。".into()),
     };
@@ -1010,20 +1130,70 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
         32 => {
             let standard_bgra = compression == BI_RGB_U32
                 || (r_mask == 0x00FF_0000 && g_mask == 0x0000_FF00 && b_mask == 0x0000_00FF);
+            let standard_alpha = a_mask == 0xFF00_0000;
+
+            // Only composite alpha over white when an explicit alpha mask is present and
+            // the alpha channel is meaningful (ignoring legacy GDI DIBV5 captures where
+            // RGB has real pixels while every alpha byte was left uninitialized at 0).
+            let use_alpha = if a_mask != 0 {
+                let mut any_nonzero_alpha = false;
+                let mut any_nonzero_rgb = false;
+                'scan: for y in 0..h_usize {
+                    let row = &dib[pixel_offset + y * row_stride..][..w_usize * 4];
+                    for px in row.as_chunks::<4>().0 {
+                        let (r, g, b, a) = if standard_bgra && standard_alpha {
+                            (px[2], px[1], px[0], px[3])
+                        } else {
+                            let word = u32::from_le_bytes(*px);
+                            (
+                                extract_masked_channel(word, r_mask),
+                                extract_masked_channel(word, g_mask),
+                                extract_masked_channel(word, b_mask),
+                                extract_masked_channel(word, a_mask),
+                            )
+                        };
+                        if a != 0 {
+                            any_nonzero_alpha = true;
+                            break 'scan;
+                        }
+                        if r != 0 || g != 0 || b != 0 {
+                            any_nonzero_rgb = true;
+                        }
+                    }
+                }
+                any_nonzero_alpha || !any_nonzero_rgb
+            } else {
+                false
+            };
+
             for y in 0..h_usize {
                 let src_y = if top_down { y } else { h_usize - 1 - y };
                 let row = &dib[pixel_offset + src_y * row_stride..][..w_usize * 4];
                 let dst = &mut gray[y * w_usize..(y + 1) * w_usize];
-                if standard_bgra {
+                if standard_bgra && (!use_alpha || standard_alpha) {
                     for (d, px) in dst.iter_mut().zip(row.as_chunks::<4>().0) {
-                        *d = rgb_to_gray(px[2], px[1], px[0]);
+                        if use_alpha {
+                            let a = px[3];
+                            let r = blend_channel_over_white(px[2], a);
+                            let g = blend_channel_over_white(px[1], a);
+                            let b = blend_channel_over_white(px[0], a);
+                            *d = rgb_to_gray(r, g, b);
+                        } else {
+                            *d = rgb_to_gray(px[2], px[1], px[0]);
+                        }
                     }
                 } else {
                     for (d, px) in dst.iter_mut().zip(row.as_chunks::<4>().0) {
                         let word = u32::from_le_bytes(*px);
-                        let r = extract_masked_channel(word, r_mask);
-                        let g = extract_masked_channel(word, g_mask);
-                        let b = extract_masked_channel(word, b_mask);
+                        let mut r = extract_masked_channel(word, r_mask);
+                        let mut g = extract_masked_channel(word, g_mask);
+                        let mut b = extract_masked_channel(word, b_mask);
+                        if use_alpha {
+                            let a = extract_masked_channel(word, a_mask);
+                            r = blend_channel_over_white(r, a);
+                            g = blend_channel_over_white(g, a);
+                            b = blend_channel_over_white(b, a);
+                        }
                         *d = rgb_to_gray(r, g, b);
                     }
                 }
@@ -1050,22 +1220,47 @@ pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
     Ok((width, height, gray))
 }
 
-/// Read an image (`CF_DIB` / `CF_DIBV5`) from the Windows clipboard and convert it
+/// Read an image (`PNG`, `CF_DIBV5`, or `CF_DIB`) from the Windows clipboard and convert it
 /// directly into top-down 8-bit grayscale `(width, height, Vec<u8>)`.
 ///
-/// Returns `Ok(None)` when the clipboard does not currently hold a DIB image.
+/// Returns `Ok(None)` when the clipboard does not currently hold an image.
 pub fn read_clipboard_image_gray(
     owner_hwnd: HWND,
 ) -> Result<Option<(i32, i32, Vec<u8>)>, String> {
+    let png_fmt = cf_png();
+    let has_png = png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt).is_ok() };
     let has_dibv5 = unsafe { IsClipboardFormatAvailable(CF_DIBV5).is_ok() };
     let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB).is_ok() };
-    if !has_dibv5 && !has_dib {
+    if !has_png && !has_dibv5 && !has_dib {
         return Ok(None);
     }
 
     open_clipboard_retry(owner_hwnd)?;
     let res = (|| -> Result<Option<(i32, i32, Vec<u8>)>, String> {
         let mut last_err: Option<String> = None;
+
+        // Prefer registered "PNG" format when available (preserves full alpha metadata cleanly).
+        if png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt).is_ok() } {
+            if let Ok(handle) = unsafe { GetClipboardData(png_fmt) } {
+                let hg = HGLOBAL(handle.0);
+                let size = unsafe { GlobalSize(hg) };
+                if size >= 8 {
+                    let ptr = unsafe { GlobalLock(hg) };
+                    if !ptr.is_null() {
+                        let png_bytes = unsafe {
+                            let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
+                            let _ = GlobalUnlock(hg);
+                            bytes
+                        };
+                        match crate::platform::screenshot::decode_image_bytes_gray(&png_bytes) {
+                            Ok(img) => return Ok(Some(img)),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                }
+            }
+        }
+
         for fmt in [CF_DIBV5, CF_DIB] {
             if unsafe { IsClipboardFormatAvailable(fmt).is_err() } {
                 continue;
@@ -1105,4 +1300,78 @@ pub fn read_clipboard_image_gray(
         let _ = CloseClipboard();
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_process_guard_detects_all_common_windows_terminals() {
+        for exe in [
+            "windowsterminal.exe",
+            "WindowsTerminal.exe",
+            "CMD.EXE",
+            "powershell.exe",
+            "pwsh.exe",
+            "conhost.exe",
+            "mintty.exe",
+        ] {
+            assert!(
+                is_terminal_process_name(exe),
+                "expected `{exe}` to be guarded as a terminal"
+            );
+        }
+        for exe in ["notepad.exe", "msedge.exe", "code.exe", "winword.exe", ""] {
+            assert!(
+                !is_terminal_process_name(exe),
+                "did not expect `{exe}` to be treated as a terminal"
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_history_exclusion_formats_register_successfully() {
+        assert_ne!(cf_exclude_monitor(), 0);
+        assert_ne!(cf_can_include_history(), 0);
+        assert_ne!(cf_can_upload_cloud(), 0);
+        assert!(is_exclusion_marker_format(cf_exclude_monitor()));
+        assert!(is_exclusion_marker_format(cf_can_include_history()));
+        assert!(is_exclusion_marker_format(cf_can_upload_cloud()));
+        assert!(!is_exclusion_marker_format(CF_UNICODETEXT));
+    }
+
+    #[test]
+    fn dibv5_composites_transparent_pixels_over_white_and_preserves_uninitialized_gdi_alpha() {
+        let make_v5 = |pixels: &[[u8; 4]]| -> Vec<u8> {
+            let mut dib = vec![0u8; 124];
+            dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+            dib[4..8].copy_from_slice(&(pixels.len() as i32).to_le_bytes());
+            dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+            dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+            dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+            dib[16..20].copy_from_slice(&BI_BITFIELDS_U32.to_le_bytes());
+            dib[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes()); // R
+            dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes()); // G
+            dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes()); // B
+            dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
+            for px in pixels {
+                dib.extend_from_slice(px);
+            }
+            dib
+        };
+
+        // Dark text (0,0,0,255) on transparent background (0,0,0,0) + 50% black (0,0,0,128)
+        let transparent = make_v5(&[[0, 0, 0, 255], [0, 0, 0, 0], [0, 0, 0, 128]]);
+        let (w, h, gray) = dib_bytes_to_gray(&transparent).unwrap();
+        assert_eq!((w, h), (3, 1));
+        assert_eq!(gray[0], 0);
+        assert_eq!(gray[1], 255);
+        assert!((gray[2] as i32 - 127).abs() <= 1, "got {}", gray[2]);
+
+        // Legacy GDI DIBV5 with RGB colors but every alpha byte left 0 must NOT blank to white
+        let legacy_gdi = make_v5(&[[0, 0, 255, 0], [0, 255, 0, 0]]);
+        let (_, _, g2) = dib_bytes_to_gray(&legacy_gdi).unwrap();
+        assert_eq!(g2, vec![76, 149]);
+    }
 }

@@ -1,12 +1,20 @@
 //! Blocking Win32 global hotkey manager (`GetMessageW` — 0.00% idle CPU!).
+//!
+//! Registers each hotkey slot independently so a single conflict never disables
+//! the other hotkeys or kills the listener thread, supports temporary `suspend()`
+//! / `resume()` for hotkey recording dialogs, and enforces bounded timeouts on all
+//! cross-thread commands so the UI thread can never deadlock.
 
-use crate::core::config::InteractionSettings;
+use crate::core::config::{Hotkey, InteractionSettings};
 use crate::core::rich_text::RichText;
 use crate::platform::clipboard::{
     capture_foreground_selection, capture_foreground_selection_with_hwnd,
 };
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -24,7 +32,63 @@ const ID_SELECTION: i32 = 1;
 const ID_SCREENSHOT: i32 = 2;
 const ID_REPLACE: i32 = 3;
 const ID_OCR_ONLY: i32 = 4;
-const WM_RECONFIGURE: u32 = WM_APP + 10;
+const WM_HOTKEY_CMD: u32 = WM_APP + 10;
+const CMD_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Identifies one of the 4 global hotkey slots managed by [`HotkeyManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeySlot {
+    Selection,
+    Screenshot,
+    ReplaceSelection,
+    OcrOnly,
+}
+
+impl HotkeySlot {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Selection => "划词快捷键翻译",
+            Self::Screenshot => "截屏翻译",
+            Self::ReplaceSelection => "选区译文替换",
+            Self::OcrOnly => "截屏识字（仅复制）",
+        }
+    }
+}
+
+/// Details about a single hotkey slot that failed to register due to a conflict.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyConflict {
+    pub slot: HotkeySlot,
+    pub label: String,
+}
+
+/// Outcome of independently registering all 4 global hotkey slots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HotkeyRegistrationReport {
+    pub registered: Vec<HotkeySlot>,
+    pub conflicts: Vec<HotkeyConflict>,
+}
+
+impl HotkeyRegistrationReport {
+    pub fn has_conflicts(&self) -> bool {
+        !self.conflicts.is_empty()
+    }
+
+    pub fn conflict_summary(&self) -> Option<String> {
+        if self.conflicts.is_empty() {
+            return None;
+        }
+        let items: Vec<String> = self
+            .conflicts
+            .iter()
+            .map(|c| format!("{}（{}）", c.slot.display_name(), c.label))
+            .collect();
+        Some(format!(
+            "以下全局快捷键已被其他程序占用，请在设置中修改：{}",
+            items.join("、")
+        ))
+    }
+}
 
 pub enum HotkeyEvent {
     Selection { text: RichText, x: i32, y: i32 },
@@ -35,23 +99,60 @@ pub enum HotkeyEvent {
     ReplaceError { message: String, x: i32, y: i32 },
 }
 
-type PendingConfigSlot =
-    Arc<Mutex<Option<(InteractionSettings, mpsc::Sender<Result<(), String>>)>>>;
+enum HotkeyCmd {
+    Reconfigure {
+        settings: Box<InteractionSettings>,
+        reply: mpsc::Sender<HotkeyRegistrationReport>,
+    },
+    Suspend {
+        reply: mpsc::Sender<()>,
+    },
+    Resume {
+        reply: mpsc::Sender<HotkeyRegistrationReport>,
+    },
+}
+
+type CmdQueue = Arc<Mutex<VecDeque<(u64, HotkeyCmd)>>>;
 
 pub struct HotkeyManager {
     thread_id: u32,
-    pending_config: PendingConfigSlot,
+    next_cmd_id: AtomicU64,
+    pending_cmds: CmdQueue,
+    last_report: Arc<Mutex<HotkeyRegistrationReport>>,
+    suspended: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl HotkeyManager {
+    /// Start the global hotkey thread, registering each hotkey independently.
+    ///
+    /// Keeps the listener thread alive even when one or more hotkeys conflict so
+    /// non-conflicting hotkeys remain active and Settings can call `reconfigure()` later.
+    /// Query [`Self::last_report`] or [`Self::conflicts`] to inspect any startup conflicts.
     pub fn start<F>(settings: InteractionSettings, on_event: F) -> Result<Self, String>
     where
         F: Fn(HotkeyEvent) + Send + 'static,
     {
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
-        let pending_config: PendingConfigSlot = Arc::new(Mutex::new(None));
-        let pending_bg = Arc::clone(&pending_config);
+        Self::start_with_report(settings, on_event).map(|(mgr, _)| mgr)
+    }
+
+    /// Start the global hotkey thread and immediately return both the manager and its
+    /// initial [`HotkeyRegistrationReport`].
+    pub fn start_with_report<F>(
+        settings: InteractionSettings,
+        on_event: F,
+    ) -> Result<(Self, HotkeyRegistrationReport), String>
+    where
+        F: Fn(HotkeyEvent) + Send + 'static,
+    {
+        let (ready_tx, ready_rx) =
+            mpsc::channel::<Result<(u32, HotkeyRegistrationReport), String>>();
+        let pending_cmds: CmdQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let pending_bg = Arc::clone(&pending_cmds);
+        let last_report = Arc::new(Mutex::new(HotkeyRegistrationReport::default()));
+        let report_bg = Arc::clone(&last_report);
+        let suspended = Arc::new(AtomicBool::new(false));
+        let suspended_bg = Arc::clone(&suspended);
 
         let worker = thread::Builder::new()
             .name("win32-hotkeys".into())
@@ -77,15 +178,15 @@ impl HotkeyManager {
                 .unwrap_or_default();
 
                 let mut active = settings;
-                if let Err(e) = register_all(hwnd, &active) {
-                    let _ = DestroyWindow(hwnd);
-                    let _ = ready_tx.send(Err(e));
-                    return;
-                }
-                let _ = ready_tx.send(Ok(tid));
+                let initial_report = register_independent(hwnd, &active);
+                *report_bg.lock().unwrap_or_else(|e| e.into_inner()) = initial_report.clone();
+                let _ = ready_tx.send(Ok((tid, initial_report)));
 
                 while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                     if msg.message == WM_HOTKEY {
+                        if suspended_bg.load(Ordering::Acquire) {
+                            continue;
+                        }
                         match msg.wParam.0 as i32 {
                             ID_SELECTION => {
                                 let mut pt = POINT::default();
@@ -130,17 +231,42 @@ impl HotkeyManager {
                             }
                             _ => {}
                         }
-                    } else if msg.message == WM_RECONFIGURE {
-                        if let Some((next, reply)) = pending_bg.lock().unwrap().take() {
-                            unregister_all(hwnd);
-                            match register_all(hwnd, &next) {
-                                Ok(()) => {
-                                    active = next;
-                                    let _ = reply.send(Ok(()));
+                    } else if msg.message == WM_HOTKEY_CMD {
+                        loop {
+                            let next_cmd = {
+                                let mut q = pending_bg.lock().unwrap_or_else(|e| e.into_inner());
+                                q.pop_front()
+                            };
+                            let Some((_, cmd)) = next_cmd else {
+                                break;
+                            };
+                            match cmd {
+                                HotkeyCmd::Reconfigure { settings, reply } => {
+                                    active = *settings;
+                                    let report = if suspended_bg.load(Ordering::Acquire) {
+                                        unregister_all(hwnd);
+                                        HotkeyRegistrationReport::default()
+                                    } else {
+                                        unregister_all(hwnd);
+                                        let r = register_independent(hwnd, &active);
+                                        *report_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            r.clone();
+                                        r
+                                    };
+                                    let _ = reply.send(report);
                                 }
-                                Err(e) => {
-                                    let _ = register_all(hwnd, &active);
-                                    let _ = reply.send(Err(e));
+                                HotkeyCmd::Suspend { reply } => {
+                                    suspended_bg.store(true, Ordering::Release);
+                                    unregister_all(hwnd);
+                                    let _ = reply.send(());
+                                }
+                                HotkeyCmd::Resume { reply } => {
+                                    suspended_bg.store(false, Ordering::Release);
+                                    unregister_all(hwnd);
+                                    let report = register_independent(hwnd, &active);
+                                    *report_bg.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        report.clone();
+                                    let _ = reply.send(report);
                                 }
                             }
                         }
@@ -156,24 +282,105 @@ impl HotkeyManager {
             })
             .map_err(|_| "无法启动快捷键监听线程。".to_string())?;
 
-        let thread_id = ready_rx
-            .recv()
-            .map_err(|_| "快捷键监听初始化失败。".to_string())??;
-        Ok(Self {
+        let (thread_id, report) = ready_rx
+            .recv_timeout(CMD_TIMEOUT)
+            .map_err(|_| "快捷键监听初始化超时。".to_string())??;
+        let mgr = Self {
             thread_id,
-            pending_config,
+            next_cmd_id: AtomicU64::new(1),
+            pending_cmds,
+            last_report,
+            suspended,
             worker: Some(worker),
-        })
+        };
+        Ok((mgr, report))
     }
 
-    pub fn reconfigure(&self, settings: InteractionSettings) -> Result<(), String> {
-        let (tx, rx) = mpsc::channel();
-        *self.pending_config.lock().unwrap() = Some((settings, tx));
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_RECONFIGURE, WPARAM(0), LPARAM(0));
+    fn send_cmd<R>(
+        &self,
+        build: impl FnOnce(mpsc::Sender<R>) -> HotkeyCmd,
+        timeout_err: &str,
+    ) -> Result<R, String> {
+        if self.thread_id == 0 {
+            return Err("快捷键监听线程未运行。".into());
         }
-        rx.recv()
-            .map_err(|_| "更新快捷键超时。".to_string())?
+        let (tx, rx) = mpsc::channel();
+        let cmd_id = self.next_cmd_id.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut q = self.pending_cmds.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back((cmd_id, build(tx)));
+        }
+        let posted = unsafe { PostThreadMessageW(self.thread_id, WM_HOTKEY_CMD, WPARAM(0), LPARAM(0)) };
+        if posted.is_err() {
+            // Immediately drop our queued sender so nothing lingers if the worker died.
+            self.drop_pending_cmd(cmd_id);
+            return Err("快捷键监听线程已停止，无法更新快捷键。".into());
+        }
+        match rx.recv_timeout(CMD_TIMEOUT) {
+            Ok(val) => Ok(val),
+            Err(_) => {
+                self.drop_pending_cmd(cmd_id);
+                Err(timeout_err.into())
+            }
+        }
+    }
+
+    fn drop_pending_cmd(&self, cmd_id: u64) {
+        let mut q = self.pending_cmds.lock().unwrap_or_else(|e| e.into_inner());
+        q.retain(|(id, _)| *id != cmd_id);
+    }
+
+    /// Return the most recent independent hotkey registration report.
+    pub fn last_report(&self) -> HotkeyRegistrationReport {
+        self.last_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Convenience helper returning any currently conflicted hotkey slots.
+    pub fn conflicts(&self) -> Vec<HotkeyConflict> {
+        self.last_report().conflicts
+    }
+
+    /// Whether global hotkeys are currently suspended (e.g. while recording new shortcuts).
+    pub fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::Acquire)
+    }
+
+    /// Re-register all 4 hotkeys independently and return the detailed conflict report.
+    pub fn reconfigure_with_report(
+        &self,
+        settings: InteractionSettings,
+    ) -> Result<HotkeyRegistrationReport, String> {
+        self.send_cmd(
+            |reply| HotkeyCmd::Reconfigure {
+                settings: Box::new(settings),
+                reply,
+            },
+            "更新快捷键超时。",
+        )
+    }
+
+    /// Backwards-compatible reconfigure entry point. Registers non-conflicting slots
+    /// independently and returns `Err(summary)` if any slot conflicted.
+    pub fn reconfigure(&self, settings: InteractionSettings) -> Result<(), String> {
+        let report = self.reconfigure_with_report(settings)?;
+        if let Some(summary) = report.conflict_summary() {
+            Err(summary)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Temporarily unregister all global hotkeys (e.g. while a Settings hotkey recorder is open).
+    pub fn suspend(&self) -> Result<(), String> {
+        self.send_cmd(|reply| HotkeyCmd::Suspend { reply }, "暂停快捷键超时。")
+    }
+
+    /// Re-register all configured global hotkeys after [`Self::suspend`].
+    pub fn resume(&self) -> Result<HotkeyRegistrationReport, String> {
+        self.send_cmd(|reply| HotkeyCmd::Resume { reply }, "恢复快捷键超时。")
     }
 }
 
@@ -183,27 +390,37 @@ unsafe fn unregister_all(hwnd: HWND) {
     }
 }
 
-unsafe fn register_all(hwnd: HWND, s: &InteractionSettings) -> Result<(), String> {
+fn register_entries_with<F>(
+    s: &InteractionSettings,
+    mut register_one: F,
+) -> HotkeyRegistrationReport
+where
+    F: FnMut(i32, &Hotkey) -> bool,
+{
     let entries = [
-        (ID_SELECTION, &s.selection),
-        (ID_SCREENSHOT, &s.screenshot),
-        (ID_REPLACE, &s.replace_selection),
-        (ID_OCR_ONLY, &s.ocr_only),
+        (ID_SELECTION, HotkeySlot::Selection, &s.selection),
+        (ID_SCREENSHOT, HotkeySlot::Screenshot, &s.screenshot),
+        (ID_REPLACE, HotkeySlot::ReplaceSelection, &s.replace_selection),
+        (ID_OCR_ONLY, HotkeySlot::OcrOnly, &s.ocr_only),
     ];
-    let mut registered = Vec::with_capacity(entries.len());
-    for (id, hk) in entries {
-        if RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(hk.win32_modifiers()), hk.vk()).is_err() {
-            for prev_id in registered {
-                let _ = UnregisterHotKey(hwnd, prev_id);
-            }
-            return Err(format!(
-                "全局快捷键 {} 已被其他程序占用，请在设置中修改。",
-                hk.label()
-            ));
+    let mut report = HotkeyRegistrationReport::default();
+    for (id, slot, hk) in entries {
+        if register_one(id, hk) {
+            report.registered.push(slot);
+        } else {
+            report.conflicts.push(HotkeyConflict {
+                slot,
+                label: hk.label(),
+            });
         }
-        registered.push(id);
     }
-    Ok(())
+    report
+}
+
+unsafe fn register_independent(hwnd: HWND, s: &InteractionSettings) -> HotkeyRegistrationReport {
+    register_entries_with(s, |id, hk| {
+        RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(hk.win32_modifiers()), hk.vk()).is_ok()
+    })
 }
 
 impl Drop for HotkeyManager {
@@ -216,5 +433,111 @@ impl Drop for HotkeyManager {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn independent_registration_keeps_non_conflicting_slots_and_reports_conflicts() {
+        let settings = InteractionSettings::default();
+        // Simulate 1 conflicting slot (ID_OCR_ONLY) while the other 3 succeed.
+        let report = register_entries_with(&settings, |id, _hk| id != ID_OCR_ONLY);
+        assert_eq!(
+            report.registered,
+            vec![
+                HotkeySlot::Selection,
+                HotkeySlot::Screenshot,
+                HotkeySlot::ReplaceSelection,
+            ]
+        );
+        assert_eq!(report.conflicts.len(), 1);
+        assert_eq!(report.conflicts[0].slot, HotkeySlot::OcrOnly);
+        assert_eq!(report.conflicts[0].label, settings.ocr_only.label());
+        assert!(report.has_conflicts());
+        let summary = report.conflict_summary().expect("expected conflict summary");
+        assert!(summary.contains("截屏识字"));
+        assert!(summary.contains(&settings.ocr_only.label()));
+
+        // Even when all 4 conflict, report captures all 4 without panicking.
+        let all_fail = register_entries_with(&settings, |_, _| false);
+        assert!(all_fail.registered.is_empty());
+        assert_eq!(all_fail.conflicts.len(), 4);
+        assert!(all_fail.has_conflicts());
+
+        // When all 4 succeed, no conflicts reported.
+        let all_ok = register_entries_with(&settings, |_, _| true);
+        assert_eq!(all_ok.registered.len(), 4);
+        assert!(!all_ok.has_conflicts());
+        assert_eq!(all_ok.conflict_summary(), None);
+    }
+
+    #[test]
+    fn reconfigure_and_suspend_never_deadlock_when_worker_is_dead() {
+        // Construct a manager pointing at a non-existent thread ID (no live worker).
+        let dead = HotkeyManager {
+            thread_id: u32::MAX - 7,
+            next_cmd_id: AtomicU64::new(1),
+            pending_cmds: Arc::new(Mutex::new(VecDeque::new())),
+            last_report: Arc::new(Mutex::new(HotkeyRegistrationReport::default())),
+            suspended: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        let start = Instant::now();
+        let err = dead
+            .reconfigure(InteractionSettings::default())
+            .expect_err("dead worker must return Err");
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(!err.is_empty());
+        // Queued command (and its Sender) must have been cleaned up immediately.
+        assert!(dead.pending_cmds.lock().unwrap().is_empty());
+
+        assert!(dead.suspend().is_err());
+        assert!(dead.resume().is_err());
+        assert!(dead.pending_cmds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hotkey_manager_start_suspend_resume_and_reconfigure_roundtrip() {
+        // Use obscure F20-F23 + Ctrl+Alt+Shift combinations so tests never clash with desktop apps.
+        let mut settings = InteractionSettings::default();
+        let mods = vec!["Ctrl".into(), "Alt".into(), "Shift".into()];
+        settings.selection = Hotkey {
+            modifiers: mods.clone(),
+            key: "F20".into(),
+        };
+        settings.screenshot = Hotkey {
+            modifiers: mods.clone(),
+            key: "F21".into(),
+        };
+        settings.replace_selection = Hotkey {
+            modifiers: mods.clone(),
+            key: "F22".into(),
+        };
+        settings.ocr_only = Hotkey {
+            modifiers: mods.clone(),
+            key: "F23".into(),
+        };
+
+        let (mgr, initial) = HotkeyManager::start_with_report(settings.clone(), |_| {})
+            .expect("hotkey manager should start cleanly");
+        assert_eq!(initial.registered.len() + initial.conflicts.len(), 4);
+        assert!(!mgr.is_suspended());
+
+        mgr.suspend().expect("suspend should succeed");
+        assert!(mgr.is_suspended());
+
+        let resumed = mgr.resume().expect("resume should succeed");
+        assert!(!mgr.is_suspended());
+        assert_eq!(resumed.registered.len() + resumed.conflicts.len(), 4);
+
+        let reconf = mgr
+            .reconfigure_with_report(settings)
+            .expect("reconfigure_with_report should succeed");
+        assert_eq!(reconf.registered.len() + reconf.conflicts.len(), 4);
+        assert_eq!(mgr.last_report(), reconf);
     }
 }

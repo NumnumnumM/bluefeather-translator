@@ -4,11 +4,15 @@
 
 use crate::core::backend::MAX_DOCUMENT_CHARS;
 use crate::core::rich_text::{InlineStyle, RichText, StyleSpan};
+use std::path::Path;
 use std::time::{Duration, Instant};
-use windows::core::Interface;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::core::{Interface, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
@@ -26,16 +30,103 @@ const MAX_FORMAT_RUNS: usize = 48;
 const FORMAT_BUDGET: Duration = Duration::from_millis(350);
 const WALK_BUDGET: Duration = Duration::from_millis(650);
 
+/// Returns `true` iff `CoInitializeEx` returned `S_OK` (0) or `S_FALSE` (1),
+/// meaning this thread's COM initialization count was incremented and must be balanced
+/// by `CoUninitialize()`. Negative errors such as `RPC_E_CHANGED_MODE` MUST NOT uninit.
+fn com_hr_needs_uninit(hr: i32) -> bool {
+    hr == 0 || hr == 1
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_mta() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: com_hr_needs_uninit(hr.0),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn process_name_for_pid(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default()
+    }
+}
+
+/// Decide whether a UIA element owned by `elem_pid` (`elem_exe`) belongs to the target foreground
+/// window `target_pid` (`target_exe`), allowing cross-process UWP hosts (`ApplicationFrameHost.exe`)
+/// and embedded WebView2 content (`msedgewebview2.exe`) while always rejecting our own process.
+fn pid_matches_or_hosted(
+    target_pid: u32,
+    target_exe: &str,
+    elem_pid: u32,
+    elem_exe: &str,
+    self_pid: u32,
+) -> bool {
+    if elem_pid != 0 && elem_pid == self_pid {
+        return false;
+    }
+    if target_pid == 0 || elem_pid == target_pid {
+        return true;
+    }
+    if target_exe.eq_ignore_ascii_case("applicationframehost.exe") {
+        return true;
+    }
+    if elem_exe.eq_ignore_ascii_case("msedgewebview2.exe") {
+        return true;
+    }
+    false
+}
+
 pub struct UiaReader {
     automation: IUIAutomation2,
     walker: IUIAutomationTreeWalker,
     mixed_value: Option<windows::core::IUnknown>,
+    // Declared LAST so COM interface pointers release before `CoUninitialize()` runs.
+    _com: ComGuard,
 }
 
 impl UiaReader {
     pub fn new() -> Result<Self, String> {
+        let com = ComGuard::init_mta();
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let automation: IUIAutomation2 =
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
                     .map_err(|_| "无法连接 Windows 辅助功能。".to_string())?;
@@ -50,6 +141,7 @@ impl UiaReader {
                 automation,
                 walker,
                 mixed_value,
+                _com: com,
             })
         }
     }
@@ -104,10 +196,14 @@ impl UiaReader {
         rich: bool,
     ) -> (Option<RichText>, bool) {
         let deadline = Instant::now() + WALK_BUDGET;
+        let self_pid = std::process::id();
         let mut target_pid = 0u32;
         unsafe {
             GetWindowThreadProcessId(HWND(target_hwnd as _), Some(&mut target_pid));
         }
+        let target_exe = process_name_for_pid(target_pid);
+        let mut cached_elem_pid: u32 = 0;
+        let mut cached_elem_exe = String::new();
         for _ in 0..MAX_ANCESTORS {
             let Some(el) = current.take() else {
                 break;
@@ -119,7 +215,20 @@ impl UiaReader {
             }
             if target_pid != 0 {
                 if let Ok(pid) = unsafe { el.CurrentProcessId() } {
-                    if pid as u32 != target_pid {
+                    let elem_pid = pid as u32;
+                    let elem_exe = if elem_pid == target_pid
+                        || target_exe.eq_ignore_ascii_case("applicationframehost.exe")
+                    {
+                        ""
+                    } else {
+                        if elem_pid != cached_elem_pid {
+                            cached_elem_pid = elem_pid;
+                            cached_elem_exe = process_name_for_pid(elem_pid);
+                        }
+                        cached_elem_exe.as_str()
+                    };
+                    if !pid_matches_or_hosted(target_pid, &target_exe, elem_pid, elem_exe, self_pid)
+                    {
                         break;
                     }
                 }
@@ -351,10 +460,49 @@ impl UiaReader {
     }
 }
 
-impl Drop for UiaReader {
-    fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn com_hr_needs_uninit_matches_only_s_ok_and_s_false() {
+        assert!(com_hr_needs_uninit(0)); // S_OK
+        assert!(com_hr_needs_uninit(1)); // S_FALSE
+        assert!(!com_hr_needs_uninit(0x8001_0106u32 as i32)); // RPC_E_CHANGED_MODE
+        assert!(!com_hr_needs_uninit(0x8007_000Eu32 as i32)); // E_OUTOFMEMORY
+        assert!(!com_hr_needs_uninit(-1));
+    }
+
+    #[test]
+    fn pid_matches_or_hosted_allows_uwp_and_webview2_but_rejects_unrelated_and_self() {
+        let self_pid = 9999;
+        // Same PID always allowed (unless self)
+        assert!(pid_matches_or_hosted(100, "notepad.exe", 100, "notepad.exe", self_pid));
+        // Unrelated cross-process element rejected
+        assert!(!pid_matches_or_hosted(100, "notepad.exe", 200, "explorer.exe", self_pid));
+        // UWP frame host allows child UWP app PID
+        assert!(pid_matches_or_hosted(
+            100,
+            "ApplicationFrameHost.exe",
+            300,
+            "systemsettings.exe",
+            self_pid
+        ));
+        // Desktop host embedding WebView2 allows msedgewebview2.exe elements
+        assert!(pid_matches_or_hosted(
+            100,
+            "olk.exe",
+            400,
+            "msedgewebview2.exe",
+            self_pid
+        ));
+        // Own process PID is always rejected even under ApplicationFrameHost
+        assert!(!pid_matches_or_hosted(
+            100,
+            "applicationframehost.exe",
+            self_pid,
+            "bluefeather-translator.exe",
+            self_pid
+        ));
     }
 }

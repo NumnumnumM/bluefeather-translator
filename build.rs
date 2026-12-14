@@ -70,14 +70,27 @@ fn ver_block(key: &str, value_type: u16, value: &[u8], children: &[Vec<u8>]) -> 
     b
 }
 
+fn parse_pkg_version(ver: &str) -> (u16, u16, u16, u16) {
+    let core = ver.split(['-', '+']).next().unwrap_or(ver);
+    let mut parts = core.split('.');
+    let major = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+    (major, minor, patch, 0)
+}
+
 fn build_version_info() -> Vec<u8> {
+    let (major, minor, patch, build) = parse_pkg_version(env!("CARGO_PKG_VERSION"));
+    let ver_ms = ((major as u32) << 16) | (minor as u32);
+    let ver_ls = ((patch as u32) << 16) | (build as u32);
+
     let mut fixed = Vec::new();
     push_u32(&mut fixed, 0xFEEF04BD);
     push_u32(&mut fixed, 0x00010000);
-    push_u32(&mut fixed, (2 << 16) | 3); // 2.3
-    push_u32(&mut fixed, 0);             // .0.0
-    push_u32(&mut fixed, (2 << 16) | 3);
-    push_u32(&mut fixed, 0);
+    push_u32(&mut fixed, ver_ms); // dwFileVersionMS
+    push_u32(&mut fixed, ver_ls); // dwFileVersionLS
+    push_u32(&mut fixed, ver_ms); // dwProductVersionMS
+    push_u32(&mut fixed, ver_ls); // dwProductVersionLS
     push_u32(&mut fixed, 0x3F);
     push_u32(&mut fixed, 0);
     push_u32(&mut fixed, 0x00040004);
@@ -310,6 +323,7 @@ fn insert_ico(tree: &mut BTreeMap<u32, BTreeMap<u32, BTreeMap<u32, Vec<u8>>>>, i
 fn main() {
     println!("cargo:rerun-if-changed=assets/translator.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
