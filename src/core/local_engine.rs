@@ -97,13 +97,13 @@ extern "system" {
     fn CloseHandle(h_object: *mut c_void) -> i32;
 }
 
-struct KillOnCloseJob(*mut c_void);
+pub(crate) struct KillOnCloseJob(*mut c_void);
 
 unsafe impl Send for KillOnCloseJob {}
 unsafe impl Sync for KillOnCloseJob {}
 
 impl KillOnCloseJob {
-    fn assign(process: &Child) -> Option<Self> {
+    pub(crate) fn assign(process: &Child) -> Option<Self> {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {
@@ -999,7 +999,7 @@ impl Drop for LocalEngine {
 
 /// Drain `llama-server.exe` stdout/stderr as raw bytes (`read_until(b'\n')` + `from_utf8_lossy`)
 /// so non-UTF-8/GBK Windows paths never abort pipe draining or break Vulkan GPU offload detection.
-fn drain_vulkan_confirmation<R: Read>(stream: R, confirmed: &AtomicBool) {
+pub(crate) fn drain_vulkan_confirmation<R: Read>(stream: R, confirmed: &AtomicBool) {
     let mut reader = BufReader::new(stream);
     let mut raw_line = Vec::new();
     loop {
@@ -1031,7 +1031,7 @@ fn drain_vulkan_confirmation<R: Read>(stream: R, confirmed: &AtomicBool) {
 
 /// Spawn a short-lived probe command with a strict wall-clock timeout and Job Object cleanup,
 /// draining both stdout (bounded) and stderr so pipes can never deadlock.
-fn run_command_with_timeout(
+pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
     cancel: Option<&AtomicBool>,

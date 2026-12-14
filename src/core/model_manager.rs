@@ -43,6 +43,91 @@ pub const MODEL_CATALOG: &[CatalogModel] = &[
     },
 ];
 
+/// Paired GGUF + multimodal projector specification for offline formula/document OCR
+/// powered by the bundled `llama-server.exe` + `mtmd.dll` + Vulkan runtime.
+#[derive(Debug, Clone, Copy)]
+pub struct LocalOcrModelSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub description: &'static str,
+    pub model_file: &'static str,
+    pub model_size_bytes: u64,
+    pub model_url: &'static str,
+    pub model_sha256: &'static str,
+    pub mmproj_file: &'static str,
+    pub mmproj_size_bytes: u64,
+    pub mmproj_url: &'static str,
+    pub mmproj_sha256: &'static str,
+}
+
+impl LocalOcrModelSpec {
+    pub const fn total_size_bytes(&self) -> u64 {
+        self.model_size_bytes + self.mmproj_size_bytes
+    }
+}
+
+pub const PADDLE_OCR_VL_SPEC: LocalOcrModelSpec = LocalOcrModelSpec {
+    id: "paddleocr-vl-1.8",
+    display_name: "PaddleOCR-VL-1.8 · 离线公式/文档 OCR",
+    description: "约 1.69 GB（0.9B）· 复用内置 llama.cpp，离线高精度识别数学公式 LaTeX 与图文混排",
+    model_file: "PaddleOCR-VL-1.8-GGUF.gguf",
+    model_size_bytes: 935_768_736,
+    model_url: "https://modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.8-GGUF/resolve/master/PaddleOCR-VL-1.8-GGUF.gguf",
+    model_sha256: "01583c92c074f87c87b6b79f40097848fdc79c752eb312dd77dfed4af61414ac",
+    mmproj_file: "PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+    mmproj_size_bytes: 881_770_560,
+    mmproj_url: "https://modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.8-GGUF/resolve/master/PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+    mmproj_sha256: "7562bdda11508e21e988791409a01b2e65a7e7dd97d8ecd5baec475ec76ab567",
+};
+
+#[derive(Debug, Clone)]
+pub struct LocalOcrModelStatus {
+    pub installed: bool,
+    pub model_path: PathBuf,
+    pub mmproj_path: PathBuf,
+    pub total_size_bytes: u64,
+}
+
+pub fn user_ocr_models_dir() -> PathBuf {
+    user_models_dir().join("ocr")
+}
+
+/// Inspect a specific directory for both files of `spec` (validating `GGUF` magic on each).
+pub fn inspect_local_ocr_model_in_dir(dir: &Path, spec: &LocalOcrModelSpec) -> LocalOcrModelStatus {
+    let model_path = dir.join(spec.model_file);
+    let mmproj_path = dir.join(spec.mmproj_file);
+    let model_ok = model_path.is_file() && verify_gguf_magic(&model_path).is_ok();
+    let mmproj_ok = mmproj_path.is_file() && verify_gguf_magic(&mmproj_path).is_ok();
+    let total_size_bytes = if model_ok && mmproj_ok {
+        fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0)
+            + fs::metadata(&mmproj_path).map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+    LocalOcrModelStatus {
+        installed: model_ok && mmproj_ok,
+        model_path,
+        mmproj_path,
+        total_size_bytes,
+    }
+}
+
+/// Inspect standard OCR model directories (`%LOCALAPPDATA%\Bluefeather-Translator\models\ocr`
+/// and `<app_dir>/model/ocr`) for installed `PaddleOCR-VL-1.8` paired GGUF + mmproj weights.
+pub fn inspect_local_ocr_model(app_dir: &Path) -> LocalOcrModelStatus {
+    let user_dir = user_ocr_models_dir();
+    let user_status = inspect_local_ocr_model_in_dir(&user_dir, &PADDLE_OCR_VL_SPEC);
+    if user_status.installed {
+        return user_status;
+    }
+    let bundled_dir = app_dir.join("model").join("ocr");
+    let bundled_status = inspect_local_ocr_model_in_dir(&bundled_dir, &PADDLE_OCR_VL_SPEC);
+    if bundled_status.installed {
+        return bundled_status;
+    }
+    user_status
+}
+
 #[derive(Debug, Clone)]
 pub struct LocalModelInfo {
     pub file_name: String,
@@ -100,6 +185,10 @@ pub fn scan_local_models(app_dir: &Path) -> Vec<LocalModelInfo> {
                 continue;
             };
             let key = fname.to_ascii_lowercase();
+            // Never list multimodal projectors or dedicated PaddleOCR-VL OCR weights as translation models.
+            if key.contains("mmproj") || key.starts_with("paddleocr-vl") {
+                continue;
+            }
             if !seen_names.insert(key) {
                 continue;
             }
@@ -449,6 +538,151 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
         hasher.update(&buf[..n]);
     }
     Ok(hasher.finalize_hex())
+}
+
+fn is_valid_installed_file(path: &Path, expected_sha256: Option<&str>) -> bool {
+    if !path.is_file() || verify_gguf_magic(path).is_err() {
+        return false;
+    }
+    match expected_sha256 {
+        Some(exp) if !exp.is_empty() => sha256_file(path)
+            .map(|actual| actual.eq_ignore_ascii_case(exp))
+            .unwrap_or(false),
+        _ => true,
+    }
+}
+
+/// Download both paired GGUF files (language decoder + `mmproj` vision projector) of a
+/// [`LocalOcrModelSpec`] into `dest_dir` with HTTP `Range` resume, combined progress,
+/// GGUF magic + SHA-256 verification, and automatic `Direct` retry when `ProxyMode::Auto`
+/// hits a proxy/network error (helps China ModelScope downloads when an overseas proxy is active).
+pub fn download_local_ocr_model_with_proxy(
+    dest_dir: &Path,
+    spec: &LocalOcrModelSpec,
+    proxy_mode: ProxyMode,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<(PathBuf, PathBuf), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("已取消下载。".into());
+    }
+    fs::create_dir_all(dest_dir).map_err(|e| format!("无法创建 OCR 模型目录：{e}"))?;
+
+    let combined_total = spec.total_size_bytes();
+    let model_dest = dest_dir.join(spec.model_file);
+    let mmproj_dest = dest_dir.join(spec.mmproj_file);
+
+    let download_one = |url: &str,
+                        file_name: &str,
+                        expected_sha: Option<&str>,
+                        base_offset: u64,
+                        fallback_file_size: u64,
+                        on_progress: &mut dyn FnMut(u64, u64)|
+     -> Result<PathBuf, String> {
+        let mut cb = |dl: u64, tot: u64| {
+            let eff_total = combined_total.max(base_offset.saturating_add(tot.max(fallback_file_size)));
+            on_progress(base_offset.saturating_add(dl), eff_total);
+        };
+        match download_model_resumable_with_proxy(
+            url,
+            file_name,
+            dest_dir,
+            expected_sha,
+            proxy_mode,
+            cancel,
+            &mut cb,
+        ) {
+            Ok(p) => Ok(p),
+            Err(first_err) => {
+                let is_non_loopback = ParsedUrl::parse(url)
+                    .is_ok_and(|u| !crate::platform::winhttp::is_loopback_host(&u.host));
+                if proxy_mode == ProxyMode::Auto
+                    && is_non_loopback
+                    && !cancel.load(Ordering::Relaxed)
+                    && (first_err.contains("超时")
+                        || first_err.contains("无法连接")
+                        || first_err.contains("下载中断"))
+                {
+                    download_model_resumable_with_proxy(
+                        url,
+                        file_name,
+                        dest_dir,
+                        expected_sha,
+                        ProxyMode::Direct,
+                        cancel,
+                        &mut cb,
+                    )
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    };
+
+    let model_sha = (!spec.model_sha256.is_empty()).then_some(spec.model_sha256);
+    let mmproj_sha = (!spec.mmproj_sha256.is_empty()).then_some(spec.mmproj_sha256);
+
+    let model_path = if is_valid_installed_file(&model_dest, model_sha) {
+        let sz = fs::metadata(&model_dest).map(|m| m.len()).unwrap_or(spec.model_size_bytes);
+        on_progress(sz, combined_total.max(sz));
+        model_dest
+    } else {
+        download_one(
+            spec.model_url,
+            spec.model_file,
+            model_sha,
+            0,
+            spec.model_size_bytes,
+            on_progress,
+        )?
+    };
+
+    let model_actual = fs::metadata(&model_path)
+        .map(|m| m.len())
+        .unwrap_or(spec.model_size_bytes);
+    let mmproj_path = if is_valid_installed_file(&mmproj_dest, mmproj_sha) {
+        let sz = fs::metadata(&mmproj_dest).map(|m| m.len()).unwrap_or(spec.mmproj_size_bytes);
+        on_progress(
+            model_actual.saturating_add(sz),
+            model_actual.saturating_add(sz),
+        );
+        mmproj_dest
+    } else {
+        download_one(
+            spec.mmproj_url,
+            spec.mmproj_file,
+            mmproj_sha,
+            model_actual,
+            spec.mmproj_size_bytes,
+            on_progress,
+        )?
+    };
+
+    let final_total = fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0)
+        + fs::metadata(&mmproj_path).map(|m| m.len()).unwrap_or(0);
+    on_progress(final_total, final_total.max(1));
+    Ok((model_path, mmproj_path))
+}
+
+/// Remove installed `PaddleOCR-VL` paired GGUF + mmproj files (and any leftover `.part` files).
+pub fn delete_local_ocr_model(app_dir: &Path) -> Result<(), String> {
+    let dirs = [user_ocr_models_dir(), app_dir.join("model").join("ocr")];
+    let names = [
+        PADDLE_OCR_VL_SPEC.model_file.to_string(),
+        format!("{}.part", PADDLE_OCR_VL_SPEC.model_file),
+        PADDLE_OCR_VL_SPEC.mmproj_file.to_string(),
+        format!("{}.part", PADDLE_OCR_VL_SPEC.mmproj_file),
+    ];
+    for dir in dirs {
+        for name in &names {
+            let p = dir.join(name);
+            if p.exists() {
+                fs::remove_file(&p)
+                    .map_err(|e| format!("无法删除 OCR 模型文件（{}）：{e}", p.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

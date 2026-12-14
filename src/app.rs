@@ -26,6 +26,7 @@ use crate::core::languages::{
     is_single_word, is_word, language_label, resolve_document_target, resolve_target,
 };
 use crate::core::local_engine::{app_directory, LocalEngine, MODEL_FILE};
+use crate::core::local_ocr_engine::{LocalOcrEngine, LocalOcrTask, LOCAL_OCR_MAX_EDGE};
 use crate::core::markdown::{has_markdown_syntax, render_translation_markdown};
 use crate::core::prompt::{
     build_polish_instruction, build_word_card_prompt_template, build_word_deep_prompt_template,
@@ -571,6 +572,7 @@ struct TranslationWorker {
 impl TranslationWorker {
     fn start(
         engine: Arc<LocalEngine>,
+        ocr_vl_engine: Arc<LocalOcrEngine>,
         cloud_pool: Arc<CloudClientPool>,
         history: Arc<HistoryStore>,
         bridge: EventBridge,
@@ -583,10 +585,12 @@ impl TranslationWorker {
                     match cmd {
                         WorkerCmd::Shutdown => {
                             engine.close();
+                            ocr_vl_engine.close();
                             break;
                         }
                         WorkerCmd::UnloadLocal => {
                             engine.unload();
+                            ocr_vl_engine.unload();
                             bridge.send(AppEvent::ModelStatus {
                                 state: "idle".into(),
                                 message: Some("已卸载本地模型并释放内存。".into()),
@@ -594,6 +598,7 @@ impl TranslationWorker {
                             });
                         }
                         WorkerCmd::IdleUnload => {
+                            ocr_vl_engine.unload();
                             if engine.is_ready() {
                                 engine.unload();
                                 bridge.send(AppEvent::ModelStatus {
@@ -1410,6 +1415,7 @@ struct App {
     uia: UiaWorker,
     worker: TranslationWorker,
     engine: Arc<LocalEngine>,
+    ocr_vl_engine: Arc<LocalOcrEngine>,
     cloud_pool: Arc<CloudClientPool>,
     history: Arc<HistoryStore>,
     profiles: ModelProfilesStore,
@@ -2224,6 +2230,7 @@ impl App {
 
     fn check_ocr_available(&self) -> Result<(), String> {
         match self.preferences.ocr_engine.as_str() {
+            "paddle_vl" => self.ocr_vl_engine.check_ready().map(|_| ()),
             "tesseract" => check_tesseract_available(&self.app_dir),
             "winrt" => {
                 if winrt_ocr_available() {
@@ -2318,23 +2325,31 @@ impl App {
                     id: ocr_id,
                     cancel: Arc::clone(&ocr_cancel),
                 });
+                let eng = self.preferences.ocr_engine.clone();
+                let layout = self.preferences.ocr_layout.clone();
+                let ocr_vl = Arc::clone(&self.ocr_vl_engine);
                 self.popup.start_card(
                     RichText::default(),
                     0,
                     cursor.x,
                     cursor.y,
                     "截屏识字",
-                    "正在识别文字…",
+                    if eng == "paddle_vl" {
+                        "正在离线公式 OCR 识别…"
+                    } else {
+                        "正在识别文字…"
+                    },
                     false,
                     false,
                 );
                 let bridge = self.bridge.clone();
                 let app_dir = self.app_dir.clone();
-                let eng = self.preferences.ocr_engine.clone();
-                let layout = self.preferences.ocr_layout.clone();
                 let _ = thread::Builder::new().name("ocr-worker".into()).spawn(move || {
-                    let result =
-                        run_ocr_pipeline(&app_dir, &snapshots, bounds, &eng, &layout, &ocr_cancel);
+                    let result = if eng == "paddle_vl" {
+                        run_paddle_vl_ocr_snapshots(&ocr_vl, &snapshots, bounds, LocalOcrTask::Ocr, &ocr_cancel)
+                    } else {
+                        run_ocr_pipeline(&app_dir, &snapshots, bounds, &eng, &layout, &ocr_cancel)
+                    };
                     bridge.send(AppEvent::OcrFinished {
                         ocr_id,
                         cursor,
@@ -2342,6 +2357,9 @@ impl App {
                         result,
                     });
                 });
+                if self.preferences.ocr_engine == "paddle_vl" {
+                    self.arm_idle_timer();
+                }
             }
             CaptureMode::Translate => {
                 let dpi = effective_dpi_for_rect(bounds);
@@ -2362,8 +2380,11 @@ impl App {
     ) {
         let profile = self.profiles.current();
         let vision_mode = VisionMode::from_pref(&self.preferences.vision_mode);
-        let try_vision =
-            TranslationBackend::new(&profile.settings, &self.cloud_pool).supports_vision(vision_mode);
+        let prefer_paddle_vl =
+            self.preferences.ocr_engine == "paddle_vl" && vision_mode != VisionMode::Always;
+        let try_vision = !prefer_paddle_vl
+            && TranslationBackend::new(&profile.settings, &self.cloud_pool)
+                .supports_vision(vision_mode);
 
         if !try_vision {
             if let Err(e) = self.check_ocr_available() {
@@ -2402,17 +2423,33 @@ impl App {
             0,
             cursor.x,
             cursor.y,
-            if try_vision { "截屏视觉直译" } else { "截屏翻译" },
-            if try_vision { "正在视觉直译…" } else { "正在识别文字…" },
+            if try_vision {
+                "截屏视觉直译"
+            } else if self.preferences.ocr_engine == "paddle_vl" {
+                "截屏公式翻译"
+            } else {
+                "截屏翻译"
+            },
+            if try_vision {
+                "正在视觉直译…"
+            } else if self.preferences.ocr_engine == "paddle_vl" {
+                "正在离线公式 OCR 识别…"
+            } else {
+                "正在识别文字…"
+            },
             true,
             false,
         );
         self.popup.set_target_code(&self.target_code);
+        if self.preferences.ocr_engine == "paddle_vl" {
+            self.arm_idle_timer();
+        }
 
         let bridge = self.bridge.clone();
         let app_dir = self.app_dir.clone();
         let ocr_engine = self.preferences.ocr_engine.clone();
         let ocr_layout = self.preferences.ocr_layout.clone();
+        let ocr_vl = Arc::clone(&self.ocr_vl_engine);
         let target_code = self.target_code.clone();
         let tone = self.preferences.tone.clone();
         let glossary = self.glossary.clone();
@@ -2549,17 +2586,21 @@ impl App {
                 });
                 return;
             }
-            let gray = composite_bgra_over_white_to_gray(&bgra, false);
-            let ocr_res = run_ocr_with_engine_and_dpi(
-                &app_dir,
-                w,
-                h,
-                &gray,
-                &ocr_engine,
-                &ocr_layout,
-                dpi_hint,
-                Some(&cancel),
-            );
+            let ocr_res = if ocr_engine == "paddle_vl" {
+                run_paddle_vl_ocr_bgra(&ocr_vl, w as u32, h as u32, &bgra, LocalOcrTask::Ocr, &cancel)
+            } else {
+                let gray = composite_bgra_over_white_to_gray(&bgra, false);
+                run_ocr_with_engine_and_dpi(
+                    &app_dir,
+                    w,
+                    h,
+                    &gray,
+                    &ocr_engine,
+                    &ocr_layout,
+                    dpi_hint,
+                    Some(&cancel),
+                )
+            };
             bridge.send(AppEvent::OcrFallbackReady {
                 id,
                 cursor,
@@ -2590,25 +2631,42 @@ impl App {
             id: ocr_id,
             cancel: Arc::clone(&ocr_cancel),
         });
+        let eng = self.preferences.ocr_engine.clone();
         self.popup.start_card(
             RichText::default(),
             0,
             cursor.x,
             cursor.y,
             "贴图识字",
-            "正在识别文字…",
+            if eng == "paddle_vl" {
+                "正在离线公式 OCR 识别…"
+            } else {
+                "正在识别文字…"
+            },
             false,
             false,
         );
         let bridge = self.bridge.clone();
         let app_dir = self.app_dir.clone();
-        let eng = self.preferences.ocr_engine.clone();
         let layout = self.preferences.ocr_layout.clone();
+        let ocr_vl = Arc::clone(&self.ocr_vl_engine);
+        if eng == "paddle_vl" {
+            self.arm_idle_timer();
+        }
         let _ = thread::Builder::new().name("snip-ocr-copy".into()).spawn(move || {
-            let gray = img.to_gray();
             let result = if ocr_cancel.load(Ordering::Relaxed) {
                 Err("__cancelled__".into())
+            } else if eng == "paddle_vl" {
+                run_paddle_vl_ocr_bgra(
+                    &ocr_vl,
+                    img.width,
+                    img.height,
+                    &img.bgra,
+                    LocalOcrTask::Ocr,
+                    &ocr_cancel,
+                )
             } else {
+                let gray = img.to_gray();
                 run_ocr_with_engine(
                     &app_dir,
                     img.width as i32,
@@ -2619,6 +2677,64 @@ impl App {
                     Some(&ocr_cancel),
                 )
             };
+            bridge.send(AppEvent::OcrFinished {
+                ocr_id,
+                cursor,
+                ocr_only: true,
+                result,
+            });
+        });
+    }
+
+    fn start_popup_formula_ocr_image(&mut self, img: PinnedImage, cursor: POINT) {
+        if let Err(e) = self.ocr_vl_engine.check_ready() {
+            self.popup.start_card(
+                RichText::default(),
+                0,
+                cursor.x,
+                cursor.y,
+                "公式识别 (LaTeX)",
+                "",
+                false,
+                false,
+            );
+            self.popup.complete(
+                &RichText::plain(e),
+                true,
+                "",
+                false,
+                Some("公式识别 (LaTeX)"),
+            );
+            return;
+        }
+        self.cancel_popup_job();
+        let (ocr_id, ocr_cancel) = self.alloc_job();
+        self.ocr_job = Some(ActiveJob {
+            id: ocr_id,
+            cancel: Arc::clone(&ocr_cancel),
+        });
+        self.popup.start_card(
+            RichText::default(),
+            0,
+            cursor.x,
+            cursor.y,
+            "公式识别 (LaTeX)",
+            "正在离线识别数学公式…",
+            false,
+            false,
+        );
+        self.arm_idle_timer();
+        let bridge = self.bridge.clone();
+        let ocr_vl = Arc::clone(&self.ocr_vl_engine);
+        let _ = thread::Builder::new().name("snip-formula-ocr".into()).spawn(move || {
+            let result = run_paddle_vl_ocr_bgra(
+                &ocr_vl,
+                img.width,
+                img.height,
+                &img.bgra,
+                LocalOcrTask::Formula,
+                &ocr_cancel,
+            );
             bridge.send(AppEvent::OcrFinished {
                 ocr_id,
                 cursor,
@@ -2650,8 +2766,11 @@ impl App {
     fn start_main_image_translation(&mut self, source: MainImageSource, label: String) {
         let profile = self.profiles.current();
         let vision_mode = VisionMode::from_pref(&self.preferences.vision_mode);
-        let try_vision =
-            TranslationBackend::new(&profile.settings, &self.cloud_pool).supports_vision(vision_mode);
+        let prefer_paddle_vl =
+            self.preferences.ocr_engine == "paddle_vl" && vision_mode != VisionMode::Always;
+        let try_vision = !prefer_paddle_vl
+            && TranslationBackend::new(&profile.settings, &self.cloud_pool)
+                .supports_vision(vision_mode);
 
         if !try_vision {
             if let Err(e) = self.check_ocr_available() {
@@ -2671,6 +2790,7 @@ impl App {
         self.main_segments.clear();
         self.main_record_id = None;
         self.main_favourite = false;
+        let ocr_is_paddle = self.preferences.ocr_engine == "paddle_vl";
         self.main_win.with_state(|s| {
             s.settings_open = false;
             s.translating = true;
@@ -2678,6 +2798,8 @@ impl App {
             s.result_badge.clear();
             s.status_text = if try_vision {
                 format!("正在视觉直译图片：{label}…")
+            } else if ocr_is_paddle {
+                format!("正在离线公式 OCR 识别：{label}…")
             } else {
                 format!("正在识别图片文字：{label}…")
             };
@@ -2688,11 +2810,15 @@ impl App {
             self.main_win.set_result_compact(false);
             self.main_win.set_result_rich(&RichText::default());
         }
+        if ocr_is_paddle {
+            self.arm_idle_timer();
+        }
 
         let bridge = self.bridge.clone();
         let app_dir = self.app_dir.clone();
         let ocr_engine = self.preferences.ocr_engine.clone();
         let ocr_layout = self.preferences.ocr_layout.clone();
+        let ocr_vl = Arc::clone(&self.ocr_vl_engine);
         let target_code = self.target_code.clone();
         let tone = self.preferences.tone.clone();
         let glossary = self.glossary.clone();
@@ -2827,16 +2953,20 @@ impl App {
                 });
                 return;
             }
-            let gray = composite_bgra_over_white_to_gray(&bgra, false);
-            let res = run_ocr_with_engine(
-                &app_dir,
-                w,
-                h,
-                &gray,
-                &ocr_engine,
-                &ocr_layout,
-                Some(&cancel),
-            );
+            let res = if ocr_engine == "paddle_vl" {
+                run_paddle_vl_ocr_bgra(&ocr_vl, w as u32, h as u32, &bgra, LocalOcrTask::Ocr, &cancel)
+            } else {
+                let gray = composite_bgra_over_white_to_gray(&bgra, false);
+                run_ocr_with_engine(
+                    &app_dir,
+                    w,
+                    h,
+                    &gray,
+                    &ocr_engine,
+                    &ocr_layout,
+                    Some(&cancel),
+                )
+            };
             bridge.send(AppEvent::ImageOcrFinished { id, result: res });
         });
     }
@@ -3131,6 +3261,7 @@ impl App {
     fn apply_profile_change(&mut self, profile: ModelProfile, reload_if_local: bool) {
         self.engine.set_model(profile.settings.model_path.clone());
         self.engine.set_preference(&profile.inference_device);
+        self.ocr_vl_engine.set_preference(&profile.inference_device);
         if profile.settings.backend == "cloud" {
             self.engine.unload();
             self.model_state = "cloud".into();
@@ -4658,9 +4789,36 @@ impl App {
                 self.sync_main_view();
             }
             MainAction::SetOcrEngine(engine) => {
+                let want_paddle = engine == "paddle_vl";
                 self.preferences.ocr_engine = engine;
                 let _ = save_preferences(&self.preferences, None);
                 self.sync_main_view();
+                if want_paddle
+                    && !self.ocr_vl_engine.is_available()
+                    && confirm_yes_no(
+                        self.main_win.hwnd(),
+                        "下载离线公式 OCR 模型",
+                        "尚未下载离线公式 OCR 模型（PaddleOCR-VL-1.8，约 1.69 GB）。\n是否立即打开「本地模型管理」从 ModelScope 一键下载？",
+                    )
+                {
+                    let cur = self.profiles.current();
+                    let active_path = self.resolved_local_model_path(&cur.settings);
+                    if let Some(chosen) = open_model_manager_dialog(
+                        self.main_win.hwnd(),
+                        &self.app_dir,
+                        Some(&active_path),
+                        self.palette,
+                    ) {
+                        let mut next = cur.settings;
+                        next.model_path = Some(chosen);
+                        next.backend = "local".into();
+                        if let Ok(saved) = self.profiles.commit(next, &cur.inference_device, None) {
+                            self.apply_profile_change(saved, true);
+                        }
+                    } else {
+                        self.sync_main_view();
+                    }
+                }
             }
             MainAction::SetOcrLayout(layout) => {
                 self.preferences.ocr_layout = layout;
@@ -5330,6 +5488,13 @@ impl App {
                 }
                 self.start_popup_ocr_copy_image(img, pt);
             }
+            SnipPinEvent::OcrFormula(img) => {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                self.start_popup_formula_ocr_image(img, pt);
+            }
             SnipPinEvent::Closed(_hwnd_id) => {}
         }
     }
@@ -5533,6 +5698,7 @@ impl App {
         self.tray.take();
         self.uia.stop();
         self.engine.close();
+        self.ocr_vl_engine.close();
         self.worker.stop();
         unsafe {
             PostQuitMessage(0);
@@ -5543,6 +5709,38 @@ impl App {
 // ---------------------------------------------------------------------------
 // OCR Helper Pipeline
 // ---------------------------------------------------------------------------
+
+fn run_paddle_vl_ocr_bgra(
+    ocr_vl: &LocalOcrEngine,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+    task: LocalOcrTask,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("__cancelled__".into());
+    }
+    let png = encode_bgra_to_png_bytes(width, height, bgra, LOCAL_OCR_MAX_EDGE)?;
+    match ocr_vl.recognize_png(&png, task, Some(cancel)) {
+        Err(_) if cancel.load(Ordering::Relaxed) => Err("__cancelled__".into()),
+        other => other,
+    }
+}
+
+fn run_paddle_vl_ocr_snapshots(
+    ocr_vl: &LocalOcrEngine,
+    snapshots: &[MonitorSnapshotBgra],
+    bounds: RECT,
+    task: LocalOcrTask,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("__cancelled__".into());
+    }
+    let (w, h, bgra) = crop_snapshots_bgra(snapshots, bounds).or_else(|_| capture_region_bgra(bounds))?;
+    run_paddle_vl_ocr_bgra(ocr_vl, w as u32, h as u32, &bgra, task, cancel)
+}
 
 fn run_ocr_pipeline(
     app_dir: &std::path::Path,
@@ -5652,6 +5850,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let startup = StartupRegistration::current();
     let history = Arc::new(HistoryStore::open(None)?);
     let engine = Arc::new(LocalEngine::new(app_dir.clone()));
+    let ocr_vl_engine = Arc::new(LocalOcrEngine::new(app_dir.clone()));
     let cloud_pool = Arc::new(CloudClientPool::new_with_proxy(ProxyMode::from_pref(
         &preferences.proxy_mode,
     )));
@@ -5659,6 +5858,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let active_profile = profiles.current();
     engine.set_model(active_profile.settings.model_path.clone());
     engine.set_preference(&active_profile.inference_device);
+    ocr_vl_engine.set_preference(&active_profile.inference_device);
 
     let (tx, rx) = mpsc::channel::<AppEvent>();
     let bridge = EventBridge::new(tx);
@@ -5711,6 +5911,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let drain_for_wnd = Rc::clone(&drain_fn);
     let bridge_main = bridge.clone();
     let engine_for_end = Arc::clone(&engine);
+    let ocr_vl_for_end = Arc::clone(&ocr_vl_engine);
     let cloud_for_end = Arc::clone(&cloud_pool);
     let main_win = MainWindow::create(initial_view, move |act| {
         if matches!(act, MainAction::DrainAppEvents) {
@@ -5722,6 +5923,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
             // immediately, then drain shutdown cleanly if not re-entering a modal loop.
             cloud_for_end.abort_active_requests();
             engine_for_end.close();
+            ocr_vl_for_end.close();
             bridge_main.send(AppEvent::Main(MainAction::SessionEnding));
             if let Some(ref f) = *drain_for_wnd.borrow() {
                 f();
@@ -5794,6 +5996,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let uia = UiaWorker::start(bridge.clone());
     let worker = TranslationWorker::start(
         Arc::clone(&engine),
+        Arc::clone(&ocr_vl_engine),
         Arc::clone(&cloud_pool),
         Arc::clone(&history),
         bridge.clone(),
@@ -5829,6 +6032,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         uia,
         worker,
         engine,
+        ocr_vl_engine,
         cloud_pool,
         history,
         profiles,

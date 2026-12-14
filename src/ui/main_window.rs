@@ -287,6 +287,7 @@ enum MainHit {
     OcrEngAuto,
     OcrEngWinrt,
     OcrEngTesseract,
+    OcrEngPaddleVl,
     OcrAuto,
     OcrBlock,
     OcrSparse,
@@ -2620,12 +2621,12 @@ struct DataOcrEngineLayout {
     #[cfg_attr(not(test), allow(dead_code))]
     stacked: bool,
     label_rect: D2D_RECT_F,
-    buttons: [(MainHit, &'static str, &'static str, D2D_RECT_F); 3],
+    buttons: [(MainHit, &'static str, &'static str, D2D_RECT_F); 4],
     row_h: f32,
 }
 
 fn data_ocr_engine_extra_h_logical(cw_log: f32) -> f32 {
-    if cw_log < 460.0 {
+    if cw_log < 520.0 {
         28.0
     } else {
         0.0
@@ -2640,13 +2641,14 @@ fn compute_data_ocr_engine_layout(
 ) -> DataOcrEngineLayout {
     let cw_log = (card_right - card_left) / sc.max(0.5);
     let specs = [
-        (MainHit::OcrEngAuto, "auto", "自动（系统优先）", 116.0 * sc),
+        (MainHit::OcrEngAuto, "auto", "自动", 54.0 * sc),
         (MainHit::OcrEngWinrt, "winrt", "Windows OCR", 96.0 * sc),
         (MainHit::OcrEngTesseract, "tesseract", "Tesseract", 76.0 * sc),
+        (MainHit::OcrEngPaddleVl, "paddle_vl", "公式 OCR (VL)", 102.0 * sc),
     ];
     let gap = 6.0 * sc;
-    let total_btn_w = specs.iter().map(|s| s.3).sum::<f32>() + gap * 2.0;
-    let stacked = cw_log < 460.0;
+    let total_btn_w = specs.iter().map(|s| s.3).sum::<f32>() + gap * 3.0;
+    let stacked = cw_log < 520.0;
     let (label_rect, btn_top, mut ex, row_h) = if stacked {
         (
             D2D_RECT_F {
@@ -2673,7 +2675,7 @@ fn compute_data_ocr_engine_layout(
             46.0 * sc,
         )
     };
-    let mut buttons = [(MainHit::OcrEngAuto, "", "", D2D_RECT_F::default()); 3];
+    let mut buttons = [(MainHit::OcrEngAuto, "", "", D2D_RECT_F::default()); 4];
     for (idx, (hit, key, lbl, bw)) in specs.into_iter().enumerate() {
         let r = D2D_RECT_F {
             left: ex,
@@ -4569,6 +4571,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::OcrEngAuto => act = Some(MainAction::SetOcrEngine("auto".into())),
             MainHit::OcrEngWinrt => act = Some(MainAction::SetOcrEngine("winrt".into())),
             MainHit::OcrEngTesseract => act = Some(MainAction::SetOcrEngine("tesseract".into())),
+            MainHit::OcrEngPaddleVl => act = Some(MainAction::SetOcrEngine("paddle_vl".into())),
             MainHit::OcrAuto => act = Some(MainAction::SetOcrLayout("auto".into())),
             MainHit::OcrBlock => act = Some(MainAction::SetOcrLayout("block".into())),
             MainHit::OcrSparse => act = Some(MainAction::SetOcrLayout("sparse".into())),

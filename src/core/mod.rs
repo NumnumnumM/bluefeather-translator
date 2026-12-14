@@ -9,6 +9,7 @@ pub mod glossary;
 pub mod history;
 pub mod languages;
 pub mod local_engine;
+pub mod local_ocr_engine;
 pub mod markdown;
 pub mod model_manager;
 pub mod prompt;

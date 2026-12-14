@@ -171,7 +171,7 @@ pub struct Preferences {
     pub cache_enabled: bool,
     pub idle_minutes: i32,
     pub ocr_layout: String,
-    pub ocr_engine: String, // "auto" | "winrt" | "tesseract"
+    pub ocr_engine: String, // "auto" | "winrt" | "tesseract" | "paddle_vl"
     pub tone: String,       // "standard" | "academic" | "technical" | "concise"
     #[serde(default = "default_theme_mode")]
     pub theme_mode: String, // "system" | "light" | "dark"
@@ -330,7 +330,7 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
         }
     }
     if let Some(s) = obj.get("ocr_engine").and_then(|v| v.as_str()) {
-        if matches!(s, "auto" | "winrt" | "tesseract") {
+        if matches!(s, "auto" | "winrt" | "tesseract" | "paddle_vl") {
             pref.ocr_engine = s.to_string();
         }
     }

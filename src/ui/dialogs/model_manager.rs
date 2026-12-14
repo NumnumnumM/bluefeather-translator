@@ -6,8 +6,10 @@ use super::host::{repaint_hwnd, run_fluent_dialog, FluentDialogModel};
 use super::message::{confirm_yes_no, show_error};
 use crate::core::config::load_preferences;
 use crate::core::model_manager::{
-    download_model_resumable_with_proxy, format_size_human, scan_local_models, user_models_dir,
-    LocalModelInfo, MODEL_CATALOG,
+    delete_local_ocr_model, download_local_ocr_model_with_proxy,
+    download_model_resumable_with_proxy, format_size_human, inspect_local_ocr_model,
+    scan_local_models, user_models_dir, user_ocr_models_dir, LocalModelInfo, LocalOcrModelStatus,
+    MODEL_CATALOG, PADDLE_OCR_VL_SPEC,
 };
 use crate::platform::theme::open_shell_target;
 use crate::platform::winhttp::ProxyMode;
@@ -26,6 +28,7 @@ const DL_TIMER_ID: usize = 91;
 
 struct DownloadJob {
     catalog_id: &'static str,
+    is_ocr_model: bool,
     downloaded: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
@@ -36,6 +39,7 @@ struct ModelManagerModel {
     app_dir: PathBuf,
     active_path: Option<PathBuf>,
     local_models: Vec<LocalModelInfo>,
+    ocr_model: LocalOcrModelStatus,
     selected_out: Rc<RefCell<Option<PathBuf>>>,
     download: Option<DownloadJob>,
     status: String,
@@ -53,6 +57,7 @@ impl Drop for ModelManagerModel {
 impl ModelManagerModel {
     fn refresh(&mut self) {
         self.local_models = scan_local_models(&self.app_dir);
+        self.ocr_model = inspect_local_ocr_model(&self.app_dir);
     }
 
     fn find_local(&self, file_name: &str) -> Option<&LocalModelInfo> {
@@ -104,12 +109,63 @@ impl ModelManagerModel {
 
         self.download = Some(DownloadJob {
             catalog_id: cat.id,
+            is_ocr_model: false,
             downloaded: dl,
             total: tot,
             cancel,
             done,
         });
         self.status = format!("正在下载 {}（支持断点续传）…", cat.file_name);
+        self.status_err = false;
+        unsafe {
+            let _ = SetTimer(hwnd, DL_TIMER_ID, 80, None);
+        }
+    }
+
+    fn start_ocr_download(&mut self, hwnd: HWND) {
+        if self.download.is_some() {
+            return;
+        }
+        let dl = Arc::new(AtomicU64::new(0));
+        let tot = Arc::new(AtomicU64::new(PADDLE_OCR_VL_SPEC.total_size_bytes()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done: Arc<Mutex<Option<Result<PathBuf, String>>>> = Arc::new(Mutex::new(None));
+
+        let dl_bg = Arc::clone(&dl);
+        let tot_bg = Arc::clone(&tot);
+        let cancel_bg = Arc::clone(&cancel);
+        let done_bg = Arc::clone(&done);
+        let dest = user_ocr_models_dir();
+        let proxy_mode = ProxyMode::from_pref(&load_preferences(None).proxy_mode);
+        std::thread::spawn(move || {
+            let mut cb = |d: u64, t: u64| {
+                dl_bg.store(d, Ordering::Relaxed);
+                if t > 0 {
+                    tot_bg.store(t, Ordering::Relaxed);
+                }
+            };
+            let res = download_local_ocr_model_with_proxy(
+                &dest,
+                &PADDLE_OCR_VL_SPEC,
+                proxy_mode,
+                &cancel_bg,
+                &mut cb,
+            )
+            .map(|(model_path, _mmproj)| model_path);
+            *done_bg.lock().unwrap() = Some(res);
+        });
+
+        self.download = Some(DownloadJob {
+            catalog_id: PADDLE_OCR_VL_SPEC.id,
+            is_ocr_model: true,
+            downloaded: dl,
+            total: tot,
+            cancel,
+            done,
+        });
+        self.status =
+            "正在从 ModelScope 下载 PaddleOCR-VL-1.8 双文件（模型 + 视觉编码器，支持断点续传）…"
+                .into();
         self.status_err = false;
         unsafe {
             let _ = SetTimer(hwnd, DL_TIMER_ID, 80, None);
@@ -402,6 +458,191 @@ impl FluentDialogModel for ModelManagerModel {
             y += 122.0 * sc;
         }
 
+        // Dedicated Offline Formula / Document OCR Model Card (PaddleOCR-VL-1.8 GGUF + mmproj)
+        {
+            let card = D2D_RECT_F {
+                left: pad_x,
+                top: y,
+                right: w - pad_x,
+                bottom: y + 108.0 * sc,
+            };
+            c.draw_card(card, 12.0 * sc, pal.card, pal.border, pal.dark);
+            c.draw_text(
+                PADDLE_OCR_VL_SPEC.display_name,
+                D2D_RECT_F {
+                    left: card.left + 18.0 * sc,
+                    top: card.top + 16.0 * sc,
+                    right: card.right - 224.0 * sc,
+                    bottom: card.top + 38.0 * sc,
+                },
+                14.0 * sc,
+                2,
+                0,
+                pal.ink,
+                false,
+            );
+            c.draw_text(
+                PADDLE_OCR_VL_SPEC.description,
+                D2D_RECT_F {
+                    left: card.left + 18.0 * sc,
+                    top: card.top + 42.0 * sc,
+                    right: card.right - 150.0 * sc,
+                    bottom: card.top + 62.0 * sc,
+                },
+                11.5 * sc,
+                0,
+                0,
+                pal.muted,
+                false,
+            );
+
+            let is_downloading_ocr = self
+                .download
+                .as_ref()
+                .is_some_and(|j| j.is_ocr_model);
+
+            if is_downloading_ocr {
+                if let Some(ref job) = self.download {
+                    let dl = job.downloaded.load(Ordering::Relaxed);
+                    let tot = job.total.load(Ordering::Relaxed).max(1);
+                    let frac = (dl as f32 / tot as f32).clamp(0.0, 1.0);
+                    let bar = D2D_RECT_F {
+                        left: card.left + 18.0 * sc,
+                        top: card.top + 76.0 * sc,
+                        right: card.right - 134.0 * sc,
+                        bottom: card.top + 84.0 * sc,
+                    };
+                    c.fill_round_rect(bar, 4.0 * sc, pal.subtle, 1.0);
+                    let fill = D2D_RECT_F {
+                        left: bar.left,
+                        top: bar.top,
+                        right: bar.left + (bar.right - bar.left) * frac,
+                        bottom: bar.bottom,
+                    };
+                    c.fill_round_rect(fill, 4.0 * sc, pal.accent, 1.0);
+                    c.draw_text(
+                        &format!(
+                            "{} / {} ({:.0}%)",
+                            format_size_human(dl),
+                            format_size_human(tot),
+                            frac * 100.0
+                        ),
+                        D2D_RECT_F {
+                            left: card.right - 128.0 * sc,
+                            top: card.top + 68.0 * sc,
+                            right: card.right - 18.0 * sc,
+                            bottom: card.top + 92.0 * sc,
+                        },
+                        11.0 * sc,
+                        1,
+                        2,
+                        pal.accent_text,
+                        false,
+                    );
+                }
+                let cancel_dl = D2D_RECT_F {
+                    left: card.right - 18.0 * sc - 98.0 * sc,
+                    top: card.top + 20.0 * sc,
+                    right: card.right - 18.0 * sc,
+                    bottom: card.top + 50.0 * sc,
+                };
+                c.draw_pill_button(
+                    cancel_dl,
+                    "取消下载",
+                    None,
+                    BtnStyle::Secondary,
+                    hover == Some(99),
+                    pressed == Some(99),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                hits.push(HitBox {
+                    id: 99,
+                    rect: cancel_dl,
+                    enabled: true,
+                });
+            } else if self.ocr_model.installed {
+                c.draw_text(
+                    &format!(
+                        "● 已就绪（GGUF + 视觉编码器）· {}",
+                        format_size_human(self.ocr_model.total_size_bytes)
+                    ),
+                    D2D_RECT_F {
+                        left: card.left + 18.0 * sc,
+                        top: card.top + 72.0 * sc,
+                        right: card.right - 110.0 * sc,
+                        bottom: card.top + 94.0 * sc,
+                    },
+                    11.2 * sc,
+                    1,
+                    0,
+                    pal.success,
+                    false,
+                );
+                let del_r = D2D_RECT_F {
+                    left: card.right - 18.0 * sc - 70.0 * sc,
+                    top: card.top + 38.0 * sc,
+                    right: card.right - 18.0 * sc,
+                    bottom: card.top + 70.0 * sc,
+                };
+                c.draw_pill_button(
+                    del_r,
+                    "删除",
+                    None,
+                    BtnStyle::Secondary,
+                    hover == Some(502),
+                    pressed == Some(502),
+                    self.download.is_some(),
+                    dpi,
+                    &pal,
+                );
+                hits.push(HitBox {
+                    id: 502,
+                    rect: del_r,
+                    enabled: self.download.is_none(),
+                });
+            } else {
+                let dl_r = D2D_RECT_F {
+                    left: card.right - 18.0 * sc - 112.0 * sc,
+                    top: card.top + 38.0 * sc,
+                    right: card.right - 18.0 * sc,
+                    bottom: card.top + 70.0 * sc,
+                };
+                c.draw_pill_button(
+                    dl_r,
+                    "下载模型",
+                    Some(IconKind::Model),
+                    BtnStyle::SoftAccent,
+                    hover == Some(501),
+                    pressed == Some(501),
+                    self.download.is_some(),
+                    dpi,
+                    &pal,
+                );
+                hits.push(HitBox {
+                    id: 501,
+                    rect: dl_r,
+                    enabled: self.download.is_none(),
+                });
+                c.draw_text(
+                    "未下载 · ModelScope 国内直连 + SHA-256 校验，支持断点续传",
+                    D2D_RECT_F {
+                        left: card.left + 18.0 * sc,
+                        top: card.top + 72.0 * sc,
+                        right: card.right - 140.0 * sc,
+                        bottom: card.top + 94.0 * sc,
+                    },
+                    11.2 * sc,
+                    0,
+                    0,
+                    pal.muted,
+                    false,
+                );
+            }
+            y += 122.0 * sc;
+        }
+
         // Custom / extra local GGUF summary card
         let extras: Vec<&LocalModelInfo> = self
             .local_models
@@ -621,6 +862,30 @@ impl FluentDialogModel for ModelManagerModel {
                 }
                 false
             }
+            501 => {
+                self.start_ocr_download(hwnd);
+                false
+            }
+            502 => {
+                if confirm_yes_no(
+                    hwnd,
+                    "删除离线公式 OCR 模型",
+                    &format!(
+                        "确定要永久删除 PaddleOCR-VL-1.8 双文件（{}）吗？",
+                        format_size_human(self.ocr_model.total_size_bytes)
+                    ),
+                ) {
+                    match delete_local_ocr_model(&self.app_dir) {
+                        Ok(()) => {
+                            self.refresh();
+                            self.status = "已删除离线公式 OCR 模型（PaddleOCR-VL-1.8）。".into();
+                            self.status_err = false;
+                        }
+                        Err(e) => show_error(hwnd, "删除失败", &e),
+                    }
+                }
+                false
+            }
             _ => false,
         }
     }
@@ -629,8 +894,8 @@ impl FluentDialogModel for ModelManagerModel {
         let finished = self
             .download
             .as_ref()
-            .and_then(|j| j.done.lock().unwrap().take());
-        if let Some(res) = finished {
+            .and_then(|j| j.done.lock().unwrap().take().map(|res| (j.is_ocr_model, res)));
+        if let Some((is_ocr, res)) = finished {
             unsafe {
                 let _ = KillTimer(hwnd, DL_TIMER_ID);
             }
@@ -638,10 +903,14 @@ impl FluentDialogModel for ModelManagerModel {
             match res {
                 Ok(path) => {
                     self.refresh();
-                    self.status = format!(
-                        "下载完成：{}，可点击「切换使用」立即加载。",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    );
+                    self.status = if is_ocr {
+                        "下载完成：PaddleOCR-VL-1.8 已就绪，可在「设置 → 记录与资源 → 截屏 OCR 引擎」选择「公式 OCR (VL)」。".into()
+                    } else {
+                        format!(
+                            "下载完成：{}，可点击「切换使用」立即加载。",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        )
+                    };
                     self.status_err = false;
                 }
                 Err(e) => {
@@ -667,11 +936,12 @@ pub fn open_model_manager_dialog(
     let dir = app_dir.to_path_buf();
     let active = active_model_path.map(PathBuf::from);
 
-    run_fluent_dialog(owner, "本地模型管理", 680, 524, palette, move |_hwnd, _dpi, _font| {
+    run_fluent_dialog(owner, "本地模型管理", 680, 646, palette, move |_hwnd, _dpi, _font| {
         let mut model = ModelManagerModel {
-            app_dir: dir,
+            app_dir: dir.clone(),
             active_path: active,
             local_models: Vec::new(),
+            ocr_model: inspect_local_ocr_model(&dir),
             selected_out: out,
             download: None,
             status: String::new(),
@@ -696,9 +966,16 @@ mod tests {
                 app_dir: PathBuf::new(),
                 active_path: None,
                 local_models: Vec::new(),
+                ocr_model: LocalOcrModelStatus {
+                    installed: false,
+                    model_path: PathBuf::new(),
+                    mmproj_path: PathBuf::new(),
+                    total_size_bytes: 0,
+                },
                 selected_out: Rc::new(RefCell::new(None)),
                 download: Some(DownloadJob {
                     catalog_id: "hy-mt2-1.8b",
+                    is_ocr_model: false,
                     downloaded: Arc::new(AtomicU64::new(0)),
                     total: Arc::new(AtomicU64::new(1024)),
                     cancel: Arc::clone(&cancel),

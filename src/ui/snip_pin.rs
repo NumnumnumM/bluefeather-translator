@@ -93,6 +93,7 @@ const CF_DIB: u32 = 8;
 const CMD_COPY_IMAGE: usize = 1;
 const CMD_OCR_TRANSLATE: usize = 2;
 const CMD_OCR_COPY: usize = 3;
+const CMD_OCR_FORMULA: usize = 10;
 const CMD_RESET_ZOOM: usize = 4;
 const CMD_OPACITY_100: usize = 5;
 const CMD_OPACITY_80: usize = 6;
@@ -289,6 +290,7 @@ pub enum SnipPinEvent {
     CopyImage(PinnedImage),
     OcrTranslate(PinnedImage),
     OcrCopy(PinnedImage),
+    OcrFormula(PinnedImage),
     Closed(isize),
 }
 
@@ -1101,6 +1103,7 @@ fn show_snip_context_menu(hwnd: HWND, cur_opacity: f32) -> usize {
         add(CMD_COPY_IMAGE, "复制图片 (Ctrl+C)", false);
         add(CMD_OCR_TRANSLATE, "OCR 翻译", false);
         add(CMD_OCR_COPY, "OCR 仅识字", false);
+        add(CMD_OCR_FORMULA, "公式识别 (LaTeX)", false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         add(CMD_RESET_ZOOM, "重置缩放 (100%)", false);
         add(CMD_OPACITY_100, "透明度 100%", cur_opacity >= 0.95);
@@ -1467,6 +1470,12 @@ unsafe extern "system" fn snip_pin_wnd_proc(
                     let img_opt = rc.try_borrow().ok().map(|w| w.image.clone());
                     if let Some(img) = img_opt {
                         emit_snip_event(&rc, SnipPinEvent::OcrCopy(img));
+                    }
+                }
+                CMD_OCR_FORMULA => {
+                    let img_opt = rc.try_borrow().ok().map(|w| w.image.clone());
+                    if let Some(img) = img_opt {
+                        emit_snip_event(&rc, SnipPinEvent::OcrFormula(img));
                     }
                 }
                 CMD_RESET_ZOOM => apply_snip_zoom_reset(&rc),

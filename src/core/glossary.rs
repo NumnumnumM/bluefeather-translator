@@ -240,6 +240,144 @@ fn scan_inline_code(text: &str) -> Vec<(usize, usize)> {
     out
 }
 
+fn looks_like_inline_math(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return false;
+    }
+    // Reject obvious leading/trailing spaces inside `$ ... $` (often two currency signs in prose)
+    if inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace) {
+        return false;
+    }
+    // Reject pure numbers / currency amounts like `100`, `12.50`, `1,000`
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b','))
+    {
+        return false;
+    }
+    // Any LaTeX backslash command (e.g. `\alpha`, `\frac`, `\sum`) is unambiguous math
+    if trimmed.contains('\\') {
+        return true;
+    }
+    // Single-letter ASCII variable like `$x$`, `$n$`, `$T$`
+    if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
+        return true;
+    }
+    // Math operators, sub/superscripts, braces, or function call parens (reject multi-word prose)
+    let has_math_sym = trimmed.bytes().any(|b| {
+        matches!(
+            b,
+            b'^' | b'_' | b'=' | b'<' | b'>' | b'+' | b'*' | b'/' | b'{' | b'}' | b'(' | b')' | b'|'
+        )
+    });
+    if !has_math_sym {
+        return false;
+    }
+    // Guard against prose accidentally spanned between two currency `$` symbols
+    let word_count = trimmed
+        .split_whitespace()
+        .filter(|w| w.len() >= 3 && w.bytes().all(|b| b.is_ascii_alphabetic()))
+        .count();
+    word_count <= 2
+}
+
+/// Scan LaTeX mathematical expressions (`$$...$$`, `\[...\]`, `\(...\)`, and unambiguous
+/// inline `$...$`) so translation engines preserve formulas untouched.
+pub(crate) fn scan_latex_math(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        // 1. Display math: $$...$$
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'$'
+            && (i == 0 || bytes[i - 1] != b'\\')
+        {
+            let content_start = i + 2;
+            let mut j = content_start;
+            let mut found = None;
+            while j + 1 < bytes.len() {
+                if bytes[j] == b'$' && bytes[j + 1] == b'$' && bytes[j - 1] != b'\\' {
+                    if !text[content_start..j].trim().is_empty() {
+                        found = Some(j + 2);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                out.push((i, end));
+                i = end;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+        // 2. Display math: \[...\]
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let content_start = i + 2;
+            if let Some(rel) = text[content_start..].find("\\]") {
+                let end = content_start + rel + 2;
+                if !text[content_start..content_start + rel].trim().is_empty() {
+                    out.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // 3. Inline math: \(...\)
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            let content_start = i + 2;
+            if let Some(rel) = text[content_start..].find("\\)") {
+                let inner = &text[content_start..content_start + rel];
+                if !inner.trim().is_empty() && !inner.contains('\n') {
+                    let end = content_start + rel + 2;
+                    out.push((i, end));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        // 4. Inline math: $...$
+        if bytes[i] == b'$'
+            && (i == 0 || bytes[i - 1] != b'\\' && !bytes[i - 1].is_ascii_alphanumeric())
+            && (i + 1 < bytes.len() && bytes[i + 1] != b'$')
+        {
+            let content_start = i + 1;
+            let mut j = content_start;
+            let mut found = None;
+            while j < bytes.len() && bytes[j] != b'\r' && bytes[j] != b'\n' {
+                if bytes[j] == b'$' && bytes[j - 1] != b'\\' {
+                    let next_is_digit = j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit();
+                    let next_is_dollar = j + 1 < bytes.len() && bytes[j + 1] == b'$';
+                    if !next_is_digit
+                        && !next_is_dollar
+                        && text.is_char_boundary(j)
+                        && looks_like_inline_math(&text[content_start..j])
+                    {
+                        found = Some(j + 1);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                out.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn scan_shell_commands(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut line_start = 0;
@@ -597,6 +735,9 @@ fn select_ranges(
     let protect = glossary.is_some_and(|g| g.protect_literals);
     if protect {
         for (s, e) in scan_inline_code(text) {
+            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+        }
+        for (s, e) in scan_latex_math(text) {
             reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
         }
         for (s, e) in scan_shell_commands(text) {
