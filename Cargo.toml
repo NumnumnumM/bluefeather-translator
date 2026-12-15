@@ -13,10 +13,13 @@ path = "src/main.rs"
 pulldown-cmark = { version = "0.12", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+webview2-com-sys = "0.34"
+windows-core = "0.58"
 
 [dependencies.windows]
 version = "0.58"
 features = [
+    "implement",
     "Foundation_Collections",
     "Foundation_Numerics",
     "Globalization",
@@ -44,6 +47,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
