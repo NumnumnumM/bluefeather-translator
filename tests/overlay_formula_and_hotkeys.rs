@@ -11,8 +11,8 @@ use bluefeather_translator::ui::dialogs::{
     record_live_hotkey, F12_RESERVED_ERROR, HOTKEY_RECORDER_HINT,
 };
 use bluefeather_translator::ui::overlay::{
-    compute_action_bar_layout, resolve_confirm_key, resolve_confirm_key_for_kind, ActionBarButton,
-    CaptureMode, ConfirmKeyOutcome, OverlayCaptureKind,
+    compute_action_bar_layout, resolve_confirm_key_for_kind, ActionBarButton, ConfirmKeyOutcome,
+    OverlayCaptureKind,
 };
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
@@ -320,33 +320,6 @@ fn confirm_keyboard_resolution_covers_f_enter_p_t_o_esc_under_all_capture_kinds(
             );
         }
     }
-
-    // Legacy `resolve_confirm_key` wrapper stays backward-compatible
-    assert_eq!(
-        resolve_confirm_key(VK_RETURN.0 as usize, false),
-        Some(CaptureMode::Translate)
-    );
-    assert_eq!(
-        resolve_confirm_key(VK_RETURN.0 as usize, true),
-        Some(CaptureMode::OcrOnly)
-    );
-    assert_eq!(
-        resolve_confirm_key(b'O' as usize, false),
-        Some(CaptureMode::OcrOnly)
-    );
-    assert_eq!(
-        resolve_confirm_key(b'P' as usize, false),
-        Some(CaptureMode::PinImage)
-    );
-    assert_eq!(
-        resolve_confirm_key(b'T' as usize, true),
-        Some(CaptureMode::PinImage)
-    );
-    assert_eq!(
-        resolve_confirm_key(VK_ESCAPE.0 as usize, false),
-        Some(CaptureMode::Cancelled)
-    );
-    assert_eq!(resolve_confirm_key(b'F' as usize, false), None);
 }
 
 #[test]

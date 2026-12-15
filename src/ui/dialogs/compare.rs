@@ -6,16 +6,23 @@
 use super::host::{
     draw_dropdown_pill, rect_contains, run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
 };
+use crate::core::config::{app_data_dir, DisplaySettings};
 use crate::core::diff::{render_side_by_side_diff_rich, DiffSummary};
 use crate::core::markdown::{
     has_markdown_syntax, has_rich_preview_content, render_translation_markdown,
 };
 use crate::core::rich_text::RichText;
 use crate::platform::clipboard::copy_formatted_text;
-use crate::platform::theme::scale_px;
+use crate::platform::theme::{open_shell_target, scale_px};
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
+use crate::ui::preview_pane::InlinePreviewPane;
 use crate::ui::richedit::{RichEditBox, StreamRevealer};
+use crate::ui::webview_preview::{
+    build_embedded_asset_resolver, is_allowed_external_url, AssetResolver, PreviewHostEvent,
+    WebViewEnvHub,
+};
+use crate::ui::win32_util::drag_richedit_scroll;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +30,8 @@ use std::sync::{mpsc, Arc};
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, KillTimer, SetTimer};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, HFONT};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible, KillTimer, SetTimer};
 
 const COMPARE_TIMER_ID: usize = 93;
 const POLL_INTERVAL_MS: u32 = 16;
@@ -61,11 +68,12 @@ enum CompareDrag {
 }
 
 type ReviewRunner = Box<dyn Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>)>;
-type CompareEventCallback = Box<dyn Fn(CompareEvent)>;
 
 struct CompareModel {
     hwnd: HWND,
     dpi: u32,
+    palette: Palette,
+    display: DisplaySettings,
     source_flat: String,
     source_chars: usize,
     source_expanded: bool,
@@ -84,11 +92,12 @@ struct CompareModel {
     active_cancel: Option<Arc<AtomicBool>>,
     rx: Option<mpsc::Receiver<CompareUpdate>>,
     run_review: ReviewRunner,
-    on_event: Option<CompareEventCallback>,
     source_box: RichEditBox,
     primary_box: RichEditBox,
     review_box: RichEditBox,
     review_revealer: StreamRevealer,
+    preview_pane: InlinePreviewPane,
+    preview_events: Rc<RefCell<Vec<PreviewHostEvent>>>,
     last_timer_tick: Option<Instant>,
     last_painted_tenths: Option<u64>,
     source_track: Option<D2D_RECT_F>,
@@ -105,6 +114,7 @@ struct CompareModel {
 
 impl Drop for CompareModel {
     fn drop(&mut self) {
+        self.preview_pane.close();
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -122,7 +132,172 @@ impl CompareModel {
         self.profiles.get(self.selected_profile).map(|s| s.as_str())
     }
 
-    fn layout_children(&self, hwnd: HWND, dpi: u32) {
+    fn preview_source_text(&self) -> &str {
+        if !self.review_text.trim().is_empty() && self.error_msg.is_none() {
+            self.review_text.as_str()
+        } else {
+            self.primary_text.as_str()
+        }
+    }
+
+    fn preview_should_display(&self) -> bool {
+        self.preview_pane.is_ready_to_display()
+            && !self.hwnd.0.is_null()
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    fn toggle_inline_preview(&mut self, hwnd: HWND) {
+        if self.preview_pane.is_active() {
+            self.preview_pane.deactivate(false, true);
+            self.review_box.set_visible(true);
+            self.status = "已切回原生译文视图。".into();
+            self.status_is_error = false;
+            return;
+        }
+        let raw = self.preview_source_text().to_string();
+        if raw.trim().is_empty() {
+            return;
+        }
+        if !self.preview_pane.can_activate() {
+            self.status = "未检测到 Edge WebView2 运行时，当前使用内置基础渲染。".into();
+            self.status_is_error = false;
+            return;
+        }
+        let default_bounds = self.review_pane_rect(hwnd, self.dpi);
+        let events_q = Rc::clone(&self.preview_events);
+        let notify_hwnd = hwnd;
+        self.preview_pane.set_active(true);
+        if let Err(err) = self.preview_pane.ensure_host(
+            hwnd,
+            default_bounds,
+            self.palette.card_result,
+            self.palette,
+            &self.display,
+            move |ev| {
+                if let Ok(mut q) = events_q.try_borrow_mut() {
+                    q.push(ev);
+                }
+                unsafe {
+                    let _ = SetTimer(notify_hwnd, COMPARE_TIMER_ID, POLL_INTERVAL_MS, None);
+                    let _ = InvalidateRect(notify_hwnd, None, false);
+                }
+            },
+        ) {
+            self.preview_pane.deactivate(false, true);
+            self.review_box.set_visible(true);
+            self.status = err;
+            self.status_is_error = false;
+            return;
+        }
+        self.preview_pane
+            .sync_theme(self.palette, &self.display, self.palette.card_result);
+        let _ = self.preview_pane.push_content(&raw, self.running, true);
+        if self.preview_pane.is_host_ready() {
+            self.preview_pane.resume();
+        }
+        self.layout_children(hwnd, self.dpi);
+        unsafe {
+            let _ = SetTimer(hwnd, COMPARE_TIMER_ID, POLL_INTERVAL_MS, None);
+        }
+    }
+
+    fn drain_preview_events(&mut self, hwnd: HWND) -> bool {
+        let events: Vec<PreviewHostEvent> = self
+            .preview_events
+            .try_borrow_mut()
+            .ok()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default();
+        if events.is_empty() {
+            return false;
+        }
+        let mut need_repaint = false;
+        for ev in events {
+            match ev {
+                PreviewHostEvent::Ready => {
+                    let parent_vis =
+                        !hwnd.0.is_null() && unsafe { IsWindowVisible(hwnd).as_bool() };
+                    if self.preview_pane.handle_ready(parent_vis, false) {
+                        self.preview_pane.sync_theme(
+                            self.palette,
+                            &self.display,
+                            self.palette.card_result,
+                        );
+                        let raw = self.preview_source_text().to_string();
+                        let _ = self.preview_pane.push_content(&raw, self.running, true);
+                        self.layout_children(hwnd, self.dpi);
+                        need_repaint = true;
+                    }
+                }
+                PreviewHostEvent::InitFailed(msg) => {
+                    if self.preview_pane.handle_init_failed(msg.clone()) {
+                        self.review_box.set_visible(true);
+                        self.layout_children(hwnd, self.dpi);
+                        self.status = msg;
+                        self.status_is_error = false;
+                        need_repaint = true;
+                    }
+                }
+                PreviewHostEvent::CopyText(text) => {
+                    match copy_formatted_text(hwnd, &RichText::plain(&text)) {
+                        Ok(()) => {
+                            self.status = "已复制预览内容到剪贴板。".into();
+                            self.status_is_error = false;
+                        }
+                        Err(e) => {
+                            self.status = e;
+                            self.status_is_error = true;
+                        }
+                    }
+                    need_repaint = true;
+                }
+                PreviewHostEvent::OpenExternalUrl(url) => {
+                    if is_allowed_external_url(&url) {
+                        let _ = open_shell_target(&url);
+                    }
+                }
+                PreviewHostEvent::EscapePressed => {
+                    if self.preview_pane.is_active() {
+                        self.preview_pane.deactivate(false, true);
+                        self.review_box.set_visible(true);
+                        need_repaint = true;
+                    }
+                }
+                PreviewHostEvent::HeightChanged(_) | PreviewHostEvent::SubmitShortcut => {}
+            }
+        }
+        need_repaint
+    }
+
+    fn review_pane_rect(&self, hwnd: HWND, dpi: u32) -> RECT {
+        let px = |v| scale_px(v, dpi);
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let cw = rc.right - rc.left;
+        let ch = rc.bottom - rc.top;
+        let body_top = if self.source_expanded {
+            px(198)
+        } else {
+            px(114)
+        };
+        let body_bot = ch - px(74);
+        let gap = px(16);
+        let card_w = ((cw - px(48) - gap) / 2).max(180);
+        let box_y = body_top + px(52);
+        let box_h = (body_bot - box_y - px(14)).max(80);
+        let right_x = px(24) + card_w + gap + px(18);
+        let right_w = (cw - px(24) - right_x - px(18)).max(120);
+        RECT {
+            left: right_x,
+            top: box_y,
+            right: right_x + right_w,
+            bottom: box_y + box_h,
+        }
+    }
+
+    fn layout_children(&mut self, hwnd: HWND, dpi: u32) {
         let px = |v| scale_px(v, dpi);
         let mut rc = RECT::default();
         unsafe {
@@ -156,6 +331,16 @@ impl CompareModel {
 
         self.primary_box.set_bounds(left_x, box_y, left_w, box_h);
         self.review_box.set_bounds(right_x, box_y, right_w, box_h);
+        let review_rect = RECT {
+            left: right_x,
+            top: box_y,
+            right: right_x + right_w,
+            bottom: box_y + box_h,
+        };
+        let show_preview = self.preview_should_display();
+        self.preview_pane
+            .set_bounds_and_visible(review_rect, show_preview);
+        self.review_box.set_visible(!show_preview);
     }
 
     fn cancel_active(&mut self, hwnd: HWND) {
@@ -174,6 +359,10 @@ impl CompareModel {
 
     fn start_review(&mut self, hwnd: HWND) {
         self.cancel_active(hwnd);
+        if self.preview_pane.is_active() {
+            self.preview_pane.deactivate(false, true);
+            self.review_box.set_visible(true);
+        }
         let Some(profile) = self.current_profile().map(|s| s.to_string()) else {
             self.error_msg = Some("暂无可用的复核配置。".into());
             self.review_text.clear();
@@ -239,12 +428,7 @@ impl CompareModel {
             CompareDrag::Primary => (self.primary_track, &self.primary_box),
             CompareDrag::Review => (self.review_track, &self.review_box),
         };
-        if let Some(tr) = track {
-            let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-            box_ref.scroll_to_fraction(frac);
-            return true;
-        }
-        false
+        drag_richedit_scroll(track, y, box_ref)
     }
 }
 
@@ -684,23 +868,27 @@ impl FluentDialogModel for CompareModel {
             hairline_alpha,
             1.0,
         );
-        if let Some(ss) = self.review_box.scroll_state() {
-            let tr = D2D_RECT_F {
-                left: right_card.right - 11.0 * sc,
-                top: right_card.top + 48.0 * sc,
-                right: right_card.right - 3.0 * sc,
-                bottom: right_card.bottom - 12.0 * sc,
-            };
-            self.review_track = Some(tr);
-            c.draw_fluent_scrollbar(
-                tr,
-                ss.ratio_top,
-                ss.ratio_size,
-                false,
-                matches!(self.active_drag, Some(CompareDrag::Review)),
-                sc,
-                &pal,
-            );
+        if !self.preview_should_display() {
+            if let Some(ss) = self.review_box.scroll_state() {
+                let tr = D2D_RECT_F {
+                    left: right_card.right - 11.0 * sc,
+                    top: right_card.top + 48.0 * sc,
+                    right: right_card.right - 3.0 * sc,
+                    bottom: right_card.bottom - 12.0 * sc,
+                };
+                self.review_track = Some(tr);
+                c.draw_fluent_scrollbar(
+                    tr,
+                    ss.ratio_top,
+                    ss.ratio_size,
+                    false,
+                    matches!(self.active_drag, Some(CompareDrag::Review)),
+                    sc,
+                    &pal,
+                );
+            } else {
+                self.review_track = None;
+            }
         } else {
             self.review_track = None;
         }
@@ -791,18 +979,19 @@ impl FluentDialogModel for CompareModel {
             );
         }
 
+        let preview_active = self.preview_pane.is_active();
         c.draw_pill_button(
             b_preview,
-            "预览",
+            if preview_active { "源码" } else { "预览" },
             Some(IconKind::Eye),
-            if preview_rich {
+            if preview_active || preview_rich {
                 BtnStyle::SoftAccent
             } else {
                 BtnStyle::Secondary
             },
             hover == Some(ID_PREVIEW),
             pressed == Some(ID_PREVIEW),
-            !can_preview,
+            !can_preview && !preview_active,
             dpi,
             &pal,
         );
@@ -904,23 +1093,7 @@ impl FluentDialogModel for CompareModel {
                 false
             }
             ID_PREVIEW => {
-                let payload = if !self.review_text.trim().is_empty() && self.error_msg.is_none() {
-                    let lbl = self.current_profile().unwrap_or("复核译文");
-                    Some((format!("复核预览 · {lbl}"), self.review_text.clone()))
-                } else if !self.primary_text.trim().is_empty() {
-                    Some((
-                        format!("主译文预览 · {}", self.primary_label),
-                        self.primary_text.clone(),
-                    ))
-                } else {
-                    None
-                };
-                if let (Some((title, raw_markdown)), Some(ref cb)) = (payload, &self.on_event) {
-                    cb(CompareEvent::OpenPreview {
-                        title,
-                        raw_markdown,
-                    });
-                }
+                self.toggle_inline_preview(hwnd);
                 false
             }
             ID_COPY => {
@@ -958,6 +1131,7 @@ impl FluentDialogModel for CompareModel {
     }
 
     fn on_timer(&mut self, hwnd: HWND) -> bool {
+        let preview_changed = self.drain_preview_events(hwnd);
         let now = Instant::now();
         let dt = self
             .last_timer_tick
@@ -1021,6 +1195,9 @@ impl FluentDialogModel for CompareModel {
                     self.review_revealer.finish(&rt);
                     self.review_box
                         .set_rich_text_animated(&rt, if was_streaming { 14.0 } else { 10.0 }, false);
+                    if self.preview_pane.is_active() {
+                        let _ = self.preview_pane.push_content(&self.review_text, false, true);
+                    }
                     let rev_chars = self.review_text.chars().count();
                     self.status = format!(
                         "复核完成（{} 字，耗时 {}），可对比后点击「采用复核译文」。",
@@ -1059,16 +1236,23 @@ impl FluentDialogModel for CompareModel {
             self.review_text = partial;
             self.review_revealer
                 .push_partial(&render_compare_clean(&self.review_text, true));
+            if self.preview_pane.is_active() {
+                let _ = self.preview_pane.push_content(&self.review_text, true, false);
+            }
         }
 
         let mut revealed_more = false;
-        if self.review_revealer.has_pending() {
+        let fading = if self.review_revealer.has_pending() {
             if let Some(slice) = self.review_revealer.advance(dt) {
-                self.review_box.set_rich_text_animated(&slice, 0.0, true);
                 revealed_more = true;
+                self.review_box
+                    .set_rich_text_animated_and_tick_fade(&slice, 0.0, true)
+            } else {
+                self.review_box.tick_fade()
             }
-        }
-        let fading = self.review_box.tick_fade();
+        } else {
+            self.review_box.tick_fade()
+        };
         let cur_has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
         let state_changed = cur_has_review != prev_has_review;
 
@@ -1118,7 +1302,13 @@ impl FluentDialogModel for CompareModel {
             return true;
         }
 
-        if !self.running && !fading && !self.review_revealer.has_pending() {
+        let waiting_preview_ready =
+            self.preview_pane.is_active() && !self.preview_pane.is_host_ready();
+        if !self.running
+            && !fading
+            && !self.review_revealer.has_pending()
+            && !waiting_preview_ready
+        {
             unsafe {
                 let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
             }
@@ -1128,13 +1318,13 @@ impl FluentDialogModel for CompareModel {
             self.running,
             elapsed_ms,
             self.last_painted_tenths,
-            revealed_more,
+            revealed_more || preview_changed,
             state_changed,
         );
         if need_repaint {
             self.last_painted_tenths = next_tenths;
         }
-        need_repaint
+        need_repaint || preview_changed
     }
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
@@ -1144,7 +1334,7 @@ impl FluentDialogModel for CompareModel {
         if rect_contains(self.left_card, x, y) {
             return self.primary_box.scroll_by_wheel(delta);
         }
-        if rect_contains(self.right_card, x, y) {
+        if rect_contains(self.right_card, x, y) && !self.preview_should_display() {
             return self.review_box.scroll_by_wheel(delta);
         }
         false
@@ -1185,33 +1375,6 @@ impl FluentDialogModel for CompareModel {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open_compare_dialog<F>(
-    owner: HWND,
-    source: &str,
-    primary_label: &str,
-    primary_result: &str,
-    profiles: &[String],
-    initial_review_profile: &str,
-    palette: Palette,
-    run_review: F,
-) -> Option<String>
-where
-    F: Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>) + 'static,
-{
-    open_compare_dialog_with_events(
-        owner,
-        source,
-        primary_label,
-        primary_result,
-        profiles,
-        initial_review_profile,
-        palette,
-        run_review,
-        |_| {},
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub fn open_compare_dialog_with_events<F, E>(
     owner: HWND,
     source: &str,
@@ -1221,11 +1384,45 @@ pub fn open_compare_dialog_with_events<F, E>(
     initial_review_profile: &str,
     palette: Palette,
     run_review: F,
-    on_event: E,
+    _on_event: E,
 ) -> Option<String>
 where
     F: Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>) + 'static,
     E: Fn(CompareEvent) + 'static,
+{
+    let env = WebViewEnvHub::new(app_data_dir().join("webview2"));
+    let resolver = build_embedded_asset_resolver();
+    open_compare_dialog_with_preview(
+        owner,
+        source,
+        primary_label,
+        primary_result,
+        profiles,
+        initial_review_profile,
+        palette,
+        DisplaySettings::default(),
+        Some((env, resolver)),
+        run_review,
+    )
+}
+
+/// Open the side-by-side multi-engine review dialog with an embedded inline WebView2 KaTeX
+/// preview toggle inside the review pane.
+#[allow(clippy::too_many_arguments)]
+pub fn open_compare_dialog_with_preview<F>(
+    owner: HWND,
+    source: &str,
+    primary_label: &str,
+    primary_result: &str,
+    profiles: &[String],
+    initial_review_profile: &str,
+    palette: Palette,
+    display: DisplaySettings,
+    preview_ctx: Option<(WebViewEnvHub, AssetResolver)>,
+    run_review: F,
+) -> Option<String>
+where
+    F: Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>) + 'static,
 {
     let mut profile_list: Vec<String> = profiles
         .iter()
@@ -1263,7 +1460,6 @@ where
     let prim_res = primary_result.to_string();
     let prim_chars = primary_result.chars().count();
     let runner: ReviewRunner = Box::new(run_review);
-    let event_cb: CompareEventCallback = Box::new(on_event);
 
     run_fluent_dialog(
         owner,
@@ -1314,9 +1510,16 @@ where
             )
             .unwrap();
 
+            let mut preview_pane = InlinePreviewPane::new(false);
+            if let Some((env, resolver)) = preview_ctx {
+                preview_pane.set_context(env, resolver);
+            }
+
             let mut model = CompareModel {
                 hwnd,
                 dpi,
+                palette,
+                display,
                 source_flat: src_flat,
                 source_chars: src_chars,
                 source_expanded: false,
@@ -1335,11 +1538,12 @@ where
                 active_cancel: None,
                 rx: None,
                 run_review: runner,
-                on_event: Some(event_cb),
                 source_box,
                 primary_box,
                 review_box,
                 review_revealer: StreamRevealer::new(),
+                preview_pane,
+                preview_events: Rc::new(RefCell::new(Vec::new())),
                 last_timer_tick: None,
                 last_painted_tenths: None,
                 source_track: None,

@@ -1,5 +1,4 @@
 use bluefeather_translator::core::config::DisplaySettings;
-use bluefeather_translator::core::rich_text::RichText;
 use bluefeather_translator::ui::dialogs::preview::{
     build_default_theme_json, compute_preview_layout, PreviewDialog,
 };
@@ -354,7 +353,6 @@ fn preview_dialog_win32_lifecycle_stays_lazy_and_clean() {
 
     dlg.set_theme(LIGHT_PALETTE, "");
     dlg.set_display(DisplaySettings::default(), "");
-    dlg.update_streaming("$$E=mc^2$$", "", &RichText::plain("E=mc^2"), false);
     dlg.hide();
     assert!(!dlg.is_visible());
     dlg.destroy();

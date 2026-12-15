@@ -91,6 +91,15 @@ impl Palette {
             LIGHT_PALETTE
         }
     }
+
+    /// Semantic accent color for inline code / monospace spans in light and dark modes.
+    pub const fn code_accent(&self) -> u32 {
+        if self.dark {
+            0x7DD3FC
+        } else {
+            0x0369A1
+        }
+    }
 }
 
 pub fn d2d_color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
@@ -141,5 +150,7 @@ mod tests {
         assert_eq!(darken_rgb(0xFFFFFF, 1.0), 0x000000);
         assert_eq!(DARK_PALETTE.canvas, 0x1C1C1E);
         assert_eq!(LIGHT_PALETTE.canvas, 0xF5F5F7);
+        assert_eq!(DARK_PALETTE.code_accent(), 0x7DD3FC);
+        assert_eq!(LIGHT_PALETTE.code_accent(), 0x0369A1);
     }
 }

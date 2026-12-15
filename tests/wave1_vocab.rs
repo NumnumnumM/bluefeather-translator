@@ -7,8 +7,8 @@ use bluefeather_translator::core::history::{
 };
 use bluefeather_translator::core::rich_text::RichText;
 use bluefeather_translator::ui::dialogs::{
-    open_compare_dialog, open_vocab_review_dialog, pick_anki_export_file, pick_image_or_doc_file,
-    CompareUpdate,
+    open_compare_dialog_with_events, open_vocab_review_dialog, pick_anki_export_file,
+    pick_image_or_doc_file, CompareEvent, CompareUpdate,
 };
 use bluefeather_translator::ui::palette::Palette;
 use std::ffi::{c_char, c_int, c_void, CString};
@@ -371,6 +371,7 @@ fn dialog_and_picker_public_api_signatures_compile() {
     // Compile-time signature check without spawning modal UI windows.
     let _vocab_fn: fn(HWND, &HistoryStore, Palette, fn(&str)) = open_vocab_review_dialog::<fn(&str)>;
     type CompareRunFn = fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>);
+    type CompareEventFn = fn(CompareEvent);
     type CompareDialogFn = fn(
         HWND,
         &str,
@@ -380,8 +381,10 @@ fn dialog_and_picker_public_api_signatures_compile() {
         &str,
         Palette,
         CompareRunFn,
+        CompareEventFn,
     ) -> Option<String>;
-    let _compare_fn: CompareDialogFn = open_compare_dialog::<CompareRunFn>;
+    let _compare_fn: CompareDialogFn =
+        open_compare_dialog_with_events::<CompareRunFn, CompareEventFn>;
     let _anki_picker: fn(HWND) -> Option<PathBuf> = pick_anki_export_file;
     let _media_picker: fn(HWND) -> Option<PathBuf> = pick_image_or_doc_file;
 

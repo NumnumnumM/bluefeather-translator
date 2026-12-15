@@ -306,11 +306,20 @@ impl StreamRevealer {
     /// Feed the latest cumulative partial `RichText` snapshot from a streaming engine.
     pub fn push_partial(&mut self, incoming: &RichText) {
         let normalized = normalize_newlines(&incoming.text);
-        let common = common_prefix_chars(&self.target.text, &normalized);
+        let (common, next_target_chars) =
+            if !self.target.text.is_empty() && normalized.starts_with(&self.target.text) {
+                let delta = normalized[self.target.text.len()..].chars().count();
+                (self.target_chars, self.target_chars + delta)
+            } else {
+                (
+                    common_prefix_chars(&self.target.text, &normalized),
+                    normalized.chars().count(),
+                )
+            };
         if common < self.displayed_chars {
             self.displayed_chars = common;
         }
-        self.target_chars = normalized.chars().count();
+        self.target_chars = next_target_chars;
         self.target = RichText {
             text: normalized,
             spans: incoming.spans.clone(),
@@ -376,6 +385,20 @@ fn normalize_newlines(s: &str) -> String {
 /// Count the longest matching prefix in Unicode scalar values.
 pub fn common_prefix_chars(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count()
+}
+
+/// Count the longest matching prefix in both Unicode scalar values and UTF-8 bytes.
+fn common_prefix_chars_and_bytes(a: &str, b: &str) -> (usize, usize) {
+    let mut chars = 0usize;
+    let mut bytes = 0usize;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca != cb {
+            break;
+        }
+        chars += 1;
+        bytes += ca.len_utf8();
+    }
+    (chars, bytes)
 }
 
 /// Slice a `RichText` to its first `max_chars` Unicode scalars, trimming spans cleanly.
@@ -479,6 +502,7 @@ pub struct RichEditBox {
     pub hwnd: HWND,
     pub read_only: bool,
     last_plain: String,
+    last_utf16_map: Vec<i32>,
     last_spans: Vec<StyleSpan>,
     has_spans: bool,
     fade_cohorts: Vec<FadeCohort>,
@@ -498,10 +522,11 @@ pub struct RichEditBox {
 
 fn default_semantic_colors(bg_rgb: u32) -> (u32, u32, u32) {
     let is_dark = ((bg_rgb >> 16) & 0xFF) < 128;
+    let code = crate::ui::palette::Palette::for_dark(is_dark).code_accent();
     if is_dark {
-        (0x93C5FD, 0x94A3B8, 0x7DD3FC)
+        (0x93C5FD, 0x94A3B8, code)
     } else {
-        (0x1D4ED8, 0x64748B, 0x0369A1)
+        (0x1D4ED8, 0x64748B, code)
     }
 }
 
@@ -546,9 +571,13 @@ fn span_theme_colors(bg_rgb: u32) -> SpanThemeColors {
 
 fn set_cf_face(cf: &mut CHARFORMAT2W, face: &str) {
     cf.Base.szFaceName.fill(0);
-    let face_u16: Vec<u16> = face.encode_utf16().collect();
-    let copy_len = face_u16.len().min(cf.Base.szFaceName.len() - 1);
-    cf.Base.szFaceName[..copy_len].copy_from_slice(&face_u16[..copy_len]);
+    let max_len = cf.Base.szFaceName.len().saturating_sub(1);
+    for (dst, u) in cf.Base.szFaceName[..max_len]
+        .iter_mut()
+        .zip(face.encode_utf16())
+    {
+        *dst = u;
+    }
 }
 
 impl RichEditBox {
@@ -655,6 +684,7 @@ impl RichEditBox {
             hwnd,
             read_only,
             last_plain: String::new(),
+            last_utf16_map: vec![0],
             last_spans: Vec::new(),
             has_spans: false,
             fade_cohorts: Vec::new(),
@@ -1026,8 +1056,7 @@ impl RichEditBox {
             }
             self.apply_style_unlocked();
             if !self.last_spans.is_empty() && !self.last_plain.is_empty() {
-                let utf16_map = build_utf16_map(&self.last_plain);
-                self.apply_spans_range(&self.last_spans, &utf16_map, 0);
+                self.apply_spans_range(&self.last_spans, &self.last_utf16_map, 0);
             }
             SendMessageW(
                 self.hwnd,
@@ -1195,14 +1224,52 @@ impl RichEditBox {
         }
     }
 
-    fn char_target_rgb(&self, char_idx: usize, spans: &[StyleSpan]) -> u32 {
-        let mut rgb = self.fg_rgb;
+    /// Collect semantic-colored spans overlapping `[fade_from, total_chars)` once, then
+    /// evaluate target colors along span boundaries in O(boundaries) instead of O(delta * spans).
+    fn collect_relevant_semantic_spans(
+        &self,
+        spans: &[StyleSpan],
+        fade_from: usize,
+        total_chars: usize,
+    ) -> Vec<(usize, usize, u32)> {
+        let mut out = Vec::new();
         for sp in spans {
-            if sp.start <= char_idx && char_idx < sp.end && Self::has_semantic_color(sp.styles) {
-                rgb = self.span_target_rgb(sp.styles);
+            if sp.end > fade_from && sp.start < total_chars && Self::has_semantic_color(sp.styles) {
+                out.push((sp.start, sp.end, self.span_target_rgb(sp.styles)));
+            }
+        }
+        out
+    }
+
+    fn resolve_rgb_from_relevant(
+        &self,
+        char_idx: usize,
+        relevant: &[(usize, usize, u32)],
+    ) -> u32 {
+        let mut rgb = self.fg_rgb;
+        for &(start, end, c) in relevant {
+            if start <= char_idx && char_idx < end {
+                rgb = c;
             }
         }
         rgb
+    }
+
+    fn next_relevant_boundary(
+        char_idx: usize,
+        limit: usize,
+        relevant: &[(usize, usize, u32)],
+    ) -> usize {
+        let mut next = limit;
+        for &(start, end, _) in relevant {
+            if start > char_idx && start < next {
+                next = start;
+            }
+            if end > char_idx && end < next {
+                next = end;
+            }
+        }
+        next
     }
 
     unsafe fn apply_base_char_format_range(&self, start_u16: i32, end_u16: i32, color_rgb: u32) {
@@ -1367,34 +1434,72 @@ impl RichEditBox {
         stagger_ms: f32,
         follow_bottom: bool,
     ) {
+        let _ = self.set_rich_text_animated_inner(content, stagger_ms, follow_bottom, false);
+    }
+
+    /// Combined 60 FPS streaming helper that appends/styles newly revealed text AND advances
+    /// active liquid-ink fade cohorts inside a single `WM_SETREDRAW` / `EM_SETREADONLY` /
+    /// `InvalidateRect` pass. Returns `true` while any fade cohort is still animating.
+    pub fn set_rich_text_animated_and_tick_fade(
+        &mut self,
+        content: &RichText,
+        stagger_ms: f32,
+        follow_bottom: bool,
+    ) -> bool {
+        self.set_rich_text_animated_inner(content, stagger_ms, follow_bottom, true)
+    }
+
+    fn set_rich_text_animated_inner(
+        &mut self,
+        content: &RichText,
+        stagger_ms: f32,
+        follow_bottom: bool,
+        also_tick_fade: bool,
+    ) -> bool {
         let normalized = normalize_newlines(&content.text);
         let stale_cleared_fade = self.has_unfinished_fade && self.fade_cohorts.is_empty();
         if normalized == self.last_plain && content.spans == self.last_spans && !stale_cleared_fade
         {
-            return;
+            return if also_tick_fade {
+                self.tick_fade()
+            } else {
+                !self.fade_cohorts.is_empty()
+            };
         }
         if normalized.is_empty() {
             self.set_rich_text(content);
-            return;
+            return false;
         }
 
-        let common_chars = common_prefix_chars(&self.last_plain, &normalized);
+        let (common_chars, common_bytes) =
+            if !self.last_plain.is_empty() && normalized.starts_with(&self.last_plain) {
+                (
+                    self.last_utf16_map.len().saturating_sub(1),
+                    self.last_plain.len(),
+                )
+            } else {
+                common_prefix_chars_and_bytes(&self.last_plain, &normalized)
+            };
         let valid_prefix = if stale_cleared_fade {
             0
         } else {
             valid_span_prefix_chars(common_chars, &self.last_spans, &content.spans)
         };
 
-        let mut utf16_map: Vec<i32> = Vec::with_capacity(normalized.chars().count() + 1);
-        let mut u16_pos = 0i32;
-        for ch in normalized.chars() {
-            utf16_map.push(u16_pos);
-            u16_pos += ch.len_utf16() as i32;
+        // Incrementally extend cached UTF-16 offset map (O(delta) on monotonic streaming appends).
+        if self.last_utf16_map.len() < common_chars + 1 {
+            self.last_utf16_map = build_utf16_map(&normalized);
+        } else {
+            self.last_utf16_map.truncate(common_chars + 1);
+            let mut u16_pos = *self.last_utf16_map.last().unwrap_or(&0);
+            for ch in normalized[common_bytes..].chars() {
+                u16_pos += ch.len_utf16() as i32;
+                self.last_utf16_map.push(u16_pos);
+            }
         }
-        utf16_map.push(u16_pos);
-        let total_chars = utf16_map.len() - 1;
-        let prefix_u16 = *utf16_map.get(valid_prefix).unwrap_or(&0);
-        let total_u16 = u16_pos;
+        let total_chars = self.last_utf16_map.len().saturating_sub(1);
+        let prefix_u16 = *self.last_utf16_map.get(valid_prefix).unwrap_or(&0);
+        let total_u16 = *self.last_utf16_map.last().unwrap_or(&0);
 
         // Trim any existing fade cohorts affected by the replacement boundary
         self.fade_cohorts.retain_mut(|coh| {
@@ -1406,6 +1511,13 @@ impl RichEditBox {
             }
             coh.utf16_end > coh.utf16_start
         });
+
+        let now = Instant::now();
+        let relevant_spans = self.collect_relevant_semantic_spans(
+            &content.spans,
+            common_chars.min(total_chars),
+            total_chars,
+        );
 
         unsafe {
             let mut prev_sel = CHARRANGE::default();
@@ -1450,14 +1562,18 @@ impl RichEditBox {
                 );
                 self.apply_style_unlocked();
                 if !content.spans.is_empty() {
-                    self.apply_spans_range(&content.spans, &utf16_map, 0);
+                    self.apply_spans_range(&content.spans, &self.last_utf16_map, 0);
                 }
             } else {
-                let byte_start = normalized
-                    .char_indices()
-                    .nth(valid_prefix)
-                    .map(|(i, _)| i)
-                    .unwrap_or(normalized.len());
+                let byte_start = if valid_prefix == common_chars {
+                    common_bytes
+                } else {
+                    normalized
+                        .char_indices()
+                        .nth(valid_prefix)
+                        .map(|(i, _)| i)
+                        .unwrap_or(normalized.len())
+                };
                 let suffix = &normalized[byte_start..];
                 let cr = CHARRANGE {
                     cpMin: prefix_u16,
@@ -1479,7 +1595,7 @@ impl RichEditBox {
                 if total_u16 > prefix_u16 {
                     self.apply_base_char_format_range(prefix_u16, total_u16, self.fg_rgb);
                     if !content.spans.is_empty() {
-                        self.apply_spans_range(&content.spans, &utf16_map, valid_prefix);
+                        self.apply_spans_range(&content.spans, &self.last_utf16_map, valid_prefix);
                     }
                 }
             }
@@ -1493,20 +1609,20 @@ impl RichEditBox {
                 } else {
                     new_len.max(1)
                 };
-                let now = Instant::now();
                 let mut cursor = fade_from;
                 let mut wave_idx = 0usize;
                 while cursor < total_chars {
-                    let target_rgb = self.char_target_rgb(cursor, &content.spans);
-                    let mut end_c = cursor + 1;
-                    while end_c < total_chars
-                        && (end_c - cursor) < max_chunk
-                        && self.char_target_rgb(end_c, &content.spans) == target_rgb
+                    let target_rgb = self.resolve_rgb_from_relevant(cursor, &relevant_spans);
+                    let chunk_cap = (cursor + max_chunk).min(total_chars);
+                    let mut end_c =
+                        Self::next_relevant_boundary(cursor, chunk_cap, &relevant_spans);
+                    while end_c < chunk_cap
+                        && self.resolve_rgb_from_relevant(end_c, &relevant_spans) == target_rgb
                     {
-                        end_c += 1;
+                        end_c = Self::next_relevant_boundary(end_c, chunk_cap, &relevant_spans);
                     }
-                    let u_start = utf16_map[cursor];
-                    let u_end = utf16_map[end_c];
+                    let u_start = self.last_utf16_map[cursor];
+                    let u_end = self.last_utf16_map[end_c];
                     if u_end > u_start {
                         let delay_s = if stagger_ms > 0.0 {
                             ((wave_idx as f32) * stagger_ms / 1000.0).min(MAX_STAGGER_SECS)
@@ -1527,6 +1643,11 @@ impl RichEditBox {
                     }
                     cursor = end_c;
                 }
+            }
+
+            // Batched fade step inside the same WM_SETREDRAW / EM_SETREADONLY lock
+            if also_tick_fade && !self.fade_cohorts.is_empty() && GetCapture() != self.hwnd {
+                self.advance_fade_cohorts_unlocked(now);
             }
 
             let restore_sel = if prev_sel.cpMin != prev_sel.cpMax {
@@ -1578,9 +1699,39 @@ impl RichEditBox {
         self.has_spans = !content.spans.is_empty();
         if !self.fade_cohorts.is_empty() {
             self.has_unfinished_fade = true;
-        } else if valid_prefix == 0 {
+        } else if valid_prefix == 0 || also_tick_fade {
             self.has_unfinished_fade = false;
         }
+        !self.fade_cohorts.is_empty()
+    }
+
+    unsafe fn advance_fade_cohorts_unlocked(&mut self, now: Instant) {
+        let mut updates: Vec<(i32, i32, u32)> = Vec::new();
+        for coh in &mut self.fade_cohorts {
+            let elapsed = if now >= coh.started_at {
+                now.saturating_duration_since(coh.started_at).as_secs_f32()
+            } else {
+                0.0
+            };
+            let eased = compute_fade_progress(elapsed, coh.duration_secs);
+            let alpha = (0.10 + 0.90 * eased).clamp(0.10, 1.0);
+            let next_rgb = if eased >= 0.999 {
+                coh.target_rgb
+            } else {
+                blend_rgb(self.bg_rgb, coh.target_rgb, alpha)
+            };
+            if next_rgb != coh.last_rgb {
+                coh.last_rgb = next_rgb;
+                updates.push((coh.utf16_start, coh.utf16_end, next_rgb));
+            }
+        }
+        for (s, e, rgb) in updates {
+            self.apply_color_range(s, e, rgb);
+        }
+        self.fade_cohorts.retain(|coh| {
+            now < coh.started_at + Duration::from_secs_f32(coh.duration_secs)
+                || coh.last_rgb != coh.target_rgb
+        });
     }
 
     /// Advance active liquid-ink fade-in cohorts by one 60 FPS frame.
@@ -1687,12 +1838,13 @@ impl RichEditBox {
         {
             let suffix = &normalized[self.last_plain.len()..];
             if !suffix.is_empty() {
-                let prev_u16: i32 = self
-                    .last_plain
-                    .chars()
-                    .map(|c| c.len_utf16() as i32)
-                    .sum();
-                let suffix_u16: i32 = suffix.chars().map(|c| c.len_utf16() as i32).sum();
+                let prev_u16 = *self.last_utf16_map.last().unwrap_or(&0);
+                let mut u16_pos = prev_u16;
+                for ch in suffix.chars() {
+                    u16_pos += ch.len_utf16() as i32;
+                    self.last_utf16_map.push(u16_pos);
+                }
+                let next_u16 = u16_pos;
                 unsafe {
                     if self.read_only {
                         SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
@@ -1711,11 +1863,7 @@ impl RichEditBox {
                         WPARAM(0),
                         LPARAM(wide.as_ptr() as isize),
                     );
-                    self.apply_base_char_format_range(
-                        prev_u16,
-                        prev_u16 + suffix_u16,
-                        self.fg_rgb,
-                    );
+                    self.apply_base_char_format_range(prev_u16, next_u16, self.fg_rgb);
                     if self.read_only {
                         SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
                     }
@@ -1724,6 +1872,8 @@ impl RichEditBox {
             }
             return;
         }
+
+        self.last_utf16_map = build_utf16_map(&normalized);
 
         // Full update (initial render, revised snapshot, or rich styled text)
         unsafe {
@@ -1748,8 +1898,7 @@ impl RichEditBox {
             self.apply_style_unlocked();
 
             if !content.spans.is_empty() {
-                let utf16_map = build_utf16_map(&normalized);
-                self.apply_spans_range(&content.spans, &utf16_map, 0);
+                self.apply_spans_range(&content.spans, &self.last_utf16_map, 0);
                 let home = CHARRANGE { cpMin: 0, cpMax: 0 };
                 SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&home as *const CHARRANGE as isize));
             }
@@ -1776,10 +1925,6 @@ impl RichEditBox {
         unsafe {
             SendMessageW(self.hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1));
         }
-    }
-
-    pub fn reposition_noactivate(&self, r: RECT) {
-        let _ = self.reposition_noactivate_opts(r, false);
     }
 
     /// Reposition without activating, skipping redundant `SetWindowPos` calls when the

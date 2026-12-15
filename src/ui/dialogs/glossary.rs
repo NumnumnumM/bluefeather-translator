@@ -12,6 +12,7 @@ use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox};
 use crate::ui::palette::Palette;
+use crate::ui::win32_util::drag_scroll_px;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -626,9 +627,7 @@ impl FluentDialogModel for GlossaryModel {
         if let Some(tr) = self.scroll_track {
             if rect_contains(tr, x, y) {
                 self.dragging_scroll = true;
-                let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-                self.scroll_px = frac * self.max_scroll;
-                return true;
+                return drag_scroll_px(Some(tr), y, self.max_scroll, &mut self.scroll_px);
             }
         }
         false
@@ -636,11 +635,7 @@ impl FluentDialogModel for GlossaryModel {
 
     fn on_drag(&mut self, _x: f32, y: f32) -> bool {
         if self.dragging_scroll {
-            if let Some(tr) = self.scroll_track {
-                let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-                self.scroll_px = frac * self.max_scroll;
-                return true;
-            }
+            return drag_scroll_px(self.scroll_track, y, self.max_scroll, &mut self.scroll_px);
         }
         false
     }

@@ -11,14 +11,18 @@
 
 use crate::platform::screenshot::{capture_region_bgra, MonitorSnapshot};
 use crate::platform::theme::{decorate_window, monitor_at, set_window_border_color, window_dpi};
+use crate::ui::d2d::{
+    shared_d2d_factory, shared_dwrite_factory, shared_round_stroke, D2dDibBackbuffer,
+};
 use crate::ui::palette::{d2d_color, Palette};
+use crate::ui::win32_util::{show_popup_menu_at_cursor, track_mouse_leave, PopupMenuItem};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::Instant;
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Foundation::{
     GlobalFree, COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -27,23 +31,20 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    IDWriteTextFormat, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
-    InvalidateRect, SelectObject, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, EndPaint, InvalidateRect, UpdateWindow, BITMAPINFOHEADER, BI_RGB, HDC,
+    PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -52,20 +53,17 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_ESCAPE,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetAncestor, GetClientRect, GetCursorPos, GetWindowRect, IsWindow, IsWindowVisible, KillTimer,
-    LoadCursorW, RegisterClassExW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, TrackPopupMenuEx, CS_DBLCLKS, GA_ROOT, HWND_TOPMOST, IDC_HAND,
-    IDC_SIZEALL, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WM_CAPTURECHANGED,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PRINTCLIENT,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClientRect, GetCursorPos,
+    GetWindowRect, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetCursor,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, CS_DBLCLKS, GA_ROOT, HWND_TOPMOST,
+    IDC_HAND, IDC_SIZEALL, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_PRINTCLIENT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Maximum number of simultaneous pinned screenshot floating windows.
@@ -425,48 +423,6 @@ pub fn opacity_to_alpha(opacity: f32) -> u8 {
 // Direct2D Hardware/DIB-Backed Bitmap & Overlay Renderer
 // ---------------------------------------------------------------------------
 
-struct SnipD2dFactories {
-    d2d: ID2D1Factory,
-    dwrite: IDWriteFactory,
-    round_stroke: Option<ID2D1StrokeStyle>,
-}
-
-unsafe impl Send for SnipD2dFactories {}
-unsafe impl Sync for SnipD2dFactories {}
-
-static SNIP_FACTORIES: OnceLock<SnipD2dFactories> = OnceLock::new();
-
-fn snip_factories() -> &'static SnipD2dFactories {
-    SNIP_FACTORIES.get_or_init(|| unsafe {
-        let d2d: ID2D1Factory =
-            D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, None).expect("D2D1CreateFactory");
-        let dwrite: IDWriteFactory =
-            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("DWriteCreateFactory");
-        let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
-            startCap: D2D1_CAP_STYLE_ROUND,
-            endCap: D2D1_CAP_STYLE_ROUND,
-            lineJoin: D2D1_LINE_JOIN_ROUND,
-            miterLimit: 4.0,
-            ..Default::default()
-        };
-        let round_stroke = d2d.CreateStrokeStyle(&stroke_props, None).ok();
-        SnipD2dFactories {
-            d2d,
-            dwrite,
-            round_stroke,
-        }
-    })
-}
-
-fn bucket_dim(v: i32, cur: i32) -> i32 {
-    let v = v.max(1);
-    if cur >= v && cur <= v + 384 {
-        cur
-    } else {
-        ((v + 127) & !127).max(128)
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarBtn {
     Copy,
@@ -487,10 +443,7 @@ struct SnipSurface {
     brush: Option<ID2D1SolidColorBrush>,
     hud_format: Option<IDWriteTextFormat>,
     hud_format_dpi: u32,
-    mem_dc: HDC,
-    mem_bmp: HBITMAP,
-    buf_w: i32,
-    buf_h: i32,
+    backbuffer: D2dDibBackbuffer,
 }
 
 impl Drop for SnipSurface {
@@ -508,10 +461,7 @@ impl SnipSurface {
             brush: None,
             hud_format: None,
             hud_format_dpi: 0,
-            mem_dc: HDC::default(),
-            mem_bmp: HBITMAP::default(),
-            buf_w: 0,
-            buf_h: 0,
+            backbuffer: D2dDibBackbuffer::new(),
         }
     }
 
@@ -521,18 +471,7 @@ impl SnipSurface {
         self.target = None;
         self.hud_format = None;
         self.hud_format_dpi = 0;
-        unsafe {
-            if !self.mem_dc.0.is_null() {
-                let _ = DeleteDC(self.mem_dc);
-                self.mem_dc = HDC::default();
-            }
-            if !self.mem_bmp.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                self.mem_bmp = HBITMAP::default();
-            }
-        }
-        self.buf_w = 0;
-        self.buf_h = 0;
+        self.backbuffer.discard();
     }
 
     fn ensure_target_and_bitmap(&mut self, img: &PinnedImage) -> Result<(), ()> {
@@ -548,8 +487,7 @@ impl SnipSurface {
                 ..Default::default()
             };
             let rt = unsafe {
-                snip_factories()
-                    .d2d
+                shared_d2d_factory()
                     .CreateDCRenderTarget(&rt_props)
                     .map_err(|_| ())?
             };
@@ -595,8 +533,7 @@ impl SnipSurface {
         }
         let sc = (dpi as f32 / 96.0).max(0.75);
         let fmt = unsafe {
-            let f = snip_factories()
-                .dwrite
+            let f = shared_dwrite_factory()
                 .CreateTextFormat(
                     w!("Segoe UI Variable Text"),
                     None,
@@ -615,52 +552,6 @@ impl SnipSurface {
         self.hud_format = Some(fmt.clone());
         self.hud_format_dpi = dpi;
         Some(fmt)
-    }
-
-    fn ensure_backbuffer(&mut self, hdc: HDC, w: i32, h: i32) -> bool {
-        let alloc_w = bucket_dim(w, self.buf_w);
-        let alloc_h = bucket_dim(h, self.buf_h);
-        if !self.mem_dc.0.is_null()
-            && !self.mem_bmp.0.is_null()
-            && self.buf_w == alloc_w
-            && self.buf_h == alloc_h
-        {
-            return true;
-        }
-        unsafe {
-            if self.mem_dc.0.is_null() {
-                self.mem_dc = CreateCompatibleDC(hdc);
-                if self.mem_dc.0.is_null() {
-                    return false;
-                }
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: alloc_w,
-                    biHeight: -alloc_h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            match CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bmp) => {
-                    SelectObject(self.mem_dc, HGDIOBJ(bmp.0));
-                    if !self.mem_bmp.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                    }
-                    self.mem_bmp = bmp;
-                    self.buf_w = alloc_w;
-                    self.buf_h = alloc_h;
-                    true
-                }
-                Err(_) => false,
-            }
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -683,7 +574,7 @@ impl SnipSurface {
         }
         let wi = (rc.right - rc.left).max(1);
         let hi = (rc.bottom - rc.top).max(1);
-        if self.ensure_target_and_bitmap(img).is_err() || !self.ensure_backbuffer(hdc, wi, hi) {
+        if self.ensure_target_and_bitmap(img).is_err() || !self.backbuffer.ensure(hdc, wi, hi) {
             return Vec::new();
         }
 
@@ -702,7 +593,7 @@ impl SnipSurface {
             right: wi,
             bottom: hi,
         };
-        if unsafe { rt.BindDC(self.mem_dc, &bind_rc) }.is_err() {
+        if unsafe { rt.BindDC(self.backbuffer.dc(), &bind_rc) }.is_err() {
             self.discard();
             return Vec::new();
         }
@@ -711,7 +602,7 @@ impl SnipSurface {
         let h = hi as f32;
         let sc = (dpi as f32 / 96.0).max(0.75);
         let mut toolbar_hits = Vec::new();
-        let stroke_style = snip_factories().round_stroke.as_ref();
+        let stroke_style = shared_round_stroke();
 
         unsafe {
             rt.BeginDraw();
@@ -856,7 +747,7 @@ impl SnipSurface {
         let end_res = unsafe { rt.EndDraw(None, None) };
         if end_res.is_ok() {
             unsafe {
-                let _ = BitBlt(hdc, 0, 0, wi, hi, self.mem_dc, 0, 0, SRCCOPY);
+                let _ = BitBlt(hdc, 0, 0, wi, hi, self.backbuffer.dc(), 0, 0, SRCCOPY);
             }
         } else {
             self.discard();
@@ -940,6 +831,7 @@ struct SnipPinWindow {
     dragging: Option<(POINT, RECT)>,
     hud_text: String,
     hud_shown_at: Option<Instant>,
+    hud_fading: bool,
     hud_alpha: f32,
     surface: SnipSurface,
     on_event: Rc<dyn Fn(SnipPinEvent)>,
@@ -957,9 +849,12 @@ impl SnipPinWindow {
     fn show_hud(&mut self, text: impl Into<String>) {
         self.hud_text = text.into();
         self.hud_shown_at = Some(Instant::now());
+        self.hud_fading = false;
         self.hud_alpha = 1.0;
+        let hold_ms = (HUD_HOLD_SECS * 1000.0).round().max(16.0) as u32;
         unsafe {
-            let _ = SetTimer(self.hwnd, TIMER_HUD_FADE, 16, None);
+            // One-shot hold delay before switching to 60 FPS fade timer (zero 16ms wakeups during hold).
+            let _ = SetTimer(self.hwnd, TIMER_HUD_FADE, hold_ms, None);
             let _ = InvalidateRect(self.hwnd, None, false);
         }
     }
@@ -971,6 +866,7 @@ impl SnipPinWindow {
         let elapsed = started.elapsed().as_secs_f32();
         if elapsed >= HUD_TOTAL_SECS {
             self.hud_shown_at = None;
+            self.hud_fading = false;
             self.hud_alpha = 0.0;
             self.hud_text.clear();
             unsafe {
@@ -978,6 +874,10 @@ impl SnipPinWindow {
             }
             true
         } else if elapsed <= HUD_HOLD_SECS {
+            let rem_ms = ((HUD_HOLD_SECS - elapsed) * 1000.0).ceil().max(16.0) as u32;
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_HUD_FADE, rem_ms, None);
+            }
             if (self.hud_alpha - 1.0).abs() > 0.01 {
                 self.hud_alpha = 1.0;
                 true
@@ -985,6 +885,12 @@ impl SnipPinWindow {
                 false
             }
         } else {
+            if !self.hud_fading {
+                self.hud_fading = true;
+                unsafe {
+                    let _ = SetTimer(self.hwnd, TIMER_HUD_FADE, 16, None);
+                }
+            }
             let fade_t = ((elapsed - HUD_HOLD_SECS) / HUD_FADE_SECS).clamp(0.0, 1.0);
             self.hud_alpha = 1.0 - fade_t;
             true
@@ -1087,50 +993,61 @@ fn apply_snip_zoom_reset(rc: &Rc<RefCell<SnipPinWindow>>) {
 }
 
 fn show_snip_context_menu(hwnd: HWND, cur_opacity: f32) -> usize {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return 0;
-        };
-        let add = |id: usize, text: &str, checked: bool| {
-            let wtext = HSTRING::from(text);
-            let flags = if checked {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(menu, flags, id, &wtext);
-        };
-        add(CMD_COPY_IMAGE, "复制图片 (Ctrl+C)", false);
-        add(CMD_OCR_TRANSLATE, "OCR 翻译", false);
-        add(CMD_OCR_COPY, "OCR 仅识字", false);
-        add(CMD_OCR_FORMULA, "公式识别 (LaTeX)", false);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(CMD_RESET_ZOOM, "重置缩放 (100%)", false);
-        add(CMD_OPACITY_100, "透明度 100%", cur_opacity >= 0.95);
-        add(
-            CMD_OPACITY_80,
-            "透明度 80%",
-            (0.70..0.95).contains(&cur_opacity),
-        );
-        add(CMD_OPACITY_60, "透明度 60%", cur_opacity < 0.70);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        add(CMD_CLOSE_THIS, "关闭此贴图 (Esc)", false);
-        add(CMD_CLOSE_ALL, "关闭全部贴图", false);
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            menu,
-            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        cmd.0.max(0) as usize
-    }
+    let entries = [
+        PopupMenuItem::Item {
+            id: CMD_COPY_IMAGE,
+            label: "复制图片 (Ctrl+C)",
+            checked: false,
+        },
+        PopupMenuItem::Item {
+            id: CMD_OCR_TRANSLATE,
+            label: "OCR 翻译",
+            checked: false,
+        },
+        PopupMenuItem::Item {
+            id: CMD_OCR_COPY,
+            label: "OCR 仅识字",
+            checked: false,
+        },
+        PopupMenuItem::Item {
+            id: CMD_OCR_FORMULA,
+            label: "公式识别 (LaTeX)",
+            checked: false,
+        },
+        PopupMenuItem::Separator,
+        PopupMenuItem::Item {
+            id: CMD_RESET_ZOOM,
+            label: "重置缩放 (100%)",
+            checked: false,
+        },
+        PopupMenuItem::Item {
+            id: CMD_OPACITY_100,
+            label: "透明度 100%",
+            checked: cur_opacity >= 0.95,
+        },
+        PopupMenuItem::Item {
+            id: CMD_OPACITY_80,
+            label: "透明度 80%",
+            checked: (0.70..0.95).contains(&cur_opacity),
+        },
+        PopupMenuItem::Item {
+            id: CMD_OPACITY_60,
+            label: "透明度 60%",
+            checked: cur_opacity < 0.70,
+        },
+        PopupMenuItem::Separator,
+        PopupMenuItem::Item {
+            id: CMD_CLOSE_THIS,
+            label: "关闭此贴图 (Esc)",
+            checked: false,
+        },
+        PopupMenuItem::Item {
+            id: CMD_CLOSE_ALL,
+            label: "关闭全部贴图",
+            checked: false,
+        },
+    ];
+    show_popup_menu_at_cursor(hwnd, &entries, false).unwrap_or(0)
 }
 
 unsafe extern "system" fn snip_pin_wnd_proc(
@@ -1252,13 +1169,7 @@ unsafe extern "system" fn snip_pin_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = TrackMouseEvent(&mut tme);
+            track_mouse_leave(hwnd);
 
             if let Some(rc) = snip_rc(hwnd) {
                 let move_pos = {
@@ -1670,6 +1581,7 @@ impl SnipPinManager {
             dragging: None,
             hud_text: String::new(),
             hud_shown_at: None,
+            hud_fading: false,
             hud_alpha: 0.0,
             surface: SnipSurface::new(hwnd),
             on_event: Rc::clone(&self.on_event),

@@ -499,42 +499,6 @@ impl PreviewDialog {
         repaint(hwnd);
     }
 
-    /// Incrementally update content during LLM streaming without stealing focus or repositioning.
-    pub fn update_streaming(
-        &self,
-        raw_markdown: &str,
-        render_json: &str,
-        fallback_rich: &RichText,
-        streaming: bool,
-    ) {
-        if !is_valid_hwnd(self.hwnd) {
-            return;
-        }
-        let hwnd = {
-            let mut st = self.inner.borrow_mut();
-            let streaming_changed = st.streaming != streaming;
-            st.raw_markdown = raw_markdown.to_string();
-            st.last_render_json = render_json.to_string();
-            st.fallback_rich = fallback_rich.clone();
-            st.streaming = streaming;
-            st.sync_fallback_content();
-
-            if let Some(ref mut wv) = st.webview {
-                if !render_json.is_empty() {
-                    wv.post_render_json(render_json.to_string());
-                }
-            }
-            if streaming_changed || !st.is_showing_webview() {
-                Some(st.hwnd)
-            } else {
-                None
-            }
-        };
-        if let Some(hwnd) = hwnd {
-            repaint(hwnd);
-        }
-    }
-
     /// Live-update Light/Dark palette and forward `theme_json` to the WebView2 page.
     pub fn set_theme(&self, palette: Palette, theme_json: &str) {
         if !is_valid_hwnd(self.hwnd) {

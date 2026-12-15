@@ -7,6 +7,7 @@ use super::host::{
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
+use crate::ui::win32_util::drag_scroll_px_with_offset;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::core::HSTRING;
@@ -273,12 +274,14 @@ impl ModelPickerModel {
             self.last_total_h,
             self.last_sc,
         );
-        if travel <= 0.0 {
-            return false;
-        }
-        let next_top = (y - self.drag_grab_offset - tr.top).clamp(0.0, travel);
-        self.scroll_px = ((next_top / travel) * self.max_scroll).clamp(0.0, self.max_scroll);
-        true
+        drag_scroll_px_with_offset(
+            Some(tr),
+            y,
+            self.drag_grab_offset,
+            travel,
+            self.max_scroll,
+            &mut self.scroll_px,
+        )
     }
 }
 

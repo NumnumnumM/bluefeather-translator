@@ -15,9 +15,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
@@ -79,12 +79,44 @@ pub struct TextKey {
     pub wrap: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PreviewTextKey {
+    family: String,
+    size_tenths: u16,
+    extra_spacing_tenths: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TextWidthKey {
+    text: String,
+    size_tenths: u16,
+    weight: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GradKey {
+    top_rgb: u32,
+    bot_rgb: u32,
+    alpha_milli: u16,
+}
+
+thread_local! {
+    static TLS_TEXT_FORMATS: RefCell<HashMap<TextKey, IDWriteTextFormat>> =
+        RefCell::new(HashMap::new());
+    static TLS_PREVIEW_FORMATS: RefCell<HashMap<PreviewTextKey, IDWriteTextFormat>> =
+        RefCell::new(HashMap::new());
+    static TLS_TEXT_WIDTHS: RefCell<HashMap<TextWidthKey, f32>> =
+        RefCell::new(HashMap::new());
+}
+
 struct SharedFactories {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     round_stroke: Option<ID2D1StrokeStyle>,
     feather_geo: Option<ID2D1PathGeometry>,
     shaft_geo: Option<ID2D1PathGeometry>,
+    star_geo: Option<ID2D1PathGeometry>,
+    eye_geo: Option<ID2D1PathGeometry>,
 }
 
 unsafe impl Send for SharedFactories {}
@@ -108,13 +140,146 @@ fn factories() -> &'static SharedFactories {
         let round_stroke = d2d.CreateStrokeStyle(&stroke_props, None).ok();
         let feather_geo = build_feather_geometry(&d2d).ok();
         let shaft_geo = build_shaft_geometry(&d2d).ok();
+        let star_geo = build_star_geometry(&d2d).ok();
+        let eye_geo = build_eye_geometry(&d2d).ok();
         SharedFactories {
             d2d,
             dwrite,
             round_stroke,
             feather_geo,
             shaft_geo,
+            star_geo,
+            eye_geo,
         }
+    })
+}
+
+/// Shared multi-threaded Direct2D factory singleton for sibling UI renderers (e.g. `snip_pin`).
+pub(crate) fn shared_d2d_factory() -> &'static ID2D1Factory {
+    &factories().d2d
+}
+
+/// Shared DirectWrite factory singleton for sibling UI renderers (e.g. `snip_pin`).
+pub(crate) fn shared_dwrite_factory() -> &'static IDWriteFactory {
+    &factories().dwrite
+}
+
+/// Shared round-cap/round-join stroke style singleton.
+pub(crate) fn shared_round_stroke() -> Option<&'static ID2D1StrokeStyle> {
+    factories().round_stroke.as_ref()
+}
+
+#[inline]
+fn with_utf16_slice<R>(text: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    if text.len() <= 128 {
+        let mut buf = [0u16; 128];
+        let mut len = 0usize;
+        for u in text.encode_utf16() {
+            buf[len] = u;
+            len += 1;
+        }
+        f(&buf[..len])
+    } else {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        f(&wide)
+    }
+}
+
+fn cached_text_format(key: TextKey) -> IDWriteTextFormat {
+    TLS_TEXT_FORMATS.with(|cell| {
+        let mut formats = cell.borrow_mut();
+        formats
+            .entry(key)
+            .or_insert_with(|| unsafe {
+                let weight = match key.weight {
+                    2 => DWRITE_FONT_WEIGHT_BOLD,
+                    1 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    _ => DWRITE_FONT_WEIGHT_NORMAL,
+                };
+                let fmt = factories()
+                    .dwrite
+                    .CreateTextFormat(
+                        w!("Segoe UI Variable Text"),
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        (key.size_tenths as f32) / 10.0,
+                        w!("zh-CN"),
+                    )
+                    .expect("CreateTextFormat");
+                let _ = fmt.SetTextAlignment(match key.align {
+                    1 => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    _ => DWRITE_TEXT_ALIGNMENT_LEADING,
+                });
+                let _ = fmt.SetParagraphAlignment(if key.wrap {
+                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
+                } else {
+                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
+                });
+                let _ = fmt.SetWordWrapping(if key.wrap {
+                    DWRITE_WORD_WRAPPING_WRAP
+                } else {
+                    DWRITE_WORD_WRAPPING_NO_WRAP
+                });
+                if !key.wrap {
+                    let trim = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        ..Default::default()
+                    };
+                    let _ = fmt.SetTrimming(&trim, None);
+                }
+                fmt
+            })
+            .clone()
+    })
+}
+
+fn cached_preview_format(
+    family: &str,
+    size_px: f32,
+    extra_spacing_px: f32,
+) -> Option<IDWriteTextFormat> {
+    let sz = size_px.max(8.0);
+    let extra = extra_spacing_px.max(0.0);
+    let key = PreviewTextKey {
+        family: family.to_string(),
+        size_tenths: (sz * 10.0).round() as u16,
+        extra_spacing_tenths: (extra * 10.0).round() as u16,
+    };
+    TLS_PREVIEW_FORMATS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(fmt) = map.get(&key) {
+            return Some(fmt.clone());
+        }
+        if map.len() >= 64 {
+            map.clear();
+        }
+        let fam_w = HSTRING::from(family);
+        let line_h = (sz * 1.30 + extra).max(sz * 1.15);
+        let baseline = sz * 1.02;
+        let fmt = unsafe {
+            let f = factories()
+                .dwrite
+                .CreateTextFormat(
+                    &fam_w,
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    sz,
+                    w!("zh-CN"),
+                )
+                .ok()?;
+            let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
+            f
+        };
+        map.insert(key, fmt.clone());
+        Some(fmt)
     })
 }
 
@@ -196,15 +361,162 @@ unsafe fn build_shaft_geometry(d2d: &ID2D1Factory) -> windows::core::Result<ID2D
     Ok(geo)
 }
 
-pub struct D2dSurface {
-    hwnd: HWND,
-    target: Option<ID2D1DCRenderTarget>,
-    brush: Option<ID2D1SolidColorBrush>,
+const STAR_UNIT_PTS: [(f32, f32); 11] = [
+    (12.0, 2.8),
+    (14.9, 8.6),
+    (21.2, 9.5),
+    (16.6, 13.9),
+    (17.7, 20.2),
+    (12.0, 17.2),
+    (6.3, 20.2),
+    (7.4, 13.9),
+    (2.8, 9.5),
+    (9.1, 8.6),
+    (12.0, 2.8),
+];
+
+unsafe fn build_star_geometry(d2d: &ID2D1Factory) -> windows::core::Result<ID2D1PathGeometry> {
+    let geo = d2d.CreatePathGeometry()?;
+    let sink = geo.Open()?;
+    sink.BeginFigure(
+        pt(STAR_UNIT_PTS[0].0, STAR_UNIT_PTS[0].1),
+        D2D1_FIGURE_BEGIN_FILLED,
+    );
+    for &(x, y) in &STAR_UNIT_PTS[1..] {
+        sink.AddLine(pt(x, y));
+    }
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(geo)
+}
+
+unsafe fn build_eye_geometry(d2d: &ID2D1Factory) -> windows::core::Result<ID2D1PathGeometry> {
+    let geo = d2d.CreatePathGeometry()?;
+    let sink = geo.Open()?;
+    sink.BeginFigure(pt(2.2, 12.0), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(5.8, 5.2),
+        point2: pt(18.2, 5.2),
+        point3: pt(21.8, 12.0),
+    });
+    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+        point1: pt(18.2, 18.8),
+        point2: pt(5.8, 18.8),
+        point3: pt(2.2, 12.0),
+    });
+    sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink.Close()?;
+    Ok(geo)
+}
+
+/// Reusable 32-bit top-down BGRA offscreen DIB backbuffer with 128px high-water-mark
+/// bucketing, shared by `D2dSurface`, `LayeredD2dSurface`, and `SnipSurface`.
+pub struct D2dDibBackbuffer {
     mem_dc: HDC,
     mem_bmp: HBITMAP,
     buf_w: i32,
     buf_h: i32,
-    formats: RefCell<HashMap<TextKey, IDWriteTextFormat>>,
+}
+
+impl Default for D2dDibBackbuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for D2dDibBackbuffer {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+impl D2dDibBackbuffer {
+    pub const fn new() -> Self {
+        Self {
+            mem_dc: HDC(std::ptr::null_mut()),
+            mem_bmp: HBITMAP(std::ptr::null_mut()),
+            buf_w: 0,
+            buf_h: 0,
+        }
+    }
+
+    pub fn discard(&mut self) {
+        unsafe {
+            if !self.mem_dc.0.is_null() {
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+            if !self.mem_bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                self.mem_bmp = HBITMAP::default();
+            }
+        }
+        self.buf_w = 0;
+        self.buf_h = 0;
+    }
+
+    pub fn ensure(&mut self, ref_dc: HDC, w: i32, h: i32) -> bool {
+        let (alloc_w, alloc_h) = bucketed_backbuffer_size(w, h, self.buf_w, self.buf_h);
+        if !self.mem_dc.0.is_null()
+            && !self.mem_bmp.0.is_null()
+            && self.buf_w == alloc_w
+            && self.buf_h == alloc_h
+        {
+            return true;
+        }
+        unsafe {
+            if self.mem_dc.0.is_null() {
+                self.mem_dc = CreateCompatibleDC(ref_dc);
+                if self.mem_dc.0.is_null() {
+                    return false;
+                }
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: alloc_w,
+                    biHeight: -alloc_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            match CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) => {
+                    SelectObject(self.mem_dc, HGDIOBJ(bmp.0));
+                    if !self.mem_bmp.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                    }
+                    self.mem_bmp = bmp;
+                    self.buf_w = alloc_w;
+                    self.buf_h = alloc_h;
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn dc(&self) -> HDC {
+        self.mem_dc
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        !self.mem_dc.0.is_null() && !self.mem_bmp.0.is_null()
+    }
+}
+
+pub struct D2dSurface {
+    hwnd: HWND,
+    target: Option<ID2D1DCRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    grad_brushes: RefCell<HashMap<GradKey, ID2D1LinearGradientBrush>>,
+    backbuffer: D2dDibBackbuffer,
 }
 
 impl Drop for D2dSurface {
@@ -233,29 +545,16 @@ impl D2dSurface {
             hwnd,
             target: None,
             brush: None,
-            mem_dc: HDC::default(),
-            mem_bmp: HBITMAP::default(),
-            buf_w: 0,
-            buf_h: 0,
-            formats: RefCell::new(HashMap::new()),
+            grad_brushes: RefCell::new(HashMap::new()),
+            backbuffer: D2dDibBackbuffer::new(),
         }
     }
 
     pub fn discard(&mut self) {
+        self.grad_brushes.borrow_mut().clear();
         self.brush = None;
         self.target = None;
-        unsafe {
-            if !self.mem_dc.0.is_null() {
-                let _ = DeleteDC(self.mem_dc);
-                self.mem_dc = HDC::default();
-            }
-            if !self.mem_bmp.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                self.mem_bmp = HBITMAP::default();
-            }
-        }
-        self.buf_w = 0;
-        self.buf_h = 0;
+        self.backbuffer.discard();
     }
 
     pub fn resize(&mut self, _width: u32, _height: u32) {
@@ -295,51 +594,6 @@ impl D2dSurface {
         Ok(())
     }
 
-    fn ensure_backbuffer(&mut self, hdc: HDC, w: i32, h: i32) -> bool {
-        let (alloc_w, alloc_h) = bucketed_backbuffer_size(w, h, self.buf_w, self.buf_h);
-        if !self.mem_dc.0.is_null()
-            && !self.mem_bmp.0.is_null()
-            && self.buf_w == alloc_w
-            && self.buf_h == alloc_h
-        {
-            return true;
-        }
-        unsafe {
-            if self.mem_dc.0.is_null() {
-                self.mem_dc = CreateCompatibleDC(hdc);
-                if self.mem_dc.0.is_null() {
-                    return false;
-                }
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: alloc_w,
-                    biHeight: -alloc_h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            match CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bmp) => {
-                    SelectObject(self.mem_dc, HGDIOBJ(bmp.0));
-                    if !self.mem_bmp.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                    }
-                    self.mem_bmp = bmp;
-                    self.buf_w = alloc_w;
-                    self.buf_h = alloc_h;
-                    true
-                }
-                Err(_) => false,
-            }
-        }
-    }
-
     pub fn paint_hdc<F>(&mut self, hdc: HDC, draw_fn: F)
     where
         F: FnOnce(&mut Canvas<'_>),
@@ -350,7 +604,7 @@ impl D2dSurface {
         }
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
-        if self.ensure_target().is_err() || !self.ensure_backbuffer(hdc, w, h) {
+        if self.ensure_target().is_err() || !self.backbuffer.ensure(hdc, w, h) {
             return;
         }
         let rt = self.target.as_ref().unwrap().clone();
@@ -361,7 +615,7 @@ impl D2dSurface {
             right: w,
             bottom: h,
         };
-        if unsafe { rt.BindDC(self.mem_dc, &bind_rc) }.is_err() {
+        if unsafe { rt.BindDC(self.backbuffer.dc(), &bind_rc) }.is_err() {
             self.discard();
             return;
         }
@@ -373,14 +627,14 @@ impl D2dSurface {
             let mut canvas = Canvas {
                 rt: &rt,
                 brush: &brush,
-                formats: &self.formats,
+                grad_brushes: &self.grad_brushes,
             };
             draw_fn(&mut canvas);
         }
         let end_res = unsafe { rt.EndDraw(None, None) };
         if end_res.is_ok() {
             unsafe {
-                let _ = BitBlt(hdc, 0, 0, w, h, self.mem_dc, 0, 0, SRCCOPY);
+                let _ = BitBlt(hdc, 0, 0, w, h, self.backbuffer.dc(), 0, 0, SRCCOPY);
             }
         } else {
             self.discard();
@@ -394,11 +648,9 @@ impl D2dSurface {
 pub struct LayeredD2dSurface {
     target: Option<ID2D1DCRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
-    mem_dc: HDC,
-    mem_bmp: HBITMAP,
-    buf_w: i32,
-    buf_h: i32,
-    formats: RefCell<HashMap<TextKey, IDWriteTextFormat>>,
+    grad_brushes: RefCell<HashMap<GradKey, ID2D1LinearGradientBrush>>,
+    backbuffer: D2dDibBackbuffer,
+    last_committed_size: Option<(i32, i32)>,
 }
 
 impl Default for LayeredD2dSurface {
@@ -418,29 +670,18 @@ impl LayeredD2dSurface {
         Self {
             target: None,
             brush: None,
-            mem_dc: HDC::default(),
-            mem_bmp: HBITMAP::default(),
-            buf_w: 0,
-            buf_h: 0,
-            formats: RefCell::new(HashMap::new()),
+            grad_brushes: RefCell::new(HashMap::new()),
+            backbuffer: D2dDibBackbuffer::new(),
+            last_committed_size: None,
         }
     }
 
     pub fn discard(&mut self) {
+        self.grad_brushes.borrow_mut().clear();
         self.brush = None;
         self.target = None;
-        unsafe {
-            if !self.mem_dc.0.is_null() {
-                let _ = DeleteDC(self.mem_dc);
-                self.mem_dc = HDC::default();
-            }
-            if !self.mem_bmp.0.is_null() {
-                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                self.mem_bmp = HBITMAP::default();
-            }
-        }
-        self.buf_w = 0;
-        self.buf_h = 0;
+        self.backbuffer.discard();
+        self.last_committed_size = None;
     }
 
     fn ensure_target(&mut self) -> Result<(), ()> {
@@ -477,49 +718,57 @@ impl LayeredD2dSurface {
         Ok(())
     }
 
-    fn ensure_backbuffer(&mut self, screen_dc: HDC, w: i32, h: i32) -> bool {
-        let (alloc_w, alloc_h) = bucketed_backbuffer_size(w, h, self.buf_w, self.buf_h);
-        if !self.mem_dc.0.is_null()
-            && !self.mem_bmp.0.is_null()
-            && self.buf_w == alloc_w
-            && self.buf_h == alloc_h
-        {
-            return true;
+    /// Fast-path commit that updates only window position and `SourceConstantAlpha`
+    /// reusing the already-rasterized offscreen DIB (zero Direct2D draw work).
+    /// Returns `false` if no valid DIB of size `(w, h)` has been rendered yet.
+    pub fn commit_layered_alpha_only(
+        &self,
+        hwnd: HWND,
+        dst_x: i32,
+        dst_y: i32,
+        w: i32,
+        h: i32,
+        constant_alpha: u8,
+    ) -> bool {
+        if hwnd.0.is_null() {
+            return false;
         }
+        let w = w.max(1);
+        let h = h.max(1);
+        if !self.backbuffer.is_valid() || self.last_committed_size != Some((w, h)) {
+            return false;
+        }
+        let screen_dc = unsafe { GetDC(HWND::default()) };
+        if screen_dc.0.is_null() {
+            return false;
+        }
+        let dst_pt = POINT { x: dst_x, y: dst_y };
+        let win_sz = SIZE { cx: w, cy: h };
+        let src_pt = POINT { x: 0, y: 0 };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: constant_alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let ok = unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                Some(&dst_pt),
+                Some(&win_sz),
+                self.backbuffer.dc(),
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            )
+            .is_ok()
+        };
         unsafe {
-            if self.mem_dc.0.is_null() {
-                self.mem_dc = CreateCompatibleDC(screen_dc);
-                if self.mem_dc.0.is_null() {
-                    return false;
-                }
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: alloc_w,
-                    biHeight: -alloc_h,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            match CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-                Ok(bmp) => {
-                    SelectObject(self.mem_dc, HGDIOBJ(bmp.0));
-                    if !self.mem_bmp.0.is_null() {
-                        let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
-                    }
-                    self.mem_bmp = bmp;
-                    self.buf_w = alloc_w;
-                    self.buf_h = alloc_h;
-                    true
-                }
-                Err(_) => false,
-            }
+            let _ = ReleaseDC(HWND::default(), screen_dc);
         }
+        ok
     }
 
     /// Render premultiplied-alpha content into the offscreen 32-bit BGRA DIB and commit
@@ -547,7 +796,7 @@ impl LayeredD2dSurface {
         if screen_dc.0.is_null() {
             return false;
         }
-        if self.ensure_target().is_err() || !self.ensure_backbuffer(screen_dc, w, h) {
+        if self.ensure_target().is_err() || !self.backbuffer.ensure(screen_dc, w, h) {
             unsafe {
                 let _ = ReleaseDC(HWND::default(), screen_dc);
             }
@@ -561,7 +810,7 @@ impl LayeredD2dSurface {
             right: w,
             bottom: h,
         };
-        if unsafe { rt.BindDC(self.mem_dc, &bind_rc) }.is_err() {
+        if unsafe { rt.BindDC(self.backbuffer.dc(), &bind_rc) }.is_err() {
             self.discard();
             unsafe {
                 let _ = ReleaseDC(HWND::default(), screen_dc);
@@ -582,12 +831,13 @@ impl LayeredD2dSurface {
             let mut canvas = Canvas {
                 rt: &rt,
                 brush: &brush,
-                formats: &self.formats,
+                grad_brushes: &self.grad_brushes,
             };
             draw_fn(&mut canvas);
         }
         let end_res = unsafe { rt.EndDraw(None, None) };
         let ok = if end_res.is_ok() {
+            self.last_committed_size = Some((w, h));
             let dst_pt = POINT { x: dst_x, y: dst_y };
             let win_sz = SIZE { cx: w, cy: h };
             let src_pt = POINT { x: 0, y: 0 };
@@ -603,7 +853,7 @@ impl LayeredD2dSurface {
                     screen_dc,
                     Some(&dst_pt),
                     Some(&win_sz),
-                    self.mem_dc,
+                    self.backbuffer.dc(),
                     Some(&src_pt),
                     COLORREF(0),
                     Some(&blend),
@@ -625,7 +875,7 @@ impl LayeredD2dSurface {
 pub struct Canvas<'a> {
     rt: &'a ID2D1DCRenderTarget,
     brush: &'a ID2D1SolidColorBrush,
-    formats: &'a RefCell<HashMap<TextKey, IDWriteTextFormat>>,
+    grad_brushes: &'a RefCell<HashMap<GradKey, ID2D1LinearGradientBrush>>,
 }
 
 impl<'a> Canvas<'a> {
@@ -737,35 +987,56 @@ impl<'a> Canvas<'a> {
         bot_rgb: u32,
         alpha: f32,
     ) {
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: d2d_color(top_rgb, alpha),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: d2d_color(bot_rgb, alpha),
-            },
-        ];
-        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: pt(r.left, r.top),
-            endPoint: pt(r.left, r.bottom),
+        let key = GradKey {
+            top_rgb,
+            bot_rgb,
+            alpha_milli: (alpha.clamp(0.0, 1.0) * 1000.0).round() as u16,
         };
         let rr = D2D1_ROUNDED_RECT {
             rect: r,
             radiusX: radius,
             radiusY: radius,
         };
-        unsafe {
-            if let Ok(sc) = self
-                .rt
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            {
-                if let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &sc) {
-                    self.rt.FillRoundedRectangle(&rr, &grad);
-                    return;
+        let cached = {
+            let mut map = self.grad_brushes.borrow_mut();
+            if let Some(b) = map.get(&key) {
+                Some(b.clone())
+            } else {
+                if map.len() >= 128 {
+                    map.clear();
+                }
+                let stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: d2d_color(top_rgb, alpha),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: d2d_color(bot_rgb, alpha),
+                    },
+                ];
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(r.left, r.top),
+                    endPoint: pt(r.left, r.bottom),
+                };
+                unsafe {
+                    self.rt
+                        .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                        .ok()
+                        .and_then(|sc| self.rt.CreateLinearGradientBrush(&props, None, &sc).ok())
+                        .inspect(|grad| {
+                            map.insert(key, grad.clone());
+                        })
                 }
             }
+        };
+        if let Some(grad) = cached {
+            unsafe {
+                grad.SetStartPoint(pt(r.left, r.top));
+                grad.SetEndPoint(pt(r.left, r.bottom));
+                self.rt.FillRoundedRectangle(&rr, &grad);
+            }
+            return;
         }
         self.fill_round_rect(r, radius, top_rgb, alpha);
     }
@@ -829,55 +1100,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    fn format(&self, key: TextKey) -> IDWriteTextFormat {
-        let mut formats = self.formats.borrow_mut();
-        formats
-            .entry(key)
-            .or_insert_with(|| unsafe {
-                let weight = match key.weight {
-                    2 => DWRITE_FONT_WEIGHT_BOLD,
-                    1 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                    _ => DWRITE_FONT_WEIGHT_NORMAL,
-                };
-                let fmt = factories()
-                    .dwrite
-                    .CreateTextFormat(
-                        w!("Segoe UI Variable Text"),
-                        None,
-                        weight,
-                        DWRITE_FONT_STYLE_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        (key.size_tenths as f32) / 10.0,
-                        w!("zh-CN"),
-                    )
-                    .expect("CreateTextFormat");
-                let _ = fmt.SetTextAlignment(match key.align {
-                    1 => DWRITE_TEXT_ALIGNMENT_CENTER,
-                    2 => DWRITE_TEXT_ALIGNMENT_TRAILING,
-                    _ => DWRITE_TEXT_ALIGNMENT_LEADING,
-                });
-                let _ = fmt.SetParagraphAlignment(if key.wrap {
-                    DWRITE_PARAGRAPH_ALIGNMENT_NEAR
-                } else {
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER
-                });
-                let _ = fmt.SetWordWrapping(if key.wrap {
-                    DWRITE_WORD_WRAPPING_WRAP
-                } else {
-                    DWRITE_WORD_WRAPPING_NO_WRAP
-                });
-                if !key.wrap {
-                    let trim = DWRITE_TRIMMING {
-                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                        ..Default::default()
-                    };
-                    let _ = fmt.SetTrimming(&trim, None);
-                }
-                fmt
-            })
-            .clone()
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn draw_text_inner(
         &self,
@@ -898,46 +1120,75 @@ impl<'a> Canvas<'a> {
             align,
             wrap,
         };
-        let fmt = self.format(key);
+        let fmt = cached_text_format(key);
         self.set_color(rgb, 1.0);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        with_utf16_slice(text, |wide| unsafe {
             self.rt.DrawText(
-                &wide,
+                wide,
                 &fmt,
                 &rect,
                 self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
-        }
+        });
     }
 
-    /// Measure the exact rendered DirectWrite advance width of a single-line string.
+    /// Measure the exact rendered DirectWrite advance width of a single-line string,
+    /// caching short labels (e.g. pill buttons) in thread-local storage.
     pub fn measure_text_width(&self, text: &str, size_px: f32, weight: u8) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
+        let size_tenths = (size_px * 10.0).round().max(80.0) as u16;
+        if text.len() <= 64 {
+            let cache_key = TextWidthKey {
+                text: text.to_string(),
+                size_tenths,
+                weight,
+            };
+            if let Some(w) = TLS_TEXT_WIDTHS.with(|c| c.borrow().get(&cache_key).copied()) {
+                return w;
+            }
+            let measured = self.measure_text_width_uncached(text, size_px, size_tenths, weight);
+            TLS_TEXT_WIDTHS.with(|c| {
+                let mut map = c.borrow_mut();
+                if map.len() >= 512 {
+                    map.clear();
+                }
+                map.insert(cache_key, measured);
+            });
+            return measured;
+        }
+        self.measure_text_width_uncached(text, size_px, size_tenths, weight)
+    }
+
+    fn measure_text_width_uncached(
+        &self,
+        text: &str,
+        size_px: f32,
+        size_tenths: u16,
+        weight: u8,
+    ) -> f32 {
         let key = TextKey {
-            size_tenths: (size_px * 10.0).round().max(80.0) as u16,
+            size_tenths,
             weight,
             align: 0,
             wrap: false,
         };
-        let fmt = self.format(key);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        let fmt = cached_text_format(key);
+        with_utf16_slice(text, |wide| unsafe {
             if let Ok(layout) = factories()
                 .dwrite
-                .CreateTextLayout(&wide, &fmt, 4096.0, 256.0)
+                .CreateTextLayout(wide, &fmt, 4096.0, 256.0)
             {
                 let mut m = DWRITE_TEXT_METRICS::default();
                 if layout.GetMetrics(&mut m).is_ok() {
                     return m.width.max(0.0);
                 }
             }
-        }
-        (text.chars().count() as f32) * size_px * 0.72
+            (text.chars().count() as f32) * size_px * 0.72
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -972,38 +1223,22 @@ impl<'a> Canvas<'a> {
         } else {
             font_family
         };
-        let fam_w = HSTRING::from(fam);
         let sz = size_px.max(8.0);
-        let line_h = (sz * 1.30 + extra_spacing_px.max(0.0)).max(sz * 1.15);
-        let baseline = sz * 1.02;
-        unsafe {
-            let Ok(fmt) = factories().dwrite.CreateTextFormat(
-                &fam_w,
-                None,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                sz,
-                w!("zh-CN"),
-            ) else {
-                self.draw_text_inner(text, rect, sz, 0, 0, rgb, true);
-                return;
-            };
-            let _ = fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            let _ = fmt.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
-            self.set_color(rgb, 1.0);
-            let wide: Vec<u16> = text.encode_utf16().collect();
+        let Some(fmt) = cached_preview_format(fam, sz, extra_spacing_px) else {
+            self.draw_text_inner(text, rect, sz, 0, 0, rgb, true);
+            return;
+        };
+        self.set_color(rgb, 1.0);
+        with_utf16_slice(text, |wide| unsafe {
             self.rt.DrawText(
-                &wide,
+                wide,
                 &fmt,
                 &rect,
                 self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
             );
-        }
+        });
     }
 
     pub fn draw_brand_logo(&self, r: D2D_RECT_F) {
@@ -1193,38 +1428,29 @@ impl<'a> Canvas<'a> {
                 poly(&[(18.8, 6.2), (21.0, 12.0), (18.8, 17.8)]);
             }
             IconKind::Star | IconKind::StarFilled => {
-                let pts = [
-                    (12.0, 2.8),
-                    (14.9, 8.6),
-                    (21.2, 9.5),
-                    (16.6, 13.9),
-                    (17.7, 20.2),
-                    (12.0, 17.2),
-                    (6.3, 20.2),
-                    (7.4, 13.9),
-                    (2.8, 9.5),
-                    (9.1, 8.6),
-                    (12.0, 2.8),
-                ];
                 if kind == IconKind::StarFilled {
-                    if let Ok(geo) = unsafe { factories().d2d.CreatePathGeometry() } {
-                        if let Ok(sink) = unsafe { geo.Open() } {
+                    if s > 1e-4 {
+                        if let Some(ref geo) = factories().star_geo {
+                            let xf = Matrix3x2 {
+                                M11: s,
+                                M12: 0.0,
+                                M21: 0.0,
+                                M22: s,
+                                M31: ox,
+                                M32: oy,
+                            };
                             unsafe {
-                                let (x0, y0) = p(pts[0].0, pts[0].1);
-                                sink.BeginFigure(pt(x0, y0), D2D1_FIGURE_BEGIN_FILLED);
-                                for &(px, py) in &pts[1..] {
-                                    let (x, y) = p(px, py);
-                                    sink.AddLine(pt(x, y));
-                                }
-                                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                                let _ = sink.Close();
+                                let mut prev = Matrix3x2::identity();
+                                self.rt.GetTransform(&mut prev);
+                                self.rt.SetTransform(&xf);
                                 self.set_color(rgb, 1.0);
-                                self.rt.FillGeometry(&geo, self.brush, None);
+                                self.rt.FillGeometry(geo, self.brush, None);
+                                self.rt.SetTransform(&prev);
                             }
                         }
                     }
                 } else {
-                    poly(&pts);
+                    poly(&STAR_UNIT_PTS);
                 }
             }
             IconKind::Book => {
@@ -1316,35 +1542,28 @@ impl<'a> Canvas<'a> {
                 ]);
             }
             IconKind::Eye | IconKind::EyeOff => {
-                if let Ok(geo) = unsafe { factories().d2d.CreatePathGeometry() } {
-                    if let Ok(sink) = unsafe { geo.Open() } {
+                if s > 1e-4 {
+                    if let Some(ref geo) = factories().eye_geo {
+                        let xf = Matrix3x2 {
+                            M11: s,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: s,
+                            M31: ox,
+                            M32: oy,
+                        };
                         unsafe {
-                            let (lx, ly) = p(2.2, 12.0);
-                            let (rx, ry) = p(21.8, 12.0);
-                            let (t1x, t1y) = p(5.8, 5.2);
-                            let (t2x, t2y) = p(18.2, 5.2);
-                            let (b1x, b1y) = p(18.2, 18.8);
-                            let (b2x, b2y) = p(5.8, 18.8);
-                            sink.BeginFigure(pt(lx, ly), D2D1_FIGURE_BEGIN_HOLLOW);
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: pt(t1x, t1y),
-                                point2: pt(t2x, t2y),
-                                point3: pt(rx, ry),
-                            });
-                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                                point1: pt(b1x, b1y),
-                                point2: pt(b2x, b2y),
-                                point3: pt(lx, ly),
-                            });
-                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                            let _ = sink.Close();
+                            let mut prev = Matrix3x2::identity();
+                            self.rt.GetTransform(&mut prev);
+                            self.rt.SetTransform(&xf);
                             self.set_color(rgb, 1.0);
                             self.rt.DrawGeometry(
-                                &geo,
+                                geo,
                                 self.brush,
-                                sw,
+                                sw / s,
                                 factories().round_stroke.as_ref(),
                             );
+                            self.rt.SetTransform(&prev);
                         }
                     }
                 }

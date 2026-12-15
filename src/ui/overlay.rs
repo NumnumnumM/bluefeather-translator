@@ -11,6 +11,7 @@
 use crate::platform::screenshot::{MonitorSnapshot, MonitorSnapshotBgra};
 use crate::platform::theme::{all_monitors, MonitorMetrics};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock};
 use windows::core::{w, HSTRING, PCWSTR};
@@ -23,8 +24,9 @@ use windows::Win32::Graphics::Gdi::{
     SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, UpdateWindow, AC_SRC_OVER, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HDC, HFONT, HGDIOBJ, HRGN,
-    NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, STRETCH_BLT_MODE, TRANSPARENT,
+    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+    HRGN, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, STRETCH_BLT_MODE,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -46,31 +48,6 @@ const LOUPE_ZOOM: i32 = 4;
 #[inline]
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(((b as u32) << 16) | ((g as u32) << 8) | (r as u32))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlayResult {
-    Selected { bounds: RECT, cursor: POINT },
-    Cancelled,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlayAction {
-    Translate,
-    OcrOnly,
-    Cancelled,
-}
-
-/// Extended post-selection action returned by [`show_screen_overlay_v3`] and
-/// [`show_screen_overlay_v3_with_snapshots`], adding Snipaste-style `PinImage`
-/// alongside `Translate`, `OcrOnly`, and `Cancelled` while keeping [`OverlayAction`]
-/// backwards-compatible for existing callers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureMode {
-    Translate,
-    OcrOnly,
-    PinImage,
-    Cancelled,
 }
 
 /// Full set of screenshot capture intents supported by the frozen-screen overlay,
@@ -589,6 +566,62 @@ pub fn compute_action_bar_layout(bounds: RECT, mon: &MonitorMetrics) -> ActionBa
     }
 }
 
+#[derive(Default)]
+struct OverlayGdiCache {
+    buf_dc: HDC,
+    src_dc: HDC,
+    brushes: HashMap<u32, HBRUSH>,
+    pens: HashMap<(i32, u32), HPEN>,
+}
+
+impl OverlayGdiCache {
+    unsafe fn ensure_dcs(&mut self, hdc: HDC) -> (HDC, HDC) {
+        if self.buf_dc.0.is_null() {
+            self.buf_dc = CreateCompatibleDC(hdc);
+        }
+        if self.src_dc.0.is_null() {
+            self.src_dc = CreateCompatibleDC(hdc);
+        }
+        (self.buf_dc, self.src_dc)
+    }
+
+    unsafe fn brush(&mut self, color: COLORREF) -> HBRUSH {
+        *self
+            .brushes
+            .entry(color.0)
+            .or_insert_with(|| CreateSolidBrush(color))
+    }
+
+    unsafe fn pen(&mut self, width: i32, color: COLORREF) -> HPEN {
+        let w = width.max(1);
+        *self
+            .pens
+            .entry((w, color.0))
+            .or_insert_with(|| CreatePen(PS_SOLID, w, color))
+    }
+
+    unsafe fn free(&mut self) {
+        if !self.buf_dc.0.is_null() {
+            let _ = DeleteDC(self.buf_dc);
+            self.buf_dc = HDC::default();
+        }
+        if !self.src_dc.0.is_null() {
+            let _ = DeleteDC(self.src_dc);
+            self.src_dc = HDC::default();
+        }
+        for (_, b) in self.brushes.drain() {
+            if !b.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(b.0));
+            }
+        }
+        for (_, p) in self.pens.drain() {
+            if !p.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(p.0));
+            }
+        }
+    }
+}
+
 struct OverlayWindow {
     hwnd: HWND,
     mon: MonitorMetrics,
@@ -598,10 +631,12 @@ struct OverlayWindow {
     font_ui: HFONT,
     font_pill: HFONT,
     font_loupe: HFONT,
+    gdi: OverlayGdiCache,
 }
 
 impl OverlayWindow {
     unsafe fn free_gdi(&mut self) {
+        self.gdi.free();
         if !self.frozen_bmp.0.is_null() {
             let _ = DeleteObject(HGDIOBJ(self.frozen_bmp.0));
             self.frozen_bmp = HBITMAP::default();
@@ -905,90 +940,6 @@ unsafe fn capture_monitor_surfaces(mon: &MonitorMetrics) -> (HBITMAP, HBITMAP, H
     (frozen_bmp, dimmed_bmp, back_bmp)
 }
 
-/// Backwards-compatible screenshot overlay entry point (delegates to `show_screen_overlay_v2`).
-pub fn show_screen_overlay<F>(on_done: F) -> Result<(), String>
-where
-    F: FnOnce(OverlayResult) + 'static,
-{
-    show_screen_overlay_v2(false, move |action, bounds, cursor| match action {
-        OverlayAction::Translate | OverlayAction::OcrOnly => {
-            on_done(OverlayResult::Selected { bounds, cursor });
-        }
-        OverlayAction::Cancelled => on_done(OverlayResult::Cancelled),
-    })
-}
-
-/// Show the upgraded frozen-screen screenshot overlay with floating post-selection
-/// action bar (`翻译`, `仅识字`, `取消`).
-///
-/// `default_ocr_only` controls which primary action is highlighted and triggered by `Enter`
-/// or double-clicking inside the selection.
-pub fn show_screen_overlay_v2<F>(default_ocr_only: bool, on_done: F) -> Result<(), String>
-where
-    F: FnOnce(OverlayAction, RECT, POINT) + 'static,
-{
-    show_screen_overlay_v2_with_snapshots(default_ocr_only, None, on_done)
-}
-
-/// Show the frozen-screen screenshot overlay reusing pre-captured BGRA `MonitorSnapshot`s
-/// (from `snapshot_all_monitors_bgra()`) to avoid duplicating full-screen `BitBlt` passes.
-/// Any monitor missing a matching BGRA snapshot transparently falls back to live capture.
-pub fn show_screen_overlay_v2_with_snapshots<F>(
-    default_ocr_only: bool,
-    snapshots: Option<&[MonitorSnapshot]>,
-    on_done: F,
-) -> Result<(), String>
-where
-    F: FnOnce(OverlayAction, RECT, POINT) + 'static,
-{
-    show_screen_overlay_v3_with_snapshots(default_ocr_only, snapshots, move |mode, bounds, cursor| {
-        let action = match mode {
-            CaptureMode::Translate => OverlayAction::Translate,
-            CaptureMode::OcrOnly => OverlayAction::OcrOnly,
-            CaptureMode::PinImage | CaptureMode::Cancelled => OverlayAction::Cancelled,
-        };
-        on_done(action, bounds, cursor);
-    })
-}
-
-/// Show the Snipaste-aware screenshot overlay (`翻译`, `识字`, `公式`, `贴图`, `取消`, plus
-/// `O`/`F`/`P`/`T` hotkeys) returning [`CaptureMode`] with the selected physical screen `RECT`.
-pub fn show_screen_overlay_v3<F>(default_ocr_only: bool, on_done: F) -> Result<(), String>
-where
-    F: FnOnce(CaptureMode, RECT, POINT) + 'static,
-{
-    show_screen_overlay_v3_with_snapshots(default_ocr_only, None, on_done)
-}
-
-/// Show the Snipaste-aware screenshot overlay reusing pre-captured BGRA `MonitorSnapshot`s
-/// so `CaptureMode::PinImage` can crop the shared BGRA buffer directly with zero extra `BitBlt`.
-pub fn show_screen_overlay_v3_with_snapshots<F>(
-    default_ocr_only: bool,
-    snapshots: Option<&[MonitorSnapshot]>,
-    on_done: F,
-) -> Result<(), String>
-where
-    F: FnOnce(CaptureMode, RECT, POINT) + 'static,
-{
-    let initial_kind = if default_ocr_only {
-        OverlayCaptureKind::OcrOnly
-    } else {
-        OverlayCaptureKind::Translate
-    };
-    show_screen_overlay_internal(initial_kind, snapshots, move |res| match res {
-        Some((OverlayCaptureKind::Translate, bounds, cursor)) => {
-            on_done(CaptureMode::Translate, bounds, cursor);
-        }
-        Some((OverlayCaptureKind::OcrOnly | OverlayCaptureKind::OcrFormula, bounds, cursor)) => {
-            on_done(CaptureMode::OcrOnly, bounds, cursor);
-        }
-        Some((OverlayCaptureKind::PinImage, bounds, cursor)) => {
-            on_done(CaptureMode::PinImage, bounds, cursor);
-        }
-        None => on_done(CaptureMode::Cancelled, RECT::default(), POINT::default()),
-    })
-}
-
 /// Show the frozen-screen screenshot overlay configured for an initial [`OverlayCaptureKind`]
 /// (`Translate`, `OcrOnly`, `PinImage`, or `OcrFormula`), reusing pre-captured BGRA snapshots
 /// when supplied.
@@ -1110,6 +1061,7 @@ where
             font_ui,
             font_pill,
             font_loupe,
+            gdi: OverlayGdiCache::default(),
         });
     }
 
@@ -1152,14 +1104,6 @@ where
     Ok(())
 }
 
-/// Alias matching `show_screen_overlay_v2` for callers using the mode-aware naming.
-pub fn show_screen_overlay_with_mode<F>(default_ocr_only: bool, on_done: F) -> Result<(), String>
-where
-    F: FnOnce(OverlayAction, RECT, POINT) + 'static,
-{
-    show_screen_overlay_v2(default_ocr_only, on_done)
-}
-
 pub fn close_screen_overlay() {
     let sess = OVERLAY.with(|c| c.try_borrow_mut().ok().and_then(|mut b| b.take()));
     if let Some(mut s) = sess {
@@ -1188,6 +1132,58 @@ fn finish_overlay(result: Option<(OverlayCaptureKind, RECT, POINT)>) {
             }
         }
         (s.callback)(result);
+    }
+}
+
+fn rects_intersect_expanded(a: RECT, b: RECT, pad: i32) -> bool {
+    a.left - pad < b.right
+        && a.right + pad > b.left
+        && a.top - pad < b.bottom
+        && a.bottom + pad > b.top
+}
+
+fn phase_dirty_footprint(
+    windows: &[OverlayWindow],
+    phase: &OverlayPhase,
+) -> (Option<RECT>, Option<HWND>, Option<HWND>) {
+    let bounds = match *phase {
+        OverlayPhase::Idle => None,
+        OverlayPhase::Dragging { origin, current } => Some(normalized_rect(origin, current)),
+        OverlayPhase::Resizing { bounds, .. }
+        | OverlayPhase::Moving { bounds, .. }
+        | OverlayPhase::Confirming { bounds, .. } => Some(bounds),
+    };
+    let loupe_hwnd =
+        loupe_target_for_phase(phase).and_then(|t| pick_loupe_monitor(windows, t.focus_global));
+    let bar_hwnd = match *phase {
+        OverlayPhase::Confirming { action_bar_hwnd, .. } => Some(action_bar_hwnd),
+        _ => None,
+    };
+    (bounds, loupe_hwnd, bar_hwnd)
+}
+
+fn repaint_affected_monitors(
+    windows: &[OverlayWindow],
+    prev: (Option<RECT>, Option<HWND>, Option<HWND>),
+    next: (Option<RECT>, Option<HWND>, Option<HWND>),
+) {
+    for win in windows {
+        let pad = win.mon.px(160).max(96);
+        let hit_prev_bounds = prev
+            .0
+            .is_some_and(|r| rects_intersect_expanded(r, win.mon.bounds, pad));
+        let hit_next_bounds = next
+            .0
+            .is_some_and(|r| rects_intersect_expanded(r, win.mon.bounds, pad));
+        let hit_aux = prev.1 == Some(win.hwnd)
+            || next.1 == Some(win.hwnd)
+            || prev.2 == Some(win.hwnd)
+            || next.2 == Some(win.hwnd);
+        if hit_prev_bounds || hit_next_bounds || hit_aux {
+            unsafe {
+                let _ = InvalidateRect(win.hwnd, None, false);
+            }
+        }
     }
 }
 
@@ -1396,16 +1392,17 @@ fn loupe_target_for_phase(phase: &OverlayPhase) -> Option<LoupeTarget> {
 
 unsafe fn draw_rounded_box(
     hdc: HDC,
+    gdi: &mut OverlayGdiCache,
     r: RECT,
     radius: i32,
     fill_color: COLORREF,
     border_color: Option<COLORREF>,
     border_width: i32,
 ) {
-    let brush = CreateSolidBrush(fill_color);
+    let brush = gdi.brush(fill_color);
     let pen = match border_color {
-        Some(bc) => CreatePen(PS_SOLID, border_width.max(1), bc),
-        None => CreatePen(PS_SOLID, 1, fill_color),
+        Some(bc) => gdi.pen(border_width.max(1), bc),
+        None => gdi.pen(1, fill_color),
     };
     let old_b = SelectObject(hdc, HGDIOBJ(brush.0));
     let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
@@ -1413,13 +1410,12 @@ unsafe fn draw_rounded_box(
     let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, dia, dia);
     let _ = SelectObject(hdc, old_p);
     let _ = SelectObject(hdc, old_b);
-    let _ = DeleteObject(HGDIOBJ(pen.0));
-    let _ = DeleteObject(HGDIOBJ(brush.0));
 }
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_selection_chrome(
     hdc: HDC,
+    gdi: &mut OverlayGdiCache,
     local: RECT,
     global_w: i32,
     global_h: i32,
@@ -1431,13 +1427,12 @@ unsafe fn draw_selection_chrome(
 ) {
     // 1. Crisp Fluent cobalt selection border
     let border_w = mon.px(2).max(2);
-    let pen = CreatePen(PS_SOLID, border_w, rgb(59, 130, 246));
+    let pen = gdi.pen(border_w, rgb(59, 130, 246));
     let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
     let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
     let _ = Rectangle(hdc, local.left, local.top, local.right, local.bottom);
     let _ = SelectObject(hdc, old_p);
     let _ = SelectObject(hdc, old_b);
-    let _ = DeleteObject(HGDIOBJ(pen.0));
 
     // 2. Corner handles (and edge midpoints when selection is large enough)
     let half = mon.px(4).max(3);
@@ -1505,8 +1500,8 @@ unsafe fn draw_selection_chrome(
         ));
     }
 
-    let handle_fill = CreateSolidBrush(rgb(255, 255, 255));
-    let handle_pen = CreatePen(PS_SOLID, mon.px(2).max(1), rgb(33, 87, 207));
+    let handle_fill = gdi.brush(rgb(255, 255, 255));
+    let handle_pen = gdi.pen(mon.px(2).max(1), rgb(33, 87, 207));
     let old_hb = SelectObject(hdc, HGDIOBJ(handle_fill.0));
     let old_hp = SelectObject(hdc, HGDIOBJ(handle_pen.0));
     let hr = mon.px(2).max(2);
@@ -1528,13 +1523,11 @@ unsafe fn draw_selection_chrome(
     }
     let _ = SelectObject(hdc, old_hp);
     let _ = SelectObject(hdc, old_hb);
-    let _ = DeleteObject(HGDIOBJ(handle_pen.0));
-    let _ = DeleteObject(HGDIOBJ(handle_fill.0));
 
     if let Some(pt) = highlighted_pt {
         let active_half = half + 1;
-        let active_fill = CreateSolidBrush(rgb(59, 130, 246));
-        let active_pen = CreatePen(PS_SOLID, mon.px(2).max(1), rgb(255, 255, 255));
+        let active_fill = gdi.brush(rgb(59, 130, 246));
+        let active_pen = gdi.pen(mon.px(2).max(1), rgb(255, 255, 255));
         let old_ab = SelectObject(hdc, HGDIOBJ(active_fill.0));
         let old_ap = SelectObject(hdc, HGDIOBJ(active_pen.0));
         let _ = RoundRect(
@@ -1548,8 +1541,6 @@ unsafe fn draw_selection_chrome(
         );
         let _ = SelectObject(hdc, old_ap);
         let _ = SelectObject(hdc, old_ab);
-        let _ = DeleteObject(HGDIOBJ(active_pen.0));
-        let _ = DeleteObject(HGDIOBJ(active_fill.0));
     }
 
     // 3. Live pixel dimension pill (`420 × 128`)
@@ -1575,6 +1566,7 @@ unsafe fn draw_selection_chrome(
     };
     draw_rounded_box(
         hdc,
+        gdi,
         pill,
         mon.px(6),
         rgb(18, 24, 36),
@@ -1601,8 +1593,15 @@ unsafe fn draw_selection_chrome(
     }
 }
 
-unsafe fn draw_pin_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: COLORREF) {
-    let pen = CreatePen(PS_SOLID, (size / 7).max(1), color);
+unsafe fn draw_pin_icon(
+    hdc: HDC,
+    gdi: &mut OverlayGdiCache,
+    cx: i32,
+    cy: i32,
+    size: i32,
+    color: COLORREF,
+) {
+    let pen = gdi.pen((size / 7).max(1), color);
     let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
     let half = (size / 2).max(4);
     let top_w = (half * 55 / 100).max(2);
@@ -1624,11 +1623,17 @@ unsafe fn draw_pin_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: COLORREF) 
     let _ = LineTo(hdc, cx, y_tip);
 
     let _ = SelectObject(hdc, old_p);
-    let _ = DeleteObject(HGDIOBJ(pen.0));
 }
 
-unsafe fn draw_formula_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: COLORREF) {
-    let pen = CreatePen(PS_SOLID, (size / 7).max(1), color);
+unsafe fn draw_formula_icon(
+    hdc: HDC,
+    gdi: &mut OverlayGdiCache,
+    cx: i32,
+    cy: i32,
+    size: i32,
+    color: COLORREF,
+) {
+    let pen = gdi.pen((size / 7).max(1), color);
     let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
     let half = (size / 2).max(4);
     let half_w = (half * 78 / 100).max(3);
@@ -1649,11 +1654,11 @@ unsafe fn draw_formula_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: COLORR
     let _ = LineTo(hdc, right, bottom - serif);
 
     let _ = SelectObject(hdc, old_p);
-    let _ = DeleteObject(HGDIOBJ(pen.0));
 }
 
 unsafe fn draw_action_bar(
     hdc: HDC,
+    gdi: &mut OverlayGdiCache,
     layout: &ActionBarLayout,
     mon: &MonitorMetrics,
     initial_kind: OverlayCaptureKind,
@@ -1663,6 +1668,7 @@ unsafe fn draw_action_bar(
     let bar = to_local_rect(layout.bar, mon);
     draw_rounded_box(
         hdc,
+        gdi,
         bar,
         mon.px(10),
         rgb(20, 26, 38),
@@ -1740,7 +1746,7 @@ unsafe fn draw_action_bar(
             (rgb(34, 43, 60), Some(rgb(54, 68, 94)), rgb(224, 232, 246))
         };
 
-        draw_rounded_box(hdc, rect, btn_r, fill, border, 1);
+        draw_rounded_box(hdc, gdi, rect, btn_r, fill, border, 1);
         SetTextColor(hdc, ink);
         match decor {
             BtnDecor::Pin | BtnDecor::Formula => {
@@ -1748,9 +1754,9 @@ unsafe fn draw_action_bar(
                 let icon_cx = rect.left + mon.px(14);
                 let icon_cy = (rect.top + rect.bottom) / 2;
                 if matches!(decor, BtnDecor::Pin) {
-                    draw_pin_icon(hdc, icon_cx, icon_cy, icon_sz, ink);
+                    draw_pin_icon(hdc, gdi, icon_cx, icon_cy, icon_sz, ink);
                 } else {
-                    draw_formula_icon(hdc, icon_cx, icon_cy, icon_sz, ink);
+                    draw_formula_icon(hdc, gdi, icon_cx, icon_cy, icon_sz, ink);
                 }
                 let mut text_rc = RECT {
                     left: icon_cx + icon_sz / 2 + mon.px(3),
@@ -1785,6 +1791,7 @@ unsafe fn draw_action_bar(
 
 unsafe fn draw_guide_banner(
     hdc: HDC,
+    gdi: &mut OverlayGdiCache,
     client_w: i32,
     mon: &MonitorMetrics,
     initial_kind: OverlayCaptureKind,
@@ -1808,6 +1815,7 @@ unsafe fn draw_guide_banner(
     };
     draw_rounded_box(
         hdc,
+        gdi,
         pill,
         mon.px(10),
         rgb(20, 26, 38),
@@ -1837,6 +1845,7 @@ unsafe fn draw_guide_banner(
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_magnifier_loupe(
     hdc: HDC,
+    gdi: &mut OverlayGdiCache,
     frozen_dc: Option<HDC>,
     loupe: RECT,
     metrics: LoupeMetrics,
@@ -1852,6 +1861,7 @@ unsafe fn draw_magnifier_loupe(
     let radius = mon.px(10).max(6);
     draw_rounded_box(
         hdc,
+        gdi,
         loupe,
         radius,
         rgb(18, 24, 36),
@@ -1880,9 +1890,8 @@ unsafe fn draw_magnifier_loupe(
         let _ = SelectClipRgn(hdc, clip_rgn);
     }
 
-    let void_brush = CreateSolidBrush(rgb(12, 16, 26));
+    let void_brush = gdi.brush(rgb(12, 16, 26));
     FillRect(hdc, &view, void_brush);
-    let _ = DeleteObject(HGDIOBJ(void_brush.0));
 
     let half_w = metrics.src_w / 2;
     let half_h = metrics.src_h / 2;
@@ -1931,7 +1940,7 @@ unsafe fn draw_magnifier_loupe(
     let mid_x = cx0 + LOUPE_ZOOM / 2;
     let mid_y = cy0 + LOUPE_ZOOM / 2;
 
-    let cross_pen = CreatePen(PS_SOLID, 1, rgb(59, 130, 246));
+    let cross_pen = gdi.pen(1, rgb(59, 130, 246));
     let old_p = SelectObject(hdc, HGDIOBJ(cross_pen.0));
     let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
 
@@ -1947,14 +1956,12 @@ unsafe fn draw_magnifier_loupe(
 
     let _ = Rectangle(hdc, cx0 - 2, cy0 - 2, cx1 + 2, cy1 + 2);
     let _ = SelectObject(hdc, old_p);
-    let _ = DeleteObject(HGDIOBJ(cross_pen.0));
 
-    let reticle_pen = CreatePen(PS_SOLID, 1, rgb(255, 255, 255));
+    let reticle_pen = gdi.pen(1, rgb(255, 255, 255));
     let old_rp = SelectObject(hdc, HGDIOBJ(reticle_pen.0));
     let _ = Rectangle(hdc, cx0 - 1, cy0 - 1, cx1 + 1, cy1 + 1);
     let _ = SelectObject(hdc, old_rp);
     let _ = SelectObject(hdc, old_b);
-    let _ = DeleteObject(HGDIOBJ(reticle_pen.0));
 
     if !clip_rgn.0.is_null() {
         let _ = SelectClipRgn(hdc, HRGN::default());
@@ -1962,7 +1969,7 @@ unsafe fn draw_magnifier_loupe(
     }
 
     // Crisp subtle border around viewport
-    let view_border_pen = CreatePen(PS_SOLID, 1, rgb(52, 72, 108));
+    let view_border_pen = gdi.pen(1, rgb(52, 72, 108));
     let old_vp = SelectObject(hdc, HGDIOBJ(view_border_pen.0));
     let old_vb = SelectObject(hdc, GetStockObject(NULL_BRUSH));
     let _ = RoundRect(
@@ -1976,16 +1983,14 @@ unsafe fn draw_magnifier_loupe(
     );
     let _ = SelectObject(hdc, old_vp);
     let _ = SelectObject(hdc, old_vb);
-    let _ = DeleteObject(HGDIOBJ(view_border_pen.0));
 
     // Footer divider & dark info strip: (x, y) + [center color swatch] W × H
     let divider_y = view.bottom + (metrics.pad / 2).max(2);
-    let div_pen = CreatePen(PS_SOLID, 1, rgb(40, 54, 80));
+    let div_pen = gdi.pen(1, rgb(40, 54, 80));
     let old_dp = SelectObject(hdc, HGDIOBJ(div_pen.0));
     let _ = MoveToEx(hdc, loupe.left + metrics.pad, divider_y, None);
     let _ = LineTo(hdc, loupe.right - metrics.pad, divider_y);
     let _ = SelectObject(hdc, old_dp);
-    let _ = DeleteObject(HGDIOBJ(div_pen.0));
 
     let footer_top = divider_y + 2;
     let footer_bottom = (loupe.bottom - (metrics.pad / 2).max(2)).max(footer_top + 2);
@@ -2027,14 +2032,27 @@ unsafe fn draw_magnifier_loupe(
         right: loupe.left + metrics.pad + mon.px(4) + sw,
         bottom: sw_y + sw,
     };
-    draw_rounded_box(
-        hdc,
-        sw_rect,
-        mon.px(2).max(1),
-        swatch_color,
-        Some(rgb(148, 163, 184)),
-        1,
-    );
+    // Center swatch pixel color varies dynamically on every cursor move; use transient brush/pen
+    // or cached pen so the brush cache never grows unboundedly over all 24-bit desktop colors.
+    {
+        let sw_brush = CreateSolidBrush(swatch_color);
+        let sw_pen = gdi.pen(1, rgb(148, 163, 184));
+        let old_b = SelectObject(hdc, HGDIOBJ(sw_brush.0));
+        let old_p = SelectObject(hdc, HGDIOBJ(sw_pen.0));
+        let dia = (mon.px(2).max(1) * 2).max(2);
+        let _ = RoundRect(
+            hdc,
+            sw_rect.left,
+            sw_rect.top,
+            sw_rect.right,
+            sw_rect.bottom,
+            dia,
+            dia,
+        );
+        let _ = SelectObject(hdc, old_p);
+        let _ = SelectObject(hdc, old_b);
+        let _ = DeleteObject(HGDIOBJ(sw_brush.0));
+    }
 
     let mut row2 = RECT {
         left: sw_rect.right + mon.px(4),
@@ -2057,10 +2075,16 @@ unsafe fn draw_magnifier_loupe(
     }
 }
 
-unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
-    let Some(win) = session.windows.iter().find(|w| w.hwnd == hwnd) else {
+unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &mut OverlaySession) {
+    let Some(win_idx) = session.windows.iter().position(|w| w.hwnd == hwnd) else {
         return;
     };
+    let loupe_target = loupe_target_for_phase(&session.phase);
+    let loupe_on_this_hwnd = loupe_target
+        .as_ref()
+        .is_some_and(|t| pick_loupe_monitor(&session.windows, t.focus_global) == Some(hwnd));
+
+    let win = &mut session.windows[win_idx];
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
     let cw = client.right - client.left;
@@ -2069,7 +2093,7 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
         return;
     }
 
-    let buf_dc = CreateCompatibleDC(hdc);
+    let (buf_dc, src_dc) = win.gdi.ensure_dcs(hdc);
     let use_back = !buf_dc.0.is_null() && !win.back_bmp.0.is_null();
     let (target_dc, old_back) = if use_back {
         (buf_dc, Some(SelectObject(buf_dc, HGDIOBJ(win.back_bmp.0))))
@@ -2078,15 +2102,13 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
     };
 
     // 1. Paint pre-dimmed frozen desktop background (or fallback solid slate)
-    let src_dc = CreateCompatibleDC(hdc);
     if !src_dc.0.is_null() && !win.dimmed_bmp.0.is_null() {
         let old_src = SelectObject(src_dc, HGDIOBJ(win.dimmed_bmp.0));
         let _ = BitBlt(target_dc, 0, 0, cw, ch, src_dc, 0, 0, SRCCOPY);
         let _ = SelectObject(src_dc, old_src);
     } else {
-        let bg = CreateSolidBrush(rgb(16, 22, 34));
+        let bg = win.gdi.brush(rgb(16, 22, 34));
         FillRect(target_dc, &client, bg);
-        let _ = DeleteObject(HGDIOBJ(bg.0));
     }
 
     // 2. Paint selection cutout (100% original crisp brightness!) + Fluent chrome
@@ -2128,6 +2150,7 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
             }
             draw_selection_chrome(
                 target_dc,
+                &mut win.gdi,
                 local,
                 global.right - global.left,
                 global.bottom - global.top,
@@ -2149,6 +2172,7 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
             if action_bar_hwnd == hwnd {
                 draw_action_bar(
                     target_dc,
+                    &mut win.gdi,
                     action_bar,
                     &win.mon,
                     session.initial_kind,
@@ -2158,12 +2182,19 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
             }
         }
     } else {
-        draw_guide_banner(target_dc, cw, &win.mon, session.initial_kind, win.font_ui);
+        draw_guide_banner(
+            target_dc,
+            &mut win.gdi,
+            cw,
+            &win.mon,
+            session.initial_kind,
+            win.font_ui,
+        );
     }
 
     // 3. Paint 4x pixel-accurate crosshair magnifier loupe during active selection drag or handle resize
-    if let Some(target) = loupe_target_for_phase(&session.phase) {
-        if pick_loupe_monitor(&session.windows, target.focus_global) == Some(hwnd) {
+    if let Some(target) = loupe_target {
+        if loupe_on_this_hwnd {
             let focus_local_raw = POINT {
                 x: target.focus_global.x - win.mon.bounds.left,
                 y: target.focus_global.y - win.mon.bounds.top,
@@ -2189,6 +2220,7 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
             };
             draw_magnifier_loupe(
                 target_dc,
+                &mut win.gdi,
                 if has_frozen { Some(src_dc) } else { None },
                 loupe_rect,
                 metrics,
@@ -2207,17 +2239,10 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
         }
     }
 
-    if !src_dc.0.is_null() {
-        let _ = DeleteDC(src_dc);
-    }
-
     // 4. Atomic flicker-free flip to screen
     if let Some(ob) = old_back {
         let _ = BitBlt(hdc, 0, 0, cw, ch, buf_dc, 0, 0, SRCCOPY);
         let _ = SelectObject(buf_dc, ob);
-    }
-    if !buf_dc.0.is_null() {
-        let _ = DeleteDC(buf_dc);
     }
 }
 
@@ -2264,22 +2289,6 @@ pub fn resolve_confirm_key_for_kind(
         Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
     } else {
         None
-    }
-}
-
-/// Resolve keyboard shortcuts while a region is confirmed (`Enter`, `O`, `P`/`T`, `Esc`).
-pub fn resolve_confirm_key(vkey: usize, default_ocr_only: bool) -> Option<CaptureMode> {
-    let initial = if default_ocr_only {
-        OverlayCaptureKind::OcrOnly
-    } else {
-        OverlayCaptureKind::Translate
-    };
-    match resolve_confirm_key_for_kind(vkey, initial)? {
-        ConfirmKeyOutcome::Cancel => Some(CaptureMode::Cancelled),
-        ConfirmKeyOutcome::Confirm(OverlayCaptureKind::Translate) => Some(CaptureMode::Translate),
-        ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrOnly) => Some(CaptureMode::OcrOnly),
-        ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage) => Some(CaptureMode::PinImage),
-        ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrFormula) => None,
     }
 }
 
@@ -2551,86 +2560,101 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let pt = mouse_screen_point(hwnd, lparam);
-            let need_repaint = OVERLAY.with(|c| {
+            OVERLAY.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(ref mut s) = *b {
-                        let OverlaySession {
-                            ref windows,
-                            desktop,
-                            ref mut phase,
-                            ..
-                        } = *s;
-                        match *phase {
-                            OverlayPhase::Dragging {
-                                ref mut current, ..
-                            } => {
-                                if *current != pt {
-                                    *current = pt;
-                                    return true;
+                        let prev_dirty = phase_dirty_footprint(&s.windows, &s.phase);
+                        let changed = {
+                            let OverlaySession {
+                                ref windows,
+                                desktop,
+                                ref mut phase,
+                                ..
+                            } = *s;
+                            match *phase {
+                                OverlayPhase::Dragging {
+                                    ref mut current, ..
+                                } => {
+                                    if *current != pt {
+                                        *current = pt;
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 }
-                            }
-                            OverlayPhase::Resizing {
-                                initial,
-                                ref mut bounds,
-                                handle,
-                                drag_start,
-                                ref mut cursor,
-                                ref mut moved,
-                            } => {
-                                if pt != drag_start {
-                                    *moved = true;
+                                OverlayPhase::Resizing {
+                                    initial,
+                                    ref mut bounds,
+                                    handle,
+                                    drag_start,
+                                    ref mut cursor,
+                                    ref mut moved,
+                                } => {
+                                    if pt != drag_start {
+                                        *moved = true;
+                                    }
+                                    if *moved {
+                                        let next = apply_resize(initial, handle, pt, desktop);
+                                        if next != *bounds || *cursor != pt {
+                                            *bounds = next;
+                                            *cursor = pt;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
                                 }
-                                if *moved {
-                                    let next = apply_resize(initial, handle, pt, desktop);
+                                OverlayPhase::Moving {
+                                    initial,
+                                    ref mut bounds,
+                                    drag_start,
+                                    ref mut cursor,
+                                } => {
+                                    let next = apply_move(initial, drag_start, pt, desktop);
                                     if next != *bounds || *cursor != pt {
                                         *bounds = next;
                                         *cursor = pt;
-                                        return true;
+                                        true
+                                    } else {
+                                        false
                                     }
                                 }
-                            }
-                            OverlayPhase::Moving {
-                                initial,
-                                ref mut bounds,
-                                drag_start,
-                                ref mut cursor,
-                            } => {
-                                let next = apply_move(initial, drag_start, pt, desktop);
-                                if next != *bounds || *cursor != pt {
-                                    *bounds = next;
-                                    *cursor = pt;
-                                    return true;
+                                OverlayPhase::Confirming {
+                                    bounds,
+                                    ref action_bar,
+                                    ref mut hover,
+                                    ref mut hover_handle,
+                                    ..
+                                } => {
+                                    let r = hit_radius_for_point(windows, pt);
+                                    let (new_hover, new_handle) =
+                                        match confirm_hit_test(bounds, action_bar, pt, r) {
+                                            Some(ConfirmHit::ActionButton(btn)) => {
+                                                (Some(btn), None)
+                                            }
+                                            Some(ConfirmHit::Handle(h)) => (None, Some(h)),
+                                            _ => (None, None),
+                                        };
+                                    if *hover != new_hover || *hover_handle != new_handle {
+                                        *hover = new_hover;
+                                        *hover_handle = new_handle;
+                                        true
+                                    } else {
+                                        false
+                                    }
                                 }
+                                OverlayPhase::Idle => false,
                             }
-                            OverlayPhase::Confirming {
-                                bounds,
-                                ref action_bar,
-                                ref mut hover,
-                                ref mut hover_handle,
-                                ..
-                            } => {
-                                let r = hit_radius_for_point(windows, pt);
-                                let (new_hover, new_handle) =
-                                    match confirm_hit_test(bounds, action_bar, pt, r) {
-                                        Some(ConfirmHit::ActionButton(btn)) => (Some(btn), None),
-                                        Some(ConfirmHit::Handle(h)) => (None, Some(h)),
-                                        _ => (None, None),
-                                    };
-                                if *hover != new_hover || *hover_handle != new_handle {
-                                    *hover = new_hover;
-                                    *hover_handle = new_handle;
-                                    return true;
-                                }
-                            }
-                            OverlayPhase::Idle => {}
+                        };
+                        if changed {
+                            let next_dirty = phase_dirty_footprint(&s.windows, &s.phase);
+                            repaint_affected_monitors(&s.windows, prev_dirty, next_dirty);
                         }
                     }
                 }
-                false
             });
-            if need_repaint {
-                repaint_all();
-            }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -2714,8 +2738,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             let hdc = HDC(wparam.0 as _);
             if !hdc.0.is_null() {
                 OVERLAY.with(|c| {
-                    if let Ok(borrow) = c.try_borrow() {
-                        if let Some(ref session) = *borrow {
+                    if let Ok(mut borrow) = c.try_borrow_mut() {
+                        if let Some(ref mut session) = *borrow {
                             paint_overlay_window(hwnd, hdc, session);
                         }
                     }
@@ -2727,8 +2751,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             OVERLAY.with(|c| {
-                if let Ok(borrow) = c.try_borrow() {
-                    if let Some(ref session) = *borrow {
+                if let Ok(mut borrow) = c.try_borrow_mut() {
+                    if let Some(ref mut session) = *borrow {
                         paint_overlay_window(hwnd, hdc, session);
                     }
                 }
@@ -3196,13 +3220,31 @@ mod tests {
             None
         );
 
-        // Keyboard shortcuts in Confirming phase: Enter, P/T -> PinImage, Esc -> Cancelled
-        assert_eq!(resolve_confirm_key(VK_RETURN.0 as usize, false), Some(CaptureMode::Translate));
-        assert_eq!(resolve_confirm_key(VK_RETURN.0 as usize, true), Some(CaptureMode::OcrOnly));
-        assert_eq!(resolve_confirm_key(b'P' as usize, false), Some(CaptureMode::PinImage));
-        assert_eq!(resolve_confirm_key(b'T' as usize, true), Some(CaptureMode::PinImage));
-        assert_eq!(resolve_confirm_key(VK_ESCAPE.0 as usize, false), Some(CaptureMode::Cancelled));
-        assert_eq!(resolve_confirm_key(b'X' as usize, false), None);
+        // Keyboard shortcuts in Confirming phase: Enter, O, F, P/T -> PinImage, Esc -> Cancel
+        assert_eq!(
+            resolve_confirm_key_for_kind(VK_RETURN.0 as usize, OverlayCaptureKind::Translate),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::Translate))
+        );
+        assert_eq!(
+            resolve_confirm_key_for_kind(VK_RETURN.0 as usize, OverlayCaptureKind::OcrOnly),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrOnly))
+        );
+        assert_eq!(
+            resolve_confirm_key_for_kind(b'P' as usize, OverlayCaptureKind::Translate),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
+        );
+        assert_eq!(
+            resolve_confirm_key_for_kind(b'T' as usize, OverlayCaptureKind::OcrOnly),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
+        );
+        assert_eq!(
+            resolve_confirm_key_for_kind(VK_ESCAPE.0 as usize, OverlayCaptureKind::Translate),
+            Some(ConfirmKeyOutcome::Cancel)
+        );
+        assert_eq!(
+            resolve_confirm_key_for_kind(b'X' as usize, OverlayCaptureKind::Translate),
+            None
+        );
     }
 
     #[test]

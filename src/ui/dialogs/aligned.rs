@@ -6,6 +6,7 @@ use crate::platform::theme::scale_px;
 use crate::ui::d2d::{Canvas, HitBox};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
+use crate::ui::win32_util::{drag_richedit_scroll, drag_scroll_px};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -58,28 +59,11 @@ impl AlignedModel {
     fn apply_drag(&mut self, which: AlignedDrag, y: f32) -> bool {
         match which {
             AlignedDrag::List => {
-                if let Some(tr) = self.list_track {
-                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-                    self.scroll_px = frac * self.max_scroll;
-                    return true;
-                }
+                drag_scroll_px(self.list_track, y, self.max_scroll, &mut self.scroll_px)
             }
-            AlignedDrag::Orig => {
-                if let Some(tr) = self.orig_track {
-                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-                    self.orig_box.scroll_to_fraction(frac);
-                    return true;
-                }
-            }
-            AlignedDrag::Trans => {
-                if let Some(tr) = self.tr_track {
-                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-                    self.tr_box.scroll_to_fraction(frac);
-                    return true;
-                }
-            }
+            AlignedDrag::Orig => drag_richedit_scroll(self.orig_track, y, &self.orig_box),
+            AlignedDrag::Trans => drag_richedit_scroll(self.tr_track, y, &self.tr_box),
         }
-        false
     }
 }
 

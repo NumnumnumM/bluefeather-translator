@@ -10,33 +10,32 @@
 use crate::platform::theme::{all_monitors, set_window_border_color, window_dpi, MonitorMetrics};
 use crate::ui::d2d::{compute_tooltip_rect, IconKind, LayeredD2dSurface};
 use crate::ui::palette::{blend_rgb, darken_rgb, lighten_rgb, Palette};
+use crate::ui::win32_util::{
+    show_popup_menu_at_cursor, track_mouse_leave, PopupMenuItem, SpringRect, DEFAULT_SPRING_OMEGA,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::Instant;
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetAncestor, GetCursorPos, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
-    RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    TrackPopupMenuEx, CS_DBLCLKS, GA_ROOT, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
-    IDC_HAND, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_TOPALIGN, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetCursorPos, IsWindow,
+    IsWindowVisible, KillTimer, LoadCursorW, RegisterClassExW, SetCursor, SetTimer, SetWindowPos,
+    ShowWindow, CS_DBLCLKS, GA_ROOT, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 // ---------------------------------------------------------------------------
@@ -65,7 +64,7 @@ pub const QUICK_BAR_SNAP_ENTER_DIP: i32 = 14;
 pub const QUICK_BAR_SNAP_EXIT_DIP: i32 = 28;
 
 const MA_NOACTIVATE: isize = 3;
-const SPRING_OMEGA: f32 = 22.0;
+const SPRING_OMEGA: f32 = DEFAULT_SPRING_OMEGA;
 const HOVER_FADE_SECS: f32 = 0.11;
 const BTN_HOVER_FADE_SECS: f32 = 0.09;
 const EAR_MORPH_SECS: f32 = 0.14;
@@ -551,93 +550,6 @@ fn ratios_from_body(mon: &MonitorMetrics, body_rect: RECT) -> (f32, f32) {
     (rx, ry)
 }
 
-// ---------------------------------------------------------------------------
-// Critically Damped Spring (`ω = 22.0`, 0% Idle CPU)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-struct SpringAxis {
-    pos: f32,
-    vel: f32,
-}
-
-impl SpringAxis {
-    fn new(pos: f32) -> Self {
-        Self { pos, vel: 0.0 }
-    }
-
-    fn step(&mut self, target: f32, dt: f32, omega: f32) -> bool {
-        let d0 = self.pos - target;
-        if d0.abs() < 0.35 && self.vel.abs() < 2.5 {
-            self.pos = target;
-            self.vel = 0.0;
-            return false;
-        }
-        let max_v = omega * d0.abs();
-        let v0 = if d0 < 0.0 {
-            self.vel.clamp(0.0, max_v)
-        } else {
-            self.vel.clamp(-max_v, 0.0)
-        };
-        let exp = (-omega * dt).exp();
-        let c = v0 + omega * d0;
-        let d1 = (d0 + c * dt) * exp;
-        let v1 = (v0 - omega * c * dt) * exp;
-        if d1.abs() < 0.35 && v1.abs() < 2.5 {
-            self.pos = target;
-            self.vel = 0.0;
-            return false;
-        }
-        self.pos = target + d1;
-        self.vel = v1;
-        true
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SpringRect {
-    left: SpringAxis,
-    top: SpringAxis,
-    width: SpringAxis,
-    height: SpringAxis,
-}
-
-impl SpringRect {
-    fn from_rect(r: RECT) -> Self {
-        Self {
-            left: SpringAxis::new(r.left as f32),
-            top: SpringAxis::new(r.top as f32),
-            width: SpringAxis::new((r.right - r.left).max(1) as f32),
-            height: SpringAxis::new((r.bottom - r.top).max(1) as f32),
-        }
-    }
-
-    fn current_rect(&self) -> RECT {
-        let l = self.left.pos.round() as i32;
-        let t = self.top.pos.round() as i32;
-        let w = self.width.pos.round().max(1.0) as i32;
-        let h = self.height.pos.round().max(1.0) as i32;
-        RECT {
-            left: l,
-            top: t,
-            right: l + w,
-            bottom: t + h,
-        }
-    }
-
-    fn step_toward(&mut self, target: RECT, dt: f32, omega: f32) -> (RECT, bool) {
-        let tw = (target.right - target.left).max(1) as f32;
-        let th = (target.bottom - target.top).max(1) as f32;
-        let ml = self.left.step(target.left as f32, dt, omega);
-        let mt = self.top.step(target.top as f32, dt, omega);
-        let mw = self.width.step(tw, dt, omega);
-        let mh = self.height.step(th, dt, omega);
-        let moving = ml || mt || mw || mh;
-        let r = if moving { self.current_rect() } else { target };
-        (r, moving)
-    }
-}
-
 fn step_linear(cur: &mut f32, target: f32, dt: f32, duration: f32) -> bool {
     let diff = target - *cur;
     if diff.abs() < 0.004 {
@@ -898,10 +810,31 @@ struct DragSession {
     live_edge: DockEdge,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuickBarVisualKey {
+    win_w: i32,
+    win_h: i32,
+    body_left: i32,
+    body_top: i32,
+    body_right: i32,
+    body_bottom: i32,
+    dpi: u32,
+    dark: bool,
+    vertical: bool,
+    collapsed: bool,
+    edge: DockEdge,
+    ear_t_bits: u32,
+    hovered: bool,
+    pressed_hit: Option<QuickBarHit>,
+    btn_hover_bits: [u32; 5],
+}
+
 struct QuickBarInner {
     hwnd: HWND,
     tooltip: TooltipOverlay,
     surface: LayeredD2dSurface,
+    monitors_cache: Vec<MonitorMetrics>,
+    last_visual_key: Option<QuickBarVisualKey>,
     palette: Palette,
     placement: QuickBarPlacement,
     dpi: u32,
@@ -1043,9 +976,9 @@ impl QuickBarInner {
         if !self.placement.auto_hide {
             return;
         }
-        let monitors = all_monitors();
-        let mon_idx = resolve_monitor_index(&monitors, &self.placement.monitor_id);
-        if !is_outer_monitor_edge(&monitors, mon_idx, self.placement.edge) {
+        self.ensure_monitors_cached();
+        let mon_idx = resolve_monitor_index(&self.monitors_cache, &self.placement.monitor_id);
+        if !is_outer_monitor_edge(&self.monitors_cache, mon_idx, self.placement.edge) {
             return;
         }
         unsafe {
@@ -1120,9 +1053,10 @@ impl QuickBarInner {
             right: wx + local_anchor.right,
             bottom: wy + local_anchor.bottom,
         };
-        let monitors = all_monitors();
-        let mon_idx = resolve_monitor_index(&monitors, &self.placement.monitor_id);
-        let mon = monitors
+        self.ensure_monitors_cached();
+        let mon_idx = resolve_monitor_index(&self.monitors_cache, &self.placement.monitor_id);
+        let mon = self
+            .monitors_cache
             .get(mon_idx)
             .copied()
             .unwrap_or_else(fallback_monitor);
@@ -1138,16 +1072,29 @@ impl QuickBarInner {
         );
     }
 
+    fn ensure_monitors_cached(&mut self) {
+        if self.monitors_cache.is_empty() {
+            self.monitors_cache = all_monitors();
+        }
+    }
+
+    fn refresh_monitors(&mut self) {
+        self.monitors_cache = all_monitors();
+    }
+
     fn recompute_target_bounds(&mut self, animate: bool) {
-        let monitors = all_monitors();
-        let mon_idx = resolve_monitor_index(&monitors, &self.placement.monitor_id);
-        if let Some(mon) = monitors.get(mon_idx) {
+        if self.monitors_cache.is_empty() {
+            self.monitors_cache = all_monitors();
+        }
+        let mon_idx = resolve_monitor_index(&self.monitors_cache, &self.placement.monitor_id);
+        if let Some(mon) = self.monitors_cache.get(mon_idx).copied() {
             self.dpi = mon.dpi.max(72);
             if self.placement.monitor_id.is_empty() {
-                self.placement.monitor_id = monitor_identifier(mon);
+                self.placement.monitor_id = monitor_identifier(&mon);
             }
         }
-        let next = compute_quick_bar_bounds(&monitors, &self.placement, self.edge_hidden);
+        let next =
+            compute_quick_bar_bounds(&self.monitors_cache, &self.placement, self.edge_hidden);
         if !next.is_ear {
             self.edge_hidden = false;
         }
@@ -1270,6 +1217,38 @@ impl QuickBarInner {
         let pressed_hit = self.pressed_hit;
         let btn_hover = self.btn_hover;
         let const_alpha = (self.opacity.clamp(0.15, 1.0) * 255.0).round() as u8;
+
+        let visual_key = QuickBarVisualKey {
+            win_w: w,
+            win_h: h,
+            body_left: local_body.left.round() as i32,
+            body_top: local_body.top.round() as i32,
+            body_right: local_body.right.round() as i32,
+            body_bottom: local_body.bottom.round() as i32,
+            dpi: self.dpi,
+            dark: pal.dark,
+            vertical,
+            collapsed,
+            edge,
+            ear_t_bits: ear_t.to_bits(),
+            hovered,
+            pressed_hit,
+            btn_hover_bits: [
+                btn_hover[0].to_bits(),
+                btn_hover[1].to_bits(),
+                btn_hover[2].to_bits(),
+                btn_hover[3].to_bits(),
+                btn_hover[4].to_bits(),
+            ],
+        };
+        if self.last_visual_key == Some(visual_key)
+            && self
+                .surface
+                .commit_layered_alpha_only(self.hwnd, win_rc.left, win_rc.top, w, h, const_alpha)
+        {
+            return;
+        }
+        self.last_visual_key = Some(visual_key);
 
         self.surface.commit_layered(
             self.hwnd,
@@ -1739,6 +1718,8 @@ impl QuickBar {
             hwnd,
             tooltip,
             surface: LayeredD2dSurface::new(),
+            monitors_cache: monitors,
+            last_visual_key: None,
             palette,
             placement: init_placement,
             dpi: mon.dpi.max(72),
@@ -2056,51 +2037,36 @@ fn emit_event(rc: &Rc<RefCell<QuickBarInner>>, event: QuickBarEvent) {
 }
 
 fn show_context_menu(hwnd: HWND, auto_hide: bool, collapsed: bool) -> usize {
-    unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return 0;
-        };
-        let ah_flags = MF_STRING | if auto_hide { MF_CHECKED } else { MF_UNCHECKED };
-        let col_flags = MF_STRING | if collapsed { MF_CHECKED } else { MF_UNCHECKED };
-
-        let _ = AppendMenuW(menu, ah_flags, CMD_AUTO_HIDE, &HSTRING::from("贴边自动隐藏"));
-        let _ = AppendMenuW(menu, col_flags, CMD_COLLAPSED, &HSTRING::from("折叠为悬浮球"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_RESET_POS,
-            &HSTRING::from("重置到默认位置"),
-        );
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_OPEN_SETTINGS,
-            &HSTRING::from("快捷键与外观设置…"),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_HIDE,
-            &HSTRING::from("隐藏悬浮快捷栏"),
-        );
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            menu,
-            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        );
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        cmd.0.max(0) as usize
-    }
+    let entries = [
+        PopupMenuItem::Item {
+            id: CMD_AUTO_HIDE,
+            label: "贴边自动隐藏",
+            checked: auto_hide,
+        },
+        PopupMenuItem::Item {
+            id: CMD_COLLAPSED,
+            label: "折叠为悬浮球",
+            checked: collapsed,
+        },
+        PopupMenuItem::Separator,
+        PopupMenuItem::Item {
+            id: CMD_RESET_POS,
+            label: "重置到默认位置",
+            checked: false,
+        },
+        PopupMenuItem::Item {
+            id: CMD_OPEN_SETTINGS,
+            label: "快捷键与外观设置…",
+            checked: false,
+        },
+        PopupMenuItem::Separator,
+        PopupMenuItem::Item {
+            id: CMD_HIDE,
+            label: "隐藏悬浮快捷栏",
+            checked: false,
+        },
+    ];
+    show_popup_menu_at_cursor(hwnd, &entries, true).unwrap_or(0)
 }
 
 unsafe extern "system" fn quick_bar_tooltip_wnd_proc(
@@ -2178,13 +2144,7 @@ unsafe extern "system" fn quick_bar_wnd_proc(
         WM_MOUSEMOVE => {
             let lx = (lparam.0 & 0xFFFF) as i16 as f32;
             let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = TrackMouseEvent(&mut tme);
+            track_mouse_leave(hwnd);
 
             if let Some(rc) = quick_bar_rc(hwnd) {
                 if let Ok(mut st) = rc.try_borrow_mut() {
@@ -2211,9 +2171,12 @@ unsafe extern "system" fn quick_bar_wnd_proc(
                             st.anim_running = false;
                         }
                         if drag.started {
-                            let monitors = all_monitors();
-                            let mon_idx = monitor_index_for_point(&monitors, cur);
-                            let mon = monitors
+                            if st.monitors_cache.is_empty() {
+                                st.refresh_monitors();
+                            }
+                            let mon_idx = monitor_index_for_point(&st.monitors_cache, cur);
+                            let mon = st
+                                .monitors_cache
                                 .get(mon_idx)
                                 .copied()
                                 .unwrap_or_else(fallback_monitor);
@@ -2245,8 +2208,12 @@ unsafe extern "system" fn quick_bar_wnd_proc(
                                 bottom: cand_top + bh,
                             };
 
-                            let next_edge =
-                                detect_snap_edge(&monitors, mon_idx, body, drag.live_edge);
+                            let next_edge = detect_snap_edge(
+                                &st.monitors_cache,
+                                mon_idx,
+                                body,
+                                drag.live_edge,
+                            );
                             let next_vertical =
                                 !st.placement.collapsed && next_edge.is_vertical();
 
@@ -2645,7 +2612,9 @@ unsafe extern "system" fn quick_bar_wnd_proc(
                         window_dpi(hwnd)
                     };
                     st.surface.discard();
+                    st.last_visual_key = None;
                     st.tooltip.surface.discard();
+                    st.refresh_monitors();
                     st.recompute_target_bounds(false);
                 }
             }
@@ -2655,6 +2624,8 @@ unsafe extern "system" fn quick_bar_wnd_proc(
             if let Some(rc) = quick_bar_rc(hwnd) {
                 if let Ok(mut st) = rc.try_borrow_mut() {
                     st.hide_tooltip();
+                    st.last_visual_key = None;
+                    st.refresh_monitors();
                     st.recompute_target_bounds(false);
                 }
             }

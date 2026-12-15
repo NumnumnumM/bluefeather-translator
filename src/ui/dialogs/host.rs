@@ -6,6 +6,7 @@ use crate::platform::theme::{
 };
 use crate::ui::d2d::{Canvas, D2dSurface, HitBox, IconKind};
 use crate::ui::palette::Palette;
+use crate::ui::win32_util::{show_popup_menu, track_mouse_leave};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -13,9 +14,8 @@ use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint,
-    InvalidateRect, ScreenToClient, SetBkColor, SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT,
-    HGDIOBJ, PAINTSTRUCT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, InvalidateRect,
+    ScreenToClient, SetBkColor, SetTextColor, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
@@ -24,22 +24,21 @@ use windows::Win32::UI::Controls::Dialogs::{
 };
 use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+    EnableWindow, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL,
+    VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClassNameW, GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsChild, LoadCursorW, MoveWindow,
-    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetWindowPos,
-    SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage, CS_DBLCLKS, ES_AUTOHSCROLL,
-    GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HMENU, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_DISABLED,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetClientRect,
+    GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    IsChild, LoadCursorW, MoveWindow, PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    ES_AUTOHSCROLL, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, HMENU, IDC_ARROW, IDC_HAND, MSG,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_SETCURSOR, WM_SETFONT, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_DISABLED, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 // ---------------------------------------------------------------------------
@@ -152,32 +151,6 @@ pub fn pick_glossary_import_file(owner: HWND) -> Option<PathBuf> {
 
 pub fn pick_glossary_export_file(owner: HWND) -> Option<PathBuf> {
     pick_save_json_csv(owner, "导出术语表", "glossary.json")
-}
-
-pub fn pick_doc_file(owner: HWND) -> Option<PathBuf> {
-    let mut buf = vec![0u16; 32768];
-    let filter: Vec<u16> =
-        "支持的文档 (*.md;*.txt;*.srt)\0*.md;*.txt;*.srt\0Markdown (*.md)\0*.md\0SRT 字幕 (*.srt)\0*.srt\0纯文本 (*.txt)\0*.txt\0\0"
-            .encode_utf16()
-            .collect();
-    let title = HSTRING::from("选择要翻译的文档或字幕文件");
-    let mut ofn = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
-        lpstrFilter: PCWSTR(filter.as_ptr()),
-        lpstrFile: PWSTR(buf.as_mut_ptr()),
-        nMaxFile: buf.len() as u32,
-        lpstrTitle: PCWSTR(title.as_ptr()),
-        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER,
-        ..Default::default()
-    };
-    if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-        if end > 0 {
-            return Some(PathBuf::from(String::from_utf16_lossy(&buf[..end])));
-        }
-    }
-    None
 }
 
 pub fn pick_anki_export_file(owner: HWND) -> Option<PathBuf> {
@@ -454,42 +427,7 @@ pub(super) fn show_dropdown_menu(
     anchor: D2D_RECT_F,
     items: &[(String, bool)],
 ) -> Option<usize> {
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for (i, (label, checked)) in items.iter().enumerate() {
-            if label == "---" {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            } else {
-                let wlabel = HSTRING::from(label.as_str());
-                let flags = if *checked {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                let _ = AppendMenuW(menu, flags, i + 1, &wlabel);
-            }
-        }
-        let mut pt = POINT {
-            x: anchor.left as i32,
-            y: anchor.bottom as i32 + 2,
-        };
-        let _ = ClientToScreen(hwnd, &mut pt);
-        let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(
-            menu,
-            (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        );
-        let _ = DestroyMenu(menu);
-        if cmd.0 > 0 {
-            Some((cmd.0 as usize) - 1)
-        } else {
-            None
-        }
-    }
+    show_popup_menu(hwnd, anchor, items)
 }
 
 pub(super) fn draw_input_shell(c: &Canvas<'_>, r: D2D_RECT_F, sc: f32, pal: &Palette) {
@@ -739,7 +677,8 @@ unsafe extern "system" fn fluent_modal_wnd_proc(
                         let pal = m.palette;
                         let hover = m.hover;
                         let pressed = m.pressed;
-                        let mut new_hits = Vec::new();
+                        let mut new_hits = std::mem::take(&mut m.hits);
+                        new_hits.clear();
                         if let Some(mut model) = m.model.take() {
                             m.surface.paint_hdc(hdc, |c| {
                                 c.clear(pal.canvas);
@@ -771,13 +710,7 @@ unsafe extern "system" fn fluent_modal_wnd_proc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let mut tme = TRACKMOUSEEVENT {
-                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            let _ = TrackMouseEvent(&mut tme);
+            track_mouse_leave(hwnd);
             FLUENT_MODALS.with(|s| {
                 if let Ok(mut v) = s.try_borrow_mut() {
                     if let Some(m) = v.iter_mut().rev().find(|m| m.hwnd == hwnd) {

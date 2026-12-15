@@ -653,16 +653,6 @@ pub fn open_interaction_dialog_with_spotlight(
     val
 }
 
-/// Backwards-compatible 4-hotkey wrapper used by legacy callers.
-pub fn open_interaction_dialog(
-    owner: HWND,
-    current: &InteractionSettings,
-    palette: Palette,
-) -> Option<InteractionSettings> {
-    open_interaction_dialog_with_spotlight(owner, current, &current.spotlight_hotkey, palette)
-        .map(|(settings, _)| settings)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

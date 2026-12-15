@@ -10,7 +10,8 @@ use bluefeather_translator::core::rich_text::RichText;
 use bluefeather_translator::platform::screenshot::MonitorSnapshot;
 use bluefeather_translator::platform::theme::MonitorMetrics;
 use bluefeather_translator::ui::overlay::{
-    compute_action_bar_layout, resolve_confirm_key, ActionBarButton, CaptureMode,
+    compute_action_bar_layout, resolve_confirm_key_for_kind, ActionBarButton, ConfirmKeyOutcome,
+    OverlayCaptureKind,
 };
 use bluefeather_translator::ui::palette::{DARK_PALETTE, LIGHT_PALETTE};
 use bluefeather_translator::ui::popup::{
@@ -298,14 +299,35 @@ fn overlay_action_bar_pin_image_button_layout_hit_test_and_shortcuts() {
         assert_eq!(lay.hit_test(center(lay.cancel_btn)), Some(ActionBarButton::Cancel));
     }
 
-    // Keyboard shortcuts: P / T -> PinImage, Enter -> default mode, Esc -> Cancelled
-    assert_eq!(resolve_confirm_key(b'P' as usize, false), Some(CaptureMode::PinImage));
-    assert_eq!(resolve_confirm_key(b'P' as usize, true), Some(CaptureMode::PinImage));
-    assert_eq!(resolve_confirm_key(b'T' as usize, false), Some(CaptureMode::PinImage));
-    assert_eq!(resolve_confirm_key(b'T' as usize, true), Some(CaptureMode::PinImage));
-    assert_eq!(resolve_confirm_key(VK_RETURN.0 as usize, false), Some(CaptureMode::Translate));
-    assert_eq!(resolve_confirm_key(VK_RETURN.0 as usize, true), Some(CaptureMode::OcrOnly));
-    assert_eq!(resolve_confirm_key(VK_ESCAPE.0 as usize, false), Some(CaptureMode::Cancelled));
+    // Keyboard shortcuts: P / T -> PinImage, Enter -> default kind, Esc -> Cancel
+    assert_eq!(
+        resolve_confirm_key_for_kind(b'P' as usize, OverlayCaptureKind::Translate),
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
+    );
+    assert_eq!(
+        resolve_confirm_key_for_kind(b'P' as usize, OverlayCaptureKind::OcrOnly),
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
+    );
+    assert_eq!(
+        resolve_confirm_key_for_kind(b'T' as usize, OverlayCaptureKind::Translate),
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
+    );
+    assert_eq!(
+        resolve_confirm_key_for_kind(b'T' as usize, OverlayCaptureKind::OcrOnly),
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
+    );
+    assert_eq!(
+        resolve_confirm_key_for_kind(VK_RETURN.0 as usize, OverlayCaptureKind::Translate),
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::Translate))
+    );
+    assert_eq!(
+        resolve_confirm_key_for_kind(VK_RETURN.0 as usize, OverlayCaptureKind::OcrOnly),
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrOnly))
+    );
+    assert_eq!(
+        resolve_confirm_key_for_kind(VK_ESCAPE.0 as usize, OverlayCaptureKind::Translate),
+        Some(ConfirmKeyOutcome::Cancel)
+    );
 }
 
 // ---------------------------------------------------------------------------

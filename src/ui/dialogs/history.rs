@@ -6,13 +6,15 @@ use super::host::{
 };
 use super::message::{confirm_yes_no, show_info};
 use crate::core::history::{
-    export_anki_tsv, export_records, HistoryRecord, HistoryStore, VocabFilter, MAX_HISTORY,
+    export_records, export_srs_anki_tsv, now_unix_secs, HistoryRecord, HistoryStore, VocabFilter,
+    MAX_HISTORY,
 };
 use crate::core::languages::language_label;
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
+use crate::ui::win32_util::{drag_richedit_scroll, drag_scroll_px};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -87,7 +89,7 @@ impl HistoryModel {
     }
 
     fn refresh(&mut self) {
-        self.vocab_count = self.store.vocab_stats().map(|(tot, _)| tot).unwrap_or(0);
+        self.vocab_count = self.store.vocab_srs_stats(now_unix_secs()).total;
         let q = get_win_text(self.ed_query);
         let kind = if self.kind_word_only { Some("word") } else { None };
         match self.store.search(&q, self.fav_only, kind, 200) {
@@ -120,29 +122,10 @@ impl HistoryModel {
 
     fn apply_drag(&mut self, which: HistoryDrag, y: f32) -> bool {
         match which {
-            HistoryDrag::List => {
-                if let Some(tr) = self.list_track {
-                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-                    self.scroll_px = frac * self.max_scroll;
-                    return true;
-                }
-            }
-            HistoryDrag::Orig => {
-                if let Some(tr) = self.orig_track {
-                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-                    self.orig_box.scroll_to_fraction(frac);
-                    return true;
-                }
-            }
-            HistoryDrag::Trans => {
-                if let Some(tr) = self.tr_track {
-                    let frac = ((y - tr.top) / (tr.bottom - tr.top).max(1.0)).clamp(0.0, 1.0);
-                    self.tr_box.scroll_to_fraction(frac);
-                    return true;
-                }
-            }
+            HistoryDrag::List => drag_scroll_px(self.list_track, y, self.max_scroll, &mut self.scroll_px),
+            HistoryDrag::Orig => drag_richedit_scroll(self.orig_track, y, &self.orig_box),
+            HistoryDrag::Trans => drag_richedit_scroll(self.tr_track, y, &self.tr_box),
         }
-        false
     }
 }
 
@@ -556,13 +539,16 @@ impl FluentDialogModel for HistoryModel {
                 false
             }
             34 => {
-                match self.store.list_vocab_cards(VocabFilter::All) {
+                match self
+                    .store
+                    .list_srs_vocab_cards(VocabFilter::All, "", now_unix_secs(), 10_000)
+                {
                     Ok(cards) if cards.is_empty() => {
                         self.status = "暂无生词卡可导出为 Anki。".into();
                     }
                     Ok(cards) => {
                         if let Some(dest) = pick_anki_export_file(hwnd) {
-                            match export_anki_tsv(&dest, &cards) {
+                            match export_srs_anki_tsv(&dest, &cards) {
                                 Ok(n) => {
                                     self.status = format!("已导出 {n} 张 Anki 闪卡。");
                                     show_info(

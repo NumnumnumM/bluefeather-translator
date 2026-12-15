@@ -1,11 +1,14 @@
 pub mod d2d;
 pub mod dialogs;
+pub mod lang_menu;
 pub mod main_window;
 pub mod overlay;
 pub mod palette;
 pub mod popup;
+pub mod preview_pane;
 pub mod quick_bar;
 pub mod richedit;
 pub mod snip_pin;
 pub mod spotlight;
 pub mod webview_preview;
+pub mod win32_util;
