@@ -278,6 +278,8 @@ fn docs_screenshots_and_third_party_notices_links_resolve() {
             "Tesseract"
         } else if name.contains("tessdata") {
             "tessdata_fast"
+        } else if name.contains("KaTeX") {
+            "KaTeX"
         } else {
             name
         };

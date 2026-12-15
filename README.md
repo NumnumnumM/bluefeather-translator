@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.4.0** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.5.0** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -116,6 +116,13 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <sub><b>云端模型选择器</b> · 实时关键词检索、键盘上下导航与 Fluent 胶囊滚动条</sub>
 </p>
 
+## 2.5.0 离线公式渲染预览、极速快捷入口与全面架构性能升级
+
+- **离线 KaTeX 数学公式与 Markdown 原位预览**：内置全离线 KaTeX 0.16.47（WOFF2 字体 + MSZIP 压缩静态嵌入、零 CDN 请求、严格 CSP 沙箱），在主窗口（原文 / 译文双栏）、划词浮窗、聚光灯栏与精翻复核对照窗全面支持原位一键切换「预览 / 源码」（源码模式保留原始 LaTeX 与 Markdown 文本，切换零窗口尺寸跳动），配合 WebView2 并行预热、增量块缓存与 `\text{}` 自动转义，实现 60 FPS 丝滑公式排版渲染。
+- **全场景极速快捷入口与直达截屏模式**：新增苹果风格边缘吸附桌面悬浮快捷栏（`QuickBar`，自动避让全屏应用）、系统托盘左键/中键快捷触发、单键 `F1–F11` 全局快捷键、鼠标侧键（`XButton1`/`XButton2`）与修饰键双击唤起，并支持直达公式 OCR（`F`）与桌面贴图（`P`/`T`）截屏模式，全部集成至「快捷键与应用规则」统一配置。
+- **翻译准确度与稳定性加固**：兼容阿里云百炼 Qwen-MT 原生 `translation_options` 协议，新增缓存与翻译记忆（TM）目标语种错语拦截保护；修复翻译记忆在多字节 UTF-8 字符边界上的潜在切分异常。
+- **模块化重构与底层极致优化**：拆分应用控制器、Markdown 引擎、主窗口与划词浮窗为职责清晰的子模块并提取统一内联预览与共享运行库；实现 SQLite 暖启动零写入与编译语句复用、WinHTTP 共享取消守护线程（零每请求线程开销）、懒加载 UIA / SAPI5 / WebView2、60 FPS 单次合批流式重绘与空闲点击零唤醒，全面降低内存占用、CPU 开销与主程序体积。
+
 ## 2.4.0 七大生产力与多模态功能重磅升级
 
 - **离线公式 / 文档 OCR（PaddleOCR-VL-1.8 GGUF + LaTeX 保护）**：复用已内置的 `llama.cpp`（`mtmd.dll` + Vulkan GPU 加速，零 Python、零额外 DLL），在「本地模型管理」新增 ModelScope 国内直连断点下载 `PaddleOCR-VL-1.8`（0.9B 多模态 GGUF + 视觉编码器，SHA-256 严格校验），可在「设置 → 记录与资源 → 截屏 OCR 引擎」切换为「公式 OCR (VL)」离线高精度识别数学公式与图文混排，并自动启用 LaTeX 公式占位符保护（`$...$` / `$$...$$` / `\(...\)` / `\[...\]`），翻译不破坏公式。
@@ -183,7 +190,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 ## 安装
 
-下载 `Bluefeather-Translator-Setup-2.4.0.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
+下载 `Bluefeather-Translator-Setup-2.5.0.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
 
 - 安装时可选下载 Hy-MT2 1.8B Q4_K_M 模型（约 1.13 GB），或选择已有兼容 GGUF 文件。
 - 使用云端 API 时可跳过模型下载，在「设置 → 模型与提示词」填写 Base URL、模型 ID 和 API Key（Windows DPAPI 加密保存）。

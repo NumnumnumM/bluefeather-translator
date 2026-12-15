@@ -171,7 +171,7 @@ fn build_preview_assets(out_dir: &Path) {
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.4.0.0" processorArchitecture="amd64" name="Bluefeather.Translator" type="win32"/>
+  <assemblyIdentity version="2.5.0.0" processorArchitecture="amd64" name="Bluefeather.Translator" type="win32"/>
   <description>蓝羽翻译</description>
   <dependency>
     <dependentAssembly>
@@ -264,11 +264,11 @@ fn build_version_info() -> Vec<u8> {
     let pairs = [
         ("CompanyName", "Bluefeather Translator"),
         ("FileDescription", "蓝羽翻译"),
-        ("FileVersion", "2.4.0.0"),
+        ("FileVersion", "2.5.0.0"),
         ("InternalName", "Bluefeather-Translator"),
         ("OriginalFilename", "Bluefeather-Translator.exe"),
         ("ProductName", "蓝羽翻译"),
-        ("ProductVersion", "2.4.0"),
+        ("ProductVersion", "2.5.0"),
     ];
     let strings: Vec<Vec<u8>> = pairs
         .iter()

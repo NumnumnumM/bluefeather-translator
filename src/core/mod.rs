@@ -22,7 +22,7 @@ pub mod updater;
 pub mod word_card;
 
 pub const PRODUCT_NAME: &str = "蓝羽翻译";
-pub const APP_VERSION: &str = "2.4.0";
+pub const APP_VERSION: &str = "2.5.0";
 pub const CONTACT_EMAIL: &str = "shuaishek@gmail.com";
 
 pub const COMPONENTS: &[(&str, &str, &str, &str)] = &[
@@ -55,5 +55,11 @@ pub const COMPONENTS: &[(&str, &str, &str, &str)] = &[
         "tessdata_fast 4.1.0",
         "英语和简体中文 · Apache-2.0",
         "https://github.com/tesseract-ocr/tessdata_fast/releases/tag/4.1.0",
+    ),
+    (
+        "数学公式渲染",
+        "KaTeX 0.16.47",
+        "WOFF2 离线嵌入 · MIT",
+        "https://github.com/KaTeX/KaTeX",
     ),
 ];
