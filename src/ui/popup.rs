@@ -948,8 +948,7 @@ impl SelectionPopup {
             p.toggle_inline_preview()
         };
         if changed {
-            place_popup_window(&rc);
-            sync_redraw_popup(self.active_hwnd.get());
+            relayout_popup_in_place(&rc, self.active_hwnd.get());
         }
         changed
     }
@@ -2132,6 +2131,16 @@ fn show_tooltip_for_hover_rc(inst: &Rc<RefCell<PopupInner>>) {
     }
 }
 
+/// Swap inline child view (e.g. KaTeX Preview <-> Markdown Source) in place without
+/// moving or resizing the popup window.
+fn relayout_popup_in_place(inst: &Rc<RefCell<PopupInner>>, hwnd: HWND) {
+    if let Ok(mut p) = inst.try_borrow_mut() {
+        p.layout_children_current();
+        p.repaint();
+    }
+    sync_redraw_popup(hwnd);
+}
+
 fn place_popup_window(inst: &Rc<RefCell<PopupInner>>) {
     // Collect visible pinned card rects before borrowing `inst` mutably so auto-placed
     // new cards cascade cleanly instead of burying an existing pinned card.
@@ -2544,6 +2553,7 @@ impl PopupInner {
     }
 
     fn toggle_inline_preview(&mut self) -> bool {
+        self.bounds_gliding = false;
         if self.preview_active {
             self.preview_user_override = Some(false);
             self.deactivate_inline_preview(false, true);
@@ -4086,7 +4096,8 @@ fn handle_popup_preview_host_event(hwnd: HWND, ev: PreviewHostEvent) {
                     p.sync_preview_theme();
                     p.push_preview_content(running, true);
                     if p.preview_should_display() {
-                        should_place = p.manual_bounds.is_none();
+                        should_place =
+                            p.manual_bounds.is_none() && p.preview_user_override.is_none();
                         should_relayout = !should_place;
                     }
                     p.repaint();
@@ -4113,6 +4124,7 @@ fn handle_popup_preview_host_event(hwnd: HWND, ev: PreviewHostEvent) {
                 p.preview_css_height = Some(css_h);
                 if p.preview_should_display()
                     && p.manual_bounds.is_none()
+                    && p.preview_user_override.is_none()
                     && (css_h - prev_h).abs() >= 3.0
                 {
                     if p.running {
@@ -4740,6 +4752,7 @@ unsafe extern "system" fn popup_wnd_proc(
                 None;
             let mut pending_polish_menu: Option<D2D_RECT_F> = None;
             let mut place_and_redraw = false;
+            let mut relayout_in_place = false;
             let mut ended_drag = false;
             let mut destroy_this_pinned = false;
             let mut forked_copy_result: Option<RichText> = None;
@@ -4880,7 +4893,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             PopupHit::Compare if !is_forked => action = Some(PopupAction::CompareReview),
                             PopupHit::Preview => {
                                 if p.toggle_inline_preview() {
-                                    place_and_redraw = true;
+                                    relayout_in_place = true;
                                 }
                             }
                             PopupHit::Polish if !is_forked => {
@@ -4950,6 +4963,8 @@ unsafe extern "system" fn popup_wnd_proc(
             if place_and_redraw {
                 place_popup_window(&rc);
                 sync_redraw_popup(hwnd);
+            } else if relayout_in_place {
+                relayout_popup_in_place(&rc, hwnd);
             }
 
             if let Some((anchor, cur_code, recent)) = pending_lang_menu {
@@ -4989,8 +5004,7 @@ unsafe extern "system" fn popup_wnd_proc(
                             p.toggle_inline_preview()
                         });
                     if toggled {
-                        place_popup_window(&rc);
-                        sync_redraw_popup(hwnd);
+                        relayout_popup_in_place(&rc, hwnd);
                     }
                 } else {
                     if let Ok(mut p) = rc.try_borrow_mut() {

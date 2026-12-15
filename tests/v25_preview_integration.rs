@@ -722,3 +722,105 @@ fn main_window_streaming_auto_preview_activates_before_has_result_completes() {
     }
     pump();
 }
+
+#[test]
+fn popup_toggle_source_and_preview_keeps_window_rect_unchanged() {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, DispatchMessageW, GetWindowRect, PeekMessageW, TranslateMessage, MSG,
+        PM_REMOVE,
+    };
+
+    if detect_webview2_version().is_none() {
+        return;
+    }
+
+    let pump = || unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    };
+
+    let popup = SelectionPopup::create(
+        Palette::for_dark(true),
+        DisplaySettings::default(),
+        |_| {},
+    )
+    .expect("create popup");
+    let env_hub = WebViewEnvHub::new(std::env::temp_dir().join("bf_toggle_rect_test_wv2"));
+    popup.attach_webview_runtime(env_hub, build_embedded_asset_resolver());
+    popup.set_auto_preview_formula(true);
+    let hwnd = popup.hwnd();
+
+    // Long multi-paragraph LaTeX markdown whose raw text height differs from KaTeX rendered height
+    let raw_md = "使用噪声条件得分网络（NCSN）的连接\n\n\
+Song & Ermon (2019) 提出了基于分数的生成建模方法，其中梯度为 $\\nabla_{\\mathbf{x}} \\log q(\\mathbf{x})$。\n\n\
+$$\\nabla_{\\mathbf{x}} \\log p(\\mathbf{x}) = \\nabla_{\\mathbf{x}} \\left(-\\frac{1}{2\\sigma^2}(\\mathbf{x}-\\mu)^2\\right) = -\\frac{\\mathbf{x}-\\mu}{\\sigma^2} = -\\frac{\\epsilon}{\\sigma}$$\n\n\
+通过 $\\underline{\\text{Song & Ermon (2019)}}$ 的噪声水平调度，得到得分网络 $\\mathbf{s}_\\theta(\\mathbf{x}_t, t) \\approx \\nabla_{\\mathbf{x}_t} \\log q(\\mathbf{x}_t)$。";
+    let rendered = render_translation_markdown(raw_md, false);
+
+    popup.start_card(
+        RichText::plain("Score-based generative modeling"),
+        0,
+        360,
+        360,
+        "截屏翻译",
+        "auto",
+        true,
+        false,
+    );
+    popup.complete_with_raw(&rendered, raw_md, false, "1.2 s", false, None);
+
+    // Wait briefly so WebView2 preview boots and performs its initial auto-fit
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while std::time::Instant::now() < deadline {
+        pump();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        popup.is_preview_active(),
+        "formula translation should auto-activate inline preview"
+    );
+
+    let mut rect_before = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut rect_before).expect("GetWindowRect before toggle");
+    }
+
+    // 1. Click「源码」-> window MUST stay at exact same screen position and size!
+    assert!(popup.set_preview_active(false));
+    pump();
+    assert!(!popup.is_preview_active());
+    let mut rect_after_source = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut rect_after_source).expect("GetWindowRect after source");
+    }
+    assert_eq!(
+        rect_after_source, rect_before,
+        "switching to「源码」must keep popup window bounds pixel-identical"
+    );
+
+    // 2. Click「预览」back -> window MUST still stay pixel-identical even after WebView2 pumps!
+    assert!(popup.set_preview_active(true));
+    let settle_until = std::time::Instant::now() + std::time::Duration::from_millis(400);
+    while std::time::Instant::now() < settle_until {
+        pump();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert!(popup.is_preview_active());
+    let mut rect_after_preview = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut rect_after_preview).expect("GetWindowRect after preview");
+    }
+    assert_eq!(
+        rect_after_preview, rect_before,
+        "switching back to「预览」must keep popup window bounds pixel-identical"
+    );
+
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    pump();
+}

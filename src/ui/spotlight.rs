@@ -1143,6 +1143,7 @@ impl SpotlightInner {
             let ink = self.palette.ink;
             self.result_box.set_text_color(ink);
             self.result_box.set_plain(&raw);
+            self.result_box.scroll_to_top();
             self.result_box.set_visible(self.expanded);
             return true;
         }
@@ -1861,6 +1862,19 @@ fn apply_layout_and_bounds(hwnd: HWND, show_and_activate: bool) {
     }
 }
 
+/// Swap inline child view (KaTeX Preview <-> Markdown Source) in place without resizing
+/// or shifting Spotlight's window bounds.
+fn relayout_spotlight_in_place(hwnd: HWND) {
+    let mut rc = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut rc) }.is_ok()
+        && rc.right > rc.left
+        && rc.bottom > rc.top
+    {
+        layout_children_for(hwnd, rc.right - rc.left, rc.bottom - rc.top, true);
+        sync_redraw_spotlight(hwnd);
+    }
+}
+
 fn focus_spotlight_input(hwnd: HWND, input_hwnd: HWND) {
     unsafe {
         let fg = GetForegroundWindow();
@@ -1911,30 +1925,43 @@ fn hide_spotlight_internal(hwnd: HWND) {
 fn handle_spotlight_preview_host_event(hwnd: HWND, ev: PreviewHostEvent) {
     match ev {
         PreviewHostEvent::Ready => {
-            let should_relayout = with_inner_mut(hwnd, |s| {
+            enum ReadyRelayout {
+                None,
+                FullBounds,
+                InPlace,
+            }
+            let relayout = with_inner_mut(hwnd, |s| {
                 if !s.visible || !s.preview_active || !unsafe { IsWindowVisible(s.hwnd).as_bool() } {
                     if let Some(ref mut wv) = s.preview_host {
                         wv.set_visible(false);
                         wv.suspend();
                     }
-                    false
+                    ReadyRelayout::None
                 } else {
                     let loading = s.loading;
                     s.sync_preview_theme();
                     s.push_preview_content(loading, true);
-                    true
+                    if s.preview_user_override.is_some() {
+                        ReadyRelayout::InPlace
+                    } else {
+                        ReadyRelayout::FullBounds
+                    }
                 }
             })
-            .unwrap_or(false);
-            if should_relayout {
-                apply_layout_and_bounds(hwnd, false);
+            .unwrap_or(ReadyRelayout::None);
+            match relayout {
+                ReadyRelayout::None => {}
+                ReadyRelayout::FullBounds => apply_layout_and_bounds(hwnd, false),
+                ReadyRelayout::InPlace => relayout_spotlight_in_place(hwnd),
             }
         }
         PreviewHostEvent::HeightChanged(css_h) => {
             let should_relayout = with_inner_mut(hwnd, |s| {
                 let prev = s.preview_css_height.unwrap_or(-100.0);
                 s.preview_css_height = Some(css_h);
-                s.preview_should_display() && (css_h - prev).abs() >= 3.0
+                s.preview_should_display()
+                    && s.preview_user_override.is_none()
+                    && (css_h - prev).abs() >= 3.0
             })
             .unwrap_or(false);
             if should_relayout {
@@ -2687,7 +2714,7 @@ unsafe extern "system" fn spotlight_wnd_proc(
                     trigger_copy_shortcut(hwnd);
                 }
                 ClickOutcome::ToggleInlinePreview => {
-                    apply_layout_and_bounds(hwnd, false);
+                    relayout_spotlight_in_place(hwnd);
                 }
                 ClickOutcome::Event(ev) => {
                     invalidate_spotlight(hwnd);
