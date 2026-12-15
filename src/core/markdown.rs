@@ -11,7 +11,7 @@ use crate::core::rich_text::{InlineStyle, RichText, StyleSpan};
 
 const MAX_MATH_DEPTH: usize = 32;
 
-const LATEX_MATH_ENVS: &[&str] = &[
+pub(crate) const LATEX_MATH_ENVS: &[&str] = &[
     "equation",
     "equation*",
     "align",

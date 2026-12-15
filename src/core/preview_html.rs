@@ -11,6 +11,7 @@
 //!   through a strict allowlist sanitizer (`table`/`thead`/`tbody`/`tfoot`/`tr`/`th`/`td`/`br`/
 //!   `sup`/`sub` + integer `rowspan`/`colspan` only).
 
+use crate::core::markdown::LATEX_MATH_ENVS;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 use std::borrow::Cow;
@@ -378,6 +379,7 @@ enum SplitState {
     InFence { ch: char, len: usize },
     InDisplayDollar,
     InDisplayBracket,
+    InDisplayEnv { env: &'static str, depth: usize },
     InHtmlTable { depth: usize },
 }
 
@@ -421,6 +423,18 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
                 if contains_unescaped_close_bracket(line) {
                     flush(&mut blocks, &mut cur);
                     state = SplitState::Normal;
+                }
+                continue;
+            }
+            SplitState::InDisplayEnv { env, mut depth } => {
+                let (opens, closes) = count_math_env_tags(line, env);
+                depth = depth.saturating_add(opens).saturating_sub(closes);
+                cur.push(line);
+                if depth == 0 {
+                    flush(&mut blocks, &mut cur);
+                    state = SplitState::Normal;
+                } else {
+                    state = SplitState::InDisplayEnv { env, depth };
                 }
                 continue;
             }
@@ -505,6 +519,28 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
                 cur.push(line);
                 flush(&mut blocks, &mut cur);
                 continue;
+            }
+        }
+
+        // Top-level standalone `\begin{<math_env>}...\end{<math_env>}` display math block
+        if lead_spaces <= 3 {
+            if let Some((env, after_open)) = parse_begin_math_env_prefix(trimmed) {
+                let (opens, closes) = count_math_env_tags(trimmed, env);
+                let depth = opens.saturating_sub(closes);
+                if depth > 0 {
+                    flush(&mut blocks, &mut cur);
+                    cur.push(line);
+                    state = SplitState::InDisplayEnv { env, depth };
+                    continue;
+                } else {
+                    let end_tag = format!("\\end{{{env}}}");
+                    if after_open.trim_end().ends_with(&end_tag) {
+                        flush(&mut blocks, &mut cur);
+                        cur.push(line);
+                        flush(&mut blocks, &mut cur);
+                        continue;
+                    }
+                }
             }
         }
 
@@ -795,6 +831,32 @@ fn extract_math_tokens(input: &str, is_streaming_tail: bool) -> (String, String,
             }
         }
 
+        // 2b. Standalone LaTeX math environment: `\begin{<env>}...\end{<env>}`
+        if bytes[i] == b'\\' && is_unescaped(bytes, i) {
+            if let Some((env, _)) = parse_begin_math_env_prefix(&input[i..]) {
+                let open_len = "\\begin{".len() + env.len() + 1;
+                if let Some(full_end) = find_matching_end_math_env(input, i + open_len, env) {
+                    let full_tex = input[i..full_end].trim();
+                    let idx = tokens.len();
+                    tokens.push(MathToken::Rendered {
+                        display: true,
+                        tex: full_tex.to_string(),
+                    });
+                    push_token(&mut out, &prefix, idx);
+                    i = full_end;
+                    continue;
+                } else if is_streaming_tail {
+                    let idx = tokens.len();
+                    tokens.push(MathToken::Pending {
+                        display: true,
+                        raw: input[i..].to_string(),
+                    });
+                    push_token(&mut out, &prefix, idx);
+                    break;
+                }
+            }
+        }
+
         // 3. Inline math: `\(...\)`
         if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'(' && is_unescaped(bytes, i) {
             let content_start = i + 2;
@@ -869,6 +931,67 @@ fn push_token(out: &mut String, prefix: &str, idx: usize) {
     out.push_str(prefix);
     out.push_str(&idx.to_string());
     out.push('\u{E001}');
+}
+
+fn parse_begin_math_env_prefix(s: &str) -> Option<(&'static str, &str)> {
+    let rest = s.strip_prefix("\\begin{")?;
+    let end_brace = rest.find('}')?;
+    let env_slice = &rest[..end_brace];
+    let &env = LATEX_MATH_ENVS.iter().find(|&&e| e == env_slice)?;
+    Some((env, &rest[end_brace + 1..]))
+}
+
+fn count_math_env_tags(line: &str, env: &str) -> (usize, usize) {
+    let begin_tag = format!("\\begin{{{env}}}");
+    let end_tag = format!("\\end{{{env}}}");
+    let bytes = line.as_bytes();
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut pos = 0usize;
+    while pos < line.len() {
+        if bytes[pos] == b'\\' && is_unescaped(bytes, pos) {
+            if line[pos..].starts_with(&begin_tag) {
+                opens += 1;
+                pos += begin_tag.len();
+                continue;
+            }
+            if line[pos..].starts_with(&end_tag) {
+                closes += 1;
+                pos += end_tag.len();
+                continue;
+            }
+        }
+        let ch = line[pos..].chars().next().unwrap();
+        pos += ch.len_utf8();
+    }
+    (opens, closes)
+}
+
+fn find_matching_end_math_env(input: &str, mut pos: usize, env: &str) -> Option<usize> {
+    let begin_tag = format!("\\begin{{{env}}}");
+    let end_tag = format!("\\end{{{env}}}");
+    let bytes = input.as_bytes();
+    let mut depth = 1usize;
+    while pos < input.len() {
+        if bytes[pos] == b'\\' && is_unescaped(bytes, pos) {
+            if input[pos..].starts_with(&begin_tag) {
+                depth += 1;
+                pos += begin_tag.len();
+                continue;
+            }
+            if input[pos..].starts_with(&end_tag) {
+                depth -= 1;
+                pos += end_tag.len();
+                if depth == 0 {
+                    return Some(pos);
+                }
+                continue;
+            }
+        }
+        let ch = input[pos..].chars().next().unwrap();
+        pos += ch.len_utf8();
+    }
+    None
 }
 
 fn find_inline_code_close(bytes: &[u8], from: usize, ticks: usize) -> Option<usize> {

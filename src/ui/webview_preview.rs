@@ -1684,9 +1684,34 @@ impl ICoreWebView2TrySuspendCompletedHandler_Impl for TrySuspendHandler_Impl {
     fn Invoke(&self, errorcode: HRESULT, result: BOOL) -> windows::core::Result<()> {
         if errorcode.is_ok() && result.as_bool() {
             if let Some(host_rc) = self.host.upgrade() {
-                if let Ok(mut st) = host_rc.try_borrow_mut() {
-                    if !st.closed && !st.desired_visible {
+                let resume_plan = if let Ok(mut st) = host_rc.try_borrow_mut() {
+                    if st.closed {
+                        None
+                    } else if st.desired_visible {
+                        // Re-shown while TrySuspend was still in flight: immediately resume
+                        // and flush queued messages so the visible WebView2 never stays frozen.
+                        st.suspended = false;
+                        let queued = if st.page_ready {
+                            st.pending.take_ordered()
+                        } else {
+                            Vec::new()
+                        };
+                        st.webview.clone().map(|wv| (wv, queued))
+                    } else {
                         st.suspended = true;
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((wv, queued)) = resume_plan {
+                    unsafe {
+                        if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                            let _ = wv3.Resume();
+                        }
+                    }
+                    for msg in queued {
+                        post_json_to_webview(&wv, &msg);
                     }
                 }
             }

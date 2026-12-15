@@ -51,7 +51,8 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, BeginDeferWindowPos, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DeferWindowPos, DestroyMenu, EndDeferWindowPos, GetClientRect, GetSystemMetrics,
-    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsZoomed, KillTimer,
+    GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    IsZoomed, KillTimer,
     LoadCursorW, LoadImageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, ES_AUTOHSCROLL,
     ES_PASSWORD, HICON, HMENU, HTCAPTION, HTCLIENT, HTMAXBUTTON, HTTOP, HTTOPLEFT, HTTOPRIGHT,
@@ -721,7 +722,10 @@ impl MainWindow {
                         m.repaint();
                         return;
                     }
-                    if m.state.result_preview_active && !m.state.settings_open {
+                    if m.state.result_preview_active
+                        && !m.state.settings_open
+                        && m.window_is_visible()
+                    {
                         m.push_result_preview(streaming);
                     }
                     if changed_flag {
@@ -1125,8 +1129,13 @@ impl MainInner {
         }
     }
 
+    fn window_is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
     fn result_showing_webview(&self) -> bool {
-        !self.state.settings_open
+        self.window_is_visible()
+            && !self.state.settings_open
             && self.state.result_preview_active
             && self.result_preview_ready
             && self.result_preview_failed.is_none()
@@ -1134,7 +1143,8 @@ impl MainInner {
     }
 
     fn source_showing_webview(&self) -> bool {
-        !self.state.settings_open
+        self.window_is_visible()
+            && !self.state.settings_open
             && self.state.source_preview_active
             && self.source_preview_ready
             && self.source_preview_failed.is_none()
@@ -1344,11 +1354,23 @@ impl MainInner {
             self.repaint();
             return Ok(());
         }
-        if !self.state.has_result || !self.state.result_can_preview || self.result_raw_text.is_empty()
-        {
+        if !self.state.result_can_preview || self.result_raw_text.is_empty() {
             self.state.result_preview_active = false;
             self.layout();
             self.repaint();
+            return Ok(());
+        }
+        // If hidden in tray or inside Settings, defer WebView2 creation/resume until shown.
+        if !self.window_is_visible() || self.state.settings_open {
+            if let Some(ref reason) = self.result_preview_failed {
+                return Err(reason.clone());
+            }
+            if self.state.webview2_version.is_none() && detect_webview2_version().is_none() {
+                let msg = "未检测到 Edge WebView2 运行时，已保持原生轻量渲染（可在设置→显示中下载）。".to_string();
+                self.result_preview_failed = Some(msg.clone());
+                return Err(msg);
+            }
+            self.state.result_preview_active = true;
             return Ok(());
         }
         self.ensure_result_preview_host()?;
@@ -1401,18 +1423,31 @@ impl MainInner {
     }
 
     fn resume_active_previews(&mut self) {
-        if self.state.result_preview_active {
-            if let Some(ref mut wv) = self.result_preview {
-                wv.resume();
+        if !self.window_is_visible() || self.state.settings_open {
+            return;
+        }
+        if self.state.result_preview_active && !self.result_raw_text.is_empty() {
+            if self.result_preview.is_none() && self.ensure_result_preview_host().is_err() {
+                self.state.result_preview_active = false;
+            } else {
+                if let Some(ref mut wv) = self.result_preview {
+                    wv.resume();
+                }
+                self.flush_result_preview_now();
             }
-            self.flush_result_preview_now();
         }
         if self.state.source_preview_active {
             let raw = self.source_box.get_text();
-            if let Some(ref mut wv) = self.source_preview {
-                wv.resume();
+            if raw.trim().is_empty()
+                || (self.source_preview.is_none() && self.ensure_source_preview_host().is_err())
+            {
+                self.state.source_preview_active = false;
+            } else {
+                if let Some(ref mut wv) = self.source_preview {
+                    wv.resume();
+                }
+                self.push_source_preview_now(&raw);
             }
-            self.push_source_preview_now(&raw);
         }
     }
 
@@ -2872,7 +2907,9 @@ fn paint_translation_view(
     });
 
     let mut leftmost_res_btn = fav_r.left;
-    if st.result_can_preview && st.has_result {
+    if st.result_can_preview
+        && (st.has_result || st.result_preview_active || st.result_has_formula_or_table)
+    {
         let prev_w = 56.0 * sc;
         let prev_r = D2D_RECT_F {
             left: leftmost_res_btn - 3.0 * sc - prev_w,
@@ -4652,6 +4689,14 @@ unsafe extern "system" fn main_wnd_proc(
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_FRAMECHANGED,
             );
+            MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        m.layout();
+                        m.repaint();
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_SIZE => {
@@ -5602,8 +5647,18 @@ fn handle_inline_preview_event(is_source: bool, ev: PreviewHostEvent) {
                     if let Some(m) = b.as_mut() {
                         if is_source {
                             m.source_preview_ready = true;
+                            if !m.source_showing_webview() {
+                                if let Some(ref mut wv) = m.source_preview {
+                                    wv.suspend();
+                                }
+                            }
                         } else {
                             m.result_preview_ready = true;
+                            if !m.result_showing_webview() {
+                                if let Some(ref mut wv) = m.result_preview {
+                                    wv.suspend();
+                                }
+                            }
                         }
                         m.layout();
                         m.repaint();

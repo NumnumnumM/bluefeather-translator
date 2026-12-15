@@ -6457,6 +6457,11 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
                 let overlay_on = is_overlay_active();
                 if !overlay_on
+                    && crate::ui::dialogs::preview::handle_escape_for_any_preview_hwnd(msg.hwnd)
+                {
+                    continue;
+                }
+                if !overlay_on
                     && app
                         .try_borrow()
                         .ok()

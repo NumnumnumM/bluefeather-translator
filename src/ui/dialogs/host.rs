@@ -1077,7 +1077,8 @@ pub(super) fn run_fluent_dialog<F>(
         repaint_hwnd(hwnd);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-            if msg.message == WM_MOUSEWHEEL && msg.hwnd != hwnd {
+            let belongs_to_modal = msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd).as_bool();
+            if msg.message == WM_MOUSEWHEEL && belongs_to_modal && msg.hwnd != hwnd {
                 let mut cls = [0u16; 32];
                 let n = GetClassNameW(msg.hwnd, &mut cls);
                 let cname = String::from_utf16_lossy(&cls[..n as usize]);
@@ -1086,7 +1087,16 @@ pub(super) fn run_fluent_dialog<F>(
                     continue;
                 }
             }
-            if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+            // Route Esc inside an open sibling PreviewDialog (e.g. opened from CompareDialog)
+            // cleanly to PreviewDialog without closing the underlying modal dialog.
+            if msg.message == WM_KEYDOWN
+                && msg.wParam.0 == VK_ESCAPE.0 as usize
+                && !belongs_to_modal
+                && super::preview::handle_escape_for_any_preview_hwnd(msg.hwnd)
+            {
+                continue;
+            }
+            if belongs_to_modal && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
                 let vk = msg.wParam.0 as u32;
                 let mut extracted: Option<Box<dyn FluentDialogModel>> = None;
                 FLUENT_MODALS.with(|s| {
@@ -1118,14 +1128,12 @@ pub(super) fn run_fluent_dialog<F>(
                     continue;
                 }
             }
-            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+            if belongs_to_modal && msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize
+            {
                 PostQuitMessage(0);
                 continue;
             }
-            if msg.message == WM_KEYDOWN
-                && msg.wParam.0 == VK_TAB.0 as usize
-                && (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd).as_bool())
-            {
+            if belongs_to_modal && msg.message == WM_KEYDOWN && msg.wParam.0 == VK_TAB.0 as usize {
                 let ctrl = ((GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000) != 0;
                 let alt = ((GetKeyState(VK_MENU.0 as i32) as u16) & 0x8000) != 0;
                 if !ctrl && !alt {
@@ -1135,7 +1143,8 @@ pub(super) fn run_fluent_dialog<F>(
                     }
                 }
             }
-            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize {
+            if belongs_to_modal && msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize
+            {
                 let mut cls = [0u16; 32];
                 let n = GetClassNameW(msg.hwnd, &mut cls);
                 let cname = String::from_utf16_lossy(&cls[..n as usize]);

@@ -444,3 +444,209 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
         let _ = DestroyWindow(hwnd);
     }
 }
+
+#[test]
+fn standalone_latex_math_environments_match_layer1_and_layer2() {
+    let md = "推导过程如下：\n\n\
+\\begin{align}\n\
+f^*(x_1) * g^*(x_2) &= a_1 + b_2 \\\\\n\
+A &= \\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}\n\
+\\end{align}\n\n\
+以及单行公式：\n\n\
+\\begin{equation*} E = m c^2 \\end{equation*}";
+
+    assert!(has_complex_formula_or_table(md));
+    let blocks = render_markdown_blocks(md, false);
+    assert!(blocks.len() >= 4, "expected 4 top-level blocks, got: {blocks:?}");
+
+    let align_html = &blocks[1].html;
+    assert!(
+        align_html.contains("class=\"bf-math\"") && align_html.contains("data-display=\"1\""),
+        "standalone align env must render as display math, got: {align_html}"
+    );
+    assert!(
+        align_html.contains("f^*(x_1) * g^*(x_2)") && align_html.contains(r"\\"),
+        "align body must keep `*`, `_`, and `\\\\` intact: {align_html}"
+    );
+    assert!(
+        align_html.contains(r"\begin{pmatrix}") && align_html.contains(r"\end{align}"),
+        "nested matrix inside align must remain intact: {align_html}"
+    );
+    assert!(!align_html.contains("<em>"), "pulldown-cmark must not mangle `*`/`_` into <em>");
+
+    let eq_html = &blocks[3].html;
+    assert!(
+        eq_html.contains("class=\"bf-math\"")
+            && eq_html.contains("data-display=\"1\"")
+            && eq_html.contains(r"\begin{equation*} E = m c^2 \end{equation*}"),
+        "single-line equation* must render as display math: {eq_html}"
+    );
+
+    // Unclosed streaming \begin{align} emits pending math instead of mangling LaTeX
+    let streaming_partial = "\\begin{align}\nx_1 + y_2 \\\\\nz_3";
+    let streaming_blocks = render_markdown_blocks(streaming_partial, true);
+    let streaming_html: String = streaming_blocks.iter().map(|b| b.html.as_str()).collect();
+    assert!(
+        streaming_html.contains("bf-math-pending"),
+        "streaming unclosed align should emit bf-math-pending: {streaming_html}"
+    );
+
+    // Non-math environment must NOT be treated as math
+    let non_math = "\\begin{itemize}\n\\item one\n\\end{itemize}";
+    let non_math_blocks = render_markdown_blocks(non_math, false);
+    let non_math_html: String = non_math_blocks.iter().map(|b| b.html.as_str()).collect();
+    assert!(
+        !non_math_html.contains("bf-math"),
+        "non-math env should not become bf-math: {non_math_html}"
+    );
+}
+
+#[test]
+fn preview_dialog_escape_routes_from_child_richedit_and_hidden_guard_holds() {
+    use bluefeather_translator::ui::dialogs::preview::{
+        handle_escape_for_any_preview_hwnd, PreviewDialog,
+    };
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetWindow, PeekMessageW, TranslateMessage, GW_CHILD, MSG, PM_REMOVE,
+    };
+
+    let pump = || unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    };
+
+    let tmp_udf = TempDir::new("preview-esc");
+    let hub = WebViewEnvHub::new(tmp_udf.0.clone());
+    let resolver = build_embedded_asset_resolver();
+    let dlg = PreviewDialog::new(
+        HINSTANCE::default(),
+        hub,
+        resolver,
+        Palette::for_dark(true),
+        DisplaySettings::default(),
+        Box::new(|_| {}),
+        Box::new(|_| {}),
+    )
+    .expect("create PreviewDialog");
+
+    let root_hwnd = dlg.hwnd();
+    let child_hwnd = unsafe { GetWindow(root_hwnd, GW_CHILD).unwrap_or_default() };
+    assert!(!child_hwnd.0.is_null(), "PreviewDialog should have fallback_box child HWND");
+    assert!(dlg.contains_hwnd(child_hwnd));
+
+    // Hidden dialog must NOT consume Esc
+    assert!(!handle_escape_for_any_preview_hwnd(child_hwnd));
+    assert!(!dlg.handle_escape_for_hwnd(child_hwnd));
+
+    // Open dialog, then Esc from child RichEdit HWND must hide PreviewDialog cleanly
+    let raw = "$$a^2 + b^2 = c^2$$";
+    let render_json = build_render_message_json(raw, false);
+    let fallback = render_translation_markdown(raw, false);
+    dlg.open_or_update("测试预览", raw, &render_json, &fallback, false);
+    pump();
+    assert!(dlg.is_visible());
+
+    assert!(
+        handle_escape_for_any_preview_hwnd(child_hwnd),
+        "Esc from PreviewDialog child RichEdit must hide PreviewDialog"
+    );
+    pump();
+    assert!(!dlg.is_visible(), "PreviewDialog must be hidden after Esc");
+
+    dlg.destroy();
+    pump();
+}
+
+#[test]
+fn main_window_streaming_auto_preview_activates_before_has_result_completes() {
+    use bluefeather_translator::core::config::{InteractionSettings, ModelSettings};
+    use bluefeather_translator::core::glossary::Glossary;
+    use bluefeather_translator::ui::main_window::{MainViewState, MainWindow, SettingsSection};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+
+    let pump = || unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    };
+
+    let st = MainViewState {
+        palette: Palette::for_dark(true),
+        target_code: "zh".into(),
+        recent_target_languages: Vec::new(),
+        model_state: "ready".into(),
+        model_pill_label: "Cloud".into(),
+        model_detail_name: "Test".into(),
+        model_detail_device: "API".into(),
+        result_badge: String::new(),
+        status_text: String::new(),
+        status_is_error: false,
+        status_is_success: false,
+        translating: true,
+        has_result: false,
+        has_segments: false,
+        is_polish_result: false,
+        polish_diff_enabled: true,
+        result_can_preview: true,
+        result_preview_active: false,
+        result_has_formula_or_table: false,
+        source_preview_active: false,
+        source_has_formula_or_table: false,
+        webview2_version: Some("130.0.0.0".into()),
+        is_favourite: false,
+        copied_feedback: false,
+        source_chars: 12,
+        glossary_hits: 0,
+        vocab_due_count: 0,
+        tm_entry_count: 0,
+        settings_open: false,
+        section: SettingsSection::Model,
+        profiles: vec!["Default".into()],
+        active_profile: "Default".into(),
+        model_settings: ModelSettings::default(),
+        inference_device: "auto".into(),
+        cloud_feedback: String::new(),
+        cloud_feedback_error: false,
+        cloud_testing: false,
+        cloud_fetching_models: false,
+        checking_update: false,
+        available_update: None,
+        display: DisplaySettings::default(),
+        interaction: InteractionSettings::default(),
+        preferences: Preferences::default(),
+        glossary: Glossary::default(),
+        startup_enabled: false,
+    };
+
+    let win = MainWindow::create(st, |_| {}).expect("create MainWindow");
+    let hwnd = win.hwnd();
+
+    // Streaming partial arrives while `has_result == false` and window is hidden:
+    // auto-preview activation must succeed (and defer Chromium boot until shown).
+    win.set_result_preview_raw("公式：$$E = mc^2$$", true);
+    win.set_result_preview_active(true)
+        .expect("streaming auto-preview should activate even while has_result == false");
+    assert!(
+        win.is_result_preview_active(),
+        "result_preview_active must be true during streaming"
+    );
+
+    // Turning off preview or clearing text deactivates cleanly
+    win.set_result_preview_active(false).expect("deactivate");
+    assert!(!win.is_result_preview_active());
+
+    win.destroy_previews();
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    pump();
+}

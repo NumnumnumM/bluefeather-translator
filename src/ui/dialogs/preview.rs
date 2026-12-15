@@ -100,6 +100,7 @@ struct PreviewInner {
 
     pinned: bool,
     show_source: bool,
+    window_shown: bool,
     positioned: bool,
     copied_feedback: bool,
 
@@ -368,6 +369,7 @@ impl PreviewDialog {
             streaming: false,
             pinned: false,
             show_source: false,
+            window_shown: false,
             positioned: false,
             copied_feedback: false,
             runtime_detected,
@@ -448,6 +450,7 @@ impl PreviewDialog {
             st.last_render_json = render_json.to_string();
             st.fallback_rich = fallback_rich.clone();
             st.streaming = streaming;
+            st.window_shown = true;
             st.sync_fallback_content();
 
             let need_pos = !st.positioned;
@@ -462,6 +465,16 @@ impl PreviewDialog {
 
         if need_initial_pos {
             position_near_cursor(hwnd);
+        }
+
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            apply_window_topmost(hwnd, pinned);
+            let _ = SetForegroundWindow(hwnd);
         }
 
         // Lazily initialize WebView2 on first open (if Runtime detected) and push theme + render.
@@ -482,16 +495,6 @@ impl PreviewDialog {
             }
             st.layout_children();
             st.sync_pane_visibility();
-        }
-
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-            }
-            apply_window_topmost(hwnd, pinned);
-            let _ = SetForegroundWindow(hwnd);
         }
         repaint(hwnd);
     }
@@ -616,12 +619,24 @@ impl PreviewDialog {
         hide_preview_window(&self.inner);
     }
 
+    /// Hide this preview window if it is visible and `target` belongs to it (including
+    /// `fallback_box` RichEdit or nested WebView2 children). Returns `true` if handled.
+    pub fn handle_escape_for_hwnd(&self, target: HWND) -> bool {
+        if self.is_visible() && self.contains_hwnd(target) {
+            self.hide();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Permanently close WebView2 and destroy the underlying Win32 window.
     pub fn destroy(&self) {
         if self.hwnd.0.is_null() {
             return;
         }
         if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.window_shown = false;
             if let Some(ref mut wv) = st.webview {
                 wv.close();
             }
@@ -655,7 +670,13 @@ impl PreviewInner {
     }
 
     fn is_showing_webview(&self) -> bool {
-        self.webview_available() && !self.show_source && self.webview_ready && self.webview.is_some()
+        self.window_shown
+            && is_valid_hwnd(self.hwnd)
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() }
+            && self.webview_available()
+            && !self.show_source
+            && self.webview_ready
+            && self.webview.is_some()
     }
 
     fn current_layout(&self) -> PreviewLayoutRects {
@@ -1057,6 +1078,11 @@ fn handle_webview_event(inner: &Rc<RefCell<PreviewInner>>, evt: PreviewHostEvent
                     return;
                 };
                 st.webview_ready = true;
+                if !st.is_showing_webview() {
+                    if let Some(ref mut wv) = st.webview {
+                        wv.suspend();
+                    }
+                }
                 st.layout_children();
                 st.sync_pane_visibility();
                 st.hwnd
@@ -1105,11 +1131,35 @@ fn trigger_copy_feedback(inner: &Rc<RefCell<PreviewInner>>, hwnd: HWND) {
     repaint(hwnd);
 }
 
+/// Hide whichever live visible [`PreviewDialog`] owns `target` (root or child HWND such as
+/// `fallback_box` RichEdit) when `Esc` is pressed. Returns `true` if a preview window was hidden.
+pub fn handle_escape_for_any_preview_hwnd(target: HWND) -> bool {
+    if target.0.is_null() {
+        return false;
+    }
+    let root = unsafe {
+        let anc = GetAncestor(target, GA_ROOT);
+        if anc.0.is_null() { target } else { anc }
+    };
+    let found = PREVIEW_WINDOWS.with(|map| map.borrow().get(&(root.0 as isize)).cloned());
+    let Some(inner) = found else {
+        return false;
+    };
+    let visible = is_valid_hwnd(root) && unsafe { IsWindowVisible(root).as_bool() };
+    if visible {
+        hide_preview_window(&inner);
+        true
+    } else {
+        false
+    }
+}
+
 fn hide_preview_window(inner: &Rc<RefCell<PreviewInner>>) {
     let hwnd = {
         let Ok(mut st) = inner.try_borrow_mut() else {
             return;
         };
+        st.window_shown = false;
         st.copied_feedback = false;
         st.hover = None;
         st.pressed = None;
@@ -1146,6 +1196,11 @@ fn handle_button_click(inner: &Rc<RefCell<PreviewInner>>, id: u32) {
                     return;
                 }
                 st.show_source = !st.show_source;
+                if st.show_source {
+                    if let Some(ref mut wv) = st.webview {
+                        wv.suspend();
+                    }
+                }
                 st.sync_fallback_content();
                 st.sync_pane_visibility();
                 st.hwnd
