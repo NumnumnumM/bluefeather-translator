@@ -1,9 +1,11 @@
 //! Zero-GIL native Win32 low-level mouse hook (`WH_MOUSE_LL`) for instant
 //! drag and double/multi-click selection gesture detection.
 
+use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::theme::monitor_at;
 use std::cell::RefCell;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -18,8 +20,36 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
     PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
     GA_ROOT, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDOUBLECLK, SM_CXDRAG, SM_CYDOUBLECLK,
-    SM_CYDRAG, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT,
+    SM_CYDRAG, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
+
+/// Monotonic counter incremented on every global mouse click or wheel event
+/// (`WM_LBUTTONDOWN`, `WM_RBUTTONDOWN`, `WM_MBUTTONDOWN`, `WM_MOUSEWHEEL`,
+/// `WM_MOUSEHWHEEL`, `WM_XBUTTONDOWN`). Used by [`crate::platform::double_tap`]
+/// to cancel modifier double-taps during `Ctrl+Wheel` / `Alt+Click`.
+static MOUSE_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Return the current global mouse click/wheel activity sequence number.
+pub fn mouse_activity_seq() -> u64 {
+    MOUSE_ACTIVITY_SEQ.load(Ordering::Acquire)
+}
+
+/// Extract the Win32 mouse side button index (`1` for `XBUTTON1`, `2` for `XBUTTON2`)
+/// from `MSLLHOOKSTRUCT.mouseData`.
+pub fn extract_xbutton(mouse_data: u32) -> Option<u8> {
+    match ((mouse_data >> 16) & 0xFFFF) as u8 {
+        1 => Some(1),
+        2 => Some(2),
+        _ => None,
+    }
+}
+
+type SideButtonCallback = Arc<dyn Fn(u8, i32, i32) + Send + Sync>;
+
+fn encode_side_button_mask(xb1: bool, xb2: bool) -> u8 {
+    (u8::from(xb1)) | (u8::from(xb2) << 1)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum MouseEvent {
@@ -107,6 +137,9 @@ struct HookContext {
     press: Option<PressState>,
     prev_click: Option<PressState>,
     callback: Arc<dyn Fn(MouseEvent)>,
+    side_btn_mask: Arc<AtomicU8>,
+    side_btn_cb: Arc<Mutex<Option<SideButtonCallback>>>,
+    swallowed_xbuttons: u8,
 }
 
 thread_local! {
@@ -132,6 +165,72 @@ unsafe extern "system" fn low_level_mouse_proc(
 ) -> LRESULT {
     if code == 0 {
         let msg = wparam.0 as u32;
+        if matches!(
+            msg,
+            WM_LBUTTONDOWN
+                | WM_RBUTTONDOWN
+                | WM_MBUTTONDOWN
+                | WM_MOUSEWHEEL
+                | WM_MOUSEHWHEEL
+                | WM_XBUTTONDOWN
+        ) {
+            MOUSE_ACTIVITY_SEQ.fetch_add(1, Ordering::Release);
+        }
+
+        if msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP {
+            let ms = *(lparam.0 as *const MSLLHOOKSTRUCT);
+            if let Some(button) = extract_xbutton(ms.mouseData) {
+                let bit = 1u8 << (button - 1);
+                if msg == WM_XBUTTONDOWN {
+                    let candidate_cb = HOOK_CTX.with(|cell| {
+                        let Ok(borrow) = cell.try_borrow() else {
+                            return None;
+                        };
+                        let ctx = borrow.as_ref()?;
+                        if (ctx.side_btn_mask.load(Ordering::Acquire) & bit) == 0 {
+                            return None;
+                        }
+                        ctx.side_btn_cb
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(Arc::clone))
+                    });
+                    if let Some(cb) = candidate_cb {
+                        if !is_foreground_fullscreen(&[]) {
+                            HOOK_CTX.with(|cell| {
+                                if let Ok(mut borrow) = cell.try_borrow_mut() {
+                                    if let Some(ctx) = borrow.as_mut() {
+                                        ctx.swallowed_xbuttons |= bit;
+                                    }
+                                }
+                            });
+                            cb(button, ms.pt.x, ms.pt.y);
+                            return LRESULT(1);
+                        }
+                    }
+                } else {
+                    let swallowed = HOOK_CTX.with(|cell| {
+                        let Ok(mut borrow) = cell.try_borrow_mut() else {
+                            return false;
+                        };
+                        let Some(ctx) = borrow.as_mut() else {
+                            return false;
+                        };
+                        if (ctx.swallowed_xbuttons & bit) != 0 {
+                            ctx.swallowed_xbuttons &= !bit;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if swallowed {
+                        return LRESULT(1);
+                    }
+                }
+            }
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
+
         if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE {
             let pt = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
             type PendingMouseEvent = Option<(Arc<dyn Fn(MouseEvent)>, MouseEvent)>;
@@ -238,6 +337,8 @@ unsafe extern "system" fn low_level_mouse_proc(
 
 pub struct MouseHook {
     thread_id: u32,
+    side_btn_mask: Arc<AtomicU8>,
+    side_btn_cb: Arc<Mutex<Option<SideButtonCallback>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -246,6 +347,10 @@ impl MouseHook {
     where
         F: Fn(MouseEvent) + Send + 'static,
     {
+        let side_btn_mask = Arc::new(AtomicU8::new(0));
+        let side_btn_mask_bg = Arc::clone(&side_btn_mask);
+        let side_btn_cb: Arc<Mutex<Option<SideButtonCallback>>> = Arc::new(Mutex::new(None));
+        let side_btn_cb_bg = Arc::clone(&side_btn_cb);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
         let worker = thread::Builder::new()
             .name("win32-mouse-hook".into())
@@ -261,6 +366,9 @@ impl MouseHook {
                     press: None,
                     prev_click: None,
                     callback: Arc::new(callback),
+                    side_btn_mask: side_btn_mask_bg,
+                    side_btn_cb: side_btn_cb_bg,
+                    swallowed_xbuttons: 0,
                 };
                 HOOK_CTX.with(|c| {
                     if let Ok(mut g) = c.try_borrow_mut() {
@@ -300,8 +408,39 @@ impl MouseHook {
             .map_err(|_| "划词鼠标监听启动超时。".to_string())??;
         Ok(Self {
             thread_id,
+            side_btn_mask,
+            side_btn_cb,
             worker: Some(worker),
         })
+    }
+
+    /// Install or update the optional mouse side-button (`XButton1` / `XButton2`) handler.
+    ///
+    /// Only enabled buttons are intercepted (blocking browser Back/Forward when not in
+    /// a fullscreen application); disabled buttons pass through untouched.
+    pub fn set_side_button_handler<F>(&self, xb1: bool, xb2: bool, cb: F)
+    where
+        F: Fn(u8, i32, i32) + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.side_btn_cb.lock() {
+            *guard = Some(Arc::new(cb));
+        }
+        self.side_btn_mask
+            .store(encode_side_button_mask(xb1, xb2), Ordering::Release);
+    }
+
+    /// Update which side buttons are actively intercepted without replacing the handler.
+    pub fn set_side_button_enabled(&self, xb1: bool, xb2: bool) {
+        self.side_btn_mask
+            .store(encode_side_button_mask(xb1, xb2), Ordering::Release);
+    }
+
+    /// Remove the side-button handler and restore 100% passthrough for both side buttons.
+    pub fn clear_side_button_handler(&self) {
+        self.side_btn_mask.store(0, Ordering::Release);
+        if let Ok(mut guard) = self.side_btn_cb.lock() {
+            *guard = None;
+        }
     }
 }
 
@@ -361,5 +500,115 @@ mod tests {
             t192.double_x > t96.double_x && t192.double_y > t96.double_y,
             "expected 200% DPI double-click threshold ({t192:?}) > 100% DPI ({t96:?})"
         );
+    }
+
+    #[test]
+    fn low_level_mouse_proc_increments_activity_seq_and_swallows_enabled_xbutton() {
+        std::thread::spawn(|| {
+            let captured = Arc::new(Mutex::new(Vec::<(u8, i32, i32)>::new()));
+            let captured_bg = Arc::clone(&captured);
+            let mask = Arc::new(AtomicU8::new(encode_side_button_mask(true, false)));
+            let cb: Arc<Mutex<Option<SideButtonCallback>>> = Arc::new(Mutex::new(Some(Arc::new(
+                move |btn, x, y| {
+                    captured_bg.lock().unwrap().push((btn, x, y));
+                },
+            ))));
+
+            HOOK_CTX.with(|cell| {
+                *cell.borrow_mut() = Some(HookContext {
+                    pid: std::process::id(),
+                    serial: 0,
+                    press: None,
+                    prev_click: None,
+                    callback: Arc::new(|_| {}),
+                    side_btn_mask: Arc::clone(&mask),
+                    side_btn_cb: Arc::clone(&cb),
+                    swallowed_xbuttons: 0,
+                });
+            });
+
+            // 1. All 6 activity messages increment MOUSE_ACTIVITY_SEQ.
+            for msg in [
+                WM_LBUTTONDOWN,
+                WM_RBUTTONDOWN,
+                WM_MBUTTONDOWN,
+                WM_MOUSEWHEEL,
+                WM_MOUSEHWHEEL,
+                WM_XBUTTONDOWN,
+            ] {
+                let before = mouse_activity_seq();
+                let ms = MSLLHOOKSTRUCT::default();
+                unsafe {
+                    let _ = low_level_mouse_proc(
+                        0,
+                        WPARAM(msg as usize),
+                        LPARAM(&ms as *const MSLLHOOKSTRUCT as isize),
+                    );
+                }
+                assert!(
+                    mouse_activity_seq() > before,
+                    "message 0x{msg:X} must increment mouse_activity_seq"
+                );
+            }
+
+            // 2. XButton2 is disabled (mask = xb1 only): must NOT fire callback & must pass through.
+            let ms_xb2 = MSLLHOOKSTRUCT {
+                pt: POINT { x: 400, y: 300 },
+                mouseData: 2u32 << 16,
+                ..Default::default()
+            };
+            unsafe {
+                let res_down = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_XBUTTONDOWN as usize),
+                    LPARAM(&ms_xb2 as *const MSLLHOOKSTRUCT as isize),
+                );
+                let res_up = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_XBUTTONUP as usize),
+                    LPARAM(&ms_xb2 as *const MSLLHOOKSTRUCT as isize),
+                );
+                assert_eq!(res_down, LRESULT(0));
+                assert_eq!(res_up, LRESULT(0));
+            }
+            assert!(captured.lock().unwrap().is_empty());
+
+            // 3. XButton1 is enabled: when not fullscreen, both down and up return LRESULT(1).
+            if !is_foreground_fullscreen(&[]) {
+                let ms_xb1 = MSLLHOOKSTRUCT {
+                    pt: POINT { x: 512, y: 256 },
+                    mouseData: 1u32 << 16,
+                    ..Default::default()
+                };
+                unsafe {
+                    let res_down = low_level_mouse_proc(
+                        0,
+                        WPARAM(WM_XBUTTONDOWN as usize),
+                        LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
+                    );
+                    assert_eq!(res_down, LRESULT(1));
+                    let res_up = low_level_mouse_proc(
+                        0,
+                        WPARAM(WM_XBUTTONUP as usize),
+                        LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
+                    );
+                    assert_eq!(res_up, LRESULT(1));
+                    // Subsequent stray XButton1 UP passes through once cleared.
+                    let res_up2 = low_level_mouse_proc(
+                        0,
+                        WPARAM(WM_XBUTTONUP as usize),
+                        LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
+                    );
+                    assert_eq!(res_up2, LRESULT(0));
+                }
+                assert_eq!(*captured.lock().unwrap(), vec![(1, 512, 256)]);
+            }
+
+            HOOK_CTX.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        })
+        .join()
+        .unwrap();
     }
 }

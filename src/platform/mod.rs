@@ -1,5 +1,7 @@
 pub mod clipboard;
 pub mod credentials;
+pub mod double_tap;
+pub mod fullscreen;
 pub mod hotkeys;
 pub mod lifecycle;
 pub mod mouse_hook;

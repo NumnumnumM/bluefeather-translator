@@ -158,7 +158,39 @@ fn default_vision_mode() -> String {
     "auto".into()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_tray_left_click() -> String {
+    "open".into()
+}
+
+fn default_tray_middle_click() -> String {
+    "screenshot".into()
+}
+
+fn default_double_tap_modifier() -> String {
+    "none".into()
+}
+
+fn default_double_tap_action() -> String {
+    "screenshot".into()
+}
+
+fn default_mouse_xbutton_action() -> String {
+    "none".into()
+}
+
+fn default_quick_bar_edge() -> String {
+    "bottom".into()
+}
+
+fn default_quick_bar_ratio_x() -> f32 {
+    0.92
+}
+
+fn default_quick_bar_ratio_y() -> f32 {
+    0.94
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
     pub target: String,
     pub popup_enabled: bool,
@@ -201,6 +233,32 @@ pub struct Preferences {
     pub auto_preview_formula: bool,
     #[serde(default = "default_true")]
     pub tm_enabled: bool,
+    #[serde(default = "default_tray_left_click")]
+    pub tray_left_click: String, // "open" | "screenshot" | "ocr_formula" | "ocr_only" | "spotlight"
+    #[serde(default = "default_tray_middle_click")]
+    pub tray_middle_click: String, // "open" | "screenshot" | "ocr_formula" | "ocr_only" | "spotlight" | "none"
+    #[serde(default = "default_double_tap_modifier")]
+    pub double_tap_modifier: String, // "none" | "alt" | "ctrl" | "shift"
+    #[serde(default = "default_double_tap_action")]
+    pub double_tap_action: String, // "screenshot" | "ocr_formula" | "spotlight"
+    #[serde(default = "default_mouse_xbutton_action")]
+    pub mouse_xbutton1_action: String, // "none" | "screenshot" | "ocr_formula" | "spotlight"
+    #[serde(default = "default_mouse_xbutton_action")]
+    pub mouse_xbutton2_action: String, // "none" | "screenshot" | "ocr_formula" | "spotlight"
+    #[serde(default = "default_true")]
+    pub quick_bar_enabled: bool,
+    #[serde(default)]
+    pub quick_bar_auto_hide: bool,
+    #[serde(default)]
+    pub quick_bar_collapsed: bool,
+    #[serde(default = "default_quick_bar_edge")]
+    pub quick_bar_edge: String, // "floating" | "left" | "right" | "top" | "bottom"
+    #[serde(default)]
+    pub quick_bar_monitor_id: String,
+    #[serde(default = "default_quick_bar_ratio_x")]
+    pub quick_bar_ratio_x: f32,
+    #[serde(default = "default_quick_bar_ratio_y")]
+    pub quick_bar_ratio_y: f32,
 }
 
 impl Default for Preferences {
@@ -233,6 +291,19 @@ impl Default for Preferences {
             markdown_render_enabled: true,
             auto_preview_formula: true,
             tm_enabled: true,
+            tray_left_click: default_tray_left_click(),
+            tray_middle_click: default_tray_middle_click(),
+            double_tap_modifier: default_double_tap_modifier(),
+            double_tap_action: default_double_tap_action(),
+            mouse_xbutton1_action: default_mouse_xbutton_action(),
+            mouse_xbutton2_action: default_mouse_xbutton_action(),
+            quick_bar_enabled: true,
+            quick_bar_auto_hide: false,
+            quick_bar_collapsed: false,
+            quick_bar_edge: default_quick_bar_edge(),
+            quick_bar_monitor_id: String::new(),
+            quick_bar_ratio_x: default_quick_bar_ratio_x(),
+            quick_bar_ratio_y: default_quick_bar_ratio_y(),
         }
     }
 }
@@ -421,6 +492,72 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
     if let Some(b) = obj.get("tm_enabled").and_then(|v| v.as_bool()) {
         pref.tm_enabled = b;
     }
+    if let Some(s) = obj.get("tray_left_click").and_then(|v| v.as_str()) {
+        if matches!(
+            s,
+            "open" | "screenshot" | "ocr_formula" | "ocr_only" | "spotlight"
+        ) {
+            pref.tray_left_click = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("tray_middle_click").and_then(|v| v.as_str()) {
+        if matches!(
+            s,
+            "open" | "screenshot" | "ocr_formula" | "ocr_only" | "spotlight" | "none"
+        ) {
+            pref.tray_middle_click = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("double_tap_modifier").and_then(|v| v.as_str()) {
+        if matches!(s, "none" | "alt" | "ctrl" | "shift") {
+            pref.double_tap_modifier = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("double_tap_action").and_then(|v| v.as_str()) {
+        if matches!(s, "screenshot" | "ocr_formula" | "spotlight") {
+            pref.double_tap_action = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("mouse_xbutton1_action").and_then(|v| v.as_str()) {
+        if matches!(s, "none" | "screenshot" | "ocr_formula" | "spotlight") {
+            pref.mouse_xbutton1_action = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("mouse_xbutton2_action").and_then(|v| v.as_str()) {
+        if matches!(s, "none" | "screenshot" | "ocr_formula" | "spotlight") {
+            pref.mouse_xbutton2_action = s.to_string();
+        }
+    }
+    if let Some(b) = obj.get("quick_bar_enabled").and_then(|v| v.as_bool()) {
+        pref.quick_bar_enabled = b;
+    }
+    if let Some(b) = obj.get("quick_bar_auto_hide").and_then(|v| v.as_bool()) {
+        pref.quick_bar_auto_hide = b;
+    }
+    if let Some(b) = obj.get("quick_bar_collapsed").and_then(|v| v.as_bool()) {
+        pref.quick_bar_collapsed = b;
+    }
+    if let Some(s) = obj.get("quick_bar_edge").and_then(|v| v.as_str()) {
+        if matches!(s, "floating" | "left" | "right" | "top" | "bottom") {
+            pref.quick_bar_edge = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("quick_bar_monitor_id").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if trimmed.len() <= 128 && !trimmed.contains('\0') {
+            pref.quick_bar_monitor_id = trimmed.to_string();
+        }
+    }
+    if let Some(n) = obj.get("quick_bar_ratio_x").and_then(|v| v.as_f64()) {
+        if n.is_finite() && (0.0..=1.0).contains(&n) {
+            pref.quick_bar_ratio_x = n as f32;
+        }
+    }
+    if let Some(n) = obj.get("quick_bar_ratio_y").and_then(|v| v.as_f64()) {
+        if n.is_finite() && (0.0..=1.0).contains(&n) {
+            pref.quick_bar_ratio_y = n as f32;
+        }
+    }
     pref
 }
 
@@ -561,8 +698,25 @@ impl Hotkey {
             .split('+')
             .map(|p| p.trim().to_ascii_lowercase())
             .collect();
-        if parts.len() < 2 {
-            return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字或 F1–F12。".into());
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，或使用单键 F1–F11（不含 F12）。".into());
+        }
+        if parts.len() == 1 {
+            let key_upper = parts[0].to_ascii_uppercase();
+            if key_upper == "F12" {
+                return Err("F12 为 Windows 系统保留键，请改用 F1–F11 单键或组合键。".into());
+            }
+            if key_upper.starts_with('F')
+                && key_upper[1..]
+                    .parse::<u32>()
+                    .is_ok_and(|n| (1..=11).contains(&n))
+            {
+                return Ok(Self {
+                    modifiers: Vec::new(),
+                    key: key_upper,
+                });
+            }
+            return Err("快捷键需包含 Ctrl、Alt 或 Win，或使用单键 F1–F11（不含 F12）。".into());
         }
         let key_upper = parts.last().unwrap().to_ascii_uppercase();
         let (key_ok, key_canonical) = if key_upper == "SPACE" {
@@ -610,6 +764,11 @@ impl Hotkey {
         all.join(" + ")
     }
 
+    /// Human-readable hotkey representation (e.g. `"F4"` or `"Ctrl + Alt + O"`).
+    pub fn display(&self) -> String {
+        self.label()
+    }
+
     pub fn win32_modifiers(&self) -> u32 {
         let mut flags = 0x4000u32; // MOD_NOREPEAT
         for m in &self.modifiers {
@@ -636,8 +795,18 @@ impl Hotkey {
 
     /// Construct a validated `Hotkey` directly from live Win32 keyboard state
     /// (`ctrl`, `alt`, `shift`, `win` booleans + virtual-key code) for interactive recording.
+    ///
+    /// Allows bare single function keys `F1`–`F11` (`0x70..=0x7A`) without modifiers;
+    /// rejects bare `F12` (`0x7B`, reserved by Windows kernel debugger) and requires
+    /// `Ctrl`, `Alt`, or `Win` for all other keys (`A`–`Z`, `0`–`9`, `Space`, `F12`).
     pub fn from_live_key(ctrl: bool, alt: bool, shift: bool, win: bool, vk: u32) -> Option<Self> {
         if !ctrl && !alt && !win {
+            if !shift && (0x70..=0x7A).contains(&vk) {
+                return Some(Self {
+                    modifiers: Vec::new(),
+                    key: format!("F{}", vk - 0x6F),
+                });
+            }
             return None;
         }
         let key = if vk == 0x20 {

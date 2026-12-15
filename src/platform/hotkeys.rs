@@ -59,16 +59,35 @@ pub fn hotkey_vk(hk: &Hotkey) -> u32 {
     }
 }
 
-/// Parse a hotkey string supporting everything [`Hotkey::parse`] accepts plus
-/// `Space` (normalized to `"Space"`) and `F1-F24`.
+/// Parse a hotkey string supporting everything [`Hotkey::parse`] accepts
+/// (including bare single function keys `F1`–`F11`, excluding reserved bare `F12`)
+/// plus `Space` (normalized to `"Space"`) and modifier-combined `F1`–`F24`.
 pub fn parse_hotkey_extended(value: &str) -> Result<Hotkey, String> {
     let parts: Vec<String> = value
         .split('+')
         .map(|p| p.trim().to_ascii_lowercase())
         .collect();
-    if parts.len() < 2 {
-        return Err("快捷键需包含 Ctrl、Alt 或 Win，以及字母、数字、Space 或 F1–F12。".into());
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return Err("快捷键需包含 Ctrl、Alt 或 Win，或使用单键 F1–F11（不含 F12）。".into());
     }
+    if parts.len() == 1 {
+        let key_upper = parts[0].to_ascii_uppercase();
+        if key_upper == "F12" {
+            return Err("F12 为 Windows 系统保留键，请改用 F1–F11 单键或组合键。".into());
+        }
+        if key_upper.starts_with('F')
+            && key_upper[1..]
+                .parse::<u32>()
+                .is_ok_and(|n| (1..=11).contains(&n))
+        {
+            return Ok(Hotkey {
+                modifiers: Vec::new(),
+                key: key_upper,
+            });
+        }
+        return Err("快捷键需包含 Ctrl、Alt 或 Win，或使用单键 F1–F11（不含 F12）。".into());
+    }
+
     let raw_key = parts.last().unwrap();
     let canonical_key = if raw_key == "space" {
         "Space".to_string()
@@ -109,7 +128,8 @@ pub fn parse_hotkey_extended(value: &str) -> Result<Hotkey, String> {
 }
 
 /// Construct a validated [`Hotkey`] from live Win32 keyboard state, extending
-/// [`Hotkey::from_live_key`] to also accept `VK_SPACE` (`0x20`).
+/// [`Hotkey::from_live_key`] to accept `VK_SPACE` (`0x20`, with modifiers) and
+/// bare single function keys `F1`–`F11` (rejecting bare `F12` and bare letters/digits/Space).
 pub fn hotkey_from_live_key_extended(
     ctrl: bool,
     alt: bool,

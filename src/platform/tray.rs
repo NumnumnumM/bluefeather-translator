@@ -3,8 +3,9 @@
 
 use crate::core::PRODUCT_NAME;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -19,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetMenuDefaultItem, TrackPopupMenuEx, UnregisterClassW, HICON,
     IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE, MF_CHECKED, MF_SEPARATOR,
     MF_STRING, MSG, SM_CXSMICON, SM_CYSMICON, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    TPM_RIGHTBUTTON, WM_APP, WM_CANCELMODE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_TRAY: u32 = WM_APP + 65;
@@ -38,6 +39,23 @@ const MENU_OCR_ONLY: usize = 5;
 const MENU_VOCAB: usize = 6;
 const MENU_SELECTION: usize = 7;
 const MENU_SPOTLIGHT: usize = 8;
+const MENU_OCR_FORMULA: usize = 9;
+const MENU_QUICK_BAR: usize = 10;
+
+/// Window (ms) within which paired `WM_LBUTTONUP` + `NIN_SELECT` events under
+/// `NOTIFYICON_VERSION_4` are collapsed into a single left-click trigger.
+pub const TRAY_SELECT_DEDUP_MS: u64 = 120;
+
+/// Returns `true` when a second primary-select notification (`WM_LBUTTONUP` / `NIN_SELECT`)
+/// arrives within [`TRAY_SELECT_DEDUP_MS`] (120ms) of the previous one and should be deduplicated.
+pub fn should_dedup_tray_select(last_ms: u64, now_ms: u64) -> bool {
+    now_ms >= last_ms && (now_ms - last_ms) <= TRAY_SELECT_DEDUP_MS
+}
+
+fn tray_monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
@@ -50,6 +68,17 @@ pub enum TrayEvent {
     ToggleStartup,
     Exit,
 }
+
+/// Quick-trigger tray events delivered via [`TrayIcon::set_quick_event_handler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayQuickEvent {
+    LeftClick,
+    MiddleClick,
+    OcrFormula,
+    ToggleQuickBar,
+}
+
+type TrayQuickCallback = Arc<dyn Fn(TrayQuickEvent) + Send + Sync>;
 
 fn encode_tray_tip(tip: &str) -> [u16; 128] {
     let mut out = [0u16; 128];
@@ -72,9 +101,12 @@ struct TrayState {
     taskbar_created: u32,
     startup_enabled: Arc<AtomicBool>,
     selection_enabled: Arc<AtomicBool>,
+    quick_bar_enabled: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     pending_tooltip: Arc<Mutex<String>>,
     callback: Arc<dyn Fn(TrayEvent)>,
+    quick_callback: Arc<Mutex<Option<TrayQuickCallback>>>,
+    last_left_click_ms: Option<u64>,
 }
 
 thread_local! {
@@ -113,14 +145,15 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     let mut action: Option<TrayEvent> = None;
+    let mut quick_action: Option<TrayQuickEvent> = None;
     let mut show_menu = false;
     let mut restore_icon = false;
 
     TRAY_STATE.with(|cell| {
-        let Ok(borrow) = cell.try_borrow() else {
+        let Ok(mut borrow) = cell.try_borrow_mut() else {
             return;
         };
-        let Some(state) = borrow.as_ref() else {
+        let Some(state) = borrow.as_mut() else {
             return;
         };
         if msg == state.taskbar_created && state.taskbar_created != 0 {
@@ -131,7 +164,34 @@ unsafe extern "system" fn tray_wnd_proc(
             let ev = (lparam.0 & 0xFFFF) as u32;
             match ev {
                 WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => {
-                    action = Some(TrayEvent::Open);
+                    let now_ms = tray_monotonic_ms();
+                    if state
+                        .last_left_click_ms
+                        .is_some_and(|last| should_dedup_tray_select(last, now_ms))
+                    {
+                        return;
+                    }
+                    state.last_left_click_ms = Some(now_ms);
+                    let has_quick = state
+                        .quick_callback
+                        .lock()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false);
+                    if has_quick {
+                        quick_action = Some(TrayQuickEvent::LeftClick);
+                    } else {
+                        action = Some(TrayEvent::Open);
+                    }
+                }
+                WM_MBUTTONUP => {
+                    let has_quick = state
+                        .quick_callback
+                        .lock()
+                        .map(|g| g.is_some())
+                        .unwrap_or(false);
+                    if has_quick {
+                        quick_action = Some(TrayQuickEvent::MiddleClick);
+                    }
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
                     show_menu = true;
@@ -157,25 +217,33 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 
     if show_menu {
-        let (startup, selection) = TRAY_STATE
+        let (startup, selection, quick_bar) = TRAY_STATE
             .with(|c| {
                 c.try_borrow().ok().and_then(|b| {
                     b.as_ref().map(|s| {
                         (
                             s.startup_enabled.load(Ordering::Relaxed),
                             s.selection_enabled.load(Ordering::Relaxed),
+                            s.quick_bar_enabled.load(Ordering::Relaxed),
                         )
                     })
                 })
             })
-            .unwrap_or((false, true));
+            .unwrap_or((false, true, true));
         if let Ok(menu) = CreatePopupMenu() {
             let _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, w!("打开蓝羽翻译"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SPOTLIGHT, w!("聚光灯快译"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_SCREENSHOT, w!("截屏翻译"));
+            let _ = AppendMenuW(menu, MF_STRING, MENU_OCR_FORMULA, w!("公式识别 (LaTeX)"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_OCR_ONLY, w!("截屏识字（仅复制）"));
             let _ = AppendMenuW(menu, MF_STRING, MENU_VOCAB, w!("生词本复习"));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let qb_flags = if quick_bar {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(menu, qb_flags, MENU_QUICK_BAR, w!("悬浮快捷栏"));
             let sel_flags = if selection {
                 MF_STRING | MF_CHECKED
             } else {
@@ -206,18 +274,41 @@ unsafe extern "system" fn tray_wnd_proc(
             let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
 
-            action = match cmd.0 as usize {
-                MENU_OPEN => Some(TrayEvent::Open),
-                MENU_SPOTLIGHT => Some(TrayEvent::Spotlight),
-                MENU_SCREENSHOT => Some(TrayEvent::Screenshot),
-                MENU_OCR_ONLY => Some(TrayEvent::OcrOnly),
-                MENU_VOCAB => Some(TrayEvent::OpenVocab),
-                MENU_SELECTION => Some(TrayEvent::ToggleSelectionEnabled),
-                MENU_STARTUP => Some(TrayEvent::ToggleStartup),
-                MENU_EXIT => Some(TrayEvent::Exit),
-                _ => None,
-            };
+            match cmd.0 as usize {
+                MENU_OPEN => action = Some(TrayEvent::Open),
+                MENU_SPOTLIGHT => action = Some(TrayEvent::Spotlight),
+                MENU_SCREENSHOT => action = Some(TrayEvent::Screenshot),
+                MENU_OCR_FORMULA => quick_action = Some(TrayQuickEvent::OcrFormula),
+                MENU_OCR_ONLY => action = Some(TrayEvent::OcrOnly),
+                MENU_VOCAB => action = Some(TrayEvent::OpenVocab),
+                MENU_QUICK_BAR => quick_action = Some(TrayQuickEvent::ToggleQuickBar),
+                MENU_SELECTION => action = Some(TrayEvent::ToggleSelectionEnabled),
+                MENU_STARTUP => action = Some(TrayEvent::ToggleStartup),
+                MENU_EXIT => action = Some(TrayEvent::Exit),
+                _ => {}
+            }
         }
+    }
+
+    if let Some(qev) = quick_action {
+        let qcb = TRAY_STATE.with(|c| {
+            c.try_borrow().ok().and_then(|b| {
+                b.as_ref().and_then(|s| {
+                    if s.shutting_down.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        s.quick_callback
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(Arc::clone))
+                    }
+                })
+            })
+        });
+        if let Some(qcb) = qcb {
+            qcb(qev);
+        }
+        return LRESULT(0);
     }
 
     if let Some(ev) = action {
@@ -245,8 +336,10 @@ pub struct TrayIcon {
     hwnd: isize,
     startup_enabled: Arc<AtomicBool>,
     selection_enabled: Arc<AtomicBool>,
+    quick_bar_enabled: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     pending_tooltip: Arc<Mutex<String>>,
+    quick_callback: Arc<Mutex<Option<TrayQuickCallback>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -263,10 +356,14 @@ impl TrayIcon {
         let startup_bg = Arc::clone(&startup_flag);
         let selection_flag = Arc::new(AtomicBool::new(true));
         let selection_bg = Arc::clone(&selection_flag);
+        let quick_bar_flag = Arc::new(AtomicBool::new(true));
+        let quick_bar_bg = Arc::clone(&quick_bar_flag);
         let shutting_down = Arc::new(AtomicBool::new(false));
         let shutting_down_bg = Arc::clone(&shutting_down);
         let tooltip_cell = Arc::new(Mutex::new(PRODUCT_NAME.to_string()));
         let tooltip_bg = Arc::clone(&tooltip_cell);
+        let quick_cb_cell: Arc<Mutex<Option<TrayQuickCallback>>> = Arc::new(Mutex::new(None));
+        let quick_cb_bg = Arc::clone(&quick_cb_cell);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<isize, String>>();
 
         let worker = thread::Builder::new()
@@ -369,9 +466,12 @@ impl TrayIcon {
                             taskbar_created,
                             startup_enabled: startup_bg,
                             selection_enabled: selection_bg,
+                            quick_bar_enabled: quick_bar_bg,
                             shutting_down: shutting_down_bg,
                             pending_tooltip: tooltip_bg,
                             callback: Arc::new(callback),
+                            quick_callback: quick_cb_bg,
+                            last_left_click_ms: None,
                         });
                     }
                 });
@@ -404,8 +504,10 @@ impl TrayIcon {
             hwnd,
             startup_enabled: startup_flag,
             selection_enabled: selection_flag,
+            quick_bar_enabled: quick_bar_flag,
             shutting_down,
             pending_tooltip: tooltip_cell,
+            quick_callback: quick_cb_cell,
             worker: Some(worker),
         })
     }
@@ -416,6 +518,24 @@ impl TrayIcon {
 
     pub fn set_selection_enabled(&self, enabled: bool) {
         self.selection_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Update the checkmark on the「悬浮快捷栏」tray context-menu item.
+    pub fn set_quick_bar_checked(&self, enabled: bool) {
+        self.quick_bar_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Install a handler for quick-trigger tray events (`LeftClick`, `MiddleClick`,
+    /// `OcrFormula`, `ToggleQuickBar`). While installed, primary tray clicks are
+    /// deduplicated across `WM_LBUTTONUP` / `NIN_SELECT` and dispatched as
+    /// [`TrayQuickEvent::LeftClick`] instead of [`TrayEvent::Open`].
+    pub fn set_quick_event_handler<F>(&self, cb: F)
+    where
+        F: Fn(TrayQuickEvent) + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.quick_callback.lock() {
+            *guard = Some(Arc::new(cb));
+        }
     }
 
     pub fn set_tooltip(&self, tip: &str) {
@@ -515,6 +635,72 @@ mod tests {
             assert_eq!(res_cancel, LRESULT(0));
             let res_close = tray_wnd_proc(HWND::default(), WM_CLOSE, WPARAM(0), LPARAM(0));
             assert_eq!(res_close, LRESULT(0));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn tray_wnd_proc_dedups_left_click_and_dispatches_middle_click_and_legacy_fallback() {
+        std::thread::spawn(|| {
+            let legacy_events = Arc::new(Mutex::new(Vec::<TrayEvent>::new()));
+            let legacy_bg = Arc::clone(&legacy_events);
+            let quick_events = Arc::new(Mutex::new(Vec::<TrayQuickEvent>::new()));
+            let quick_bg = Arc::clone(&quick_events);
+            let quick_cb_slot: Arc<Mutex<Option<TrayQuickCallback>>> = Arc::new(Mutex::new(None));
+
+            TRAY_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(TrayState {
+                    _hwnd: HWND::default(),
+                    nid: NOTIFYICONDATAW::default(),
+                    taskbar_created: 0,
+                    startup_enabled: Arc::new(AtomicBool::new(false)),
+                    selection_enabled: Arc::new(AtomicBool::new(true)),
+                    quick_bar_enabled: Arc::new(AtomicBool::new(true)),
+                    shutting_down: Arc::new(AtomicBool::new(false)),
+                    pending_tooltip: Arc::new(Mutex::new(String::new())),
+                    callback: Arc::new(move |ev| {
+                        legacy_bg.lock().unwrap().push(ev);
+                    }),
+                    quick_callback: Arc::clone(&quick_cb_slot),
+                    last_left_click_ms: None,
+                });
+            });
+
+            // 1. Without a quick handler, WM_LBUTTONUP + paired NIN_SELECT fires TrayEvent::Open ONCE.
+            unsafe {
+                let _ = tray_wnd_proc(HWND::default(), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+                let _ = tray_wnd_proc(HWND::default(), WM_TRAY, WPARAM(0), LPARAM(NIN_SELECT as isize));
+            }
+            assert_eq!(*legacy_events.lock().unwrap(), vec![TrayEvent::Open]);
+            assert!(quick_events.lock().unwrap().is_empty());
+
+            // 2. Install quick handler & reset dedup timestamp to simulate a fresh click.
+            *quick_cb_slot.lock().unwrap() = Some(Arc::new(move |qev| {
+                quick_bg.lock().unwrap().push(qev);
+            }));
+            TRAY_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.last_left_click_ms = None;
+                }
+            });
+
+            // Paired WM_LBUTTONUP + NIN_SELECT dispatches TrayQuickEvent::LeftClick ONCE;
+            // WM_MBUTTONUP dispatches TrayQuickEvent::MiddleClick.
+            unsafe {
+                let _ = tray_wnd_proc(HWND::default(), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+                let _ = tray_wnd_proc(HWND::default(), WM_TRAY, WPARAM(0), LPARAM(NIN_SELECT as isize));
+                let _ = tray_wnd_proc(HWND::default(), WM_TRAY, WPARAM(0), LPARAM(WM_MBUTTONUP as isize));
+            }
+            assert_eq!(*legacy_events.lock().unwrap(), vec![TrayEvent::Open]);
+            assert_eq!(
+                *quick_events.lock().unwrap(),
+                vec![TrayQuickEvent::LeftClick, TrayQuickEvent::MiddleClick]
+            );
+
+            TRAY_STATE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
         })
         .join()
         .unwrap();
