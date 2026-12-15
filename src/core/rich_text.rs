@@ -23,7 +23,15 @@ impl InlineStyle {
     pub const DIFF_ADD: Self = Self(256);
     pub const DIFF_DEL: Self = Self(512);
     pub const STRIKE: Self = Self(1024);
+    /// Original 11 display bits preserved for backward compatibility.
     pub const ALL_DISPLAY: Self = Self(2047);
+    /// Layer 1 native math & Markdown link display styles (bits 11..=14; bit 15 reserved).
+    pub const MATH: Self = Self(2048);
+    pub const SUP: Self = Self(4096);
+    pub const SUB: Self = Self(8192);
+    pub const LINK: Self = Self(16384);
+    /// All 15 defined `InlineStyle` bits (bits 0..=14).
+    pub const ALL_EXTENDED: Self = Self(32767);
 
     pub fn is_empty(self) -> bool {
         self.0 == 0
@@ -54,6 +62,10 @@ impl InlineStyle {
             "diff_add" => Self::DIFF_ADD,
             "diff_del" => Self::DIFF_DEL,
             "strike" => Self::STRIKE,
+            "math" => Self::MATH,
+            "sup" => Self::SUP,
+            "sub" => Self::SUB,
+            "link" => Self::LINK,
             _ => Self::NONE,
         }
     }
@@ -92,6 +104,18 @@ impl InlineStyle {
         }
         if self.contains(Self::STRIKE) {
             out.push("strike");
+        }
+        if self.contains(Self::MATH) {
+            out.push("math");
+        }
+        if self.contains(Self::SUP) {
+            out.push("sup");
+        }
+        if self.contains(Self::SUB) {
+            out.push("sub");
+        }
+        if self.contains(Self::LINK) {
+            out.push("link");
         }
         out
     }
@@ -139,7 +163,7 @@ impl RichText {
             return Self { text, spans: Vec::new() };
         }
         let char_len = text.chars().count();
-        const NUM_BITS: usize = 11;
+        const NUM_BITS: usize = 15;
         const ALL_BITS: [(usize, InlineStyle); NUM_BITS] = [
             (0, InlineStyle::BOLD),
             (1, InlineStyle::ITALIC),
@@ -152,6 +176,10 @@ impl RichText {
             (8, InlineStyle::DIFF_ADD),
             (9, InlineStyle::DIFF_DEL),
             (10, InlineStyle::STRIKE),
+            (11, InlineStyle::MATH),
+            (12, InlineStyle::SUP),
+            (13, InlineStyle::SUB),
+            (14, InlineStyle::LINK),
         ];
         let mut boundaries: BTreeMap<usize, [i32; NUM_BITS]> = BTreeMap::new();
         for span in raw_spans {
@@ -412,6 +440,47 @@ mod tests {
                 StyleSpan::new(13, 19, InlineStyle::STRIKE),
             ],
         );
+        let json = rt.spans_to_json();
+        let restored = RichText::from_db(rt.text.clone(), &json, 1000).unwrap();
+        assert_eq!(restored, rt);
+    }
+
+    #[test]
+    fn math_sup_sub_link_bits_preserve_legacy_bits_and_roundtrip() {
+        assert_eq!(InlineStyle::MATH.0, 2048);
+        assert_eq!(InlineStyle::SUP.0, 4096);
+        assert_eq!(InlineStyle::SUB.0, 8192);
+        assert_eq!(InlineStyle::LINK.0, 16384);
+        assert_eq!(InlineStyle::ALL_EXTENDED.0, 32767);
+        assert_eq!(
+            InlineStyle::ALL_DISPLAY.intersection(
+                InlineStyle::MATH
+                    .union(InlineStyle::SUP)
+                    .union(InlineStyle::SUB)
+                    .union(InlineStyle::LINK)
+            ),
+            InlineStyle::NONE
+        );
+
+        let all_ext = InlineStyle::ALL_EXTENDED.to_names();
+        assert_eq!(all_ext.len(), 15);
+        assert_eq!(InlineStyle::from_names(all_ext), InlineStyle::ALL_EXTENDED);
+
+        let rt = RichText::new(
+            "E=mc2 ai docs",
+            vec![
+                StyleSpan::new(0, 5, InlineStyle::MATH),
+                StyleSpan::new(4, 5, InlineStyle::SUP),
+                StyleSpan::new(6, 8, InlineStyle::MATH),
+                StyleSpan::new(7, 8, InlineStyle::SUB),
+                StyleSpan::new(9, 13, InlineStyle::LINK),
+            ],
+        );
+        assert_eq!(rt.spans.len(), 5);
+        assert_eq!(rt.spans[1].styles, InlineStyle::MATH.union(InlineStyle::SUP));
+        assert_eq!(rt.spans[3].styles, InlineStyle::MATH.union(InlineStyle::SUB));
+        assert_eq!(rt.spans[4].styles, InlineStyle::LINK);
+
         let json = rt.spans_to_json();
         let restored = RichText::from_db(rt.text.clone(), &json, 1000).unwrap();
         assert_eq!(restored, rt);

@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{InvalidateRect, ScreenToClient};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
 use windows::Win32::UI::Controls::RichEdit::{
     CFE_AUTOBACKCOLOR, CFE_BOLD, CFE_ITALIC, CFE_STRIKEOUT, CFE_UNDERLINE, CFM_BACKCOLOR,
-    CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE, CFM_STRIKEOUT, CFM_UNDERLINE,
+    CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_OFFSET, CFM_SIZE, CFM_STRIKEOUT, CFM_UNDERLINE,
     CHARFORMAT2W, CHARRANGE, EM_EXGETSEL, EM_EXSETSEL, EM_GETSCROLLPOS, EM_GETTEXTEX,
     EM_GETTEXTLENGTHEX, EM_REQUESTRESIZE, EM_SETBKGNDCOLOR, EM_SETCHARFORMAT, EM_SETEVENTMASK,
     EM_SETPARAFORMAT, EM_SETSCROLLPOS, EM_SETTEXTEX, ENM_CHANGE, ENM_REQUESTRESIZE,
@@ -513,6 +513,7 @@ struct SpanThemeColors {
     diff_add_bg: u32,
     diff_del_fg: u32,
     diff_del_bg: u32,
+    math_fg: u32,
 }
 
 fn span_theme_colors(bg_rgb: u32) -> SpanThemeColors {
@@ -526,6 +527,7 @@ fn span_theme_colors(bg_rgb: u32) -> SpanThemeColors {
             diff_add_bg: 0x153B2B,
             diff_del_fg: 0xFDA4AF,
             diff_del_bg: 0x441B22,
+            math_fg: 0xDCEBFF,
         }
     } else {
         SpanThemeColors {
@@ -536,6 +538,7 @@ fn span_theme_colors(bg_rgb: u32) -> SpanThemeColors {
             diff_add_bg: 0xDAFBE1,
             diff_del_fg: 0xB91C1C,
             diff_del_bg: 0xFFE4E6,
+            math_fg: 0x1E3A5F,
         }
     }
 }
@@ -1053,6 +1056,7 @@ impl RichEditBox {
             cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
             cf.Base.dwMask = CFM_FACE
                 | CFM_SIZE
+                | CFM_OFFSET
                 | CFM_COLOR
                 | CFM_BOLD
                 | CFM_ITALIC
@@ -1060,6 +1064,7 @@ impl RichEditBox {
                 | CFM_STRIKEOUT
                 | CFM_BACKCOLOR;
             cf.Base.yHeight = self.font_pt.clamp(6, 36) * 20; // twips
+            cf.Base.yOffset = 0;
             cf.Base.crTextColor = COLORREF(rgb_to_colorref(self.fg_rgb));
             cf.Base.dwEffects = CFE_AUTOBACKCOLOR;
             cf.crBackColor = COLORREF(rgb_to_colorref(self.bg_rgb));
@@ -1133,10 +1138,12 @@ impl RichEditBox {
     fn has_semantic_color(styles: InlineStyle) -> bool {
         styles.contains(InlineStyle::DIFF_ADD)
             || styles.contains(InlineStyle::DIFF_DEL)
+            || styles.contains(InlineStyle::LINK)
             || styles.contains(InlineStyle::ACCENT)
             || styles.contains(InlineStyle::MUTED)
             || styles.contains(InlineStyle::CODE)
             || styles.contains(InlineStyle::CODE_BLOCK)
+            || styles.contains(InlineStyle::MATH)
     }
 
     fn span_target_rgb(&self, styles: InlineStyle) -> u32 {
@@ -1145,7 +1152,7 @@ impl RichEditBox {
             theme.diff_add_fg
         } else if styles.contains(InlineStyle::DIFF_DEL) {
             theme.diff_del_fg
-        } else if styles.contains(InlineStyle::ACCENT) {
+        } else if styles.contains(InlineStyle::LINK) || styles.contains(InlineStyle::ACCENT) {
             self.accent_rgb
         } else if styles.contains(InlineStyle::MUTED) {
             self.muted_rgb
@@ -1153,6 +1160,8 @@ impl RichEditBox {
             self.code_rgb
         } else if styles.contains(InlineStyle::CODE_BLOCK) {
             theme.code_block_fg
+        } else if styles.contains(InlineStyle::MATH) {
+            theme.math_fg
         } else {
             self.fg_rgb
         }
@@ -1201,6 +1210,7 @@ impl RichEditBox {
         cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
         cf.Base.dwMask = CFM_FACE
             | CFM_SIZE
+            | CFM_OFFSET
             | CFM_COLOR
             | CFM_BOLD
             | CFM_ITALIC
@@ -1208,6 +1218,7 @@ impl RichEditBox {
             | CFM_STRIKEOUT
             | CFM_BACKCOLOR;
         cf.Base.yHeight = self.font_pt.clamp(6, 36) * 20;
+        cf.Base.yOffset = 0;
         cf.Base.crTextColor = COLORREF(rgb_to_colorref(color_rgb));
         cf.Base.dwEffects = CFE_AUTOBACKCOLOR;
         cf.crBackColor = COLORREF(rgb_to_colorref(self.bg_rgb));
@@ -1267,7 +1278,7 @@ impl RichEditBox {
             );
             let mut cf = CHARFORMAT2W::default();
             cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
-            let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT;
+            let mut mask = CFM_BOLD | CFM_ITALIC | CFM_UNDERLINE | CFM_STRIKEOUT | CFM_OFFSET;
             let mut eff = 0u32;
             if sp.styles.contains(InlineStyle::BOLD) || sp.styles.contains(InlineStyle::HEADING) {
                 eff |= CFE_BOLD.0;
@@ -1275,7 +1286,7 @@ impl RichEditBox {
             if sp.styles.contains(InlineStyle::ITALIC) {
                 eff |= CFE_ITALIC.0;
             }
-            if sp.styles.contains(InlineStyle::UNDERLINE) {
+            if sp.styles.contains(InlineStyle::UNDERLINE) || sp.styles.contains(InlineStyle::LINK) {
                 eff |= CFE_UNDERLINE.0;
             }
             if sp.styles.contains(InlineStyle::STRIKE) || sp.styles.contains(InlineStyle::DIFF_DEL)
@@ -1286,14 +1297,29 @@ impl RichEditBox {
             {
                 mask |= CFM_FACE;
                 set_cf_face(&mut cf, "Consolas");
+            } else if sp.styles.contains(InlineStyle::MATH) {
+                mask |= CFM_FACE;
+                set_cf_face(&mut cf, "Cambria Math");
             }
-            if sp.styles.contains(InlineStyle::HEADING) {
+            let base_height = if sp.styles.contains(InlineStyle::HEADING) {
+                (self.font_pt + 2).clamp(8, 36) * 20
+            } else {
+                self.font_pt.clamp(6, 36) * 20
+            };
+            if sp.styles.contains(InlineStyle::SUP) {
+                mask |= CFM_SIZE | CFM_OFFSET;
+                cf.Base.yHeight = (((base_height as f32) * 0.72).round() as i32).max(100);
+                cf.Base.yOffset = ((base_height as f32) * 0.35).round() as i32;
+            } else if sp.styles.contains(InlineStyle::SUB) {
+                mask |= CFM_SIZE | CFM_OFFSET;
+                cf.Base.yHeight = (((base_height as f32) * 0.72).round() as i32).max(100);
+                cf.Base.yOffset = -(((base_height as f32) * 0.20).round() as i32);
+            } else if sp.styles.contains(InlineStyle::HEADING) {
                 mask |= CFM_SIZE;
-                cf.Base.yHeight = (self.font_pt + 2).clamp(8, 36) * 20;
+                cf.Base.yHeight = base_height;
             } else if sp.styles.contains(InlineStyle::CODE_BLOCK) {
                 mask |= CFM_SIZE;
-                cf.Base.yHeight =
-                    (((self.font_pt.clamp(6, 36) as f32) * 20.0 * 0.92).round() as i32).max(120);
+                cf.Base.yHeight = (((base_height as f32) * 0.92).round() as i32).max(120);
             }
             if Self::has_semantic_color(sp.styles) {
                 mask |= CFM_COLOR;
