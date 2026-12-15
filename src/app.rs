@@ -1640,6 +1640,13 @@ impl App {
         if self.main_result.text.is_empty() || self.main_is_word_card {
             return;
         }
+        if self.main_result_preview_user_override == Some(false)
+            && !(self.main_is_polish && self.polish_diff_enabled)
+        {
+            self.main_win
+                .set_result_rich(&RichText::plain(&self.main_result.text));
+            return;
+        }
         if self.main_is_polish {
             if self.polish_diff_enabled {
                 let (diff_rt, _) =
@@ -3785,7 +3792,11 @@ impl App {
                             self.main_win.stream_result_rich(&formatted);
                             self.main_win.set_result_preview_raw("", false);
                         } else {
-                            let rendered = self.format_regular_result(&partial, true);
+                            let rendered = if self.main_result_preview_user_override == Some(false) {
+                                RichText::plain(&partial.text)
+                            } else {
+                                self.format_regular_result(&partial, true)
+                            };
                             self.main_win.stream_result_rich(&rendered);
                             self.maybe_auto_preview_main_result(&partial.text, true);
                         }
@@ -3817,7 +3828,11 @@ impl App {
                 let status = format!("正在翻译第 {done}/{total} 段…");
                 if origin.is_main() {
                     if self.main_job.as_ref().is_some_and(|j| j.id == id) {
-                        let rendered = self.format_regular_result(&partial, true);
+                        let rendered = if self.main_result_preview_user_override == Some(false) {
+                            RichText::plain(&partial.text)
+                        } else {
+                            self.format_regular_result(&partial, true)
+                        };
                         self.main_win.stream_result_rich(&rendered);
                         self.maybe_auto_preview_main_result(&partial.text, true);
                         self.set_main_status(&status, false, false);
@@ -3887,11 +3902,19 @@ impl App {
                         let shown = if self.polish_diff_enabled {
                             diff_rt
                         } else {
-                            self.format_regular_result(&result, false)
+                            if self.main_result_preview_user_override == Some(false) {
+                                RichText::plain(&result.text)
+                            } else {
+                                self.format_regular_result(&result, false)
+                            }
                         };
                         (result.clone(), shown, Some(summary))
                     } else {
-                        let rendered = self.format_regular_result(&result, false);
+                        let rendered = if self.main_result_preview_user_override == Some(false) {
+                            RichText::plain(&result.text)
+                        } else {
+                            self.format_regular_result(&result, false)
+                        };
                         (result.clone(), rendered, None)
                     };
 
@@ -4756,6 +4779,9 @@ impl App {
                 self.main_result_preview_user_override = Some(next);
                 if let Err(hint) = self.main_win.set_result_preview_active(next) {
                     self.set_main_status(&hint, false, false);
+                }
+                if !next {
+                    self.refresh_main_result_display();
                 }
             }
             MainAction::ToggleSourcePreview => {

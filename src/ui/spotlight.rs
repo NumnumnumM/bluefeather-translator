@@ -722,7 +722,11 @@ impl SpotlightBar {
             }
             s.status_is_error = false;
             s.result_box.set_text_color(s.palette.ink);
-            s.result_box.set_rich_text(partial);
+            if s.preview_user_override == Some(false) {
+                s.result_box.set_plain(raw_markdown);
+            } else {
+                s.result_box.set_rich_text(partial);
+            }
             s.result_box.set_visible(true);
             s.maybe_auto_activate_preview(true);
             if s.preview_active {
@@ -768,7 +772,11 @@ impl SpotlightBar {
             s.status_pill = format_latency_pill(elapsed_ms);
             s.status_is_error = false;
             s.result_box.set_text_color(s.palette.ink);
-            s.result_box.set_rich_text(rich);
+            if s.preview_user_override == Some(false) {
+                s.result_box.set_plain(raw_markdown);
+            } else {
+                s.result_box.set_rich_text(rich);
+            }
             s.result_box.set_visible(true);
             s.maybe_auto_activate_preview(false);
             if s.preview_active {
@@ -792,14 +800,20 @@ impl SpotlightBar {
             if !s.visible || !s.expanded || s.loading || s.is_error || s.raw_result.is_empty() {
                 return false;
             }
-            let display = if enabled && has_markdown_syntax(&s.raw_result) {
+            let display = if s.preview_user_override == Some(false) {
+                RichText::plain(&s.raw_result)
+            } else if enabled && has_markdown_syntax(&s.raw_result) {
                 render_translation_markdown(&s.raw_result, false)
             } else {
                 RichText::plain(&s.raw_result)
             };
             s.result = display.clone();
             s.result_box.set_text_color(s.palette.ink);
-            s.result_box.set_rich_text(&display);
+            if s.preview_user_override == Some(false) {
+                s.result_box.set_plain(&s.raw_result);
+            } else {
+                s.result_box.set_rich_text(&display);
+            }
             true
         })
         .unwrap_or(false);
@@ -1125,6 +1139,10 @@ impl SpotlightInner {
         if self.preview_active {
             self.preview_user_override = Some(false);
             self.deactivate_inline_preview(false);
+            let raw = self.raw_preview_text();
+            let ink = self.palette.ink;
+            self.result_box.set_text_color(ink);
+            self.result_box.set_plain(&raw);
             self.result_box.set_visible(self.expanded);
             return true;
         }

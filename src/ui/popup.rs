@@ -927,6 +927,13 @@ impl SelectionPopup {
             .unwrap_or(false)
     }
 
+    /// Return the current text inside the active popup's RichEdit result box (for testing).
+    pub fn visible_result_box_text(&self) -> String {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.result_box.get_text()))
+            .unwrap_or_default()
+    }
+
     pub fn set_preview_active(&self, active: bool) -> bool {
         let Some(rc) = self.active_rc() else {
             return false;
@@ -1550,7 +1557,11 @@ impl SelectionPopup {
                 } else {
                     p.raw_result = raw_markdown.to_string();
                     p.result = partial.clone();
-                    format_popup_rich(partial)
+                    if p.preview_user_override == Some(false) {
+                        RichText::plain(raw_markdown)
+                    } else {
+                        format_popup_rich(partial)
+                    }
                 };
                 let ink = p.palette.ink;
                 if !p.revealer.is_active() {
@@ -1653,7 +1664,11 @@ impl SelectionPopup {
                 } else {
                     p.raw_result = raw_markdown.to_string();
                     p.result = result.clone();
-                    format_popup_rich(result)
+                    if p.preview_user_override == Some(false) {
+                        RichText::plain(raw_markdown)
+                    } else {
+                        format_popup_rich(result)
+                    }
                 };
                 let ink = p.palette.ink;
                 if !was_streaming {
@@ -1864,12 +1879,18 @@ impl SelectionPopup {
                 {
                     false
                 } else {
-                    let display = if enabled && has_markdown_syntax(&p.raw_result) {
+                    let display = if p.preview_user_override == Some(false) {
+                        RichText::plain(&p.raw_result)
+                    } else if enabled && has_markdown_syntax(&p.raw_result) {
                         render_translation_markdown(&p.raw_result, false)
                     } else {
                         RichText::plain(&p.raw_result)
                     };
-                    let formatted = format_popup_rich(&display);
+                    let formatted = if p.preview_user_override == Some(false) {
+                        RichText::plain(&p.raw_result)
+                    } else {
+                        format_popup_rich(&display)
+                    };
                     p.result = display;
                     p.revealer.reset();
                     p.result_box.clear_fade();
@@ -2451,6 +2472,12 @@ impl PopupInner {
         if self.preview_active {
             self.preview_user_override = Some(false);
             self.deactivate_inline_preview(false);
+            self.revealer.reset();
+            self.result_box.clear_fade();
+            let raw = self.raw_preview_text();
+            let ink = self.palette.ink;
+            self.result_box.set_text_color(ink);
+            self.result_box.set_plain(&raw);
             self.result_box.set_visible(true);
             self.repaint();
             return true;
@@ -5298,7 +5325,7 @@ fn overflow_menu_label(
         PopupHit::Compare => Some("多引擎复核"),
         PopupHit::Polish => Some("润色…"),
         PopupHit::Preview => Some(if preview_active {
-            "切回源码 / 原生文本"
+            "切回 Markdown / LaTeX 源码"
         } else {
             "原地预览公式 / Markdown"
         }),
@@ -5357,7 +5384,7 @@ fn popup_hit_tooltip(
         PopupHit::WordCardRefresh => Some("忽略缓存重新生成"),
         PopupHit::DrillChip(_) => Some("点击下钻查词"),
         PopupHit::Preview => Some(if preview_active {
-            "切回源码 / 原生文本"
+            "切回 Markdown / LaTeX 源码"
         } else {
             "在当前窗口渲染公式与 Markdown"
         }),
@@ -5784,7 +5811,7 @@ mod tests {
         assert_eq!(popup_hit_tooltip(PopupHit::TargetLang, false, false, false, false), Some("切换目标语言"));
         assert_eq!(popup_hit_tooltip(PopupHit::Badge, false, false, false, false), Some("点击翻译选中文本"));
         assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, false), Some("在当前窗口渲染公式与 Markdown"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, true), Some("切回源码 / 原生文本"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, true), Some("切回 Markdown / LaTeX 源码"));
         assert_eq!(popup_hit_tooltip(PopupHit::DragHeader, false, false, false, false), None);
 
         assert_eq!(overflow_menu_label(PopupHit::Favourite, false, false, false, false), Some("收藏"));
@@ -5793,7 +5820,7 @@ mod tests {
         assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, true, false), Some("停止朗读"));
         assert_eq!(overflow_menu_label(PopupHit::CopySource, false, false, false, false), Some("复制原文"));
         assert_eq!(overflow_menu_label(PopupHit::CopySource, true, false, false, false), Some("已复制原文"));
-        assert_eq!(overflow_menu_label(PopupHit::Preview, false, false, false, true), Some("切回源码 / 原生文本"));
+        assert_eq!(overflow_menu_label(PopupHit::Preview, false, false, false, true), Some("切回 Markdown / LaTeX 源码"));
     }
 
     #[test]

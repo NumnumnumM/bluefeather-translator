@@ -5585,7 +5585,7 @@ fn main_hit_tooltip(
             "开启差异对比（高亮增删改）"
         }),
         MainHit::ResultPreviewBtn => Some(if st.result_preview_active {
-            "切回译文源码 / 原生排版视图"
+            "切回 Markdown / LaTeX 源码"
         } else {
             "离线 KaTeX 渲染预览公式、表格与 Markdown"
         }),

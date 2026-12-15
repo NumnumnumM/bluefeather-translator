@@ -480,6 +480,14 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
     );
     assert!(popup.set_preview_active(false));
     assert!(!popup.is_preview_active());
+    let source_mode_text = popup.visible_result_box_text();
+    assert!(
+        source_mode_text.contains("# 前向扩散过程")
+            && source_mode_text.contains(r"\mathbf{x}_0")
+            && source_mode_text.contains(r"\mathcal{N}")
+            && source_mode_text.contains("$$"),
+        "Switching to 源码 mode must show verbatim raw Markdown & LaTeX source, got: {source_mode_text}"
+    );
     assert!(popup.set_preview_active(true));
     assert!(popup.is_preview_active());
     assert!(
