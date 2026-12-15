@@ -3,7 +3,9 @@
 //! Preferences backward compatibility, and live Win32 Popup structured Word Card rendering.
 
 use bluefeather_translator::core::config::{DisplaySettings, Preferences};
-use bluefeather_translator::core::history::{export_anki_tsv, HistoryStore, VocabFilter};
+use bluefeather_translator::core::history::{
+    export_srs_anki_tsv, now_unix_secs, HistoryStore, VocabFilter,
+};
 use bluefeather_translator::core::languages::{is_single_word, is_word};
 use bluefeather_translator::core::prompt::{
     build_word_card_prompt_template, build_word_deep_prompt_template,
@@ -111,10 +113,12 @@ fn sqlite_word_card_cache_deep_update_and_clean_anki_export() {
         .unwrap();
 
     // Export Anki TSV and verify ZERO raw Markdown or `[释义]` tags leak
-    let cards = store.list_vocab_cards(VocabFilter::All).unwrap();
+    let cards = store
+        .list_srs_vocab_cards(VocabFilter::All, "", now_unix_secs(), 100)
+        .unwrap();
     assert_eq!(cards.len(), 2);
     let tsv_path = tmp.0.join("vocab.tsv");
-    let count = export_anki_tsv(&tsv_path, &cards).unwrap();
+    let count = export_srs_anki_tsv(&tsv_path, &cards).unwrap();
     assert_eq!(count, 2);
 
     let tsv = fs::read_to_string(&tsv_path).unwrap();

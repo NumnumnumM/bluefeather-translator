@@ -2,15 +2,18 @@
 //! Anki `.tsv` export (header, sanitization, formula neutralization, atomic write, empty list),
 //! and compile-time verification of Vocab Flashcard Review & Multi-Engine Compare dialog APIs.
 
+use bluefeather_translator::core::config::DisplaySettings;
 use bluefeather_translator::core::history::{
-    export_anki_tsv, HistoryStore, VocabCard, VocabFilter,
+    export_srs_anki_tsv, now_unix_secs, HistoryStore, SrsVocabCard, VocabFilter,
 };
 use bluefeather_translator::core::rich_text::RichText;
+use bluefeather_translator::core::srs::{ReviewGrade, SrsState, SECS_PER_DAY};
 use bluefeather_translator::ui::dialogs::{
-    open_compare_dialog_with_events, open_vocab_review_dialog, pick_anki_export_file,
-    pick_image_or_doc_file, CompareEvent, CompareUpdate,
+    open_compare_dialog_with_preview, open_vocab_review_dialog, pick_anki_export_file,
+    pick_image_or_doc_file, CompareUpdate,
 };
 use bluefeather_translator::ui::palette::Palette;
+use bluefeather_translator::ui::webview_preview::{AssetResolver, WebViewEnvHub};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -135,35 +138,58 @@ fn legacy_db_without_mastered_column_migrates_idempotently() {
         );",
     );
 
-    // First open migrates `mastered`
+    // First open migrates legacy word/word_card rows into SM-2 `vocab_cards`
+    let t0 = now_unix_secs();
     let store = HistoryStore::open(Some(&db_path)).unwrap();
-    assert_eq!(store.vocab_stats().unwrap(), (2, 0));
+    let stats0 = store.vocab_srs_stats(t0);
+    assert_eq!((stats0.total, stats0.mastered, stats0.learning), (2, 0, 2));
 
-    let all = store.list_vocab_cards(VocabFilter::All).unwrap();
+    let all = store
+        .list_srs_vocab_cards(VocabFilter::All, "", t0, 100)
+        .unwrap();
     assert_eq!(all.len(), 2);
-    // Ordered newest-first (id DESC)
-    assert_eq!(all[0].id, 2);
-    assert_eq!(all[0].word, "ephemeral");
-    assert!(!all[0].mastered);
-    assert_eq!(all[1].id, 1);
-    assert_eq!(all[1].word, "serendipity");
-    assert!(!all[1].mastered);
+    let serendipity_id = all
+        .iter()
+        .find(|c| c.term == "serendipity")
+        .expect("serendipity migrated")
+        .id;
+    let ephemeral_id = all
+        .iter()
+        .find(|c| c.term == "ephemeral")
+        .expect("ephemeral migrated")
+        .id;
+    assert!(all.iter().all(|c| !c.mastered));
 
-    // Mark id=1 mastered and reopen to confirm idempotent migration & persistence
-    store.set_mastered(1, true).unwrap();
+    // Drive `serendipity` to mastered via SM-2 reviews (Easy -> Easy -> Easy: 4d -> 10d -> 36d)
+    store
+        .record_vocab_review(serendipity_id, ReviewGrade::Easy, t0)
+        .unwrap();
+    store
+        .record_vocab_review(serendipity_id, ReviewGrade::Easy, t0 + 4 * SECS_PER_DAY)
+        .unwrap();
+    let mastered_card = store
+        .record_vocab_review(serendipity_id, ReviewGrade::Easy, t0 + 14 * SECS_PER_DAY)
+        .unwrap();
+    assert!(mastered_card.mastered);
     drop(store);
 
+    let t1 = t0 + 15 * SECS_PER_DAY;
     let reopened = HistoryStore::open(Some(&db_path)).unwrap();
-    assert_eq!(reopened.vocab_stats().unwrap(), (2, 1));
-    let mastered = reopened.list_vocab_cards(VocabFilter::Mastered).unwrap();
+    let stats1 = reopened.vocab_srs_stats(t1);
+    assert_eq!((stats1.total, stats1.mastered, stats1.learning), (2, 1, 1));
+    let mastered = reopened
+        .list_srs_vocab_cards(VocabFilter::Mastered, "", t1, 100)
+        .unwrap();
     assert_eq!(mastered.len(), 1);
-    assert_eq!(mastered[0].id, 1);
+    assert_eq!(mastered[0].id, serendipity_id);
     assert!(mastered[0].mastered);
 
-    let unmastered = reopened.list_vocab_cards(VocabFilter::Unmastered).unwrap();
-    assert_eq!(unmastered.len(), 1);
-    assert_eq!(unmastered[0].id, 2);
-    assert!(!unmastered[0].mastered);
+    let learning = reopened
+        .list_srs_vocab_cards(VocabFilter::Learning, "", t1, 100)
+        .unwrap();
+    assert_eq!(learning.len(), 1);
+    assert_eq!(learning[0].id, ephemeral_id);
+    assert!(!learning[0].mastered);
 }
 
 #[test]
@@ -171,12 +197,23 @@ fn vocab_filtering_mastered_toggles_stats_and_wal_visibility() {
     let tmp = TempDir::new("vocab-crud");
     let db_path = tmp.0.join("vocab.sqlite3");
     let store = HistoryStore::open(Some(&db_path)).unwrap();
+    let t0 = now_unix_secs();
 
     // Empty database
-    assert_eq!(store.vocab_stats().unwrap(), (0, 0));
-    assert!(store.list_vocab_cards(VocabFilter::All).unwrap().is_empty());
-    assert!(store.list_vocab_cards(VocabFilter::Unmastered).unwrap().is_empty());
-    assert!(store.list_vocab_cards(VocabFilter::Mastered).unwrap().is_empty());
+    let empty_stats = store.vocab_srs_stats(t0);
+    assert_eq!((empty_stats.total, empty_stats.mastered), (0, 0));
+    assert!(store
+        .list_srs_vocab_cards(VocabFilter::All, "", t0, 100)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_srs_vocab_cards(VocabFilter::Learning, "", t0, 100)
+        .unwrap()
+        .is_empty());
+    assert!(store
+        .list_srs_vocab_cards(VocabFilter::Mastered, "", t0, 100)
+        .unwrap()
+        .is_empty());
 
     // Record regular translation (must NOT show up in vocab book)
     store
@@ -189,10 +226,10 @@ fn vocab_filtering_mastered_toggles_stats_and_wal_visibility() {
             &[],
         )
         .unwrap();
-    assert_eq!(store.vocab_stats().unwrap(), (0, 0));
+    assert_eq!(store.vocab_srs_stats(t0).total, 0);
 
     // Record 3 word cards (mix of "word" and "word_card")
-    let id1 = store
+    store
         .record(
             &RichText::plain("ubiquitous"),
             &RichText::plain("adj. 无处不在的"),
@@ -203,7 +240,7 @@ fn vocab_filtering_mastered_toggles_stats_and_wal_visibility() {
         )
         .unwrap()
         .unwrap();
-    let id2 = store
+    store
         .record(
             &RichText::plain("resilient"),
             &RichText::plain("adj. 有韧性的；可迅速恢复的"),
@@ -214,7 +251,7 @@ fn vocab_filtering_mastered_toggles_stats_and_wal_visibility() {
         )
         .unwrap()
         .unwrap();
-    let id3 = store
+    store
         .record(
             &RichText::plain("pragmatic"),
             &RichText::plain("adj. 务实的"),
@@ -226,46 +263,77 @@ fn vocab_filtering_mastered_toggles_stats_and_wal_visibility() {
         .unwrap()
         .unwrap();
 
-    assert_eq!(store.vocab_stats().unwrap(), (3, 0));
-    assert_eq!(store.list_vocab_cards(VocabFilter::All).unwrap().len(), 3);
+    let s0 = store.vocab_srs_stats(t0 + 1);
+    assert_eq!((s0.total, s0.mastered, s0.learning), (3, 0, 3));
+    let all = store
+        .list_srs_vocab_cards(VocabFilter::All, "", t0 + 1, 100)
+        .unwrap();
+    assert_eq!(all.len(), 3);
     assert_eq!(
-        store.list_vocab_cards(VocabFilter::Unmastered).unwrap().len(),
+        store
+            .list_srs_vocab_cards(VocabFilter::Learning, "", t0 + 1, 100)
+            .unwrap()
+            .len(),
         3
     );
     assert_eq!(
-        store.list_vocab_cards(VocabFilter::Mastered).unwrap().len(),
+        store
+            .list_srs_vocab_cards(VocabFilter::Mastered, "", t0 + 1, 100)
+            .unwrap()
+            .len(),
         0
     );
 
+    let card_id = |term: &str| {
+        all.iter()
+            .find(|c| c.term == term)
+            .expect("card present")
+            .id
+    };
+    let id1 = card_id("ubiquitous");
+    let id2 = card_id("resilient");
+    let id3 = card_id("pragmatic");
+
     // Verify a second WAL connection (as used by open_vocab_review_dialog) sees and persists writes
     let peer = HistoryStore::open(Some(&db_path)).unwrap();
-    peer.set_mastered(id1, true).unwrap();
-    peer.set_mastered(id3, true).unwrap();
+    for id in [id1, id3] {
+        peer.record_vocab_review(id, ReviewGrade::Easy, t0).unwrap();
+        peer.record_vocab_review(id, ReviewGrade::Easy, t0 + 4 * SECS_PER_DAY)
+            .unwrap();
+        peer.record_vocab_review(id, ReviewGrade::Easy, t0 + 14 * SECS_PER_DAY)
+            .unwrap();
+    }
 
-    assert_eq!(store.vocab_stats().unwrap(), (3, 2));
-    let mastered = store.list_vocab_cards(VocabFilter::Mastered).unwrap();
-    assert_eq!(
-        mastered.iter().map(|c| c.id).collect::<Vec<_>>(),
-        vec![id3, id1]
-    );
-    let unmastered = store.list_vocab_cards(VocabFilter::Unmastered).unwrap();
-    assert_eq!(unmastered.len(), 1);
-    assert_eq!(unmastered[0].id, id2);
-    assert_eq!(unmastered[0].word, "resilient");
-    assert_eq!(unmastered[0].target, "zh");
-    assert!(!unmastered[0].created_at.is_empty());
+    let t1 = t0 + 15 * SECS_PER_DAY;
+    let s1 = store.vocab_srs_stats(t1);
+    assert_eq!((s1.total, s1.mastered, s1.learning), (3, 2, 1));
+    let mastered = store
+        .list_srs_vocab_cards(VocabFilter::Mastered, "", t1, 100)
+        .unwrap();
+    assert_eq!(mastered.len(), 2);
+    assert!(mastered.iter().any(|c| c.id == id1));
+    assert!(mastered.iter().any(|c| c.id == id3));
+    let learning = store
+        .list_srs_vocab_cards(VocabFilter::Learning, "", t1, 100)
+        .unwrap();
+    assert_eq!(learning.len(), 1);
+    assert_eq!(learning[0].id, id2);
+    assert_eq!(learning[0].term, "resilient");
+    assert_eq!(learning[0].target_lang, "zh");
+    assert!(learning[0].created_at > 0);
 
-    // Toggle back to unmastered
-    store.set_mastered(id1, false).unwrap();
-    assert_eq!(peer.vocab_stats().unwrap(), (3, 1));
-    assert_eq!(
-        peer.list_vocab_cards(VocabFilter::Unmastered)
-            .unwrap()
-            .iter()
-            .map(|c| c.id)
-            .collect::<Vec<_>>(),
-        vec![id2, id1]
-    );
+    // Lapse id1 back to learning via Again
+    store
+        .record_vocab_review(id1, ReviewGrade::Again, t1)
+        .unwrap();
+    let s2 = peer.vocab_srs_stats(t1);
+    assert_eq!((s2.total, s2.mastered, s2.learning), (3, 1, 2));
+    let learning2 = peer
+        .list_srs_vocab_cards(VocabFilter::Learning, "", t1, 100)
+        .unwrap();
+    assert_eq!(learning2.len(), 2);
+    assert!(learning2.iter().any(|c| c.id == id1));
+    assert!(learning2.iter().any(|c| c.id == id2));
 }
 
 #[test]
@@ -274,7 +342,7 @@ fn export_anki_tsv_header_sanitization_formula_guard_atomic_and_empty() {
     let out_path = tmp.0.join("deck.tsv");
 
     // 1. Empty list writes valid Anki header and returns Ok(0)
-    let empty_count = export_anki_tsv(&out_path, &[]).unwrap();
+    let empty_count = export_srs_anki_tsv(&out_path, &[]).unwrap();
     assert_eq!(empty_count, 0);
     let empty_bytes = fs::read(&out_path).unwrap();
     assert!(
@@ -290,35 +358,48 @@ fn export_anki_tsv_header_sanitization_formula_guard_atomic_and_empty() {
     assert!(non_comment_lines.is_empty());
 
     // 2. Cards with tabs, CRLF/LF/CR newlines, control chars, and formula triggers
+    let make_card = |id, term: &str, definition: &str, target: &str, mastered| SrsVocabCard {
+        id,
+        term: term.into(),
+        normalized_term: term.to_lowercase(),
+        source_lang: "en".into(),
+        target_lang: target.into(),
+        phonetic: String::new(),
+        definition: definition.into(),
+        card_payload: definition.into(),
+        source_translation_id: None,
+        srs: SrsState {
+            ease_factor: 2.5,
+            interval_days: 0,
+            repetitions: 0,
+            lapses: 0,
+            due_at: 1_700_000_000,
+            last_reviewed_at: 0,
+        },
+        mastered,
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_000,
+    };
     let cards = vec![
-        VocabCard {
-            id: 1,
-            word: "serendipity\tword".into(),
-            definition: "n. 意外发现\r\n例句：\tFinding this\x07 was pure\x00 serendipity.\rEnd".into(),
-            target: "zh".into(),
-            mastered: false,
-            created_at: "2026-12-08T00:00:00+00:00".into(),
-        },
-        VocabCard {
-            id: 2,
-            word: "=CMD('calc')".into(),
-            definition: "\t+SUM(A1:A2)".into(),
-            target: "en".into(),
-            mastered: true,
-            created_at: "2026-12-08T00:01:00+00:00".into(),
-        },
-        VocabCard {
-            id: 3,
-            word: "  -formula".into(),
-            definition: "@HYPERLINK(\"http://example.com\")".into(),
-            target: "ja\t \n".into(),
-            mastered: true,
-            created_at: "2026-12-08T00:02:00+00:00".into(),
-        },
+        make_card(
+            1,
+            "serendipity\tword",
+            "n. 意外发现\r\n例句：\tFinding this\x07 was pure\x00 serendipity.\rEnd",
+            "zh",
+            false,
+        ),
+        make_card(2, "=CMD('calc')", "\t+SUM(A1:A2)", "en", true),
+        make_card(
+            3,
+            "  -formula",
+            "@HYPERLINK(\"http://example.com\")",
+            "ja\t \n",
+            true,
+        ),
     ];
 
     // Atomic overwrite over existing file
-    let count = export_anki_tsv(&out_path, &cards).unwrap();
+    let count = export_srs_anki_tsv(&out_path, &cards).unwrap();
     assert_eq!(count, 3);
 
     // Ensure no leftover temporary file from atomic_write_bytes
@@ -371,7 +452,6 @@ fn dialog_and_picker_public_api_signatures_compile() {
     // Compile-time signature check without spawning modal UI windows.
     let _vocab_fn: fn(HWND, &HistoryStore, Palette, fn(&str)) = open_vocab_review_dialog::<fn(&str)>;
     type CompareRunFn = fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>);
-    type CompareEventFn = fn(CompareEvent);
     type CompareDialogFn = fn(
         HWND,
         &str,
@@ -380,11 +460,11 @@ fn dialog_and_picker_public_api_signatures_compile() {
         &[String],
         &str,
         Palette,
+        DisplaySettings,
+        Option<(WebViewEnvHub, AssetResolver)>,
         CompareRunFn,
-        CompareEventFn,
     ) -> Option<String>;
-    let _compare_fn: CompareDialogFn =
-        open_compare_dialog_with_events::<CompareRunFn, CompareEventFn>;
+    let _compare_fn: CompareDialogFn = open_compare_dialog_with_preview::<CompareRunFn>;
     let _anki_picker: fn(HWND) -> Option<PathBuf> = pick_anki_export_file;
     let _media_picker: fn(HWND) -> Option<PathBuf> = pick_image_or_doc_file;
 

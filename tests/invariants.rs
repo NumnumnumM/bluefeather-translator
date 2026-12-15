@@ -294,9 +294,9 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
     //    never panicking .borrow() / .borrow_mut() (re-entrant Win32 messages like EN_CHANGE,
     //    WM_SIZE, WM_PAINT, or nested TrackPopupMenuEx would otherwise panic).
     let wndprocs = [
-        ("src/ui/main_window.rs", "unsafe extern \"system\" fn main_wnd_proc("),
-        ("src/ui/popup.rs", "unsafe extern \"system\" fn popup_wnd_proc("),
-        ("src/ui/popup.rs", "unsafe extern \"system\" fn popup_tooltip_wnd_proc("),
+        ("src/ui/main_window/wndproc.rs", "unsafe extern \"system\" fn main_wnd_proc("),
+        ("src/ui/popup/wndproc.rs", "unsafe extern \"system\" fn popup_wnd_proc("),
+        ("src/ui/popup/wndproc.rs", "unsafe extern \"system\" fn popup_tooltip_wnd_proc("),
         ("src/ui/dialogs/host.rs", "unsafe extern \"system\" fn fluent_modal_wnd_proc("),
         ("src/ui/overlay.rs", "unsafe extern \"system\" fn overlay_wnd_proc("),
         ("src/ui/richedit.rs", "unsafe extern \"system\" fn richedit_subclass_proc("),
@@ -356,22 +356,32 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
         theme.contains("0xFFFF_FFFE"),
         "src/platform/theme.rs must define DWMWA_COLOR_NONE (0xFFFF_FFFE)"
     );
-    let popup = read_repo_file("src/ui/popup.rs");
+    let popup_layout = read_repo_file("src/ui/popup/layout.rs");
     assert!(
-        popup.contains("set_window_border_color(") && popup.contains(", None)"),
-        "src/ui/popup.rs must suppress Win11 DWM border ring on badge mode"
+        popup_layout.contains("set_window_border_color(") && popup_layout.contains(", None)"),
+        "src/ui/popup/layout.rs must suppress Win11 DWM border ring on badge mode"
     );
 
     // 5. MainWindow supports vertical scrolling (WM_MOUSEWHEEL + SettingsScroll + push_clip)
     //    and repositions stacked Cloud EDITs atomically with SWP_NOCOPYBITS (no BitBlt ghosting).
-    let main_win = read_repo_file("src/ui/main_window.rs");
+    let mut main_win_files = Vec::new();
+    collect_rs_files(&repo_root().join("src/ui/main_window"), &mut main_win_files);
+    assert!(
+        main_win_files.len() >= 4,
+        "expected modularized src/ui/main_window/ submodules"
+    );
+    let main_win = main_win_files
+        .iter()
+        .map(|p| fs::read_to_string(p).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
         main_win.contains("WM_MOUSEWHEEL")
             && main_win.contains("MainHit::SettingsScroll")
             && main_win.contains("push_clip(")
             && main_win.contains("SWP_NOCOPYBITS")
             && main_win.contains("BeginDeferWindowPos"),
-        "src/ui/main_window.rs must support WM_MOUSEWHEEL, SettingsScroll, push_clip, and SWP_NOCOPYBITS atomic EDIT moves"
+        "src/ui/main_window/ must support WM_MOUSEWHEEL, SettingsScroll, push_clip, and SWP_NOCOPYBITS atomic EDIT moves"
     );
 
     // 6. Fluent message dialogs must follow effective app theme override (never bypass manual Light/Dark via is_system_dark_mode).
@@ -388,7 +398,7 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
     // 7. Embedded Win32 icon resource ID 1 (MAKEINTRESOURCEW(1)) must NEVER be rewritten to
     //    `std::ptr::dangling::<u16>()` (which has address 2 == align_of::<u16>() and breaks icon loading).
     assert_eq!(std::ptr::without_provenance::<u16>(1) as usize, 1);
-    for icon_file in ["src/ui/main_window.rs", "src/platform/tray.rs"] {
+    for icon_file in ["src/ui/main_window/mod.rs", "src/platform/tray.rs"] {
         let src = read_repo_file(icon_file);
         assert!(
             !src.contains("ptr::dangling::<u16>()"),

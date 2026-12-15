@@ -131,7 +131,7 @@ pub fn build_preview_theme_json_compact(
     )
 }
 
-/// Build the WebView2 `theme` JSON message for Result cards / standalone `PreviewDialog`.
+/// Build the WebView2 `theme` JSON message for Result cards / inline preview panes.
 pub fn build_preview_theme_json(
     palette: crate::ui::palette::Palette,
     display: &crate::core::config::DisplaySettings,

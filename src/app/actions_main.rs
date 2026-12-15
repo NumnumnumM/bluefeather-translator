@@ -231,7 +231,6 @@ impl App {
                 let _ = save_display_settings(&self.display, None);
                 self.popup.update_display_settings(next.clone());
                 self.spotlight.update_display_settings(next);
-                self.sync_preview_dialog_display();
                 self.sync_main_view();
             }
             MainAction::ToggleMarkdownRender => self.handle_toggle_markdown_render(),
@@ -1273,6 +1272,7 @@ impl App {
             self.cancel_popup_job();
             self.popup.dismiss();
         }
+        self.sync_popup_mouse_dispatch();
         self.save_prefs_and_sync();
         self.set_main_status(
             if on {

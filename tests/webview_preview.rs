@@ -1,13 +1,11 @@
 use bluefeather_translator::core::config::DisplaySettings;
-use bluefeather_translator::ui::dialogs::preview::{
-    build_default_theme_json, compute_preview_layout, PreviewDialog,
-};
 use bluefeather_translator::ui::palette::{DARK_PALETTE, LIGHT_PALETTE};
+use bluefeather_translator::ui::preview_pane::InlinePreviewPane;
 use bluefeather_translator::ui::webview_preview::{
-    build_csp_header, classify_accelerator_key, detect_webview2_version, extract_preview_path,
-    is_allowed_external_url, is_safe_preview_url, parse_web_message, AcceleratorAction,
-    AssetResolver, PendingPreviewQueue, PreviewHostEvent, ResolvedAsset, WebViewEnvHub,
-    PREVIEW_ORIGIN,
+    build_csp_header, build_preview_theme_json, classify_accelerator_key, detect_webview2_version,
+    extract_preview_path, is_allowed_external_url, is_safe_preview_url, parse_web_message,
+    AcceleratorAction, AssetResolver, PendingPreviewQueue, PreviewHostEvent, ResolvedAsset,
+    WebViewEnvHub, PREVIEW_ORIGIN,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -15,7 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::core::w;
-use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG,
@@ -275,41 +273,27 @@ fn detect_webview2_version_smoke_and_lazy_hub_zero_cost() {
 }
 
 #[test]
-fn preview_dialog_layout_and_theme_json_invariants() {
-    for dpi in [96u32, 144u32] {
-        let w = (680 * dpi / 96) as i32;
-        let h = (520 * dpi / 96) as i32;
-
-        let normal = compute_preview_layout(w, h, dpi, false);
-        assert!(normal.notice_rect.is_none());
-        assert!(normal.webview_rect.left > normal.card_rect.left);
-        assert!(normal.webview_rect.right < normal.card_rect.right);
-        assert!(normal.webview_rect.top > normal.card_rect.top);
-        assert!(normal.webview_rect.bottom < normal.card_rect.bottom);
-        assert!(normal.richedit_rect.right - normal.richedit_rect.left > 200);
-        assert!(normal.richedit_rect.bottom - normal.richedit_rect.top > 200);
-
-        let with_notice = compute_preview_layout(w, h, dpi, true);
-        let nr = with_notice.notice_rect.expect("notice rect present");
-        assert!(nr.bottom > nr.top);
-        assert!(with_notice.card_rect.top > nr.bottom);
-        assert!(with_notice.richedit_rect.bottom <= with_notice.card_rect.bottom);
-    }
-
+fn preview_theme_json_invariants() {
     let disp = DisplaySettings {
         font_family: "Microsoft YaHei UI".into(),
         font_size: 13,
         button_size: "medium".into(),
         spacing: 8,
     };
-    let dark_json = build_default_theme_json(DARK_PALETTE, &disp);
+    let dark_json = build_preview_theme_json(DARK_PALETTE, &disp);
     let dark_val: serde_json::Value = serde_json::from_str(&dark_json).expect("valid dark json");
     assert_eq!(dark_val["type"], "theme");
     assert_eq!(dark_val["dark"], true);
     assert_eq!(dark_val["vars"]["--bg"], "#27272B");
-    assert_eq!(dark_val["vars"]["--font-family"], "Microsoft YaHei UI");
+    let dark_font = dark_val["vars"]["--font-family"]
+        .as_str()
+        .expect("dark --font-family string");
+    assert!(
+        dark_font.contains("Microsoft YaHei UI") && dark_font.contains("sans-serif"),
+        "unexpected --font-family CSS stack: {dark_font}"
+    );
 
-    let light_json = build_default_theme_json(LIGHT_PALETTE, &disp);
+    let light_json = build_preview_theme_json(LIGHT_PALETTE, &disp);
     let light_val: serde_json::Value = serde_json::from_str(&light_json).expect("valid light json");
     assert_eq!(light_val["type"], "theme");
     assert_eq!(light_val["dark"], false);
@@ -317,45 +301,28 @@ fn preview_dialog_layout_and_theme_json_invariants() {
 }
 
 #[test]
-fn preview_dialog_win32_lifecycle_stays_lazy_and_clean() {
-    let hub = WebViewEnvHub::new(std::env::temp_dir().join("bf-preview-dialog-lazy-test"));
+fn inline_preview_pane_lifecycle_stays_lazy_and_clean() {
+    let hub = WebViewEnvHub::new(std::env::temp_dir().join("bf-inline-preview-lazy-test"));
     let resolver: AssetResolver = Arc::new(|_| None);
-    let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
 
-    let copied = Rc::new(RefCell::new(Vec::<String>::new()));
-    let opened = Rc::new(RefCell::new(Vec::<String>::new()));
-    let copied_cb = Rc::clone(&copied);
-    let opened_cb = Rc::clone(&opened);
-
-    let dlg = PreviewDialog::new(
-        hinst,
-        hub.clone(),
-        resolver,
-        DARK_PALETTE,
-        DisplaySettings::default(),
-        Box::new(move |text| copied_cb.borrow_mut().push(text.to_string())),
-        Box::new(move |url| opened_cb.borrow_mut().push(url.to_string())),
-    )
-    .expect("PreviewDialog::new should succeed");
-
-    assert!(!dlg.hwnd().0.is_null());
-    assert!(dlg.contains_hwnd(dlg.hwnd()));
-    assert!(!dlg.is_visible());
-    assert!(!dlg.is_pinned());
-    // Must remain strictly lazy until open_or_update is invoked.
+    let mut pane = InlinePreviewPane::new(false);
+    assert!(!pane.has_context());
+    pane.set_context(hub.clone(), resolver);
+    assert!(pane.has_context());
+    assert!(!pane.is_active());
+    assert!(!pane.has_host());
+    assert!(!pane.is_ready_to_display());
+    // Must remain strictly lazy until ensure_host / prewarm is invoked.
     assert!(!hub.is_ready());
     assert!(!hub.has_failed());
 
-    dlg.set_pinned(true);
-    assert!(dlg.is_pinned());
-    dlg.set_pinned(false);
-    assert!(!dlg.is_pinned());
-
-    dlg.set_theme(LIGHT_PALETTE, "");
-    dlg.set_display(DisplaySettings::default(), "");
-    dlg.hide();
-    assert!(!dlg.is_visible());
-    dlg.destroy();
+    pane.set_user_override(Some(true));
+    assert_eq!(pane.user_override(), Some(true));
+    pane.deactivate(true, true);
+    assert!(!pane.is_active());
+    assert_eq!(pane.user_override(), None);
+    pane.close();
+    assert!(!pane.has_host());
 }
 
 #[test]

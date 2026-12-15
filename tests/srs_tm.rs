@@ -434,10 +434,12 @@ fn vocab_cards_crud_due_queue_search_mastery_sync_and_anki_export() {
         .unwrap();
     assert!(u3.mastered, "interval {}d should mark mastered", u3.srs.interval_days);
 
-    // Verify legacy `history.mastered` stayed in sync via `source_translation_id`
-    let legacy_mastered = store.list_vocab_cards(VocabFilter::Mastered).unwrap();
-    assert_eq!(legacy_mastered.len(), 1);
-    assert_eq!(legacy_mastered[0].id, tx_id);
+    // Verify SM-2 mastered card retains its linked `source_translation_id`
+    let mastered_cards = store
+        .list_srs_vocab_cards(VocabFilter::Mastered, "", t0 + 15 * SECS_PER_DAY, 100)
+        .unwrap();
+    assert_eq!(mastered_cards.len(), 1);
+    assert_eq!(mastered_cards[0].source_translation_id, Some(tx_id));
 
     let stats_after = store.vocab_srs_stats(t0 + 15 * SECS_PER_DAY);
     assert_eq!(stats_after.total, 2);
@@ -462,7 +464,10 @@ fn vocab_cards_crud_due_queue_search_mastery_sync_and_anki_export() {
         .unwrap();
     assert!(!u_lapsed.mastered);
     assert_eq!(u_lapsed.srs.lapses, 1);
-    assert!(store.list_vocab_cards(VocabFilter::Mastered).unwrap().is_empty());
+    assert!(store
+        .list_srs_vocab_cards(VocabFilter::Mastered, "", t0 + 50 * SECS_PER_DAY, 100)
+        .unwrap()
+        .is_empty());
 
     // Delete card_b
     store.delete_vocab_card(card_b.id).unwrap();

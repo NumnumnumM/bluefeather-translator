@@ -6,7 +6,7 @@
 use super::host::{
     draw_dropdown_pill, rect_contains, run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
 };
-use crate::core::config::{app_data_dir, DisplaySettings};
+use crate::core::config::DisplaySettings;
 use crate::core::diff::{render_side_by_side_diff_rich, DiffSummary};
 use crate::core::markdown::{
     has_markdown_syntax, has_rich_preview_content, render_translation_markdown,
@@ -19,8 +19,7 @@ use crate::ui::palette::Palette;
 use crate::ui::preview_pane::InlinePreviewPane;
 use crate::ui::richedit::{RichEditBox, StreamRevealer};
 use crate::ui::webview_preview::{
-    build_embedded_asset_resolver, is_allowed_external_url, AssetResolver, PreviewHostEvent,
-    WebViewEnvHub,
+    is_allowed_external_url, AssetResolver, PreviewHostEvent, WebViewEnvHub,
 };
 use crate::ui::win32_util::drag_richedit_scroll;
 use std::cell::RefCell;
@@ -50,14 +49,6 @@ pub enum CompareUpdate {
     Partial(String),
     Done { text: String, elapsed_ms: u64 },
     Error(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CompareEvent {
-    OpenPreview {
-        title: String,
-        raw_markdown: String,
-    },
 }
 
 #[derive(Clone, Copy)]
@@ -1372,38 +1363,6 @@ impl FluentDialogModel for CompareModel {
         self.dpi = dpi;
         self.layout_children(hwnd, dpi);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn open_compare_dialog_with_events<F, E>(
-    owner: HWND,
-    source: &str,
-    primary_label: &str,
-    primary_result: &str,
-    profiles: &[String],
-    initial_review_profile: &str,
-    palette: Palette,
-    run_review: F,
-    _on_event: E,
-) -> Option<String>
-where
-    F: Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>) + 'static,
-    E: Fn(CompareEvent) + 'static,
-{
-    let env = WebViewEnvHub::new(app_data_dir().join("webview2"));
-    let resolver = build_embedded_asset_resolver();
-    open_compare_dialog_with_preview(
-        owner,
-        source,
-        primary_label,
-        primary_result,
-        profiles,
-        initial_review_profile,
-        palette,
-        DisplaySettings::default(),
-        Some((env, resolver)),
-        run_review,
-    )
 }
 
 /// Open the side-by-side multi-engine review dialog with an embedded inline WebView2 KaTeX

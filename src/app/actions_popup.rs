@@ -7,11 +7,9 @@ use crate::app::types::{
     TIMER_POPUP_SRC_COPY_FEEDBACK, TIMER_SPOTLIGHT_COPY_FEEDBACK,
 };
 use crate::app::workers::{spawn_compare_worker, TranslateJob, WorkerCmd};
-use crate::core::config::{save_preferences, DisplaySettings, ModelProfile};
+use crate::core::config::{save_preferences, ModelProfile};
 use crate::core::glossary::Glossary;
 use crate::core::languages::{is_single_word, is_word, language_label};
-use crate::core::markdown::render_translation_markdown;
-use crate::core::preview_html::build_render_message_json;
 use crate::core::prompt::{
     build_word_card_prompt_template, build_word_deep_prompt_template, PolishMode,
 };
@@ -22,22 +20,15 @@ use crate::platform::mouse_hook::MouseEvent;
 use crate::platform::theme::{application_name, monitor_at, open_shell_target};
 use crate::platform::tray::{TrayEvent, TrayQuickEvent};
 use crate::ui::dialogs::{
-    open_aligned_reading, open_compare_dialog_with_events, open_source_editor, CompareEvent,
-    CompareUpdate, PreviewDialog,
+    open_aligned_reading, open_compare_dialog_with_preview, open_source_editor, CompareUpdate,
 };
 use crate::ui::main_window::{MainAction, SettingsSection};
 use crate::ui::overlay::OverlayCaptureKind;
-use crate::ui::palette::Palette;
 use crate::ui::popup::PopupAction;
 use crate::ui::quick_bar::QuickBarEvent;
 use crate::ui::snip_pin::{copy_bgra_to_clipboard, SnipPinEvent};
 use crate::ui::spotlight::SpotlightEvent;
-use crate::ui::webview_preview::{
-    build_preview_theme_json, is_allowed_external_url, AssetResolver, WebViewEnvHub,
-};
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, SetTimer, WindowFromPoint};
@@ -548,12 +539,6 @@ impl App {
                     );
                 }
             }
-            PopupAction::OpenPreview {
-                title,
-                raw_markdown,
-            } => {
-                self.open_standalone_preview(&title, &raw_markdown, false);
-            }
             PopupAction::OpenExternalUrl(url) => {
                 let _ = open_shell_target(&url);
             }
@@ -756,10 +741,6 @@ impl App {
                     }
                 }
             }
-            SpotlightEvent::OpenPreview { raw_markdown } => {
-                self.spotlight.hide();
-                self.open_standalone_preview("聚光灯快译 · 预览", &raw_markdown, false);
-            }
             SpotlightEvent::OpenExternalUrl(url) => {
                 let _ = open_shell_target(&url);
             }
@@ -934,7 +915,6 @@ impl App {
                     && !self.spotlight.contains_hwnd(pt_hwnd)
                     && !self.quick_bar_contains_point(x, y)
                     && !self.quick_bar_contains_hwnd(pt_hwnd)
-                    && !self.preview_dialog_contains_hwnd(pt_hwnd)
                 {
                     self.cancel_popup_job();
                     self.popup.dismiss();
@@ -952,25 +932,6 @@ impl App {
                 self.uia.probe_hover(serial, hwnd, x, y);
             }
         }
-    }
-
-    pub(super) fn open_standalone_preview(
-        &self,
-        title: &str,
-        raw_markdown: &str,
-        streaming: bool,
-    ) {
-        open_standalone_preview_shared(
-            &self.preview_dialog,
-            self.main_win.hwnd(),
-            &self.webview_env_hub,
-            &self.preview_asset_resolver,
-            self.palette,
-            &self.display,
-            title,
-            raw_markdown,
-            streaming,
-        );
     }
 
     pub(super) fn open_compare_review(&mut self, from_popup: bool) {
@@ -1023,18 +984,12 @@ impl App {
         let last_selected_cb = Arc::clone(&last_selected);
 
         let owner = self.visible_modal_owner();
-        let preview_slot_cb = Rc::clone(&self.preview_dialog);
-        let preview_main_hwnd = self.main_win.hwnd();
-        let preview_hub_cb = self.webview_env_hub.clone();
-        let preview_resolver_cb = Arc::clone(&self.preview_asset_resolver);
-        let preview_palette_cb = self.palette;
-        let preview_display_cb = self.display.clone();
 
         self.compare_review_open = true;
         unsafe {
             let _ = KillTimer(self.main_win.hwnd(), TIMER_IDLE_UNLOAD);
         }
-        let adopted = open_compare_dialog_with_events(
+        let adopted = open_compare_dialog_with_preview(
             owner,
             &source_text,
             &active_name,
@@ -1042,6 +997,11 @@ impl App {
             &all_profiles,
             &initial_review_profile,
             self.palette,
+            self.display.clone(),
+            Some((
+                self.webview_env_hub.clone(),
+                Arc::clone(&self.preview_asset_resolver),
+            )),
             move |profile_name, cancel, tx| {
                 if let Ok(mut g) = last_selected_cb.lock() {
                     *g = profile_name.clone();
@@ -1061,24 +1021,6 @@ impl App {
                     cancel,
                     tx,
                 );
-            },
-            move |cev| match cev {
-                CompareEvent::OpenPreview {
-                    title,
-                    raw_markdown,
-                } => {
-                    open_standalone_preview_shared(
-                        &preview_slot_cb,
-                        preview_main_hwnd,
-                        &preview_hub_cb,
-                        &preview_resolver_cb,
-                        preview_palette_cb,
-                        &preview_display_cb,
-                        &title,
-                        &raw_markdown,
-                        false,
-                    );
-                }
             },
         );
 
@@ -1132,64 +1074,6 @@ impl App {
                 });
                 self.maybe_auto_preview_main_result(&rt.text, false);
             }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn open_standalone_preview_shared(
-    slot: &Rc<RefCell<Option<PreviewDialog>>>,
-    clipboard_owner_hwnd: HWND,
-    env_hub: &WebViewEnvHub,
-    asset_resolver: &AssetResolver,
-    palette: Palette,
-    display: &DisplaySettings,
-    title: &str,
-    raw_markdown: &str,
-    streaming: bool,
-) {
-    let mut created_now = false;
-    {
-        let Ok(mut guard) = slot.try_borrow_mut() else {
-            return;
-        };
-        if guard.is_none() {
-            let owner_raw = clipboard_owner_hwnd.0 as isize;
-            let on_copy: Box<dyn Fn(&str)> = Box::new(move |raw: &str| {
-                let _ = copy_formatted_text(HWND(owner_raw as _), &RichText::plain(raw));
-            });
-            let on_url: Box<dyn Fn(&str)> = Box::new(|url: &str| {
-                if is_allowed_external_url(url) {
-                    let _ = open_shell_target(url);
-                }
-            });
-            match PreviewDialog::new(
-                windows::Win32::Foundation::HINSTANCE::default(),
-                env_hub.clone(),
-                Arc::clone(asset_resolver),
-                palette,
-                display.clone(),
-                on_copy,
-                on_url,
-            ) {
-                Ok(dlg) => {
-                    *guard = Some(dlg);
-                    created_now = true;
-                }
-                Err(_) => return,
-            }
-        }
-    }
-
-    let render_json = build_render_message_json(raw_markdown, streaming);
-    let fallback_rich = render_translation_markdown(raw_markdown, streaming);
-    let theme_json = build_preview_theme_json(palette, display);
-    if let Ok(guard) = slot.try_borrow() {
-        if let Some(ref dlg) = *guard {
-            if created_now {
-                dlg.set_theme(palette, &theme_json);
-            }
-            dlg.open_or_update(title, raw_markdown, &render_json, &fallback_rich, streaming);
         }
     }
 }

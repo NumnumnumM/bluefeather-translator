@@ -107,8 +107,6 @@ pub enum SpotlightEvent {
     OpenWordCard { word: String, target: String },
     /// User clicked `朗读` / `停止` to toggle TTS playback.
     ToggleSpeak { text: String },
-    /// User clicked `预览` to inspect rich Markdown/LaTeX in the standalone Preview window.
-    OpenPreview { raw_markdown: String },
     /// User clicked an external `http(s)/mailto:` link inside the in-place preview pane.
     OpenExternalUrl(String),
     /// User clicked a code-block copy button inside the in-place preview pane.

@@ -116,10 +116,6 @@ pub enum PopupAction {
     ToggleSpeech,
     CompareReview,
     Polish(String),
-    OpenPreview {
-        title: String,
-        raw_markdown: String,
-    },
     OpenExternalUrl(String),
     PreviewCopyText(String),
 }

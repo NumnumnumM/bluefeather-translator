@@ -27,7 +27,6 @@ use crate::platform::speech::Speech;
 use crate::platform::theme::sync_app_theme_mode;
 use crate::platform::tray::TrayIcon;
 use crate::platform::winhttp::ProxyMode;
-use crate::ui::dialogs::PreviewDialog;
 use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection};
 use crate::ui::overlay::{close_screen_overlay, is_overlay_active};
 use crate::ui::palette::Palette;
@@ -155,11 +154,6 @@ impl App {
         self.snip_pins.close_all();
         if let Some(qb) = self.quick_bar.take() {
             qb.destroy();
-        }
-        if let Ok(mut slot) = self.preview_dialog.try_borrow_mut() {
-            if let Some(dlg) = slot.take() {
-                dlg.destroy();
-            }
         }
         self.main_win.destroy_previews();
         self.main_win.hide();
@@ -297,7 +291,6 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let webview_env_hub = WebViewEnvHub::new(app_data_dir().join("webview2"));
     let preview_asset_resolver = build_embedded_asset_resolver();
     let webview2_version = initial_view.webview2_version.clone();
-    let preview_dialog: Rc<RefCell<Option<PreviewDialog>>> = Rc::new(RefCell::new(None));
 
     let main_win = MainWindow::create(initial_view, move |act| {
         if matches!(act, MainAction::DrainAppEvents) {
@@ -465,7 +458,6 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         webview_env_hub,
         preview_asset_resolver,
         webview2_version,
-        preview_dialog,
         main_result_preview_user_override: None,
         tray,
         hotkeys,
@@ -525,6 +517,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
 
     app.borrow().sync_main_view();
     app.borrow().refresh_quick_bar_fullscreen();
+    app.borrow().sync_popup_mouse_dispatch();
     if let Some(warn) = hotkey_startup_warning {
         app.borrow().set_main_status(&warn, true, false);
     }
@@ -560,6 +553,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
                 };
                 app_d.borrow_mut().handle_event(ev);
             }
+            app_d.borrow().sync_popup_mouse_dispatch();
             in_d.set(false);
         }));
     }
@@ -580,15 +574,13 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
                 let overlay_on = is_overlay_active();
                 if !overlay_on
-                    && crate::ui::dialogs::preview::handle_escape_for_any_preview_hwnd(msg.hwnd)
-                {
-                    continue;
-                }
-                if !overlay_on
-                    && app
-                        .try_borrow()
-                        .ok()
-                        .is_some_and(|a| a.popup.handle_escape_for_hwnd(msg.hwnd))
+                    && app.try_borrow().ok().is_some_and(|a| {
+                        let handled = a.popup.handle_escape_for_hwnd(msg.hwnd);
+                        if handled {
+                            a.sync_popup_mouse_dispatch();
+                        }
+                        handled
+                    })
                 {
                     continue;
                 }

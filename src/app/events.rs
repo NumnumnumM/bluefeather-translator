@@ -339,7 +339,6 @@ impl App {
                 && !self.snip_pins.contains_hwnd(fg_hwnd)
                 && !self.spotlight.contains_hwnd(fg_hwnd)
                 && !self.quick_bar_contains_hwnd(fg_hwnd)
-                && !self.preview_dialog_contains_hwnd(fg_hwnd)
             {
                 self.cancel_popup_job();
                 self.popup.dismiss();

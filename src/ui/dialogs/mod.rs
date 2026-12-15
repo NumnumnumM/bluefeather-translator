@@ -10,15 +10,12 @@ mod interaction;
 mod message;
 mod model_manager;
 mod model_picker;
-pub mod preview;
 mod updater;
 mod vocab;
 
 pub use aligned::open_aligned_reading;
 pub use basic::{open_profile_name_dialog, open_prompt_dialog, open_source_editor};
-pub use compare::{
-    open_compare_dialog_with_events, open_compare_dialog_with_preview, CompareEvent, CompareUpdate,
-};
+pub use compare::{open_compare_dialog_with_preview, CompareUpdate};
 pub use glossary::open_glossary_dialog;
 pub use history::open_history_dialog;
 pub use host::{
@@ -32,7 +29,6 @@ pub use interaction::{
 pub use message::{confirm_yes_no, show_error, show_info};
 pub use model_manager::open_model_manager_dialog;
 pub use model_picker::open_cloud_model_picker_dialog;
-pub use preview::PreviewDialog;
 pub use updater::{
     open_update_dialog, open_update_mirror_dialog, open_update_status_dialog, short_mirror_label,
     UpdateDialogOutcome, UpdateStatusAction, UpdateStatusKind,

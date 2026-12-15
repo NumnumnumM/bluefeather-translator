@@ -1020,15 +1020,6 @@ pub(super) fn run_fluent_dialog<F>(
                     continue;
                 }
             }
-            // Route Esc inside an open sibling PreviewDialog (e.g. opened from CompareDialog)
-            // cleanly to PreviewDialog without closing the underlying modal dialog.
-            if msg.message == WM_KEYDOWN
-                && msg.wParam.0 == VK_ESCAPE.0 as usize
-                && !belongs_to_modal
-                && super::preview::handle_escape_for_any_preview_hwnd(msg.hwnd)
-            {
-                continue;
-            }
             if belongs_to_modal && (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
                 let vk = msg.wParam.0 as u32;
                 let mut extracted: Option<Box<dyn FluentDialogModel>> = None;

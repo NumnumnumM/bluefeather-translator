@@ -450,7 +450,7 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
     );
 
     // Also verify SelectionPopup activates in-place preview directly inside the original popup
-    // without spawning a separate OpenPreview window action.
+    // without spawning any external popup action.
     let popup_actions = Rc::new(RefCell::new(Vec::new()));
     let act_cb = Rc::clone(&popup_actions);
     let popup = SelectionPopup::create(
@@ -498,11 +498,8 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
     assert!(popup.set_preview_active(true));
     assert!(popup.is_preview_active());
     assert!(
-        !popup_actions
-            .borrow()
-            .iter()
-            .any(|a| matches!(a, bluefeather_translator::ui::popup::PopupAction::OpenPreview { .. })),
-        "In-place popup preview must not emit separate OpenPreview window action"
+        popup_actions.borrow().is_empty(),
+        "In-place popup preview toggle must not emit external popup actions"
     );
     popup.dismiss();
     unsafe {
@@ -571,66 +568,6 @@ A &= \\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}\n\
         !non_math_html.contains("bf-math"),
         "non-math env should not become bf-math: {non_math_html}"
     );
-}
-
-#[test]
-fn preview_dialog_escape_routes_from_child_richedit_and_hidden_guard_holds() {
-    use bluefeather_translator::ui::dialogs::preview::{
-        handle_escape_for_any_preview_hwnd, PreviewDialog,
-    };
-    use windows::Win32::Foundation::{HINSTANCE, HWND};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetWindow, PeekMessageW, TranslateMessage, GW_CHILD, MSG, PM_REMOVE,
-    };
-
-    let pump = || unsafe {
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    };
-
-    let tmp_udf = TempDir::new("preview-esc");
-    let hub = WebViewEnvHub::new(tmp_udf.0.clone());
-    let resolver = build_embedded_asset_resolver();
-    let dlg = PreviewDialog::new(
-        HINSTANCE::default(),
-        hub,
-        resolver,
-        Palette::for_dark(true),
-        DisplaySettings::default(),
-        Box::new(|_| {}),
-        Box::new(|_| {}),
-    )
-    .expect("create PreviewDialog");
-
-    let root_hwnd = dlg.hwnd();
-    let child_hwnd = unsafe { GetWindow(root_hwnd, GW_CHILD).unwrap_or_default() };
-    assert!(!child_hwnd.0.is_null(), "PreviewDialog should have fallback_box child HWND");
-    assert!(dlg.contains_hwnd(child_hwnd));
-
-    // Hidden dialog must NOT consume Esc
-    assert!(!handle_escape_for_any_preview_hwnd(child_hwnd));
-    assert!(!dlg.handle_escape_for_hwnd(child_hwnd));
-
-    // Open dialog, then Esc from child RichEdit HWND must hide PreviewDialog cleanly
-    let raw = "$$a^2 + b^2 = c^2$$";
-    let render_json = build_render_message_json(raw, false);
-    let fallback = render_translation_markdown(raw, false);
-    dlg.open_or_update("测试预览", raw, &render_json, &fallback, false);
-    pump();
-    assert!(dlg.is_visible());
-
-    assert!(
-        handle_escape_for_any_preview_hwnd(child_hwnd),
-        "Esc from PreviewDialog child RichEdit must hide PreviewDialog"
-    );
-    pump();
-    assert!(!dlg.is_visible(), "PreviewDialog must be hidden after Esc");
-
-    dlg.destroy();
-    pump();
 }
 
 #[test]

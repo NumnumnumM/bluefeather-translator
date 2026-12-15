@@ -14,7 +14,7 @@ use crate::core::languages::is_single_word;
 use crate::core::local_engine::{LocalEngine, MODEL_FILE};
 use crate::core::local_ocr_engine::LocalOcrEngine;
 use crate::core::markdown::{
-    has_complex_formula_or_table, has_markdown_syntax, render_translation_markdown,
+    has_complex_formula_or_table, render_translation_markdown_if_needed,
 };
 use crate::core::prompt::{compose_effective_prompt, PolishMode};
 use crate::core::rich_text::RichText;
@@ -24,12 +24,12 @@ use crate::platform::double_tap::DoubleTapHook;
 use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::hotkeys::{HotkeyAction, HotkeyManager};
 use crate::platform::lifecycle::StartupRegistration;
-use crate::platform::mouse_hook::{MouseEvent, MouseHook};
+use crate::platform::mouse_hook::{set_popup_dispatch_active, MouseEvent, MouseHook};
 use crate::platform::screenshot::MonitorSnapshotBgra;
 use crate::platform::speech::Speech;
 use crate::platform::theme::is_system_dark_mode;
 use crate::platform::tray::{TrayEvent, TrayIcon, TrayQuickEvent};
-use crate::ui::dialogs::{open_vocab_review_dialog, PreviewDialog};
+use crate::ui::dialogs::open_vocab_review_dialog;
 use crate::ui::main_window::{MainAction, MainWindow, WM_APP_EVENT};
 use crate::ui::overlay::OverlayCaptureKind;
 use crate::ui::palette::Palette;
@@ -39,8 +39,7 @@ use crate::ui::quick_bar::{
 };
 use crate::ui::snip_pin::{SnipPinEvent, SnipPinManager};
 use crate::ui::spotlight::{SpotlightBar, SpotlightEvent};
-use crate::ui::webview_preview::{build_preview_theme_json, AssetResolver, WebViewEnvHub};
-use std::cell::RefCell;
+use crate::ui::webview_preview::{AssetResolver, WebViewEnvHub};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -483,7 +482,6 @@ pub(super) struct App {
     pub(super) webview_env_hub: WebViewEnvHub,
     pub(super) preview_asset_resolver: AssetResolver,
     pub(super) webview2_version: Option<String>,
-    pub(super) preview_dialog: Rc<RefCell<Option<PreviewDialog>>>,
     pub(super) main_result_preview_user_override: Option<bool>,
     pub(super) tray: Option<TrayIcon>,
     pub(super) hotkeys: Option<HotkeyManager>,
@@ -629,13 +627,6 @@ impl App {
             .complete(&RichText::plain(message), true, "", false, Some(heading));
     }
 
-    pub(super) fn preview_dialog_contains_hwnd(&self, hwnd: HWND) -> bool {
-        self.preview_dialog
-            .try_borrow()
-            .ok()
-            .is_some_and(|slot| slot.as_ref().is_some_and(|dlg| dlg.contains_hwnd(hwnd)))
-    }
-
     pub(super) fn quick_bar_contains_hwnd(&self, hwnd: HWND) -> bool {
         self.quick_bar
             .as_ref()
@@ -668,11 +659,6 @@ impl App {
         for raw in self.snip_pins.hwnds() {
             push_non_null(HWND(raw as _));
         }
-        if let Ok(slot) = self.preview_dialog.try_borrow() {
-            if let Some(ref dlg) = *slot {
-                push_non_null(dlg.hwnd());
-            }
-        }
         out
     }
 
@@ -693,6 +679,12 @@ impl App {
                 side_button_enabled(&self.preferences.mouse_xbutton2_action),
             );
         }
+    }
+
+    /// Gate low-level mouse-hook left-button dispatch so idle global clicks skip
+    /// waking the main thread ONLY when selection-popup is disabled AND no popup/badge is visible.
+    pub(super) fn sync_popup_mouse_dispatch(&self) {
+        set_popup_dispatch_active(self.preferences.popup_enabled || self.popup.is_visible());
     }
 
     pub(super) fn set_quick_bar_enabled(&mut self, enabled: bool) {
@@ -738,24 +730,6 @@ impl App {
 
     pub(super) fn dispatch_quick_action_code(&mut self, code: &str) {
         self.dispatch_quick_action(parse_quick_action(code));
-    }
-
-    pub(super) fn sync_preview_dialog_theme(&self) {
-        if let Ok(slot) = self.preview_dialog.try_borrow() {
-            if let Some(ref dlg) = *slot {
-                let theme_json = build_preview_theme_json(self.palette, &self.display);
-                dlg.set_theme(self.palette, &theme_json);
-            }
-        }
-    }
-
-    pub(super) fn sync_preview_dialog_display(&self) {
-        if let Ok(slot) = self.preview_dialog.try_borrow() {
-            if let Some(ref dlg) = *slot {
-                let theme_json = build_preview_theme_json(self.palette, &self.display);
-                dlg.set_display(self.display.clone(), &theme_json);
-            }
-        }
     }
 
     pub(super) fn reset_main_result_preview(&mut self) {
@@ -1089,7 +1063,6 @@ impl App {
         if let Some(ref qb) = self.quick_bar {
             qb.set_theme(self.palette);
         }
-        self.sync_preview_dialog_theme();
         self.sync_main_view();
     }
 
@@ -1117,19 +1090,7 @@ pub(super) fn format_regular_markdown(
     if !enabled {
         return raw.clone();
     }
-    // Common path (all streaming chunks and plain translations): call
-    // `render_translation_markdown` directly so `has_markdown_syntax` is scanned
-    // once instead of twice.
-    if raw.spans.is_empty() {
-        return render_translation_markdown(&raw.text, is_streaming);
-    }
-    // UIA rich text with attached inline spans: preserve original spans unless
-    // Markdown/LaTeX syntax is actually present.
-    if has_markdown_syntax(&raw.text) {
-        render_translation_markdown(&raw.text, is_streaming)
-    } else {
-        raw.clone()
-    }
+    render_translation_markdown_if_needed(&raw.text, is_streaming).unwrap_or_else(|| raw.clone())
 }
 
 pub(super) fn shorten_label(s: &str, max_chars: usize) -> String {

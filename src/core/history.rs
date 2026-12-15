@@ -399,18 +399,6 @@ pub enum VocabFilter {
     All,
     Learning,
     Mastered,
-    /// Legacy alias matching unmastered (`mastered == 0`) rows; kept for backwards compatibility.
-    Unmastered,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VocabCard {
-    pub id: i64,
-    pub word: String,
-    pub definition: String,
-    pub target: String,
-    pub mastered: bool,
-    pub created_at: String,
 }
 
 /// Full SM-2 spaced repetition vocabulary card stored in the dedicated `vocab_cards` table.
@@ -438,18 +426,6 @@ impl SrsVocabCard {
             &self.card_payload
         } else {
             &self.definition
-        }
-    }
-
-    /// Convert into the legacy `VocabCard` representation (e.g. for `export_anki_tsv`).
-    pub fn to_legacy_vocab_card(&self) -> VocabCard {
-        VocabCard {
-            id: self.id,
-            word: self.term.clone(),
-            definition: self.effective_payload().to_string(),
-            target: self.target_lang.clone(),
-            mastered: self.mastered,
-            created_at: unix_to_iso8601(self.created_at),
         }
     }
 }
@@ -1289,87 +1265,6 @@ impl HistoryStore {
         conn.exec("DELETE FROM history")
     }
 
-    pub fn list_vocab_cards(&self, filter: VocabFilter) -> Result<Vec<VocabCard>, String> {
-        let conn = self.conn.lock().unwrap();
-        let sql = match filter {
-            VocabFilter::All => {
-                "SELECT id, source, result, target, mastered, created_at
-                 FROM history
-                 WHERE kind IN ('word', 'word_card')
-                 ORDER BY id DESC"
-            }
-            VocabFilter::Unmastered | VocabFilter::Learning | VocabFilter::Due => {
-                "SELECT id, source, result, target, mastered, created_at
-                 FROM history
-                 WHERE kind IN ('word', 'word_card') AND mastered = 0
-                 ORDER BY id DESC"
-            }
-            VocabFilter::Mastered => {
-                "SELECT id, source, result, target, mastered, created_at
-                 FROM history
-                 WHERE kind IN ('word', 'word_card') AND mastered != 0
-                 ORDER BY id DESC"
-            }
-        };
-        let stmt = conn.prepare(sql)?;
-        let mut cards = Vec::new();
-        while stmt.step()? {
-            cards.push(VocabCard {
-                id: stmt.col_i64(0),
-                word: stmt.col_str(1),
-                definition: stmt.col_str(2),
-                target: stmt.col_str(3),
-                mastered: stmt.col_i64(4) != 0,
-                created_at: stmt.col_str(5),
-            });
-        }
-        Ok(cards)
-    }
-
-    pub fn set_mastered(&self, id: i64, mastered: bool) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        let now = now_unix_secs();
-        conn.in_transaction(|| {
-            let stmt = conn.prepare("UPDATE history SET mastered = ? WHERE id = ?")?;
-            stmt.bind_i64(1, if mastered { 1 } else { 0 })?;
-            stmt.bind_i64(2, id)?;
-            stmt.step()?;
-            drop(stmt);
-
-            // Keep linked `vocab_cards` row in sync with legacy mastered toggles.
-            if mastered {
-                let due_at = now.saturating_add(i64::from(MASTERED_INTERVAL_DAYS) * SECS_PER_DAY);
-                let sync = conn.prepare(
-                    "UPDATE vocab_cards
-                     SET mastered = 1,
-                         interval_days = MAX(interval_days, ?),
-                         due_at = MAX(due_at, ?),
-                         updated_at = ?
-                     WHERE source_translation_id = ?",
-                )?;
-                sync.bind_i64(1, i64::from(MASTERED_INTERVAL_DAYS))?;
-                sync.bind_i64(2, due_at)?;
-                sync.bind_i64(3, now)?;
-                sync.bind_i64(4, id)?;
-                sync.step()?;
-            } else {
-                let sync = conn.prepare(
-                    "UPDATE vocab_cards
-                     SET mastered = 0,
-                         interval_days = 0,
-                         due_at = MIN(due_at, ?),
-                         updated_at = ?
-                     WHERE source_translation_id = ?",
-                )?;
-                sync.bind_i64(1, now)?;
-                sync.bind_i64(2, now)?;
-                sync.bind_i64(3, id)?;
-                sync.step()?;
-            }
-            Ok(())
-        })
-    }
-
     /// Look up the latest cached Word Card in SQLite (case-insensitive on trimmed term + target)
     /// for 0ms instant Word Card display. Returns `(record_id, raw_definition, favourite)`.
     pub fn find_cached_word_card(
@@ -1444,23 +1339,6 @@ impl HistoryStore {
             let _ = upd.step();
         }
         Ok(())
-    }
-
-    /// Return `(total, mastered)` counts for vocabulary word cards.
-    pub fn vocab_stats(&self) -> Result<(usize, usize), String> {
-        let conn = self.conn.lock().unwrap();
-        let stmt = conn.prepare(
-            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN mastered != 0 THEN 1 ELSE 0 END), 0)
-             FROM history
-             WHERE kind IN ('word', 'word_card')",
-        )?;
-        if stmt.step()? {
-            let total = stmt.col_i64(0).max(0) as usize;
-            let mastered = stmt.col_i64(1).max(0) as usize;
-            Ok((total, mastered))
-        } else {
-            Ok((0, 0))
-        }
     }
 
     /// Fetch both cached rich result and aligned segments in ONE single lock/query!
@@ -1594,9 +1472,7 @@ impl HistoryStore {
         let conn = self.conn.lock().unwrap();
         let (where_filter, order_by, bind_now) = match filter {
             VocabFilter::Due => ("due_at <= ?", "due_at ASC, id DESC", true),
-            VocabFilter::Learning | VocabFilter::Unmastered => {
-                ("mastered = 0", "due_at ASC, id DESC", false)
-            }
+            VocabFilter::Learning => ("mastered = 0", "due_at ASC, id DESC", false),
             VocabFilter::Mastered => ("mastered != 0", "updated_at DESC, id DESC", false),
             VocabFilter::All => (
                 "1 = 1",
@@ -2146,17 +2022,17 @@ fn sanitize_anki_tag(raw: &str) -> String {
     out
 }
 
-/// Export vocabulary cards as an Anki-compatible UTF-8 TSV file (no BOM) with
+/// Export SM-2 `SrsVocabCard` entries as an Anki-compatible UTF-8 TSV file (no BOM) with
 /// `#separator:tab` and `#html:false` headers, sanitized fields, and atomic writes.
-pub fn export_anki_tsv(path: &Path, cards: &[VocabCard]) -> Result<usize, String> {
+pub fn export_srs_anki_tsv(path: &Path, cards: &[SrsVocabCard]) -> Result<usize, String> {
     let mut out = String::with_capacity(cards.len() * 96 + 64);
     out.push_str("#separator:tab\n#html:false\n#tags column:3\n");
     for card in cards {
-        let (raw_front, raw_back) = format_word_card_anki(&card.word, &card.definition);
+        let (raw_front, raw_back) = format_word_card_anki(&card.term, card.effective_payload());
         let front = sanitize_anki_field(&raw_front);
         let back = sanitize_anki_field(&raw_back);
         let mut tags = vec!["bluefeather".to_string()];
-        let tgt = sanitize_anki_tag(&card.target);
+        let tgt = sanitize_anki_tag(&card.target_lang);
         if !tgt.is_empty() {
             tags.push(format!("lang:{tgt}"));
         }
@@ -2173,12 +2049,6 @@ pub fn export_anki_tsv(path: &Path, cards: &[VocabCard]) -> Result<usize, String
     atomic_write_bytes(path, out.as_bytes())
         .map_err(|e| format!("无法写入 Anki 导出文件：{e}"))?;
     Ok(cards.len())
-}
-
-/// Export SM-2 `SrsVocabCard` entries as an Anki-compatible UTF-8 TSV file (no BOM).
-pub fn export_srs_anki_tsv(path: &Path, cards: &[SrsVocabCard]) -> Result<usize, String> {
-    let legacy: Vec<VocabCard> = cards.iter().map(SrsVocabCard::to_legacy_vocab_card).collect();
-    export_anki_tsv(path, &legacy)
 }
 
 #[cfg(test)]
@@ -2321,7 +2191,13 @@ mod tests {
 
             assert!(store.get(vocab_word).unwrap().is_some(), "unfavourited word evicted");
             assert!(store.get(vocab_card).unwrap().is_some(), "unfavourited word_card evicted");
-            assert_eq!(store.list_vocab_cards(VocabFilter::All).unwrap().len(), 2);
+            assert_eq!(
+                store
+                    .list_srs_vocab_cards(VocabFilter::All, "", now_unix_secs(), 100)
+                    .unwrap()
+                    .len(),
+                2
+            );
 
             let regular_rows = store.search("", false, Some("translation"), 100).unwrap();
             assert_eq!(regular_rows.len(), 5);
@@ -2371,7 +2247,8 @@ mod tests {
                 .expect("new translation must NOT be evicted when >= 1000 favourites exist");
             assert_eq!(store.get(fresh_id).unwrap().unwrap().source.text, "brand new sentence");
             assert_eq!(store.get(vocab_id).unwrap().unwrap().source.text, "ubiquitous");
-            assert_eq!(store.vocab_stats().unwrap(), (1, 0));
+            let stats = store.vocab_srs_stats(now_unix_secs());
+            assert_eq!((stats.total, stats.mastered), (1, 0));
         }
         let _ = fs::remove_dir_all(fav_db.parent().unwrap());
     }
