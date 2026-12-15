@@ -493,17 +493,27 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
         pref.tm_enabled = b;
     }
     if let Some(s) = obj.get("tray_left_click").and_then(|v| v.as_str()) {
-        if matches!(
+        if s == "open_main" {
+            pref.tray_left_click = "open".to_string();
+        } else if matches!(
             s,
-            "open" | "screenshot" | "ocr_formula" | "ocr_only" | "spotlight"
+            "open" | "screenshot" | "ocr_formula" | "pin_screenshot" | "ocr_only" | "spotlight"
         ) {
             pref.tray_left_click = s.to_string();
         }
     }
     if let Some(s) = obj.get("tray_middle_click").and_then(|v| v.as_str()) {
-        if matches!(
+        if s == "open_main" {
+            pref.tray_middle_click = "open".to_string();
+        } else if matches!(
             s,
-            "open" | "screenshot" | "ocr_formula" | "ocr_only" | "spotlight" | "none"
+            "open"
+                | "screenshot"
+                | "ocr_formula"
+                | "pin_screenshot"
+                | "ocr_only"
+                | "spotlight"
+                | "none"
         ) {
             pref.tray_middle_click = s.to_string();
         }
@@ -514,17 +524,26 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
         }
     }
     if let Some(s) = obj.get("double_tap_action").and_then(|v| v.as_str()) {
-        if matches!(s, "screenshot" | "ocr_formula" | "spotlight") {
+        if matches!(
+            s,
+            "screenshot" | "ocr_formula" | "pin_screenshot" | "spotlight"
+        ) {
             pref.double_tap_action = s.to_string();
         }
     }
     if let Some(s) = obj.get("mouse_xbutton1_action").and_then(|v| v.as_str()) {
-        if matches!(s, "none" | "screenshot" | "ocr_formula" | "spotlight") {
+        if matches!(
+            s,
+            "none" | "screenshot" | "ocr_formula" | "pin_screenshot" | "spotlight"
+        ) {
             pref.mouse_xbutton1_action = s.to_string();
         }
     }
     if let Some(s) = obj.get("mouse_xbutton2_action").and_then(|v| v.as_str()) {
-        if matches!(s, "none" | "screenshot" | "ocr_formula" | "spotlight") {
+        if matches!(
+            s,
+            "none" | "screenshot" | "ocr_formula" | "pin_screenshot" | "spotlight"
+        ) {
             pref.mouse_xbutton2_action = s.to_string();
         }
     }

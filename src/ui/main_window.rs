@@ -101,6 +101,57 @@ const FONT_CHOICES: &[(&str, &str)] = &[
     ("Consolas", "Consolas"),
 ];
 
+const TRAY_LEFT_CLICK_CHOICES: &[(&str, &str)] = &[
+    ("open", "打开主窗口"),
+    ("screenshot", "截屏翻译"),
+    ("ocr_formula", "公式识别"),
+    ("pin_screenshot", "截屏贴图"),
+    ("spotlight", "聚光灯"),
+    ("ocr_only", "截屏识字"),
+];
+
+const TRAY_MIDDLE_CLICK_CHOICES: &[(&str, &str)] = &[
+    ("screenshot", "截屏翻译"),
+    ("ocr_formula", "公式识别"),
+    ("pin_screenshot", "截屏贴图"),
+    ("spotlight", "聚光灯"),
+    ("open", "打开主窗口"),
+    ("ocr_only", "截屏识字"),
+    ("none", "无操作"),
+];
+
+const DOUBLE_TAP_MOD_CHOICES: &[(&str, &str)] = &[
+    ("none", "关闭"),
+    ("alt", "Alt × 2"),
+    ("ctrl", "Ctrl × 2"),
+    ("shift", "Shift × 2"),
+];
+
+const DOUBLE_TAP_ACTION_CHOICES: &[(&str, &str)] = &[
+    ("screenshot", "截屏翻译"),
+    ("ocr_formula", "公式识别"),
+    ("pin_screenshot", "截屏贴图"),
+    ("spotlight", "聚光灯"),
+];
+
+const MOUSE_XBUTTON_CHOICES: &[(&str, &str)] = &[
+    ("none", "无操作"),
+    ("screenshot", "截屏翻译"),
+    ("ocr_formula", "公式识别"),
+    ("pin_screenshot", "截屏贴图"),
+    ("spotlight", "聚光灯"),
+];
+
+const INTERACTION_CONTENT_BOTTOM_LOGICAL: f32 = 1248.0;
+
+fn choice_label<'a>(choices: &[(&str, &'a str)], code: &str, fallback: &'a str) -> &'a str {
+    choices
+        .iter()
+        .find(|&&(c, _)| c == code)
+        .map(|&(_, lbl)| lbl)
+        .unwrap_or(fallback)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSection {
     Model,
@@ -180,6 +231,15 @@ pub enum MainAction {
     SetUpdateMirror(String),
     EditCustomUpdateMirror,
     EditInteraction,
+    ToggleQuickBar,
+    ToggleQuickBarAutoHide,
+    ResetQuickBarPosition,
+    SetTrayLeftClick(String),
+    SetTrayMiddleClick(String),
+    SetDoubleTapModifier(String),
+    SetDoubleTapAction(String),
+    SetMouseXButton1Action(String),
+    SetMouseXButton2Action(String),
     TogglePopupEnabled,
     ToggleAutoWordCard,
     ToggleStartup,
@@ -287,6 +347,15 @@ enum MainHit {
     DownloadWebView2Btn,
     // Settings: Interaction
     EditRulesBtn,
+    ToggleQuickBar,
+    ToggleQuickBarAutoHide,
+    ResetQuickBarPosBtn,
+    TrayLeftClickPicker,
+    TrayMiddleClickPicker,
+    DoubleTapModPicker,
+    DoubleTapActionPicker,
+    MouseX1Picker,
+    MouseX2Picker,
     TogglePopup,
     ToggleAutoWordCard,
     ToggleStartup,
@@ -2065,8 +2134,13 @@ fn show_popup_menu_hwnd(hwnd: HWND, anchor: D2D_RECT_F, items: &[(String, bool)]
     }
 }
 
-fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 9] {
+fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 11] {
     [
+        (MainHit::ToggleQuickBar, st.preferences.quick_bar_enabled),
+        (
+            MainHit::ToggleQuickBarAutoHide,
+            st.preferences.quick_bar_auto_hide,
+        ),
         (MainHit::TogglePopup, st.preferences.popup_enabled),
         (
             MainHit::ToggleAutoWordCard,
@@ -3399,7 +3473,7 @@ fn settings_content_bottom_logical(st: &MainViewState, w_log: f32) -> f32 {
             }
         }
         SettingsSection::Display => 606.0,
-        SettingsSection::Interaction => 498.0,
+        SettingsSection::Interaction => INTERACTION_CONTENT_BOTTOM_LOGICAL,
         SettingsSection::Data => 696.0 + data_ocr_engine_extra_h_logical(cw_log),
         SettingsSection::About => 340.0 + (COMPONENTS.len() as f32) * 52.0 + 16.0 + 14.0 + 30.0 + 28.0,
     }
@@ -3576,7 +3650,10 @@ fn paint_settings_view(
     let (title, subtitle) = match st.section {
         SettingsSection::Model => ("模型与提示词", "选择本地 GGUF 模型或云端 OpenAI 接口，管理配置、提示词与术语表。"),
         SettingsSection::Display => ("显示与排版", "适用于主窗口和译文浮窗，修改后即时生效。"),
-        SettingsSection::Interaction => ("快捷键与启动", "管理全局快捷键、划词应用规则和开机自动启动。"),
+        SettingsSection::Interaction => (
+            "快捷键与启动",
+            "管理全局快捷键、悬浮快捷栏、托盘快捷点击与触发手势。",
+        ),
         SettingsSection::Data => ("记录与资源", "管理本地历史、翻译缓存、空闲模型释放和截屏 OCR 布局。"),
         SettingsSection::About => ("关于蓝羽翻译", "Windows 原生 Rust + Direct2D 高性能桌面翻译工具。"),
     };
@@ -4126,7 +4203,8 @@ fn paint_settings_view(
         }
 
         SettingsSection::Interaction => {
-            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 218.0 * sc + sy };
+            // Card 1: Global Hotkeys & App Rules
+            let c1 = D2D_RECT_F { left: cx, top: 92.0 * sc + sy, right: cx + cw, bottom: 236.0 * sc + sy };
             c.draw_card(c1, card_rad, pal.card, pal.border, pal.dark);
             c.draw_text("快捷键与应用规则", D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 16.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 38.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
             let sum1 = format!("划词  {}    ·    截屏  {}", st.interaction.selection.label(), st.interaction.screenshot.label());
@@ -4135,11 +4213,182 @@ fn paint_settings_view(
             c.draw_text(&sum1, D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 44.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 64.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
             c.draw_text(&sum2, D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 66.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 86.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
             c.draw_text(&sum3, D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 88.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 108.0 * sc }, 12.0 * sc, 0, 0, pal.muted, false);
-            let eb = D2D_RECT_F { left: c1.right - 18.0 * sc - 90.0 * sc, top: c1.top + 46.0 * sc, right: c1.right - 18.0 * sc, bottom: c1.top + 78.0 * sc };
+            c.draw_text("支持 F1–F11 单键直达（F12 为系统保留键）", D2D_RECT_F { left: c1.left + 18.0 * sc, top: c1.top + 112.0 * sc, right: c1.right - 126.0 * sc, bottom: c1.top + 130.0 * sc }, 11.0 * sc, 0, 0, pal.muted, false);
+            let eb = D2D_RECT_F { left: c1.right - 18.0 * sc - 90.0 * sc, top: c1.top + 56.0 * sc, right: c1.right - 18.0 * sc, bottom: c1.top + 88.0 * sc };
             c.draw_pill_button_fade(eb, "编辑规则", None, BtnStyle::Secondary, ht(MainHit::EditRulesBtn), pressed == Some(MainHit::EditRulesBtn), false, dpi, &pal);
             hits.push(HitBox { id: MainHit::EditRulesBtn, rect: eb, enabled: true });
 
-            let c2 = D2D_RECT_F { left: cx, top: 232.0 * sc + sy, right: cx + cw, bottom: 438.0 * sc + sy };
+            // Card 2: Bluefeather Floating Quick Bar
+            let c_qb = D2D_RECT_F { left: cx, top: 250.0 * sc + sy, right: cx + cw, bottom: 434.0 * sc + sy };
+            c.draw_card(c_qb, card_rad, pal.card, pal.border, pal.dark);
+            let reset_r = D2D_RECT_F { left: c_qb.right - 18.0 * sc - 120.0 * sc, top: c_qb.top + 10.0 * sc, right: c_qb.right - 18.0 * sc, bottom: c_qb.top + 38.0 * sc };
+            c.draw_text("羽蓝悬浮快捷栏", D2D_RECT_F { left: c_qb.left + 18.0 * sc, top: c_qb.top + 14.0 * sc, right: reset_r.left - 12.0 * sc, bottom: c_qb.top + 36.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
+            c.draw_pill_button_fade(reset_r, "重置快捷栏位置", None, BtnStyle::Secondary, ht(MainHit::ResetQuickBarPosBtn), pressed == Some(MainHit::ResetQuickBarPosBtn), false, dpi, &pal);
+            hits.push(HitBox { id: MainHit::ResetQuickBarPosBtn, rect: reset_r, enabled: true });
+            c.draw_line(c_qb.left + 18.0 * sc, c_qb.top + 48.0 * sc, c_qb.right - 18.0 * sc, c_qb.top + 48.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            draw_toggle_row(
+                c,
+                c_qb.left,
+                c_qb.right,
+                c_qb.top + 60.0 * sc,
+                "显示桌面悬浮快捷栏",
+                "桌面边缘悬浮快捷胶囊，一键直达常用功能。",
+                tt(MainHit::ToggleQuickBar, st.preferences.quick_bar_enabled),
+                MainHit::ToggleQuickBar,
+                sc,
+                &pal,
+                hits,
+            );
+            c.draw_line(c_qb.left + 18.0 * sc, c_qb.top + 114.0 * sc, c_qb.right - 18.0 * sc, c_qb.top + 114.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            draw_toggle_row(
+                c,
+                c_qb.left,
+                c_qb.right,
+                c_qb.top + 126.0 * sc,
+                "贴边自动隐身",
+                "贴近屏幕外沿自动收起为蓝羽光条，悬停展开。",
+                tt(MainHit::ToggleQuickBarAutoHide, st.preferences.quick_bar_auto_hide),
+                MainHit::ToggleQuickBarAutoHide,
+                sc,
+                &pal,
+                hits,
+            );
+
+            // Card 3: Taskbar Tray Quick Clicks
+            let c_tray = D2D_RECT_F { left: cx, top: 448.0 * sc + sy, right: cx + cw, bottom: 624.0 * sc + sy };
+            c.draw_card(c_tray, card_rad, pal.card, pal.border, pal.dark);
+            c.draw_text("任务栏托盘快捷点击", D2D_RECT_F { left: c_tray.left + 18.0 * sc, top: c_tray.top + 14.0 * sc, right: c_tray.right - 18.0 * sc, bottom: c_tray.top + 36.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
+            c.draw_line(c_tray.left + 18.0 * sc, c_tray.top + 46.0 * sc, c_tray.right - 18.0 * sc, c_tray.top + 46.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let left_lbl = format!("{} ▾", choice_label(TRAY_LEFT_CLICK_CHOICES, &st.preferences.tray_left_click, "打开主窗口"));
+            draw_selector_row(
+                c,
+                c_tray.left,
+                c_tray.right,
+                c_tray.top + 58.0 * sc,
+                "托盘左键单击",
+                "单击通知区域蓝羽图标时触发的动作。",
+                &left_lbl,
+                124.0 * sc,
+                MainHit::TrayLeftClickPicker,
+                ht(MainHit::TrayLeftClickPicker),
+                pressed == Some(MainHit::TrayLeftClickPicker),
+                sc,
+                dpi,
+                &pal,
+                hits,
+            );
+            c.draw_line(c_tray.left + 18.0 * sc, c_tray.top + 110.0 * sc, c_tray.right - 18.0 * sc, c_tray.top + 110.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let mid_lbl = format!("{} ▾", choice_label(TRAY_MIDDLE_CLICK_CHOICES, &st.preferences.tray_middle_click, "截屏翻译"));
+            draw_selector_row(
+                c,
+                c_tray.left,
+                c_tray.right,
+                c_tray.top + 122.0 * sc,
+                "托盘中键单击",
+                "中键点击通知区域蓝羽图标时触发。",
+                &mid_lbl,
+                124.0 * sc,
+                MainHit::TrayMiddleClickPicker,
+                ht(MainHit::TrayMiddleClickPicker),
+                pressed == Some(MainHit::TrayMiddleClickPicker),
+                sc,
+                dpi,
+                &pal,
+                hits,
+            );
+
+            // Card 4: Minimalist Trigger Gestures (Double-Tap Modifier + Mouse Side Buttons)
+            let c_gest = D2D_RECT_F { left: cx, top: 638.0 * sc + sy, right: cx + cw, bottom: 968.0 * sc + sy };
+            c.draw_card(c_gest, card_rad, pal.card, pal.border, pal.dark);
+            c.draw_text("极简触发手势", D2D_RECT_F { left: c_gest.left + 18.0 * sc, top: c_gest.top + 14.0 * sc, right: c_gest.right - 18.0 * sc, bottom: c_gest.top + 36.0 * sc }, 13.0 * sc, 2, 0, pal.ink, false);
+            c.draw_line(c_gest.left + 18.0 * sc, c_gest.top + 46.0 * sc, c_gest.right - 18.0 * sc, c_gest.top + 46.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let dt_mod_lbl = format!("{} ▾", choice_label(DOUBLE_TAP_MOD_CHOICES, &st.preferences.double_tap_modifier, "关闭"));
+            draw_selector_row(
+                c,
+                c_gest.left,
+                c_gest.right,
+                c_gest.top + 58.0 * sc,
+                "双击修饰键",
+                "连按两次修饰键触发；关闭时不装键盘钩子。",
+                &dt_mod_lbl,
+                124.0 * sc,
+                MainHit::DoubleTapModPicker,
+                ht(MainHit::DoubleTapModPicker),
+                pressed == Some(MainHit::DoubleTapModPicker),
+                sc,
+                dpi,
+                &pal,
+                hits,
+            );
+            c.draw_line(c_gest.left + 18.0 * sc, c_gest.top + 110.0 * sc, c_gest.right - 18.0 * sc, c_gest.top + 110.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let dt_act_lbl = format!("{} ▾", choice_label(DOUBLE_TAP_ACTION_CHOICES, &st.preferences.double_tap_action, "截屏翻译"));
+            draw_selector_row(
+                c,
+                c_gest.left,
+                c_gest.right,
+                c_gest.top + 122.0 * sc,
+                "双击触发动作",
+                "双击修饰键后执行的功能，全屏自动避让。",
+                &dt_act_lbl,
+                124.0 * sc,
+                MainHit::DoubleTapActionPicker,
+                ht(MainHit::DoubleTapActionPicker),
+                pressed == Some(MainHit::DoubleTapActionPicker),
+                sc,
+                dpi,
+                &pal,
+                hits,
+            );
+            c.draw_line(c_gest.left + 18.0 * sc, c_gest.top + 174.0 * sc, c_gest.right - 18.0 * sc, c_gest.top + 174.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let x1_lbl = format!("{} ▾", choice_label(MOUSE_XBUTTON_CHOICES, &st.preferences.mouse_xbutton1_action, "无操作"));
+            draw_selector_row(
+                c,
+                c_gest.left,
+                c_gest.right,
+                c_gest.top + 186.0 * sc,
+                "鼠标侧键 1 (X1)",
+                "鼠标后退侧键快捷动作，全屏自动放行。",
+                &x1_lbl,
+                124.0 * sc,
+                MainHit::MouseX1Picker,
+                ht(MainHit::MouseX1Picker),
+                pressed == Some(MainHit::MouseX1Picker),
+                sc,
+                dpi,
+                &pal,
+                hits,
+            );
+            c.draw_line(c_gest.left + 18.0 * sc, c_gest.top + 238.0 * sc, c_gest.right - 18.0 * sc, c_gest.top + 238.0 * sc, hairline_rgb, hairline_alpha, 1.0);
+            let x2_lbl = format!("{} ▾", choice_label(MOUSE_XBUTTON_CHOICES, &st.preferences.mouse_xbutton2_action, "无操作"));
+            draw_selector_row(
+                c,
+                c_gest.left,
+                c_gest.right,
+                c_gest.top + 250.0 * sc,
+                "鼠标侧键 2 (X2)",
+                "鼠标前进侧键快捷动作，全屏自动放行。",
+                &x2_lbl,
+                124.0 * sc,
+                MainHit::MouseX2Picker,
+                ht(MainHit::MouseX2Picker),
+                pressed == Some(MainHit::MouseX2Picker),
+                sc,
+                dpi,
+                &pal,
+                hits,
+            );
+            c.draw_text(
+                "设为「无操作」时 100% 透传，不影响浏览器前进/后退。",
+                D2D_RECT_F { left: c_gest.left + 18.0 * sc, top: c_gest.top + 298.0 * sc, right: c_gest.right - 18.0 * sc, bottom: c_gest.top + 318.0 * sc },
+                11.0 * sc,
+                0,
+                0,
+                pal.muted,
+                false,
+            );
+
+            // Card 5: Selection Popup & Launch on Startup
+            let c2 = D2D_RECT_F { left: cx, top: 982.0 * sc + sy, right: cx + cw, bottom: 1188.0 * sc + sy };
             c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
             draw_toggle_row(c, c2.left, c2.right, c2.top + 16.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", tt(MainHit::TogglePopup, st.preferences.popup_enabled), MainHit::TogglePopup, sc, &pal, hits);
             c.draw_line(c2.left + 18.0 * sc, c2.top + 70.0 * sc, c2.right - 18.0 * sc, c2.top + 70.0 * sc, hairline_rgb, hairline_alpha, 1.0);
@@ -4409,6 +4658,77 @@ fn draw_toggle_row(
     hits.push(HitBox {
         id: hit_id,
         rect: tr,
+        enabled: true,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_selector_row(
+    c: &mut Canvas<'_>,
+    left: f32,
+    right: f32,
+    top: f32,
+    title: &str,
+    desc: &str,
+    pill_label: &str,
+    pill_w: f32,
+    hit_id: MainHit,
+    hover_fade: f32,
+    pressed: bool,
+    sc: f32,
+    dpi: u32,
+    pal: &Palette,
+    hits: &mut Vec<HitBox<MainHit>>,
+) {
+    let pr = D2D_RECT_F {
+        left: right - 18.0 * sc - pill_w,
+        top: top + 5.0 * sc,
+        right: right - 18.0 * sc,
+        bottom: top + 35.0 * sc,
+    };
+    let text_right = (pr.left - 12.0 * sc).max(left + 18.0 * sc);
+    c.draw_text(
+        title,
+        D2D_RECT_F {
+            left: left + 18.0 * sc,
+            top,
+            right: text_right,
+            bottom: top + 22.0 * sc,
+        },
+        12.5 * sc,
+        2,
+        0,
+        pal.ink,
+        false,
+    );
+    c.draw_text(
+        desc,
+        D2D_RECT_F {
+            left: left + 18.0 * sc,
+            top: top + 22.0 * sc,
+            right: text_right,
+            bottom: top + 40.0 * sc,
+        },
+        11.0 * sc,
+        0,
+        0,
+        pal.muted,
+        false,
+    );
+    c.draw_pill_button_fade(
+        pr,
+        pill_label,
+        None,
+        BtnStyle::Secondary,
+        hover_fade,
+        pressed,
+        false,
+        dpi,
+        pal,
+    );
+    hits.push(HitBox {
+        id: hit_id,
+        rect: pr,
         enabled: true,
     });
 }
@@ -5387,6 +5707,51 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
 
             // Settings: Interaction & Data & About
             MainHit::EditRulesBtn => act = Some(MainAction::EditInteraction),
+            MainHit::ToggleQuickBar => act = Some(MainAction::ToggleQuickBar),
+            MainHit::ToggleQuickBarAutoHide => act = Some(MainAction::ToggleQuickBarAutoHide),
+            MainHit::ResetQuickBarPosBtn => act = Some(MainAction::ResetQuickBarPosition),
+            MainHit::TrayLeftClickPicker => {
+                let items: Vec<(String, bool)> = TRAY_LEFT_CLICK_CHOICES
+                    .iter()
+                    .map(|&(code, lbl)| (lbl.to_string(), code == m.state.preferences.tray_left_click))
+                    .collect();
+                pending_menu = Some((m.hwnd, anchor, MainHit::TrayLeftClickPicker, items));
+            }
+            MainHit::TrayMiddleClickPicker => {
+                let items: Vec<(String, bool)> = TRAY_MIDDLE_CLICK_CHOICES
+                    .iter()
+                    .map(|&(code, lbl)| (lbl.to_string(), code == m.state.preferences.tray_middle_click))
+                    .collect();
+                pending_menu = Some((m.hwnd, anchor, MainHit::TrayMiddleClickPicker, items));
+            }
+            MainHit::DoubleTapModPicker => {
+                let items: Vec<(String, bool)> = DOUBLE_TAP_MOD_CHOICES
+                    .iter()
+                    .map(|&(code, lbl)| (lbl.to_string(), code == m.state.preferences.double_tap_modifier))
+                    .collect();
+                pending_menu = Some((m.hwnd, anchor, MainHit::DoubleTapModPicker, items));
+            }
+            MainHit::DoubleTapActionPicker => {
+                let items: Vec<(String, bool)> = DOUBLE_TAP_ACTION_CHOICES
+                    .iter()
+                    .map(|&(code, lbl)| (lbl.to_string(), code == m.state.preferences.double_tap_action))
+                    .collect();
+                pending_menu = Some((m.hwnd, anchor, MainHit::DoubleTapActionPicker, items));
+            }
+            MainHit::MouseX1Picker => {
+                let items: Vec<(String, bool)> = MOUSE_XBUTTON_CHOICES
+                    .iter()
+                    .map(|&(code, lbl)| (lbl.to_string(), code == m.state.preferences.mouse_xbutton1_action))
+                    .collect();
+                pending_menu = Some((m.hwnd, anchor, MainHit::MouseX1Picker, items));
+            }
+            MainHit::MouseX2Picker => {
+                let items: Vec<(String, bool)> = MOUSE_XBUTTON_CHOICES
+                    .iter()
+                    .map(|&(code, lbl)| (lbl.to_string(), code == m.state.preferences.mouse_xbutton2_action))
+                    .collect();
+                pending_menu = Some((m.hwnd, anchor, MainHit::MouseX2Picker, items));
+            }
             MainHit::TogglePopup => act = Some(MainAction::TogglePopupEnabled),
             MainHit::ToggleAutoWordCard => act = Some(MainAction::ToggleAutoWordCard),
             MainHit::ToggleStartup => act = Some(MainAction::ToggleStartup),
@@ -5517,6 +5882,36 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                             act = Some(MainAction::SetIdleMinutes(min));
                         }
                     }
+                    MainHit::TrayLeftClickPicker => {
+                        if let Some(&(code, _)) = TRAY_LEFT_CLICK_CHOICES.get(idx) {
+                            act = Some(MainAction::SetTrayLeftClick(code.to_string()));
+                        }
+                    }
+                    MainHit::TrayMiddleClickPicker => {
+                        if let Some(&(code, _)) = TRAY_MIDDLE_CLICK_CHOICES.get(idx) {
+                            act = Some(MainAction::SetTrayMiddleClick(code.to_string()));
+                        }
+                    }
+                    MainHit::DoubleTapModPicker => {
+                        if let Some(&(code, _)) = DOUBLE_TAP_MOD_CHOICES.get(idx) {
+                            act = Some(MainAction::SetDoubleTapModifier(code.to_string()));
+                        }
+                    }
+                    MainHit::DoubleTapActionPicker => {
+                        if let Some(&(code, _)) = DOUBLE_TAP_ACTION_CHOICES.get(idx) {
+                            act = Some(MainAction::SetDoubleTapAction(code.to_string()));
+                        }
+                    }
+                    MainHit::MouseX1Picker => {
+                        if let Some(&(code, _)) = MOUSE_XBUTTON_CHOICES.get(idx) {
+                            act = Some(MainAction::SetMouseXButton1Action(code.to_string()));
+                        }
+                    }
+                    MainHit::MouseX2Picker => {
+                        if let Some(&(code, _)) = MOUSE_XBUTTON_CHOICES.get(idx) {
+                            act = Some(MainAction::SetMouseXButton2Action(code.to_string()));
+                        }
+                    }
                     MainHit::MirrorPicker => {
                         if let Some(&(url, _)) = UPDATE_MIRROR_PRESETS.get(idx) {
                             act = Some(MainAction::SetUpdateMirror(url.to_string()));
@@ -5642,6 +6037,13 @@ fn main_hit_tooltip(
         MainHit::ThemeSystem => Some("切换明暗主题（跟随系统）"),
         MainHit::ThemeLight => Some("切换浅色主题"),
         MainHit::ThemeDark => Some("切换深色主题"),
+        MainHit::ResetQuickBarPosBtn => Some("将悬浮快捷栏重置回主屏右下默认位置"),
+        MainHit::TrayLeftClickPicker => Some("设置左键单击托盘图标执行的动作"),
+        MainHit::TrayMiddleClickPicker => Some("设置中键单击托盘图标执行的动作"),
+        MainHit::DoubleTapModPicker => Some("设置快速双击触发动作的修饰键"),
+        MainHit::DoubleTapActionPicker => Some("设置双击修饰键后执行的快捷功能"),
+        MainHit::MouseX1Picker => Some("设置鼠标侧键 1 (X1) 的快捷动作"),
+        MainHit::MouseX2Picker => Some("设置鼠标侧键 2 (X2) 的快捷动作"),
         _ => None,
     }
 }
@@ -5912,6 +6314,81 @@ mod tests {
             wide.label_rect,
             wide.buttons[0].3
         );
+    }
+
+    #[test]
+    fn interaction_settings_scroll_bounds_and_toggle_targets_cover_quick_bar_and_triggers() {
+        let mut st = MainViewState {
+            palette: Palette::for_dark(false),
+            target_code: "zh".into(),
+            recent_target_languages: Vec::new(),
+            model_state: "idle".into(),
+            model_pill_label: String::new(),
+            model_detail_name: String::new(),
+            model_detail_device: String::new(),
+            result_badge: String::new(),
+            status_text: String::new(),
+            status_is_error: false,
+            status_is_success: false,
+            translating: false,
+            has_result: false,
+            has_segments: false,
+            is_polish_result: false,
+            polish_diff_enabled: true,
+            result_can_preview: false,
+            result_preview_active: false,
+            result_has_formula_or_table: false,
+            source_preview_active: false,
+            source_has_formula_or_table: false,
+            webview2_version: None,
+            is_favourite: false,
+            copied_feedback: false,
+            source_chars: 0,
+            glossary_hits: 0,
+            vocab_due_count: 0,
+            tm_entry_count: 0,
+            settings_open: true,
+            section: SettingsSection::Interaction,
+            profiles: Vec::new(),
+            active_profile: String::new(),
+            model_settings: ModelSettings::default(),
+            inference_device: "auto".into(),
+            cloud_feedback: String::new(),
+            cloud_feedback_error: false,
+            cloud_testing: false,
+            cloud_fetching_models: false,
+            checking_update: false,
+            available_update: None,
+            display: DisplaySettings::default(),
+            interaction: InteractionSettings::default(),
+            preferences: Preferences::default(),
+            glossary: Glossary::default(),
+            startup_enabled: false,
+        };
+
+        let bottom = settings_content_bottom_logical(&st, 920.0);
+        // Bottom footer note ends at 1224 logical px; content bottom must provide clean bottom margin.
+        assert!(
+            bottom >= 1240.0,
+            "Interaction content bottom ({bottom}) must comfortably clear bottom card + footer"
+        );
+        // At default 540px and compact 360px heights, max scroll must remain positive so nothing clips off-bottom.
+        assert!((bottom - 540.0) > 650.0);
+        assert!((bottom - 360.0) > 850.0);
+
+        // Toggle targets must track both Quick Bar toggles cleanly.
+        st.preferences.quick_bar_enabled = false;
+        st.preferences.quick_bar_auto_hide = true;
+        let targets = toggle_targets(&st);
+        assert!(targets.contains(&(MainHit::ToggleQuickBar, false)));
+        assert!(targets.contains(&(MainHit::ToggleQuickBarAutoHide, true)));
+
+        // Selector label helpers resolve all configured options cleanly.
+        assert_eq!(choice_label(TRAY_LEFT_CLICK_CHOICES, "pin_screenshot", ""), "截屏贴图");
+        assert_eq!(choice_label(TRAY_MIDDLE_CLICK_CHOICES, "none", ""), "无操作");
+        assert_eq!(choice_label(DOUBLE_TAP_MOD_CHOICES, "alt", ""), "Alt × 2");
+        assert_eq!(choice_label(DOUBLE_TAP_ACTION_CHOICES, "ocr_formula", ""), "公式识别");
+        assert_eq!(choice_label(MOUSE_XBUTTON_CHOICES, "spotlight", ""), "聚光灯");
     }
 
     #[test]

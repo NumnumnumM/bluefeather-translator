@@ -27,7 +27,9 @@ use crate::core::languages::{
     is_single_word, is_word, language_label, resolve_document_target, resolve_target,
 };
 use crate::core::local_engine::{app_directory, LocalEngine, MODEL_FILE};
-use crate::core::local_ocr_engine::{LocalOcrEngine, LocalOcrTask, LOCAL_OCR_MAX_EDGE};
+use crate::core::local_ocr_engine::{
+    clean_paddle_ocr_output, LocalOcrEngine, LocalOcrTask, LOCAL_OCR_MAX_EDGE,
+};
 use crate::core::markdown::{
     has_complex_formula_or_table, has_markdown_syntax, render_translation_markdown,
 };
@@ -46,6 +48,8 @@ use crate::platform::clipboard::{
     clipboard_has_unicode_text, copy_formatted_text, paste_replacement_to_foreground,
     read_clipboard_image_bgra,
 };
+use crate::platform::double_tap::{DoubleTapHook, DoubleTapModifier};
+use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::hotkeys::{HotkeyAction, HotkeyManager};
 use crate::platform::lifecycle::{SingleInstance, StartupRegistration};
 use crate::platform::mouse_hook::{MouseEvent, MouseHook};
@@ -60,7 +64,7 @@ use crate::platform::speech::Speech;
 use crate::platform::theme::{
     application_name, is_system_dark_mode, open_shell_target, sync_app_theme_mode,
 };
-use crate::platform::tray::{TrayEvent, TrayIcon};
+use crate::platform::tray::{TrayEvent, TrayIcon, TrayQuickEvent};
 use crate::platform::uia::UiaReader;
 use crate::platform::winhttp::ProxyMode;
 use crate::ui::dialogs::{
@@ -74,10 +78,13 @@ use crate::ui::dialogs::{
 };
 use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection, WM_APP_EVENT};
 use crate::ui::overlay::{
-    close_screen_overlay, is_overlay_active, show_screen_overlay_v3_with_snapshots, CaptureMode,
+    close_screen_overlay, is_overlay_active, open_screen_overlay_for_kind, OverlayCaptureKind,
 };
 use crate::ui::palette::Palette;
 use crate::ui::popup::{PopupAction, SelectionPopup};
+use crate::ui::quick_bar::{
+    DockEdge, QuickBar, QuickBarAction, QuickBarEvent, QuickBarPlacement,
+};
 use crate::ui::snip_pin::{
     copy_bgra_to_clipboard, crop_snapshots_to_bgra, PinnedImage, SnipPinEvent, SnipPinManager,
 };
@@ -95,6 +102,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, POINT, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::Accessibility::{
     SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK,
 };
@@ -184,13 +192,189 @@ fn resolve_dark_mode(theme_mode: &str) -> bool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Unified Quick Access Action Dispatch & Persistence Helpers
+// ---------------------------------------------------------------------------
+
+/// Unified quick-access action shared by the floating Quick Bar, system tray
+/// left/middle click, double-tap modifier trigger, and mouse side buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAction {
+    Screenshot,
+    OcrFormula,
+    OcrOnly,
+    PinScreenshot,
+    Spotlight,
+    OpenMain,
+    None,
+}
+
+impl QuickAction {
+    /// Map a floating Quick Bar button action into the unified [`QuickAction`].
+    pub const fn from_quick_bar(action: QuickBarAction) -> Self {
+        match action {
+            QuickBarAction::OpenMain => Self::OpenMain,
+            QuickBarAction::ScreenshotTranslate => Self::Screenshot,
+            QuickBarAction::OcrFormula => Self::OcrFormula,
+            QuickBarAction::PinScreenshot => Self::PinScreenshot,
+            QuickBarAction::Spotlight => Self::Spotlight,
+        }
+    }
+
+    /// Canonical config code string stored in `preferences.json`.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Screenshot => "screenshot",
+            Self::OcrFormula => "ocr_formula",
+            Self::OcrOnly => "ocr_only",
+            Self::PinScreenshot => "pin_screenshot",
+            Self::Spotlight => "spotlight",
+            Self::OpenMain => "open",
+            Self::None => "none",
+        }
+    }
+
+    /// Concise localized label used in tray tooltips and status banners.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Screenshot => "截屏翻译",
+            Self::OcrFormula => "公式识别",
+            Self::OcrOnly => "截屏识字",
+            Self::PinScreenshot => "截屏贴图",
+            Self::Spotlight => "聚光灯",
+            Self::OpenMain => "打开主窗口",
+            Self::None => "无操作",
+        }
+    }
+
+    /// Returns `true` when this action performs work (everything except [`Self::None`]).
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Parse any persisted quick-action code string into a unified [`QuickAction`].
+///
+/// Accepts both `"open"` and `"open_main"` for opening the main window, and maps
+/// `"none"` or unrecognized values cleanly to [`QuickAction::None`].
+pub fn parse_quick_action(code: &str) -> QuickAction {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "screenshot" => QuickAction::Screenshot,
+        "ocr_formula" => QuickAction::OcrFormula,
+        "ocr_only" => QuickAction::OcrOnly,
+        "pin_screenshot" => QuickAction::PinScreenshot,
+        "spotlight" => QuickAction::Spotlight,
+        "open" | "open_main" => QuickAction::OpenMain,
+        _ => QuickAction::None,
+    }
+}
+
+/// Returns `true` iff a mouse side button configured with `action_code` should
+/// be intercepted (`false` guarantees 100% pass-through for browser Back/Forward).
+pub fn side_button_enabled(action_code: &str) -> bool {
+    parse_quick_action(action_code).is_enabled()
+}
+
+/// Construct a [`QuickBarPlacement`] from persisted [`Preferences`].
+pub fn quick_bar_placement_from_preferences(pref: &Preferences) -> QuickBarPlacement {
+    QuickBarPlacement {
+        edge: DockEdge::from_str_code(&pref.quick_bar_edge),
+        auto_hide: pref.quick_bar_auto_hide,
+        collapsed: pref.quick_bar_collapsed,
+        monitor_id: pref.quick_bar_monitor_id.clone(),
+        ratio_x: if pref.quick_bar_ratio_x.is_finite() {
+            pref.quick_bar_ratio_x.clamp(0.0, 1.0)
+        } else {
+            0.92
+        },
+        ratio_y: if pref.quick_bar_ratio_y.is_finite() {
+            pref.quick_bar_ratio_y.clamp(0.0, 1.0)
+        } else {
+            0.94
+        },
+    }
+}
+
+/// Persist a live [`QuickBarPlacement`] back into [`Preferences`].
+pub fn apply_quick_bar_placement_to_preferences(
+    pref: &mut Preferences,
+    placement: &QuickBarPlacement,
+) {
+    pref.quick_bar_edge = placement.edge.as_str_code().to_string();
+    pref.quick_bar_auto_hide = placement.auto_hide;
+    pref.quick_bar_collapsed = placement.collapsed;
+    pref.quick_bar_monitor_id = placement.monitor_id.clone();
+    pref.quick_bar_ratio_x = if placement.ratio_x.is_finite() {
+        placement.ratio_x.clamp(0.0, 1.0)
+    } else {
+        0.92
+    };
+    pref.quick_bar_ratio_y = if placement.ratio_y.is_finite() {
+        placement.ratio_y.clamp(0.0, 1.0)
+    } else {
+        0.94
+    };
+}
+
+/// Ensure raw recognized LaTeX formula text is wrapped in display math delimiters
+/// (`$$...$$`) for in-place KaTeX WebView2 rendering when the OCR model returned
+/// bare TeX without delimiters.
+pub fn format_formula_preview_markdown(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains('$')
+        || trimmed.contains("\\[")
+        || trimmed.contains("\\(")
+        || trimmed.contains("\\begin{")
+    {
+        trimmed.to_string()
+    } else {
+        format!("$$\n{trimmed}\n$$")
+    }
+}
+
+/// Build the dynamic notification-area tooltip summarizing configured tray left/middle
+/// click shortcuts alongside the active engine.
+pub fn format_tray_tooltip_with_clicks(
+    settings: &ModelSettings,
+    default_model_path: &std::path::Path,
+    tray_left_click: &str,
+    tray_middle_click: &str,
+) -> String {
+    let left_act = match parse_quick_action(tray_left_click) {
+        QuickAction::None => QuickAction::OpenMain,
+        other => other,
+    };
+    let mid_act = parse_quick_action(tray_middle_click);
+    let click_line = if mid_act.is_enabled() {
+        format!(
+            "{PRODUCT_NAME} · 左键{} / 中键{}",
+            left_act.short_label(),
+            mid_act.short_label()
+        )
+    } else {
+        format!("{PRODUCT_NAME} · 左键{}", left_act.short_label())
+    };
+    let engine_full = format_tray_tooltip(settings, default_model_path);
+    let engine_part = engine_full
+        .strip_prefix(&format!("{PRODUCT_NAME} · "))
+        .unwrap_or(&engine_full);
+    format!("{click_line}\n{engine_part}")
+}
+
 enum AppEvent {
     Main(MainAction),
     Popup(PopupAction),
     Spotlight(SpotlightEvent),
     SnipPin(SnipPinEvent),
+    QuickBar(QuickBarEvent),
     Tray(TrayEvent),
+    TrayQuick(TrayQuickEvent),
     Hotkey(HotkeyAction),
+    DoubleTapTriggered,
+    MouseSideButton(u8),
     Mouse(MouseEvent),
     ForegroundChanged(isize),
     SpeechError(String),
@@ -206,12 +390,7 @@ enum AppEvent {
         job_id: u64,
         text: RichText,
     },
-    OverlayCapture {
-        mode: CaptureMode,
-        bounds: RECT,
-        cursor: POINT,
-        snapshots: Arc<Vec<MonitorSnapshotBgra>>,
-    },
+    OverlayCaptureFinished(Option<(OverlayCaptureKind, RECT, POINT, Arc<Vec<MonitorSnapshotBgra>>)>),
     OcrFinished {
         ocr_id: u64,
         cursor: POINT,
@@ -1419,6 +1598,7 @@ struct App {
     popup: SelectionPopup,
     spotlight: SpotlightBar,
     snip_pins: SnipPinManager,
+    quick_bar: Option<QuickBar>,
     webview_env_hub: WebViewEnvHub,
     preview_asset_resolver: AssetResolver,
     webview2_version: Option<String>,
@@ -1426,6 +1606,7 @@ struct App {
     main_result_preview_user_override: Option<bool>,
     tray: Option<TrayIcon>,
     hotkeys: Option<HotkeyManager>,
+    double_tap: Option<DoubleTapHook>,
     mouse_hook: Option<MouseHook>,
     uia: UiaWorker,
     worker: TranslationWorker,
@@ -1565,6 +1746,107 @@ impl App {
             .try_borrow()
             .ok()
             .is_some_and(|slot| slot.as_ref().is_some_and(|dlg| dlg.contains_hwnd(hwnd)))
+    }
+
+    fn quick_bar_contains_hwnd(&self, hwnd: HWND) -> bool {
+        self.quick_bar
+            .as_ref()
+            .is_some_and(|qb| qb.contains_hwnd(hwnd))
+    }
+
+    fn quick_bar_contains_point(&self, x: i32, y: i32) -> bool {
+        self.quick_bar
+            .as_ref()
+            .is_some_and(|qb| qb.contains_point(x, y))
+    }
+
+    fn own_window_hwnds(&self) -> Vec<HWND> {
+        let mut out = Vec::with_capacity(12);
+        let mut push_non_null = |h: HWND| {
+            if !h.0.is_null() {
+                out.push(h);
+            }
+        };
+        push_non_null(self.main_win.hwnd());
+        push_non_null(self.popup.hwnd());
+        push_non_null(self.popup.tooltip_hwnd());
+        for h in self.popup.pinned_hwnds() {
+            push_non_null(h);
+        }
+        push_non_null(self.spotlight.hwnd());
+        if let Some(ref qb) = self.quick_bar {
+            push_non_null(qb.hwnd());
+        }
+        for raw in self.snip_pins.hwnds() {
+            push_non_null(HWND(raw as _));
+        }
+        if let Ok(slot) = self.preview_dialog.try_borrow() {
+            if let Some(ref dlg) = *slot {
+                push_non_null(dlg.hwnd());
+            }
+        }
+        out
+    }
+
+    fn refresh_quick_bar_fullscreen(&self) {
+        if let Some(ref qb) = self.quick_bar {
+            let own = self.own_window_hwnds();
+            qb.set_fullscreen_hidden(is_foreground_fullscreen(&own));
+        }
+    }
+
+    fn sync_side_button_hook(&self) {
+        if let Some(ref mh) = self.mouse_hook {
+            mh.set_side_button_enabled(
+                side_button_enabled(&self.preferences.mouse_xbutton1_action),
+                side_button_enabled(&self.preferences.mouse_xbutton2_action),
+            );
+        }
+    }
+
+    fn set_quick_bar_enabled(&mut self, enabled: bool) {
+        self.preferences.quick_bar_enabled = enabled;
+        let _ = save_preferences(&self.preferences, None);
+        if let Some(ref qb) = self.quick_bar {
+            qb.set_enabled(enabled);
+        }
+        if let Some(ref tray) = self.tray {
+            tray.set_quick_bar_checked(enabled);
+        }
+        self.sync_main_view();
+        let status = if enabled {
+            "已显示桌面悬浮快捷栏。"
+        } else {
+            "已隐藏桌面悬浮快捷栏（可随时在托盘菜单或设置中恢复）。"
+        };
+        self.set_main_status(status, false, enabled);
+    }
+
+    fn dispatch_quick_action(&mut self, action: QuickAction) {
+        match action {
+            QuickAction::Screenshot => {
+                self.begin_screenshot_for_kind(false, OverlayCaptureKind::Translate);
+            }
+            QuickAction::OcrFormula => {
+                self.begin_screenshot_for_kind(false, OverlayCaptureKind::OcrFormula);
+            }
+            QuickAction::OcrOnly => {
+                self.begin_screenshot_for_kind(false, OverlayCaptureKind::OcrOnly);
+            }
+            QuickAction::PinScreenshot => {
+                self.begin_screenshot_for_kind(false, OverlayCaptureKind::PinImage);
+            }
+            QuickAction::Spotlight => self.toggle_spotlight(),
+            QuickAction::OpenMain => {
+                self.main_win.show(self.preferences.maximized);
+                self.refresh_quick_bar_fullscreen();
+            }
+            QuickAction::None => {}
+        }
+    }
+
+    fn dispatch_quick_action_code(&mut self, code: &str) {
+        self.dispatch_quick_action(parse_quick_action(code));
     }
 
     fn open_standalone_preview(&self, title: &str, raw_markdown: &str, streaming: bool) {
@@ -1799,7 +2081,12 @@ impl App {
     fn compute_tray_tooltip(&self) -> String {
         let profile = self.profiles.current();
         let default_model = self.app_dir.join("model").join(MODEL_FILE);
-        format_tray_tooltip(&profile.settings, &default_model)
+        format_tray_tooltip_with_clicks(
+            &profile.settings,
+            &default_model,
+            &self.preferences.tray_left_click,
+            &self.preferences.tray_middle_click,
+        )
     }
 
     fn open_vocab_review(&self, owner: HWND) {
@@ -1924,6 +2211,7 @@ impl App {
         if let Some(ref tray) = self.tray {
             tray.set_startup_enabled(startup_en);
             tray.set_selection_enabled(selection_en);
+            tray.set_quick_bar_checked(self.preferences.quick_bar_enabled);
             tray.set_tooltip(&tray_tip);
         }
     }
@@ -2358,45 +2646,62 @@ impl App {
     }
 
     fn begin_screenshot(&mut self, from_main_window: bool, ocr_only: bool) {
+        let kind = if ocr_only {
+            OverlayCaptureKind::OcrOnly
+        } else {
+            OverlayCaptureKind::Translate
+        };
+        self.begin_screenshot_for_kind(from_main_window, kind);
+    }
+
+    fn begin_screenshot_for_kind(&mut self, from_main_window: bool, kind: OverlayCaptureKind) {
         self.cancel_popup_job();
+        let popup_was_visible = self.popup.is_visible();
         self.popup.dismiss();
+        let quick_bar_was_visible = self
+            .quick_bar
+            .as_ref()
+            .is_some_and(|qb| qb.is_visible());
+        if let Some(ref qb) = self.quick_bar {
+            qb.set_capture_hidden(true);
+        }
         if from_main_window {
             self.main_win.hide();
             thread::sleep(Duration::from_millis(160));
+        } else if quick_bar_was_visible || popup_was_visible {
+            // Wait one DWM composition frame so hidden layered windows never ghost into BitBlt.
+            unsafe {
+                let _ = DwmFlush();
+            }
         }
 
         let snapshots = Arc::new(snapshot_all_monitors_bgra());
-        let snaps_for_cb = Arc::clone(&snapshots);
         let bridge = self.bridge.clone();
 
-        let overlay_res = show_screen_overlay_v3_with_snapshots(
-            ocr_only,
-            Some(snapshots.as_slice()),
-            move |mode, bounds, cursor| {
-                bridge.send(AppEvent::OverlayCapture {
-                    mode,
-                    bounds,
-                    cursor,
-                    snapshots: Arc::clone(&snaps_for_cb),
-                });
-            },
-        );
+        let overlay_res = open_screen_overlay_for_kind(kind, Some(snapshots), move |outcome| {
+            bridge.send(AppEvent::OverlayCaptureFinished(outcome));
+        });
 
         if let Err(e) = overlay_res {
+            if let Some(ref qb) = self.quick_bar {
+                qb.set_capture_hidden(false);
+            }
             show_error(self.visible_modal_owner(), PRODUCT_NAME, &e);
         }
     }
 
-    fn handle_overlay_capture(
+    fn handle_overlay_capture_finished(
         &mut self,
-        mode: CaptureMode,
-        bounds: RECT,
-        cursor: POINT,
-        snapshots: Arc<Vec<MonitorSnapshotBgra>>,
+        outcome: Option<(OverlayCaptureKind, RECT, POINT, Arc<Vec<MonitorSnapshotBgra>>)>,
     ) {
-        match mode {
-            CaptureMode::Cancelled => {}
-            CaptureMode::PinImage => {
+        if let Some(ref qb) = self.quick_bar {
+            qb.set_capture_hidden(false);
+        }
+        let Some((kind, bounds, cursor, snapshots)) = outcome else {
+            return;
+        };
+        match kind {
+            OverlayCaptureKind::PinImage => {
                 let cropped = crop_snapshots_to_bgra(&snapshots, bounds)
                     .or_else(|_| PinnedImage::from_snapshots(&snapshots, bounds));
                 match cropped {
@@ -2411,7 +2716,13 @@ impl App {
                     Err(e) => self.set_main_status(&e, true, false),
                 }
             }
-            CaptureMode::OcrOnly => {
+            OverlayCaptureKind::OcrFormula => {
+                self.start_popup_formula_ocr(
+                    PopupImageSource::Snapshots { snapshots, bounds },
+                    cursor,
+                );
+            }
+            OverlayCaptureKind::OcrOnly => {
                 if let Err(e) = self.check_ocr_available() {
                     self.popup.start_card(
                         RichText::default(),
@@ -2470,7 +2781,7 @@ impl App {
                     self.arm_idle_timer();
                 }
             }
-            CaptureMode::Translate => {
+            OverlayCaptureKind::Translate => {
                 let dpi = effective_dpi_for_rect(bounds);
                 self.start_popup_image_translation(
                     PopupImageSource::Snapshots { snapshots, bounds },
@@ -2796,8 +3107,22 @@ impl App {
         });
     }
 
-    fn start_popup_formula_ocr_image(&mut self, img: PinnedImage, cursor: POINT) {
-        if let Err(e) = self.ocr_vl_engine.check_ready() {
+    fn start_popup_formula_ocr(&mut self, source: PopupImageSource, cursor: POINT) {
+        let local_ready = self.ocr_vl_engine.check_ready();
+        let profile = self.profiles.current();
+        let vision_mode = VisionMode::from_pref(&self.preferences.vision_mode);
+        let use_local = local_ready.is_ok();
+        let use_cloud_vision = !use_local
+            && TranslationBackend::new(&profile.settings, &self.cloud_pool)
+                .supports_vision(vision_mode);
+
+        if !use_local && !use_cloud_vision {
+            let base_err = local_ready.err().unwrap_or_default();
+            let hint = if base_err.contains("管理本地模型") {
+                format!("{base_err}\n（或切换到支持视觉的云端模型以直接识别公式。）")
+            } else {
+                base_err
+            };
             self.popup.start_card(
                 RichText::default(),
                 0,
@@ -2809,7 +3134,7 @@ impl App {
                 false,
             );
             self.popup.complete(
-                &RichText::plain(e),
+                &RichText::plain(hint),
                 true,
                 "",
                 false,
@@ -2817,34 +3142,91 @@ impl App {
             );
             return;
         }
+
         self.cancel_popup_job();
         let (ocr_id, ocr_cancel) = self.alloc_job();
         self.ocr_job = Some(ActiveJob {
             id: ocr_id,
             cancel: Arc::clone(&ocr_cancel),
         });
+        // Heading contains "公式", which immediately pre-warms WebView2 in parallel with OCR
+        // so KaTeX renders in-place on Frame 0 without RichEdit flash.
         self.popup.start_card(
             RichText::default(),
             0,
             cursor.x,
             cursor.y,
             "公式识别 (LaTeX)",
-            "正在离线识别数学公式…",
+            if use_local {
+                "正在离线识别数学公式…"
+            } else {
+                "正在通过云端视觉识别数学公式…"
+            },
             false,
             false,
         );
-        self.arm_idle_timer();
+        if use_local {
+            self.arm_idle_timer();
+        }
         let bridge = self.bridge.clone();
         let ocr_vl = Arc::clone(&self.ocr_vl_engine);
-        let _ = thread::Builder::new().name("snip-formula-ocr".into()).spawn(move || {
-            let result = run_paddle_vl_ocr_bgra(
-                &ocr_vl,
-                img.width,
-                img.height,
-                &img.bgra,
-                LocalOcrTask::Formula,
-                &ocr_cancel,
-            );
+        let model_settings = profile.settings;
+        let cloud_pool = Arc::clone(&self.cloud_pool);
+        let _ = thread::Builder::new().name("formula-ocr".into()).spawn(move || {
+            let result = if ocr_cancel.load(Ordering::Relaxed) {
+                Err("__cancelled__".into())
+            } else {
+                let bgra_res: Result<(u32, u32, Vec<u8>), String> = match source {
+                    PopupImageSource::Snapshots { snapshots, bounds } => {
+                        crop_snapshots_bgra(&snapshots, bounds)
+                            .or_else(|_| capture_region_bgra(bounds))
+                            .map(|(w, h, b)| (w.max(0) as u32, h.max(0) as u32, b))
+                    }
+                    PopupImageSource::Pinned(img) => Ok((img.width, img.height, img.bgra)),
+                };
+                match bgra_res {
+                    Ok((w, h, bgra)) if use_local => run_paddle_vl_ocr_bgra(
+                        &ocr_vl,
+                        w,
+                        h,
+                        &bgra,
+                        LocalOcrTask::Formula,
+                        &ocr_cancel,
+                    ),
+                    Ok((w, h, bgra)) => {
+                        match encode_bgra_to_png_bytes(w, h, &bgra, DEFAULT_VISION_MAX_EDGE) {
+                            Ok(png) => {
+                                let backend = TranslationBackend::new(&model_settings, &cloud_pool);
+                                match backend.recognize_formula_image(
+                                    vision_mode,
+                                    &png,
+                                    Some(&ocr_cancel),
+                                ) {
+                                    Ok(raw) => {
+                                        let cleaned =
+                                            clean_paddle_ocr_output(&raw, LocalOcrTask::Formula);
+                                        if cleaned.is_empty() {
+                                            Err("未在截图中识别到数学公式。".into())
+                                        } else {
+                                            Ok(cleaned)
+                                        }
+                                    }
+                                    Err(e) if e.is_cancelled() || ocr_cancel.load(Ordering::Relaxed) => {
+                                        Err("__cancelled__".into())
+                                    }
+                                    Err(e) if e.is_vision_unsupported() => Err(
+                                        "当前云端模型不支持视觉公式识别。\n请前往「设置 → 模型与提示词 → 管理本地模型」下载离线公式引擎（PaddleOCR-VL-1.8），或切换支持视觉的云端模型。"
+                                            .into(),
+                                    ),
+                                    Err(e) => Err(e.message().to_string()),
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                }
+            };
             bridge.send(AppEvent::OcrFinished {
                 ocr_id,
                 cursor,
@@ -3434,16 +3816,32 @@ impl App {
             AppEvent::Popup(act) => self.handle_popup_action(act),
             AppEvent::Spotlight(sev) => self.handle_spotlight_event(sev),
             AppEvent::SnipPin(spev) => self.handle_snip_pin_event(spev),
+            AppEvent::QuickBar(qev) => self.handle_quick_bar_event(qev),
             AppEvent::Tray(te) => self.handle_tray_event(te),
+            AppEvent::TrayQuick(tqev) => self.handle_tray_quick_event(tqev),
             AppEvent::Hotkey(he) => self.handle_hotkey_event(he),
+            AppEvent::DoubleTapTriggered => {
+                if !is_overlay_active() && self.preferences.double_tap_modifier != "none" {
+                    let act = self.preferences.double_tap_action.clone();
+                    self.dispatch_quick_action_code(&act);
+                }
+            }
+            AppEvent::MouseSideButton(btn) => {
+                if !is_overlay_active() {
+                    let act = match btn {
+                        1 => self.preferences.mouse_xbutton1_action.clone(),
+                        2 => self.preferences.mouse_xbutton2_action.clone(),
+                        _ => String::new(),
+                    };
+                    self.dispatch_quick_action_code(&act);
+                }
+            }
             AppEvent::Mouse(me) => self.handle_mouse_event(me),
-            AppEvent::OverlayCapture {
-                mode,
-                bounds,
-                cursor,
-                snapshots,
-            } => self.handle_overlay_capture(mode, bounds, cursor, snapshots),
+            AppEvent::OverlayCaptureFinished(outcome) => {
+                self.handle_overlay_capture_finished(outcome);
+            }
             AppEvent::ForegroundChanged(fg) => {
+                self.refresh_quick_bar_fullscreen();
                 if self.popup.is_visible()
                     && !self.popup.is_pinned()
                     && self.popup.dismiss_on_focus_loss()
@@ -3460,6 +3858,7 @@ impl App {
                         && !self.popup.contains_hwnd(fg_hwnd)
                         && !self.snip_pins.contains_hwnd(fg_hwnd)
                         && !self.spotlight.contains_hwnd(fg_hwnd)
+                        && !self.quick_bar_contains_hwnd(fg_hwnd)
                         && !self.preview_dialog_contains_hwnd(fg_hwnd)
                     {
                         self.cancel_popup_job();
@@ -3556,6 +3955,11 @@ impl App {
                             } else {
                                 "截屏识字"
                             };
+                            let preview_raw = if is_formula {
+                                format_formula_preview_markdown(&raw_rt.text)
+                            } else {
+                                raw_rt.text.clone()
+                            };
                             let display_rt = self.format_regular_result(&raw_rt, false);
                             self.popup_is_screenshot = false;
                             self.popup.start_card(
@@ -3570,7 +3974,7 @@ impl App {
                             );
                             self.popup.complete_with_raw(
                                 &display_rt,
-                                &raw_rt.text,
+                                &preview_raw,
                                 false,
                                 &format!("{chars} 字"),
                                 false,
@@ -4836,6 +5240,9 @@ impl App {
                 self.popup.update_theme(self.palette);
                 self.spotlight.update_palette(self.palette);
                 self.snip_pins.update_palette(self.palette);
+                if let Some(ref qb) = self.quick_bar {
+                    qb.set_theme(self.palette);
+                }
                 self.sync_preview_dialog_theme();
                 self.sync_main_view();
             }
@@ -4946,6 +5353,180 @@ impl App {
                         }
                     }
                 }
+            }
+            MainAction::ToggleQuickBar => {
+                self.set_quick_bar_enabled(!self.preferences.quick_bar_enabled);
+            }
+            MainAction::ToggleQuickBarAutoHide => {
+                self.preferences.quick_bar_auto_hide = !self.preferences.quick_bar_auto_hide;
+                let _ = save_preferences(&self.preferences, None);
+                if let Some(ref qb) = self.quick_bar {
+                    qb.set_auto_hide(self.preferences.quick_bar_auto_hide);
+                }
+                self.sync_main_view();
+                let status = if self.preferences.quick_bar_auto_hide {
+                    "已开启悬浮快捷栏贴边自动隐身。"
+                } else {
+                    "已关闭悬浮快捷栏贴边自动隐身。"
+                };
+                self.set_main_status(status, false, self.preferences.quick_bar_auto_hide);
+            }
+            MainAction::ResetQuickBarPosition => {
+                let next_placement = if let Some(ref qb) = self.quick_bar {
+                    qb.reset_position();
+                    qb.placement()
+                } else {
+                    QuickBarPlacement::default()
+                };
+                apply_quick_bar_placement_to_preferences(&mut self.preferences, &next_placement);
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+                self.set_main_status("悬浮快捷栏位置已重置。", false, true);
+            }
+            MainAction::SetTrayLeftClick(code) => {
+                let normalized = match code.as_str() {
+                    "open" | "open_main" => "open",
+                    "screenshot" => "screenshot",
+                    "ocr_formula" => "ocr_formula",
+                    "pin_screenshot" => "pin_screenshot",
+                    "spotlight" => "spotlight",
+                    "ocr_only" => "ocr_only",
+                    _ => "open",
+                };
+                self.preferences.tray_left_click = normalized.to_string();
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+                self.set_main_status(
+                    &format!(
+                        "托盘左键单击已设为：{}。",
+                        parse_quick_action(normalized).short_label()
+                    ),
+                    false,
+                    true,
+                );
+            }
+            MainAction::SetTrayMiddleClick(code) => {
+                let normalized = match code.as_str() {
+                    "open" | "open_main" => "open",
+                    "screenshot" => "screenshot",
+                    "ocr_formula" => "ocr_formula",
+                    "pin_screenshot" => "pin_screenshot",
+                    "spotlight" => "spotlight",
+                    "ocr_only" => "ocr_only",
+                    _ => "none",
+                };
+                self.preferences.tray_middle_click = normalized.to_string();
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+                self.set_main_status(
+                    &format!(
+                        "托盘中键单击已设为：{}。",
+                        parse_quick_action(normalized).short_label()
+                    ),
+                    false,
+                    true,
+                );
+            }
+            MainAction::SetDoubleTapModifier(code) => {
+                let modifier = DoubleTapModifier::from_code(&code);
+                let prev_code = self.preferences.double_tap_modifier.clone();
+                let update_res = if let Some(ref dt) = self.double_tap {
+                    dt.set_modifier(modifier)
+                } else if modifier != DoubleTapModifier::None {
+                    let bridge_dt = self.bridge.clone();
+                    match DoubleTapHook::new(modifier, move || {
+                        bridge_dt.send(AppEvent::DoubleTapTriggered);
+                    }) {
+                        Ok(hook) => {
+                            self.double_tap = Some(hook);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    Ok(())
+                };
+                match update_res {
+                    Ok(()) => {
+                        self.preferences.double_tap_modifier = modifier.code().to_string();
+                        let _ = save_preferences(&self.preferences, None);
+                        self.sync_main_view();
+                        let msg = match modifier {
+                            DoubleTapModifier::None => "已关闭双击修饰键触发（零键盘钩子占用）。".to_string(),
+                            DoubleTapModifier::Alt => "已开启双击触发：Alt × 2。".to_string(),
+                            DoubleTapModifier::Ctrl => "已开启双击触发：Ctrl × 2。".to_string(),
+                            DoubleTapModifier::Shift => "已开启双击触发：Shift × 2。".to_string(),
+                        };
+                        self.set_main_status(&msg, false, modifier != DoubleTapModifier::None);
+                    }
+                    Err(e) => {
+                        self.preferences.double_tap_modifier = prev_code;
+                        self.sync_main_view();
+                        self.set_main_status(&e, true, false);
+                    }
+                }
+            }
+            MainAction::SetDoubleTapAction(code) => {
+                let normalized = match code.as_str() {
+                    "screenshot" => "screenshot",
+                    "ocr_formula" => "ocr_formula",
+                    "pin_screenshot" => "pin_screenshot",
+                    "spotlight" => "spotlight",
+                    _ => "screenshot",
+                };
+                self.preferences.double_tap_action = normalized.to_string();
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+                self.set_main_status(
+                    &format!(
+                        "双击触发动作已设为：{}。",
+                        parse_quick_action(normalized).short_label()
+                    ),
+                    false,
+                    true,
+                );
+            }
+            MainAction::SetMouseXButton1Action(code) => {
+                let normalized = match code.as_str() {
+                    "screenshot" => "screenshot",
+                    "ocr_formula" => "ocr_formula",
+                    "pin_screenshot" => "pin_screenshot",
+                    "spotlight" => "spotlight",
+                    _ => "none",
+                };
+                self.preferences.mouse_xbutton1_action = normalized.to_string();
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_side_button_hook();
+                self.sync_main_view();
+                self.set_main_status(
+                    &format!(
+                        "鼠标侧键 1 (X1) 已设为：{}。",
+                        parse_quick_action(normalized).short_label()
+                    ),
+                    false,
+                    normalized != "none",
+                );
+            }
+            MainAction::SetMouseXButton2Action(code) => {
+                let normalized = match code.as_str() {
+                    "screenshot" => "screenshot",
+                    "ocr_formula" => "ocr_formula",
+                    "pin_screenshot" => "pin_screenshot",
+                    "spotlight" => "spotlight",
+                    _ => "none",
+                };
+                self.preferences.mouse_xbutton2_action = normalized.to_string();
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_side_button_hook();
+                self.sync_main_view();
+                self.set_main_status(
+                    &format!(
+                        "鼠标侧键 2 (X2) 已设为：{}。",
+                        parse_quick_action(normalized).short_label()
+                    ),
+                    false,
+                    normalized != "none",
+                );
             }
             MainAction::TogglePopupEnabled => {
                 self.preferences.popup_enabled = !self.preferences.popup_enabled;
@@ -5132,6 +5713,9 @@ impl App {
                     self.popup.update_theme(self.palette);
                     self.spotlight.update_palette(self.palette);
                     self.snip_pins.update_palette(self.palette);
+                    if let Some(ref qb) = self.quick_bar {
+                        qb.set_theme(self.palette);
+                    }
                     self.sync_preview_dialog_theme();
                     self.sync_main_view();
                 }
@@ -5787,15 +6371,55 @@ impl App {
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
                 }
-                self.start_popup_formula_ocr_image(img, pt);
+                self.start_popup_formula_ocr(PopupImageSource::Pinned(img), pt);
             }
             SnipPinEvent::Closed(_hwnd_id) => {}
         }
     }
 
+    fn handle_quick_bar_event(&mut self, ev: QuickBarEvent) {
+        match ev {
+            QuickBarEvent::Action(act) => {
+                self.dispatch_quick_action(QuickAction::from_quick_bar(act));
+            }
+            QuickBarEvent::PlacementChanged(placement) => {
+                apply_quick_bar_placement_to_preferences(&mut self.preferences, &placement);
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+            }
+            QuickBarEvent::HideRequested => {
+                self.set_quick_bar_enabled(false);
+            }
+            QuickBarEvent::OpenSettings => {
+                self.main_win.open_settings(SettingsSection::Interaction);
+                self.main_win.show(self.preferences.maximized);
+                self.refresh_quick_bar_fullscreen();
+            }
+        }
+    }
+
+    fn handle_tray_quick_event(&mut self, ev: TrayQuickEvent) {
+        match ev {
+            TrayQuickEvent::LeftClick => {
+                let code = self.preferences.tray_left_click.clone();
+                self.dispatch_quick_action_code(&code);
+            }
+            TrayQuickEvent::MiddleClick => {
+                let code = self.preferences.tray_middle_click.clone();
+                self.dispatch_quick_action_code(&code);
+            }
+            TrayQuickEvent::OcrFormula => {
+                self.begin_screenshot_for_kind(false, OverlayCaptureKind::OcrFormula);
+            }
+            TrayQuickEvent::ToggleQuickBar => {
+                self.set_quick_bar_enabled(!self.preferences.quick_bar_enabled);
+            }
+        }
+    }
+
     fn handle_tray_event(&mut self, ev: TrayEvent) {
         match ev {
-            TrayEvent::Open => self.main_win.show(self.preferences.maximized),
+            TrayEvent::Open => self.dispatch_quick_action(QuickAction::OpenMain),
             TrayEvent::Spotlight => self.toggle_spotlight(),
             TrayEvent::Screenshot => self.begin_screenshot(false, false),
             TrayEvent::OcrOnly => self.begin_screenshot(false, true),
@@ -5894,6 +6518,8 @@ impl App {
                     && !self.snip_pins.contains_point(x, y)
                     && !self.snip_pins.contains_hwnd(pt_hwnd)
                     && !self.spotlight.contains_hwnd(pt_hwnd)
+                    && !self.quick_bar_contains_point(x, y)
+                    && !self.quick_bar_contains_hwnd(pt_hwnd)
                     && !self.preview_dialog_contains_hwnd(pt_hwnd)
                 {
                     self.cancel_popup_job();
@@ -5991,6 +6617,9 @@ impl App {
         self.popup.close_all_pinned();
         self.popup.dismiss();
         self.snip_pins.close_all();
+        if let Some(qb) = self.quick_bar.take() {
+            qb.destroy();
+        }
         if let Ok(mut slot) = self.preview_dialog.try_borrow_mut() {
             if let Some(dlg) = slot.take() {
                 dlg.destroy();
@@ -5999,6 +6628,7 @@ impl App {
         self.main_win.destroy_previews();
         self.main_win.hide();
         self.speech.stop();
+        self.double_tap.take();
         self.mouse_hook.take();
         self.hotkeys.take();
         self.tray.take();
@@ -6347,6 +6977,18 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         bridge_snip.send(AppEvent::SnipPin(ev));
     });
 
+    let bridge_qb = bridge.clone();
+    let qb_placement = quick_bar_placement_from_preferences(&preferences);
+    let quick_bar = QuickBar::create(
+        palette,
+        qb_placement,
+        preferences.quick_bar_enabled,
+        move |ev| {
+            bridge_qb.send(AppEvent::QuickBar(ev));
+        },
+    )
+    .ok();
+
     let bridge_speech_err = bridge.clone();
     let bridge_speech_done = bridge.clone();
     let speech = Rc::new(Speech::new_with_callbacks(
@@ -6370,6 +7012,13 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         bridge_tray.send(AppEvent::Tray(te));
     })
     .ok();
+    if let Some(ref tray_icon) = tray {
+        let bridge_tq = bridge.clone();
+        tray_icon.set_quick_event_handler(move |qev| {
+            bridge_tq.send(AppEvent::TrayQuick(qev));
+        });
+        tray_icon.set_quick_bar_checked(preferences.quick_bar_enabled);
+    }
 
     let bridge_hk = bridge.clone();
     let (hotkeys, hotkey_startup_warning) = match HotkeyManager::start_with_spotlight(
@@ -6383,11 +7032,26 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         Err(err) => (None, Some(format!("全局快捷键启动失败：{err}"))),
     };
 
+    let bridge_dt = bridge.clone();
+    let dt_mod = DoubleTapModifier::from_code(&preferences.double_tap_modifier);
+    let double_tap = DoubleTapHook::new(dt_mod, move || {
+        bridge_dt.send(AppEvent::DoubleTapTriggered);
+    })
+    .ok();
+
     let bridge_mouse = bridge.clone();
     let mouse_hook = MouseHook::start(move |me| {
         bridge_mouse.send(AppEvent::Mouse(me));
     })
     .ok();
+    if let Some(ref mh) = mouse_hook {
+        let bridge_sb = bridge.clone();
+        let xb1 = side_button_enabled(&preferences.mouse_xbutton1_action);
+        let xb2 = side_button_enabled(&preferences.mouse_xbutton2_action);
+        mh.set_side_button_handler(xb1, xb2, move |btn, _x, _y| {
+            bridge_sb.send(AppEvent::MouseSideButton(btn));
+        });
+    }
 
     let uia = UiaWorker::start(bridge.clone());
     let worker = TranslationWorker::start(
@@ -6422,6 +7086,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         popup,
         spotlight,
         snip_pins,
+        quick_bar,
         webview_env_hub,
         preview_asset_resolver,
         webview2_version,
@@ -6429,6 +7094,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         main_result_preview_user_override: None,
         tray,
         hotkeys,
+        double_tap,
         mouse_hook,
         uia,
         worker,
@@ -6483,6 +7149,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     }));
 
     app.borrow().sync_main_view();
+    app.borrow().refresh_quick_bar_fullscreen();
     if let Some(warn) = hotkey_startup_warning {
         app.borrow().set_main_status(&warn, true, false);
     }
@@ -6618,6 +7285,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         if wait == WAIT_OBJECT_0 {
             let max = app.borrow().preferences.maximized;
             app.borrow().main_win.show(max);
+            app.borrow().refresh_quick_bar_fullscreen();
         }
     }
 

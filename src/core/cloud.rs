@@ -635,6 +635,17 @@ impl CloudBackend {
         self.complete_chat_messages(messages, temp, false, true, cancel, None)
     }
 
+    /// Multimodal LaTeX formula recognition fallback via a vision-capable cloud LLM.
+    pub fn recognize_formula_image(
+        &self,
+        png_bytes: &[u8],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, TranslationError> {
+        check_cancelled(cancel)?;
+        let messages = build_formula_vision_messages(png_bytes)?;
+        self.complete_chat_messages(messages, 0.0, false, true, cancel, None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn complete_chat_messages(
         &self,
@@ -954,6 +965,40 @@ fn build_vision_messages(
                 {
                     "type": "text",
                     "text": user_text,
+                },
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": data_uri,
+                        "detail": "auto",
+                    }
+                }
+            ]
+        }
+    ]))
+}
+
+fn build_formula_vision_messages(png_bytes: &[u8]) -> Result<serde_json::Value, TranslationError> {
+    if png_bytes.len() < PNG_SIGNATURE.len() || !png_bytes.starts_with(&PNG_SIGNATURE) {
+        return Err(TranslationError::Other("无效的 PNG 图片数据。".into()));
+    }
+    if png_bytes.len() > MAX_VISION_PNG_BYTES {
+        return Err(TranslationError::Limit(
+            "截图体积过大（超过 20 MB），请缩小框选区域后重试。".into(),
+        ));
+    }
+    let data_uri = encode_png_data_uri(png_bytes);
+    Ok(serde_json::json!([
+        {
+            "role": "system",
+            "content": "你是精准的数学公式 OCR 引擎。请将截图中的数学公式、矩阵、化学式或含公式文本精确识别为标准 LaTeX。只输出 LaTeX 内容本身，不要添加解释、寒暄或多余 Markdown 代码块包裹。"
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "请精确识别截图中的数学公式并直接输出 LaTeX。"
                 },
                 {
                     "type": "image_url",

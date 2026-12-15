@@ -569,6 +569,37 @@ impl<'a> TranslationBackend<'a> {
         )?;
         cloud.stream_translate_image(png_bytes, target, tone, glossary, cancel, on_partial)
     }
+
+    /// Recognize a mathematical formula from a PNG screenshot as LaTeX using a vision-capable
+    /// cloud model when offline `PaddleOCR-VL-1.8` is not installed.
+    pub fn recognize_formula_image(
+        &self,
+        mode: VisionMode,
+        png_bytes: &[u8],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, TranslationError> {
+        check_cancelled(cancel)?;
+        if self.settings.backend != "cloud" {
+            return Err(TranslationError::VisionUnsupported(
+                "当前为本地 GGUF 引擎，不支持云端视觉公式识别。".into(),
+            ));
+        }
+        if !should_use_vision(mode, &self.settings.cloud.model) {
+            return Err(TranslationError::VisionUnsupported(format!(
+                "当前模型「{}」未启用多模态视觉识别。",
+                self.settings.cloud.model
+            )));
+        }
+        let validated =
+            validate_cloud_settings(&self.settings.cloud).map_err(TranslationError::Other)?;
+        let cloud = self.cloud_pool.backend(
+            &validated.base_url,
+            &validated.model,
+            &validated.api_key,
+            self.timeout_secs,
+        )?;
+        cloud.recognize_formula_image(png_bytes, cancel)
+    }
 }
 
 fn validated_source(text: &str) -> Result<&str, TranslationError> {
