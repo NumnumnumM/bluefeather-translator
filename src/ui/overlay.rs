@@ -6,13 +6,13 @@
 //! cobalt border with 8 interactive resize handles + interior move, a live
 //! pixel dimension pill (`420 × 128`), a `4×` pixel-accurate crosshair
 //! magnifier loupe during selection/resize, and a floating post-selection
-//! action bar (`翻译`, `仅识字`, `贴图`, `取消`).
+//! action bar (`翻译`, `识字`, `公式`, `贴图`, `取消`).
 
-use crate::platform::screenshot::MonitorSnapshot;
+use crate::platform::screenshot::{MonitorSnapshot, MonitorSnapshotBgra};
 use crate::platform::theme::{all_monitors, MonitorMetrics};
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -73,10 +73,50 @@ pub enum CaptureMode {
     Cancelled,
 }
 
+/// Full set of screenshot capture intents supported by the frozen-screen overlay,
+/// including direct Formula OCR (`OcrFormula`) and direct Pin (`PinImage`) launch modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayCaptureKind {
+    Translate,
+    OcrOnly,
+    PinImage,
+    OcrFormula,
+}
+
+impl OverlayCaptureKind {
+    /// Action bar button highlighted as the primary (`Enter` / double-click) action.
+    pub const fn primary_button(self) -> ActionBarButton {
+        match self {
+            Self::Translate => ActionBarButton::Translate,
+            Self::OcrOnly => ActionBarButton::OcrOnly,
+            Self::PinImage => ActionBarButton::PinImage,
+            Self::OcrFormula => ActionBarButton::Formula,
+        }
+    }
+
+    /// Top instruction banner hint displayed while awaiting a selection drag.
+    pub const fn guide_hint(self) -> &'static str {
+        match self {
+            Self::Translate => "拖动框选翻译区域 · F 公式 · P 贴图 · Esc 或右键取消",
+            Self::OcrOnly => "拖动框选识字区域 · F 公式 · P 贴图 · Esc 或右键取消",
+            Self::OcrFormula => "拖拽框选数学公式 · 松开直接识别为 LaTeX 并预览（Esc 取消）",
+            Self::PinImage => "拖拽框选区域 · 松开直接置顶贴图（Esc 取消）",
+        }
+    }
+}
+
+/// Outcome of pressing a confirmation keyboard shortcut while a selection is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmKeyOutcome {
+    Confirm(OverlayCaptureKind),
+    Cancel,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActionBarButton {
     Translate,
     OcrOnly,
+    Formula,
     PinImage,
     Cancel,
 }
@@ -86,6 +126,7 @@ pub struct ActionBarLayout {
     pub bar: RECT,
     pub translate_btn: RECT,
     pub ocr_only_btn: RECT,
+    pub formula_btn: RECT,
     pub pin_image_btn: RECT,
     pub cancel_btn: RECT,
 }
@@ -96,6 +137,8 @@ impl ActionBarLayout {
             Some(ActionBarButton::Translate)
         } else if pt_in_rect(self.ocr_only_btn, pt) {
             Some(ActionBarButton::OcrOnly)
+        } else if pt_in_rect(self.formula_btn, pt) {
+            Some(ActionBarButton::Formula)
         } else if pt_in_rect(self.pin_image_btn, pt) {
             Some(ActionBarButton::PinImage)
         } else if pt_in_rect(self.cancel_btn, pt) {
@@ -454,17 +497,24 @@ pub fn compute_action_bar_layout(bounds: RECT, mon: &MonitorMetrics) -> ActionBa
     let pad = mon.px(6);
     let gap = mon.px(6);
     let btn_h = mon.px(30);
-    let w_tr = mon.px(68);
-    let w_ocr = mon.px(78);
+    let w_tr = mon.px(64);
+    let w_ocr = mon.px(64);
+    let w_formula = mon.px(74);
     let w_pin = mon.px(74);
-    let w_cancel = mon.px(64);
-    let bar_w = pad * 2 + w_tr + w_ocr + w_pin + w_cancel + gap * 3;
+    let w_cancel = mon.px(60);
+    let bar_w = pad * 2 + w_tr + w_ocr + w_formula + w_pin + w_cancel + gap * 4;
     let bar_h = pad * 2 + btn_h;
     let margin = mon.px(10);
 
+    let mon_w = (mon.bounds.right - mon.bounds.left).max(0);
+    let margin_x = if bar_w + margin * 2 <= mon_w {
+        margin
+    } else {
+        0
+    };
     let mut left = bounds.right - bar_w;
-    let min_x = mon.bounds.left + margin;
-    let max_x = (mon.bounds.right - margin - bar_w).max(min_x);
+    let min_x = mon.bounds.left + margin_x;
+    let max_x = (mon.bounds.right - margin_x - bar_w).max(min_x);
     if left < min_x {
         left = min_x;
     }
@@ -508,17 +558,24 @@ pub fn compute_action_bar_layout(bounds: RECT, mon: &MonitorMetrics) -> ActionBa
         bottom: by0 + btn_h,
     };
     let bx2 = ocr_only_btn.right + gap;
-    let pin_image_btn = RECT {
+    let formula_btn = RECT {
         left: bx2,
         top: by0,
-        right: bx2 + w_pin,
+        right: bx2 + w_formula,
         bottom: by0 + btn_h,
     };
-    let bx3 = pin_image_btn.right + gap;
-    let cancel_btn = RECT {
+    let bx3 = formula_btn.right + gap;
+    let pin_image_btn = RECT {
         left: bx3,
         top: by0,
-        right: bx3 + w_cancel,
+        right: bx3 + w_pin,
+        bottom: by0 + btn_h,
+    };
+    let bx4 = pin_image_btn.right + gap;
+    let cancel_btn = RECT {
+        left: bx4,
+        top: by0,
+        right: bx4 + w_cancel,
         bottom: by0 + btn_h,
     };
 
@@ -526,6 +583,7 @@ pub fn compute_action_bar_layout(bounds: RECT, mon: &MonitorMetrics) -> ActionBa
         bar,
         translate_btn,
         ocr_only_btn,
+        formula_btn,
         pin_image_btn,
         cancel_btn,
     }
@@ -609,12 +667,14 @@ enum OverlayPhase {
     },
 }
 
+type OverlayCallback = Box<dyn FnOnce(Option<(OverlayCaptureKind, RECT, POINT)>)>;
+
 struct OverlaySession {
     windows: Vec<OverlayWindow>,
     desktop: RECT,
-    default_ocr_only: bool,
+    initial_kind: OverlayCaptureKind,
     phase: OverlayPhase,
-    callback: Box<dyn FnOnce(CaptureMode, RECT, POINT)>,
+    callback: OverlayCallback,
 }
 
 thread_local! {
@@ -891,8 +951,8 @@ where
     })
 }
 
-/// Show the Snipaste-aware screenshot overlay (`翻译`, `仅识字`, `贴图`, `取消`, plus `P`/`T`
-/// hotkeys to pin immediately) returning [`CaptureMode`] with the selected physical screen `RECT`.
+/// Show the Snipaste-aware screenshot overlay (`翻译`, `识字`, `公式`, `贴图`, `取消`, plus
+/// `O`/`F`/`P`/`T` hotkeys) returning [`CaptureMode`] with the selected physical screen `RECT`.
 pub fn show_screen_overlay_v3<F>(default_ocr_only: bool, on_done: F) -> Result<(), String>
 where
     F: FnOnce(CaptureMode, RECT, POINT) + 'static,
@@ -909,6 +969,58 @@ pub fn show_screen_overlay_v3_with_snapshots<F>(
 ) -> Result<(), String>
 where
     F: FnOnce(CaptureMode, RECT, POINT) + 'static,
+{
+    let initial_kind = if default_ocr_only {
+        OverlayCaptureKind::OcrOnly
+    } else {
+        OverlayCaptureKind::Translate
+    };
+    show_screen_overlay_internal(initial_kind, snapshots, move |res| match res {
+        Some((OverlayCaptureKind::Translate, bounds, cursor)) => {
+            on_done(CaptureMode::Translate, bounds, cursor);
+        }
+        Some((OverlayCaptureKind::OcrOnly | OverlayCaptureKind::OcrFormula, bounds, cursor)) => {
+            on_done(CaptureMode::OcrOnly, bounds, cursor);
+        }
+        Some((OverlayCaptureKind::PinImage, bounds, cursor)) => {
+            on_done(CaptureMode::PinImage, bounds, cursor);
+        }
+        None => on_done(CaptureMode::Cancelled, RECT::default(), POINT::default()),
+    })
+}
+
+/// Show the frozen-screen screenshot overlay configured for an initial [`OverlayCaptureKind`]
+/// (`Translate`, `OcrOnly`, `PinImage`, or `OcrFormula`), reusing pre-captured BGRA snapshots
+/// when supplied.
+///
+/// Highlights the matching action button (`翻译` / `识字` / `公式` / `贴图`) as the primary
+/// `Enter` / double-click action while still allowing the user to switch via the action bar
+/// or keyboard shortcuts (`O`, `F`, `P`/`T`, `Enter`, `Esc`).
+///
+/// Invokes `on_done(Some((chosen_kind, bounds, cursor, snapshots)))` on confirmation or
+/// `on_done(None)` when cancelled.
+pub fn open_screen_overlay_for_kind<F>(
+    kind: OverlayCaptureKind,
+    snapshots: Option<Arc<Vec<MonitorSnapshotBgra>>>,
+    on_done: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Option<(OverlayCaptureKind, RECT, POINT, Arc<Vec<MonitorSnapshotBgra>>)>) + 'static,
+{
+    let snaps_for_cb = snapshots.clone().unwrap_or_else(|| Arc::new(Vec::new()));
+    let slice = snapshots.as_deref().map(Vec::as_slice);
+    show_screen_overlay_internal(kind, slice, move |res| {
+        on_done(res.map(|(chosen, bounds, cursor)| (chosen, bounds, cursor, snaps_for_cb)));
+    })
+}
+
+fn show_screen_overlay_internal<F>(
+    initial_kind: OverlayCaptureKind,
+    snapshots: Option<&[MonitorSnapshot]>,
+    on_done: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Option<(OverlayCaptureKind, RECT, POINT)>) + 'static,
 {
     close_screen_overlay();
     ensure_class();
@@ -1012,7 +1124,7 @@ where
         *c.borrow_mut() = Some(OverlaySession {
             windows,
             desktop,
-            default_ocr_only,
+            initial_kind,
             phase: OverlayPhase::Idle,
             callback: Box::new(on_done),
         });
@@ -1065,7 +1177,7 @@ pub fn is_overlay_active() -> bool {
     OVERLAY.with(|c| c.try_borrow().map(|b| b.is_some()).unwrap_or(false))
 }
 
-fn finish_overlay(action: CaptureMode, bounds: RECT, cursor: POINT) {
+fn finish_overlay(result: Option<(OverlayCaptureKind, RECT, POINT)>) {
     let sess = OVERLAY.with(|c| c.try_borrow_mut().ok().and_then(|mut b| b.take()));
     if let Some(mut s) = sess {
         unsafe {
@@ -1075,7 +1187,7 @@ fn finish_overlay(action: CaptureMode, bounds: RECT, cursor: POINT) {
                 win.free_gdi();
             }
         }
-        (s.callback)(action, bounds, cursor);
+        (s.callback)(result);
     }
 }
 
@@ -1515,11 +1627,36 @@ unsafe fn draw_pin_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: COLORREF) 
     let _ = DeleteObject(HGDIOBJ(pen.0));
 }
 
+unsafe fn draw_formula_icon(hdc: HDC, cx: i32, cy: i32, size: i32, color: COLORREF) {
+    let pen = CreatePen(PS_SOLID, (size / 7).max(1), color);
+    let old_p = SelectObject(hdc, HGDIOBJ(pen.0));
+    let half = (size / 2).max(4);
+    let half_w = (half * 78 / 100).max(3);
+    let left = cx - half_w;
+    let right = cx + half_w;
+    let top = cy - half + 1;
+    let bottom = cy + half - 1;
+    let serif = (size / 6).max(1);
+    let mid_x = cx - (half_w / 6);
+
+    // Classic mathematical summation glyph (Σ) with subtle top/bottom serifs
+    let _ = MoveToEx(hdc, right, top + serif, None);
+    let _ = LineTo(hdc, right, top);
+    let _ = LineTo(hdc, left, top);
+    let _ = LineTo(hdc, mid_x, cy);
+    let _ = LineTo(hdc, left, bottom);
+    let _ = LineTo(hdc, right, bottom);
+    let _ = LineTo(hdc, right, bottom - serif);
+
+    let _ = SelectObject(hdc, old_p);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
 unsafe fn draw_action_bar(
     hdc: HDC,
     layout: &ActionBarLayout,
     mon: &MonitorMetrics,
-    default_ocr_only: bool,
+    initial_kind: OverlayCaptureKind,
     hover: Option<ActionBarButton>,
     font_ui: HFONT,
 ) {
@@ -1540,43 +1677,52 @@ unsafe fn draw_action_bar(
     };
     SetBkMode(hdc, TRANSPARENT);
 
+    let primary = initial_kind.primary_button();
+
+    #[derive(Clone, Copy)]
+    enum BtnDecor {
+        Plain,
+        Formula,
+        Pin,
+        Cancel,
+    }
+
     let buttons = [
         (
             ActionBarButton::Translate,
             to_local_rect(layout.translate_btn, mon),
             "翻译",
-            !default_ocr_only,
-            false,
-            false,
+            BtnDecor::Plain,
         ),
         (
             ActionBarButton::OcrOnly,
             to_local_rect(layout.ocr_only_btn, mon),
-            "仅识字",
-            default_ocr_only,
-            false,
-            false,
+            "识字",
+            BtnDecor::Plain,
+        ),
+        (
+            ActionBarButton::Formula,
+            to_local_rect(layout.formula_btn, mon),
+            "公式",
+            BtnDecor::Formula,
         ),
         (
             ActionBarButton::PinImage,
             to_local_rect(layout.pin_image_btn, mon),
             "贴图",
-            false,
-            true,
-            false,
+            BtnDecor::Pin,
         ),
         (
             ActionBarButton::Cancel,
             to_local_rect(layout.cancel_btn, mon),
             "取消",
-            false,
-            false,
-            true,
+            BtnDecor::Cancel,
         ),
     ];
 
     let btn_r = mon.px(6);
-    for (id, mut rect, text, is_primary, is_pin, is_cancel) in buttons {
+    for (id, mut rect, text, decor) in buttons {
+        let is_primary = id == primary;
         let hovered = hover == Some(id);
         let (fill, border, ink) = if is_primary {
             if hovered {
@@ -1584,9 +1730,9 @@ unsafe fn draw_action_bar(
             } else {
                 (rgb(33, 87, 207), Some(rgb(59, 123, 246)), rgb(255, 255, 255))
             }
-        } else if is_cancel && hovered {
+        } else if matches!(decor, BtnDecor::Cancel) && hovered {
             (rgb(185, 56, 68), Some(rgb(220, 82, 94)), rgb(255, 255, 255))
-        } else if is_pin && hovered {
+        } else if matches!(decor, BtnDecor::Pin | BtnDecor::Formula) && hovered {
             (rgb(40, 88, 152), Some(rgb(96, 165, 250)), rgb(248, 251, 255))
         } else if hovered {
             (rgb(48, 61, 86), Some(rgb(88, 112, 152)), rgb(244, 248, 255))
@@ -1596,32 +1742,39 @@ unsafe fn draw_action_bar(
 
         draw_rounded_box(hdc, rect, btn_r, fill, border, 1);
         SetTextColor(hdc, ink);
-        if is_pin {
-            let icon_sz = mon.px(12).max(10);
-            let icon_cx = rect.left + mon.px(14);
-            let icon_cy = (rect.top + rect.bottom) / 2;
-            draw_pin_icon(hdc, icon_cx, icon_cy, icon_sz, ink);
-            let mut text_rc = RECT {
-                left: icon_cx + icon_sz / 2 + mon.px(3),
-                top: rect.top,
-                right: rect.right - mon.px(4),
-                bottom: rect.bottom,
-            };
-            let mut wide: Vec<u16> = HSTRING::from(text).as_wide().to_vec();
-            DrawTextW(
-                hdc,
-                &mut wide,
-                &mut text_rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
-        } else {
-            let mut wide: Vec<u16> = HSTRING::from(text).as_wide().to_vec();
-            DrawTextW(
-                hdc,
-                &mut wide,
-                &mut rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+        match decor {
+            BtnDecor::Pin | BtnDecor::Formula => {
+                let icon_sz = mon.px(12).max(10);
+                let icon_cx = rect.left + mon.px(14);
+                let icon_cy = (rect.top + rect.bottom) / 2;
+                if matches!(decor, BtnDecor::Pin) {
+                    draw_pin_icon(hdc, icon_cx, icon_cy, icon_sz, ink);
+                } else {
+                    draw_formula_icon(hdc, icon_cx, icon_cy, icon_sz, ink);
+                }
+                let mut text_rc = RECT {
+                    left: icon_cx + icon_sz / 2 + mon.px(3),
+                    top: rect.top,
+                    right: rect.right - mon.px(4),
+                    bottom: rect.bottom,
+                };
+                let mut wide: Vec<u16> = HSTRING::from(text).as_wide().to_vec();
+                DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut text_rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
+            BtnDecor::Plain | BtnDecor::Cancel => {
+                let mut wide: Vec<u16> = HSTRING::from(text).as_wide().to_vec();
+                DrawTextW(
+                    hdc,
+                    &mut wide,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+            }
         }
     }
 
@@ -1634,10 +1787,17 @@ unsafe fn draw_guide_banner(
     hdc: HDC,
     client_w: i32,
     mon: &MonitorMetrics,
-    default_ocr_only: bool,
+    initial_kind: OverlayCaptureKind,
     font_ui: HFONT,
 ) {
-    let gw = mon.px(440);
+    let hint = initial_kind.guide_hint();
+    let est_dip: i32 = hint
+        .chars()
+        .map(|c| if c.is_ascii() { 8 } else { 15 })
+        .sum::<i32>()
+        + 44;
+    let max_w = (client_w - mon.px(24)).max(mon.px(280));
+    let gw = mon.px(est_dip.max(440)).min(max_w);
     let gh = mon.px(40);
     let cx = client_w / 2;
     let mut pill = RECT {
@@ -1662,11 +1822,6 @@ unsafe fn draw_guide_banner(
     };
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, rgb(241, 245, 252));
-    let hint = if default_ocr_only {
-        "拖动框选识字区域 · P 贴图 · Esc 或右键取消"
-    } else {
-        "拖动框选翻译区域 · P 贴图 · Esc 或右键取消"
-    };
     let mut txt: Vec<u16> = HSTRING::from(hint).as_wide().to_vec();
     DrawTextW(
         hdc,
@@ -1996,14 +2151,14 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &OverlaySession) {
                     target_dc,
                     action_bar,
                     &win.mon,
-                    session.default_ocr_only,
+                    session.initial_kind,
                     hover,
                     win.font_ui,
                 );
             }
         }
     } else {
-        draw_guide_banner(target_dc, cw, &win.mon, session.default_ocr_only, win.font_ui);
+        draw_guide_banner(target_dc, cw, &win.mon, session.initial_kind, win.font_ui);
     }
 
     // 3. Paint 4x pixel-accurate crosshair magnifier loupe during active selection drag or handle resize
@@ -2086,42 +2241,70 @@ fn resolve_right_click(phase: &OverlayPhase) -> RightClickOutcome {
     }
 }
 
-/// Resolve keyboard shortcuts while a region is confirmed (`Enter`, `P`/`T` for PinImage, `Esc`).
-pub fn resolve_confirm_key(vkey: usize, default_ocr_only: bool) -> Option<CaptureMode> {
+/// Resolve keyboard shortcuts while a region is confirmed under any initial
+/// [`OverlayCaptureKind`]:
+/// - `Esc` -> [`ConfirmKeyOutcome::Cancel`]
+/// - `Enter` -> [`ConfirmKeyOutcome::Confirm(initial_kind)`]
+/// - `O` -> [`ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrOnly)`]
+/// - `F` -> [`ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrFormula)`]
+/// - `P` or `T` -> [`ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage)`]
+pub fn resolve_confirm_key_for_kind(
+    vkey: usize,
+    initial_kind: OverlayCaptureKind,
+) -> Option<ConfirmKeyOutcome> {
     if vkey == VK_ESCAPE.0 as usize {
-        Some(CaptureMode::Cancelled)
+        Some(ConfirmKeyOutcome::Cancel)
     } else if vkey == VK_RETURN.0 as usize {
-        Some(if default_ocr_only {
-            CaptureMode::OcrOnly
-        } else {
-            CaptureMode::Translate
-        })
+        Some(ConfirmKeyOutcome::Confirm(initial_kind))
+    } else if vkey == b'F' as usize {
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrFormula))
+    } else if vkey == b'O' as usize {
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrOnly))
     } else if vkey == b'P' as usize || vkey == b'T' as usize {
-        Some(CaptureMode::PinImage)
+        Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
     } else {
         None
+    }
+}
+
+/// Resolve keyboard shortcuts while a region is confirmed (`Enter`, `O`, `P`/`T`, `Esc`).
+pub fn resolve_confirm_key(vkey: usize, default_ocr_only: bool) -> Option<CaptureMode> {
+    let initial = if default_ocr_only {
+        OverlayCaptureKind::OcrOnly
+    } else {
+        OverlayCaptureKind::Translate
+    };
+    match resolve_confirm_key_for_kind(vkey, initial)? {
+        ConfirmKeyOutcome::Cancel => Some(CaptureMode::Cancelled),
+        ConfirmKeyOutcome::Confirm(OverlayCaptureKind::Translate) => Some(CaptureMode::Translate),
+        ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrOnly) => Some(CaptureMode::OcrOnly),
+        ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage) => Some(CaptureMode::PinImage),
+        ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrFormula) => None,
     }
 }
 
 fn resolve_confirm_double_click(
     bounds: RECT,
     action_bar: &ActionBarLayout,
-    default_ocr_only: bool,
+    initial_kind: OverlayCaptureKind,
     pt: POINT,
     hit_radius: i32,
-) -> Option<CaptureMode> {
+) -> Option<ConfirmKeyOutcome> {
     match confirm_hit_test(bounds, action_bar, pt, hit_radius) {
-        Some(ConfirmHit::Interior) => Some(if default_ocr_only {
-            CaptureMode::OcrOnly
-        } else {
-            CaptureMode::Translate
-        }),
+        Some(ConfirmHit::Interior) => Some(ConfirmKeyOutcome::Confirm(initial_kind)),
         Some(ConfirmHit::ActionButton(ActionBarButton::Translate)) => {
-            Some(CaptureMode::Translate)
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::Translate))
         }
-        Some(ConfirmHit::ActionButton(ActionBarButton::OcrOnly)) => Some(CaptureMode::OcrOnly),
-        Some(ConfirmHit::ActionButton(ActionBarButton::PinImage)) => Some(CaptureMode::PinImage),
-        Some(ConfirmHit::ActionButton(ActionBarButton::Cancel)) => Some(CaptureMode::Cancelled),
+        Some(ConfirmHit::ActionButton(ActionBarButton::OcrOnly)) => {
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrOnly))
+        }
+        Some(ConfirmHit::ActionButton(ActionBarButton::Formula)) => {
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrFormula))
+        }
+        Some(ConfirmHit::ActionButton(ActionBarButton::PinImage)) => {
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
+        }
+        Some(ConfirmHit::ActionButton(ActionBarButton::Cancel)) => Some(ConfirmKeyOutcome::Cancel),
         _ => None,
     }
 }
@@ -2186,22 +2369,26 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_KEYDOWN => {
             if wparam.0 == VK_ESCAPE.0 as usize {
-                finish_overlay(CaptureMode::Cancelled, RECT::default(), POINT::default());
+                finish_overlay(None);
                 return LRESULT(0);
             }
             let pending = OVERLAY.with(|c| {
                 c.try_borrow().ok().and_then(|b| {
                     b.as_ref().and_then(|s| match s.phase {
                         OverlayPhase::Confirming { bounds, cursor, .. } => {
-                            resolve_confirm_key(wparam.0, s.default_ocr_only)
-                                .map(|act| (act, bounds, cursor))
+                            resolve_confirm_key_for_kind(wparam.0, s.initial_kind).map(|outcome| {
+                                match outcome {
+                                    ConfirmKeyOutcome::Confirm(kind) => Some((kind, bounds, cursor)),
+                                    ConfirmKeyOutcome::Cancel => None,
+                                }
+                            })
                         }
                         _ => None,
                     })
                 })
             });
-            if let Some((act, bounds, cursor)) = pending {
-                finish_overlay(act, bounds, cursor);
+            if let Some(res) = pending {
+                finish_overlay(res);
                 return LRESULT(0);
             }
         }
@@ -2227,7 +2414,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     repaint_all();
                 }
                 Some(RightClickOutcome::CancelOverlay) | None => {
-                    finish_overlay(CaptureMode::Cancelled, RECT::default(), POINT::default());
+                    finish_overlay(None);
                 }
             }
             return LRESULT(0);
@@ -2246,18 +2433,21 @@ unsafe extern "system" fn overlay_wnd_proc(
                             resolve_confirm_double_click(
                                 bounds,
                                 action_bar,
-                                s.default_ocr_only,
+                                s.initial_kind,
                                 pt,
                                 r,
                             )
-                            .map(|act| (act, bounds, pt))
+                            .map(|outcome| match outcome {
+                                ConfirmKeyOutcome::Confirm(kind) => Some((kind, bounds, pt)),
+                                ConfirmKeyOutcome::Cancel => None,
+                            })
                         }
                         _ => None,
                     })
                 })
             });
-            if let Some((act, bounds, cursor)) = pending {
-                finish_overlay(act, bounds, cursor);
+            if let Some(res) = pending {
+                finish_overlay(res);
             }
             return LRESULT(0);
         }
@@ -2266,7 +2456,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             let _ = SetFocus(hwnd);
 
             enum DownOutcome {
-                Action(CaptureMode, RECT, POINT),
+                Finish(Option<(OverlayCaptureKind, RECT, POINT)>),
                 StartCapture(PCWSTR),
                 Ignore,
             }
@@ -2289,13 +2479,22 @@ unsafe extern "system" fn overlay_wnd_proc(
                             let r = hit_radius_for_point(windows, pt);
                             match confirm_hit_test(bounds, action_bar, pt, r) {
                                 Some(ConfirmHit::ActionButton(btn)) => {
-                                    let action = match btn {
-                                        ActionBarButton::Translate => CaptureMode::Translate,
-                                        ActionBarButton::OcrOnly => CaptureMode::OcrOnly,
-                                        ActionBarButton::PinImage => CaptureMode::PinImage,
-                                        ActionBarButton::Cancel => CaptureMode::Cancelled,
+                                    let res = match btn {
+                                        ActionBarButton::Translate => {
+                                            Some((OverlayCaptureKind::Translate, bounds, cursor))
+                                        }
+                                        ActionBarButton::OcrOnly => {
+                                            Some((OverlayCaptureKind::OcrOnly, bounds, cursor))
+                                        }
+                                        ActionBarButton::Formula => {
+                                            Some((OverlayCaptureKind::OcrFormula, bounds, cursor))
+                                        }
+                                        ActionBarButton::PinImage => {
+                                            Some((OverlayCaptureKind::PinImage, bounds, cursor))
+                                        }
+                                        ActionBarButton::Cancel => None,
                                     };
-                                    return DownOutcome::Action(action, bounds, cursor);
+                                    return DownOutcome::Finish(res);
                                 }
                                 Some(ConfirmHit::ActionBarFrame) => {
                                     return DownOutcome::Ignore;
@@ -2334,8 +2533,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             });
 
             match outcome {
-                DownOutcome::Action(action, bounds, cursor) => {
-                    finish_overlay(action, bounds, cursor);
+                DownOutcome::Finish(res) => {
+                    finish_overlay(res);
                 }
                 DownOutcome::StartCapture(cur_id) => {
                     SetCapture(hwnd);
@@ -2935,27 +3134,61 @@ mod tests {
         let on_handle = POINT { x: 200, y: 200 };
 
         assert_eq!(
-            resolve_confirm_double_click(bounds, &bar, false, inside, 8),
-            Some(CaptureMode::Translate)
+            resolve_confirm_double_click(bounds, &bar, OverlayCaptureKind::Translate, inside, 8),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::Translate))
         );
         assert_eq!(
-            resolve_confirm_double_click(bounds, &bar, true, inside, 8),
-            Some(CaptureMode::OcrOnly)
+            resolve_confirm_double_click(bounds, &bar, OverlayCaptureKind::OcrOnly, inside, 8),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrOnly))
+        );
+        assert_eq!(
+            resolve_confirm_double_click(bounds, &bar, OverlayCaptureKind::OcrFormula, inside, 8),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrFormula))
+        );
+        assert_eq!(
+            resolve_confirm_double_click(bounds, &bar, OverlayCaptureKind::PinImage, inside, 8),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
+        );
+        let formula_center = POINT {
+            x: (bar.formula_btn.left + bar.formula_btn.right) / 2,
+            y: (bar.formula_btn.top + bar.formula_btn.bottom) / 2,
+        };
+        assert_eq!(
+            resolve_confirm_double_click(
+                bounds,
+                &bar,
+                OverlayCaptureKind::Translate,
+                formula_center,
+                8
+            ),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::OcrFormula))
         );
         let pin_center = POINT {
             x: (bar.pin_image_btn.left + bar.pin_image_btn.right) / 2,
             y: (bar.pin_image_btn.top + bar.pin_image_btn.bottom) / 2,
         };
         assert_eq!(
-            resolve_confirm_double_click(bounds, &bar, false, pin_center, 8),
-            Some(CaptureMode::PinImage)
+            resolve_confirm_double_click(
+                bounds,
+                &bar,
+                OverlayCaptureKind::Translate,
+                pin_center,
+                8
+            ),
+            Some(ConfirmKeyOutcome::Confirm(OverlayCaptureKind::PinImage))
         );
         assert_eq!(
-            resolve_confirm_double_click(bounds, &bar, false, outside, 8),
+            resolve_confirm_double_click(bounds, &bar, OverlayCaptureKind::Translate, outside, 8),
             None
         );
         assert_eq!(
-            resolve_confirm_double_click(bounds, &bar, false, on_handle, 8),
+            resolve_confirm_double_click(
+                bounds,
+                &bar,
+                OverlayCaptureKind::Translate,
+                on_handle,
+                8
+            ),
             None
         );
 

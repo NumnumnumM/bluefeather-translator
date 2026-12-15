@@ -39,6 +39,53 @@ const HOTKEY_LABELS: [&str; 5] = [
     "聚光灯快译",
 ];
 
+/// Hint displayed inside an active shortcut slot while recording a live key press.
+pub const HOTKEY_RECORDER_HINT: &str =
+    "按下新快捷键（支持 F1–F11 单键或 Ctrl/Alt 组合键），Esc 取消";
+
+/// Error returned when a user tries to bind bare `F12` (reserved by Windows for debugging).
+pub const F12_RESERVED_ERROR: &str = "F12 为 Windows 系统保留键，请改用 F1–F11 单键或组合键";
+
+const INVALID_HOTKEY_ERROR: &str =
+    "请按 F1–F11 单键，或使用 Ctrl / Alt / Win 搭配字母、数字、Space 或 F1–F12。";
+
+/// Validate and construct a [`Hotkey`] from live Win32 key-down state.
+///
+/// - Bare function keys `VK_F1..=VK_F11` (`0x70..=0x7A`) are accepted with zero modifiers.
+/// - Bare `VK_F12` (`0x7B`, or `Shift+F12` without `Ctrl`/`Alt`/`Win`) is rejected with
+///   [`F12_RESERVED_ERROR`].
+/// - Letters (`A–Z`), digits (`0–9`), `Space`, and modified `F1–F12` require at least one
+///   of `Ctrl`, `Alt`, or `Win`.
+pub fn record_live_hotkey(
+    vk: u32,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+) -> Result<Hotkey, String> {
+    const VK_F1: u32 = 0x70;
+    const VK_F11: u32 = 0x7A;
+    const VK_F12: u32 = 0x7B;
+
+    let has_primary_mod = ctrl || alt || win;
+    let any_mod = has_primary_mod || shift;
+
+    if (VK_F1..=VK_F11).contains(&vk) && !any_mod {
+        return Ok(Hotkey {
+            modifiers: Vec::new(),
+            key: format!("F{}", vk - 0x6F),
+        });
+    }
+    if vk == VK_F12 && !has_primary_mod {
+        return Err(F12_RESERVED_ERROR.into());
+    }
+    if !has_primary_mod {
+        return Err(INVALID_HOTKEY_ERROR.into());
+    }
+    hotkey_from_live_key_extended(ctrl, alt, shift, win, vk)
+        .ok_or_else(|| INVALID_HOTKEY_ERROR.into())
+}
+
 fn default_five_hotkeys() -> [Hotkey; 5] {
     let def = InteractionSettings::default();
     [
@@ -142,7 +189,7 @@ impl FluentDialogModel for InteractionModel {
         };
         c.draw_card(c1, 12.0 * sc, pal.card, pal.border, pal.dark);
         c.draw_text(
-            "全局快捷键（点击录制组合键）",
+            "全局快捷键（支持 F1–F11 单键或组合键）",
             D2D_RECT_F {
                 left: c1.left + 18.0 * sc,
                 top: c1.top + 14.0 * sc,
@@ -185,7 +232,7 @@ impl FluentDialogModel for InteractionModel {
                 D2D_RECT_F {
                     left: c1.left + 18.0 * sc,
                     top: y,
-                    right: c1.left + 174.0 * sc,
+                    right: c1.left + 162.0 * sc,
                     bottom: y + 34.0 * sc,
                 },
                 12.5 * sc,
@@ -195,7 +242,7 @@ impl FluentDialogModel for InteractionModel {
                 false,
             );
             let pill = D2D_RECT_F {
-                left: c1.left + 180.0 * sc,
+                left: c1.left + 166.0 * sc,
                 top: y,
                 right: c1.right - 18.0 * sc,
                 bottom: y + 34.0 * sc,
@@ -230,19 +277,23 @@ impl FluentDialogModel for InteractionModel {
                 if is_rec { pal.accent } else { pal.muted },
             );
             let text = if is_rec {
-                "请直接按下组合键…（Esc 取消）".to_string()
+                HOTKEY_RECORDER_HINT.to_string()
             } else {
                 self.hotkeys[i].label()
             };
             c.draw_text(
                 &text,
                 D2D_RECT_F {
-                    left: pill.left + 34.0 * sc,
+                    left: pill.left + 32.0 * sc,
                     top: pill.top,
-                    right: pill.right - 78.0 * sc,
+                    right: if is_rec {
+                        pill.right - 10.0 * sc
+                    } else {
+                        pill.right - 78.0 * sc
+                    },
                     bottom: pill.bottom,
                 },
-                12.0 * sc,
+                if is_rec { 10.8 * sc } else { 12.0 * sc },
                 if is_rec { 1 } else { 2 },
                 0,
                 if is_rec {
@@ -462,6 +513,7 @@ impl FluentDialogModel for InteractionModel {
         };
         if vk == VK_ESCAPE.0 as u32 {
             self.recording = None;
+            let _ = self.validate_duplicates();
             return (true, false);
         }
         // Ignore pure modifier presses while recording
@@ -475,12 +527,15 @@ impl FluentDialogModel for InteractionModel {
         let alt = down(VK_MENU);
         let shift = down(VK_SHIFT);
         let win = down(VK_LWIN) || down(VK_RWIN);
-        if let Some(hk) = hotkey_from_live_key_extended(ctrl, alt, shift, win, vk) {
-            self.hotkeys[idx] = hk;
-            self.recording = None;
-            let _ = self.validate_duplicates();
-        } else {
-            self.error = "请按 Ctrl / Alt / Win 搭配字母、数字、Space 或 F1–F12。".into();
+        match record_live_hotkey(vk, ctrl, alt, shift, win) {
+            Ok(hk) => {
+                self.hotkeys[idx] = hk;
+                self.recording = None;
+                let _ = self.validate_duplicates();
+            }
+            Err(msg) => {
+                self.error = msg;
+            }
         }
         (true, false)
     }
@@ -645,5 +700,23 @@ mod tests {
             key: "SPACE".into(),
         };
         assert!(has_duplicate_hotkeys_5(&space_dup));
+    }
+
+    #[test]
+    fn bare_f_keys_participate_in_duplicate_detection_cleanly() {
+        let mut slots = default_five_hotkeys();
+        let f4 = record_live_hotkey(0x73, false, false, false, false).unwrap();
+        let ctrl_f4 = record_live_hotkey(0x73, true, false, false, false).unwrap();
+        assert_eq!(f4.label(), "F4");
+        assert_eq!(ctrl_f4.label(), "Ctrl + F4");
+
+        // Bare F4 and Ctrl+F4 are distinct bindings
+        slots[1] = f4.clone();
+        slots[3] = ctrl_f4;
+        assert!(!has_duplicate_hotkeys_5(&slots));
+
+        // Duplicate bare F4 across two slots is flagged immediately
+        slots[3] = f4;
+        assert!(has_duplicate_hotkeys_5(&slots));
     }
 }
