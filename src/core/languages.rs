@@ -51,13 +51,6 @@ pub fn language_label(code: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
-pub fn language_code_by_label(label: &str) -> Option<&'static str> {
-    TARGET_LANGUAGES
-        .iter()
-        .find(|(_, l)| *l == label)
-        .map(|(c, _)| *c)
-}
-
 /// Official English language name used by Alibaba Qwen-MT (`translation_options.target_lang`).
 pub fn qwen_mt_language_name(code: &str) -> Option<&'static str> {
     match code {
@@ -103,7 +96,7 @@ pub fn qwen_mt_language_name(code: &str) -> Option<&'static str> {
     }
 }
 
-fn is_hangul(c: char) -> bool {
+pub fn is_hangul(c: char) -> bool {
     let u = c as u32;
     (0x1100..=0x11FF).contains(&u)
         || (0x3131..=0x318E).contains(&u)
@@ -257,11 +250,7 @@ pub fn is_kana(c: char) -> bool {
 }
 
 pub fn is_kana_or_hangul(c: char) -> bool {
-    let u = c as u32;
-    is_kana(c)
-        || (0x1100..=0x11FF).contains(&u)
-        || (0x3131..=0x318E).contains(&u)
-        || (0xAC00..=0xD7A3).contains(&u)
+    is_kana(c) || is_hangul(c)
 }
 
 pub fn is_cjk(c: char) -> bool {
@@ -270,6 +259,12 @@ pub fn is_cjk(c: char) -> bool {
         || is_kana(c)
         || (0x3041..=0x30FF).contains(&u)
         || (0xAC00..=0xD7AF).contains(&u)
+}
+
+/// Returns `true` for Han ideographs, Japanese Kana, or Korean Hangul characters.
+#[inline]
+pub fn is_cjk_script(c: char) -> bool {
+    is_cjk(c) || is_kana_or_hangul(c)
 }
 
 pub fn is_word_char(c: char) -> bool {
@@ -406,11 +401,6 @@ pub fn is_word(text: &str) -> bool {
     let count = value.chars().count();
     (1..=8).contains(&count)
         && !value.chars().any(|c| c.is_whitespace()) && value.chars().all(is_cjk_or_kana_hangul_char)
-}
-
-/// Explicit alias for callers emphasizing phrase & multilingual term eligibility.
-pub fn is_word_or_phrase(text: &str) -> bool {
-    is_word(text)
 }
 
 #[cfg(test)]

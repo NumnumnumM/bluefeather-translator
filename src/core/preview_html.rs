@@ -11,11 +11,16 @@
 //!   through a strict allowlist sanitizer (`table`/`thead`/`tbody`/`tfoot`/`tr`/`th`/`td`/`br`/
 //!   `sup`/`sub` + integer `rowspan`/`colspan` only).
 
-use crate::core::markdown::LATEX_MATH_ENVS;
+use crate::core::markdown::math_scan::{
+    count_math_env_tags, find_matching_end_math_env, find_unescaped_marker, is_fence_close,
+    is_unescaped_byte, looks_like_inline_math, parse_begin_math_env_prefix, parse_fence_open,
+};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::OnceLock;
 
 /// Origin used for virtual offline preview asset serving in WebView2.
 pub const PREVIEW_ORIGIN: &str = "https://bluefeather.local";
@@ -53,14 +58,139 @@ struct ThemeMessage<'a> {
 }
 
 // Embedded offline preview template & KaTeX 0.16.47 WOFF2-only assets.
-// Note: Served uncompressed because Chromium's WebView2 `CreateWebResourceResponse`
-// bypasses HTTP `Content-Encoding: gzip` decoding and delivers stream bytes directly to Blink/V8.
-const ASSET_INDEX_HTML: &[u8] = include_bytes!("../../assets/preview/index.html");
-const ASSET_PREVIEW_CSS: &[u8] = include_bytes!("../../assets/preview/preview.css");
-const ASSET_PREVIEW_JS: &[u8] = include_bytes!("../../assets/preview/preview.js");
-const ASSET_KATEX_CSS: &[u8] = include_bytes!("../../assets/preview/katex.min.css");
-const ASSET_KATEX_JS: &[u8] = include_bytes!("../../assets/preview/katex.min.js");
-const ASSET_COPY_TEX_JS: &[u8] = include_bytes!("../../assets/preview/copy-tex.min.js");
+// The 6 text assets (~312 KB raw) are MSZIP-compressed at build time by `build.rs` via Windows
+// `cabinet.dll` (with automatic raw fallback), and lazily decompressed into `OnceLock<Vec<u8>>`
+// on first preview open (0 B idle RAM).
+// Note: Served uncompressed (`content_encoding: None`) because Chromium's WebView2
+// `CreateWebResourceResponse` bypasses HTTP `Content-Encoding` decoding and delivers stream
+// bytes directly to Blink/V8.
+const ASSET_TAG_RAW: u8 = 0;
+const ASSET_TAG_MSZIP: u8 = 1;
+
+const ASSET_INDEX_HTML_BLOB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/preview_index.html.bin"));
+const ASSET_PREVIEW_CSS_BLOB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/preview_preview.css.bin"));
+const ASSET_PREVIEW_JS_BLOB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/preview_preview.js.bin"));
+const ASSET_KATEX_CSS_BLOB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/preview_katex.min.css.bin"));
+const ASSET_KATEX_JS_BLOB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/preview_katex.min.js.bin"));
+const ASSET_COPY_TEX_JS_BLOB: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/preview_copy-tex.min.js.bin"));
+
+static CACHE_INDEX_HTML: OnceLock<Vec<u8>> = OnceLock::new();
+static CACHE_PREVIEW_CSS: OnceLock<Vec<u8>> = OnceLock::new();
+static CACHE_PREVIEW_JS: OnceLock<Vec<u8>> = OnceLock::new();
+static CACHE_KATEX_CSS: OnceLock<Vec<u8>> = OnceLock::new();
+static CACHE_KATEX_JS: OnceLock<Vec<u8>> = OnceLock::new();
+static CACHE_COPY_TEX_JS: OnceLock<Vec<u8>> = OnceLock::new();
+
+type CreateDecompressorFn =
+    unsafe extern "system" fn(u32, *const std::ffi::c_void, *mut *mut std::ffi::c_void) -> i32;
+type DecompressFn = unsafe extern "system" fn(
+    *mut std::ffi::c_void,
+    *const std::ffi::c_void,
+    usize,
+    *mut std::ffi::c_void,
+    usize,
+    *mut usize,
+) -> i32;
+type CloseDecompressorFn = unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+
+struct CabinetDecompressorApi {
+    create: CreateDecompressorFn,
+    decompress: DecompressFn,
+    close: CloseDecompressorFn,
+}
+
+// SAFETY: Function pointers resolved from process-lifetime system `cabinet.dll` are immutable
+// and thread-safe when invoked with per-call decompressor handles.
+unsafe impl Send for CabinetDecompressorApi {}
+unsafe impl Sync for CabinetDecompressorApi {}
+
+static CABINET_API: OnceLock<Option<CabinetDecompressorApi>> = OnceLock::new();
+
+fn load_cabinet_api() -> Option<&'static CabinetDecompressorApi> {
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    CABINET_API
+        .get_or_init(|| unsafe {
+            let hmod = LoadLibraryW(w!("cabinet.dll")).ok()?;
+            let create_p = GetProcAddress(hmod, s!("CreateDecompressor"))?;
+            let decompress_p = GetProcAddress(hmod, s!("Decompress"))?;
+            let close_p = GetProcAddress(hmod, s!("CloseDecompressor"))?;
+            Some(CabinetDecompressorApi {
+                create: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    CreateDecompressorFn,
+                >(create_p),
+                decompress: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    DecompressFn,
+                >(decompress_p),
+                close: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    CloseDecompressorFn,
+                >(close_p),
+            })
+        })
+        .as_ref()
+}
+
+fn decompress_mszip(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, &'static str> {
+    const COMPRESS_ALGORITHM_MSZIP: u32 = 2;
+    if expected_len == 0 && compressed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let api = load_cabinet_api().ok_or("cabinet.dll Compression API unavailable")?;
+    unsafe {
+        let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
+        if (api.create)(COMPRESS_ALGORITHM_MSZIP, std::ptr::null(), &mut handle) == 0
+            || handle.is_null()
+        {
+            return Err("CreateDecompressor failed");
+        }
+        let result = (|| {
+            let mut out = vec![0u8; expected_len];
+            let mut actual: usize = 0;
+            let ok = (api.decompress)(
+                handle,
+                compressed.as_ptr().cast(),
+                compressed.len(),
+                out.as_mut_ptr().cast(),
+                out.len(),
+                &mut actual,
+            );
+            if ok == 0 || actual != expected_len {
+                return Err("MSZIP Decompress failed");
+            }
+            Ok(out)
+        })();
+        let _ = (api.close)(handle);
+        result
+    }
+}
+
+fn resolve_embedded_text_asset(
+    blob: &'static [u8],
+    cache: &'static OnceLock<Vec<u8>>,
+) -> &'static [u8] {
+    match blob.first().copied() {
+        Some(ASSET_TAG_RAW) => &blob[1..],
+        Some(ASSET_TAG_MSZIP) if blob.len() >= 5 => cache
+            .get_or_init(|| {
+                let expected_len =
+                    u32::from_le_bytes([blob[1], blob[2], blob[3], blob[4]]) as usize;
+                decompress_mszip(&blob[5..], expected_len)
+                    .expect("decompress embedded MSZIP preview asset")
+            })
+            .as_slice(),
+        _ => blob,
+    }
+}
 
 const FONT_AMS_REGULAR: &[u8] =
     include_bytes!("../../assets/preview/fonts/KaTeX_AMS-Regular.woff2");
@@ -154,32 +284,32 @@ pub fn lookup_preview_asset(url_or_path: &str) -> Option<PreviewAsset> {
 
     let asset = match normalized {
         "" | "index.html" => PreviewAsset {
-            bytes: ASSET_INDEX_HTML,
+            bytes: resolve_embedded_text_asset(ASSET_INDEX_HTML_BLOB, &CACHE_INDEX_HTML),
             content_type: "text/html; charset=utf-8",
             content_encoding: None,
         },
         "preview.css" => PreviewAsset {
-            bytes: ASSET_PREVIEW_CSS,
+            bytes: resolve_embedded_text_asset(ASSET_PREVIEW_CSS_BLOB, &CACHE_PREVIEW_CSS),
             content_type: "text/css; charset=utf-8",
             content_encoding: None,
         },
         "preview.js" => PreviewAsset {
-            bytes: ASSET_PREVIEW_JS,
+            bytes: resolve_embedded_text_asset(ASSET_PREVIEW_JS_BLOB, &CACHE_PREVIEW_JS),
             content_type: "application/javascript; charset=utf-8",
             content_encoding: None,
         },
         "katex.min.css" => PreviewAsset {
-            bytes: ASSET_KATEX_CSS,
+            bytes: resolve_embedded_text_asset(ASSET_KATEX_CSS_BLOB, &CACHE_KATEX_CSS),
             content_type: "text/css; charset=utf-8",
             content_encoding: None,
         },
         "katex.min.js" => PreviewAsset {
-            bytes: ASSET_KATEX_JS,
+            bytes: resolve_embedded_text_asset(ASSET_KATEX_JS_BLOB, &CACHE_KATEX_JS),
             content_type: "application/javascript; charset=utf-8",
             content_encoding: None,
         },
         "copy-tex.min.js" => PreviewAsset {
-            bytes: ASSET_COPY_TEX_JS,
+            bytes: resolve_embedded_text_asset(ASSET_COPY_TEX_JS_BLOB, &CACHE_COPY_TEX_JS),
             content_type: "application/javascript; charset=utf-8",
             content_encoding: None,
         },
@@ -217,8 +347,85 @@ const fn font_asset(bytes: &'static [u8]) -> PreviewAsset {
     }
 }
 
+const BLOCK_CACHE_CAPACITY: usize = 256;
+const BLOCK_CACHE_MAX_RAW_BYTES: usize = 32 * 1024;
+
+struct CachedBlock {
+    raw: String,
+    rendered: Option<PreviewBlock>,
+}
+
+struct BlockCache {
+    entries: HashMap<u64, CachedBlock>,
+    order: VecDeque<u64>,
+    #[cfg(test)]
+    parse_calls: usize,
+    #[cfg(test)]
+    cache_hits: usize,
+}
+
+impl BlockCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::with_capacity(64),
+            order: VecDeque::with_capacity(64),
+            #[cfg(test)]
+            parse_calls: 0,
+            #[cfg(test)]
+            cache_hits: 0,
+        }
+    }
+
+    fn get(&mut self, raw_hash: u64, raw: &str) -> Option<Option<PreviewBlock>> {
+        if let Some(entry) = self.entries.get(&raw_hash) {
+            if entry.raw == raw {
+                #[cfg(test)]
+                {
+                    self.cache_hits += 1;
+                }
+                return Some(entry.rendered.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, raw_hash: u64, raw: &str, rendered: Option<PreviewBlock>) {
+        if raw.len() > BLOCK_CACHE_MAX_RAW_BYTES {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&raw_hash) {
+            entry.raw.clear();
+            entry.raw.push_str(raw);
+            entry.rendered = rendered;
+            return;
+        }
+        while self.entries.len() >= BLOCK_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(
+            raw_hash,
+            CachedBlock {
+                raw: raw.to_string(),
+                rendered,
+            },
+        );
+        self.order.push_back(raw_hash);
+    }
+}
+
+thread_local! {
+    static BLOCK_CACHE: RefCell<BlockCache> = RefCell::new(BlockCache::new());
+}
+
 /// Render Markdown + LaTeX (and PaddleOCR-VL HTML `<table>` blocks) into a sequence of
 /// sanitized HTML blocks keyed by deterministic 64-bit FNV-1a hex hashes.
+///
+/// Uses a bounded incremental `(raw_block_hash -> PreviewBlock)` cache for finalized prefix blocks
+/// so unchanged preceding paragraphs/formulas/tables are not re-parsed on every 55ms streaming tick.
 pub fn render_markdown_blocks(raw: &str, streaming: bool) -> Vec<PreviewBlock> {
     if raw.trim().is_empty() {
         return Vec::new();
@@ -236,7 +443,37 @@ pub fn render_markdown_blocks(raw: &str, streaming: bool) -> Vec<PreviewBlock> {
 
     for (idx, block) in raw_blocks.into_iter().enumerate() {
         let is_streaming_tail = streaming && idx + 1 == total;
-        let html = render_single_block(&block, is_streaming_tail);
+        if !is_streaming_tail {
+            let raw_hash = fnv1a_64(block);
+            let cached = BLOCK_CACHE.with(|c| c.borrow_mut().get(raw_hash, block));
+            if let Some(maybe_block) = cached {
+                if let Some(pb) = maybe_block {
+                    out.push(pb);
+                }
+                continue;
+            }
+
+            #[cfg(test)]
+            BLOCK_CACHE.with(|c| c.borrow_mut().parse_calls += 1);
+
+            let html = render_single_block(block, false);
+            let rendered = if html.trim().is_empty() {
+                None
+            } else {
+                let key = fnv1a_64_hex(&html);
+                Some(PreviewBlock { key, html })
+            };
+            BLOCK_CACHE.with(|c| c.borrow_mut().insert(raw_hash, block, rendered.clone()));
+            if let Some(pb) = rendered {
+                out.push(pb);
+            }
+            continue;
+        }
+
+        #[cfg(test)]
+        BLOCK_CACHE.with(|c| c.borrow_mut().parse_calls += 1);
+
+        let html = render_single_block(block, true);
         if html.trim().is_empty() {
             continue;
         }
@@ -257,37 +494,6 @@ pub fn build_render_message_json(raw: &str, streaming: bool) -> String {
     };
     serde_json::to_string(&msg)
         .unwrap_or_else(|_| r#"{"type":"render","streaming":false,"blocks":[]}"#.to_string())
-}
-
-/// Build the WebView2 `PostWebMessageAsJson` payload for live Light/Dark theme + typography sync.
-#[allow(clippy::too_many_arguments)]
-pub fn build_theme_message_json(
-    dark: bool,
-    bg: &str,
-    ink: &str,
-    muted: &str,
-    accent: &str,
-    accent_soft: &str,
-    code_bg: &str,
-    border: &str,
-    font_family: &str,
-    font_size_pt: f32,
-    line_height: f32,
-) -> String {
-    build_theme_message_json_compact(
-        dark,
-        bg,
-        ink,
-        muted,
-        accent,
-        accent_soft,
-        code_bg,
-        border,
-        font_family,
-        font_size_pt,
-        line_height,
-        false,
-    )
 }
 
 /// Build the WebView2 `PostWebMessageAsJson` payload for live Light/Dark theme + typography sync,
@@ -397,13 +603,18 @@ fn format_css_pt(pt: f32) -> String {
     }
 }
 
-fn fnv1a_64_hex(text: &str) -> String {
+#[inline]
+fn fnv1a_64(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in text.as_bytes() {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!("{hash:016x}")
+    hash
+}
+
+fn fnv1a_64_hex(text: &str) -> String {
+    format!("{:016x}", fnv1a_64(text))
 }
 
 // ---------------------------------------------------------------------------
@@ -420,45 +631,66 @@ enum SplitState {
     InHtmlTable { depth: usize },
 }
 
-fn split_top_level_blocks(text: &str) -> Vec<String> {
-    let mut blocks: Vec<String> = Vec::new();
-    let mut cur: Vec<&str> = Vec::new();
+fn split_top_level_blocks<'a>(text: &'a str) -> Vec<&'a str> {
+    let mut blocks: Vec<&'a str> = Vec::new();
+    let mut cur_start: Option<usize> = None;
+    let mut cur_end: usize = 0;
+    let mut last_line: Option<&'a str> = None;
     let mut state = SplitState::Normal;
 
-    let flush = |blocks: &mut Vec<String>, cur: &mut Vec<&str>| {
-        if !cur.is_empty() {
-            let joined = cur.join("\n");
-            if !joined.trim().is_empty() {
-                blocks.push(joined);
+    let flush = |blocks: &mut Vec<&'a str>,
+                 cur_start: &mut Option<usize>,
+                 cur_end: &mut usize,
+                 last_line: &mut Option<&'a str>| {
+        if let Some(start) = cur_start.take() {
+            let slice = &text[start..*cur_end];
+            if !slice.trim().is_empty() {
+                blocks.push(slice);
             }
-            cur.clear();
+            *last_line = None;
         }
     };
 
+    let mut offset = 0usize;
     for line in text.split('\n') {
+        let line_start = offset;
+        let line_end = line_start + line.len();
+        offset = line_end + 1;
         let trimmed = line.trim();
 
         match state {
             SplitState::InFence { ch, len } => {
-                cur.push(line);
+                if cur_start.is_none() {
+                    cur_start = Some(line_start);
+                }
+                cur_end = line_end;
+                last_line = Some(line);
                 if is_fence_close(trimmed, ch, len) {
-                    flush(&mut blocks, &mut cur);
+                    flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                     state = SplitState::Normal;
                 }
                 continue;
             }
             SplitState::InDisplayDollar => {
-                cur.push(line);
-                if contains_unescaped_double_dollar(line) {
-                    flush(&mut blocks, &mut cur);
+                if cur_start.is_none() {
+                    cur_start = Some(line_start);
+                }
+                cur_end = line_end;
+                last_line = Some(line);
+                if find_unescaped_marker(line, "$$").is_some() {
+                    flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                     state = SplitState::Normal;
                 }
                 continue;
             }
             SplitState::InDisplayBracket => {
-                cur.push(line);
-                if contains_unescaped_close_bracket(line) {
-                    flush(&mut blocks, &mut cur);
+                if cur_start.is_none() {
+                    cur_start = Some(line_start);
+                }
+                cur_end = line_end;
+                last_line = Some(line);
+                if find_unescaped_marker(line, "\\]").is_some() {
+                    flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                     state = SplitState::Normal;
                 }
                 continue;
@@ -466,9 +698,13 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
             SplitState::InDisplayEnv { env, mut depth } => {
                 let (opens, closes) = count_math_env_tags(line, env);
                 depth = depth.saturating_add(opens).saturating_sub(closes);
-                cur.push(line);
+                if cur_start.is_none() {
+                    cur_start = Some(line_start);
+                }
+                cur_end = line_end;
+                last_line = Some(line);
                 if depth == 0 {
-                    flush(&mut blocks, &mut cur);
+                    flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                     state = SplitState::Normal;
                 } else {
                     state = SplitState::InDisplayEnv { env, depth };
@@ -478,9 +714,13 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
             SplitState::InHtmlTable { mut depth } => {
                 let (opens, closes) = count_html_table_tags(line);
                 depth = depth.saturating_add(opens).saturating_sub(closes);
-                cur.push(line);
+                if cur_start.is_none() {
+                    cur_start = Some(line_start);
+                }
+                cur_end = line_end;
+                last_line = Some(line);
                 if depth == 0 {
-                    flush(&mut blocks, &mut cur);
+                    flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                     state = SplitState::Normal;
                 } else {
                     state = SplitState::InHtmlTable { depth };
@@ -492,7 +732,7 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
 
         // Blank line terminates normal top-level block
         if trimmed.is_empty() {
-            flush(&mut blocks, &mut cur);
+            flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
             continue;
         }
 
@@ -500,13 +740,17 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
 
         // Top-level fenced code block (0-3 leading spaces)
         if lead_spaces <= 3 {
-            if let Some((ch, len)) = parse_fence_open(trimmed) {
+            if let Some((ch, len, _)) = parse_fence_open(trimmed) {
                 // Keep indented fences inside lists attached to the list block; split clean
                 // top-level fences so preceding prose stays hash-stable during streaming.
-                if lead_spaces == 0 && !cur_ends_with_list_or_quote(&cur) {
-                    flush(&mut blocks, &mut cur);
+                if lead_spaces == 0 && !line_is_list_or_quote(last_line) {
+                    flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                 }
-                cur.push(line);
+                if cur_start.is_none() {
+                    cur_start = Some(line_start);
+                }
+                cur_end = line_end;
+                last_line = Some(line);
                 state = SplitState::InFence { ch, len };
                 continue;
             }
@@ -514,12 +758,14 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
 
         // Top-level HTML `<table>` block (PaddleOCR-VL output)
         if lead_spaces <= 3 && starts_with_html_table_open(trimmed) {
-            flush(&mut blocks, &mut cur);
+            flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
             let (opens, closes) = count_html_table_tags(line);
             let depth = opens.saturating_sub(closes);
-            cur.push(line);
+            cur_start = Some(line_start);
+            cur_end = line_end;
+            last_line = Some(line);
             if depth == 0 {
-                flush(&mut blocks, &mut cur);
+                flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
             } else {
                 state = SplitState::InHtmlTable { depth };
             }
@@ -529,16 +775,20 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
         // Top-level standalone `$$...` display math block
         if lead_spaces <= 3 && trimmed.starts_with("$$") {
             let after_open = &trimmed[2..];
-            if !contains_unescaped_double_dollar(after_open) {
-                flush(&mut blocks, &mut cur);
-                cur.push(line);
+            if find_unescaped_marker(after_open, "$$").is_none() {
+                flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
+                cur_start = Some(line_start);
+                cur_end = line_end;
+                last_line = Some(line);
                 state = SplitState::InDisplayDollar;
                 continue;
             } else if after_open.trim_end().ends_with("$$") {
                 // Single-line standalone `$$ ... $$`
-                flush(&mut blocks, &mut cur);
-                cur.push(line);
-                flush(&mut blocks, &mut cur);
+                flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
+                cur_start = Some(line_start);
+                cur_end = line_end;
+                last_line = Some(line);
+                flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                 continue;
             }
         }
@@ -546,15 +796,19 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
         // Top-level standalone `\[...` display math block
         if lead_spaces <= 3 && trimmed.starts_with(r"\[") {
             let after_open = &trimmed[2..];
-            if !contains_unescaped_close_bracket(after_open) {
-                flush(&mut blocks, &mut cur);
-                cur.push(line);
+            if find_unescaped_marker(after_open, "\\]").is_none() {
+                flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
+                cur_start = Some(line_start);
+                cur_end = line_end;
+                last_line = Some(line);
                 state = SplitState::InDisplayBracket;
                 continue;
             } else if after_open.trim_end().ends_with(r"\]") {
-                flush(&mut blocks, &mut cur);
-                cur.push(line);
-                flush(&mut blocks, &mut cur);
+                flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
+                cur_start = Some(line_start);
+                cur_end = line_end;
+                last_line = Some(line);
+                flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                 continue;
             }
         }
@@ -565,31 +819,39 @@ fn split_top_level_blocks(text: &str) -> Vec<String> {
                 let (opens, closes) = count_math_env_tags(trimmed, env);
                 let depth = opens.saturating_sub(closes);
                 if depth > 0 {
-                    flush(&mut blocks, &mut cur);
-                    cur.push(line);
+                    flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
+                    cur_start = Some(line_start);
+                    cur_end = line_end;
+                    last_line = Some(line);
                     state = SplitState::InDisplayEnv { env, depth };
                     continue;
                 } else {
                     let end_tag = format!("\\end{{{env}}}");
                     if after_open.trim_end().ends_with(&end_tag) {
-                        flush(&mut blocks, &mut cur);
-                        cur.push(line);
-                        flush(&mut blocks, &mut cur);
+                        flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
+                        cur_start = Some(line_start);
+                        cur_end = line_end;
+                        last_line = Some(line);
+                        flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
                         continue;
                     }
                 }
             }
         }
 
-        cur.push(line);
+        if cur_start.is_none() {
+            cur_start = Some(line_start);
+        }
+        cur_end = line_end;
+        last_line = Some(line);
     }
 
-    flush(&mut blocks, &mut cur);
+    flush(&mut blocks, &mut cur_start, &mut cur_end, &mut last_line);
     blocks
 }
 
-fn cur_ends_with_list_or_quote(cur: &[&str]) -> bool {
-    let Some(&last) = cur.last() else {
+fn line_is_list_or_quote(last: Option<&str>) -> bool {
+    let Some(last) = last else {
         return false;
     };
     let t = last.trim_start();
@@ -607,62 +869,6 @@ fn is_ordered_list_prefix(s: &str) -> bool {
     }
     let rest = &s[digits..];
     rest.starts_with(". ") || rest.starts_with(") ")
-}
-
-fn parse_fence_open(trimmed: &str) -> Option<(char, usize)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    let rest = &trimmed[count..];
-    // Per CommonMark, backtick fence info strings cannot contain backticks
-    if first == '`' && rest.contains('`') {
-        return None;
-    }
-    Some((first, count))
-}
-
-fn is_fence_close(trimmed: &str, fence_ch: char, fence_len: usize) -> bool {
-    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
-    count >= fence_len && trimmed[count..].trim().is_empty()
-}
-
-fn is_unescaped(bytes: &[u8], pos: usize) -> bool {
-    let mut backslashes = 0usize;
-    let mut i = pos;
-    while i > 0 && bytes[i - 1] == b'\\' {
-        backslashes += 1;
-        i -= 1;
-    }
-    (backslashes & 1) == 0
-}
-
-fn contains_unescaped_double_dollar(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i + 1 < b.len() {
-        if b[i] == b'$' && b[i + 1] == b'$' && is_unescaped(b, i) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn contains_unescaped_close_bracket(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i + 1 < b.len() {
-        if b[i] == b'\\' && b[i + 1] == b']' && is_unescaped(b, i) {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 fn starts_with_html_table_open(trimmed: &str) -> bool {
@@ -772,7 +978,7 @@ fn extract_math_tokens(input: &str, is_streaming_tail: bool) -> (String, String,
 
             let lead_spaces = line.bytes().take_while(|&b| b == b' ').count();
             if lead_spaces <= 3 {
-                if let Some((fch, flen)) = parse_fence_open(trimmed) {
+                if let Some((fch, flen, _)) = parse_fence_open(trimmed) {
                     in_fence = Some((fch, flen));
                     out.push_str(line);
                     if line_end < n {
@@ -807,7 +1013,7 @@ fn extract_math_tokens(input: &str, is_streaming_tail: bool) -> (String, String,
         }
 
         // 1. Display math: `$$...$$`
-        if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'$' && is_unescaped(bytes, i) {
+        if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'$' && is_unescaped_byte(bytes, i) {
             let content_start = i + 2;
             if let Some(close_start) = find_closing_double_dollar(bytes, content_start) {
                 let inner = input[content_start..close_start].trim();
@@ -840,7 +1046,7 @@ fn extract_math_tokens(input: &str, is_streaming_tail: bool) -> (String, String,
         }
 
         // 2. Display math: `\[...\]`
-        if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'[' && is_unescaped(bytes, i) {
+        if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'[' && is_unescaped_byte(bytes, i) {
             let content_start = i + 2;
             if let Some(close_start) = find_closing_escaped_delim(bytes, content_start, b']') {
                 let inner = input[content_start..close_start].trim();
@@ -869,7 +1075,7 @@ fn extract_math_tokens(input: &str, is_streaming_tail: bool) -> (String, String,
         }
 
         // 2b. Standalone LaTeX math environment: `\begin{<env>}...\end{<env>}`
-        if bytes[i] == b'\\' && is_unescaped(bytes, i) {
+        if bytes[i] == b'\\' && is_unescaped_byte(bytes, i) {
             if let Some((env, _)) = parse_begin_math_env_prefix(&input[i..]) {
                 let open_len = "\\begin{".len() + env.len() + 1;
                 if let Some(full_end) = find_matching_end_math_env(input, i + open_len, env) {
@@ -895,7 +1101,7 @@ fn extract_math_tokens(input: &str, is_streaming_tail: bool) -> (String, String,
         }
 
         // 3. Inline math: `\(...\)`
-        if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'(' && is_unescaped(bytes, i) {
+        if bytes[i] == b'\\' && i + 1 < n && bytes[i + 1] == b'(' && is_unescaped_byte(bytes, i) {
             let content_start = i + 2;
             if let Some(close_start) = find_closing_escaped_delim(bytes, content_start, b')') {
                 let inner = input[content_start..close_start].trim();
@@ -925,7 +1131,7 @@ fn extract_math_tokens(input: &str, is_streaming_tail: bool) -> (String, String,
 
         // 4. Inline math: currency-safe `$...$`
         if bytes[i] == b'$'
-            && is_unescaped(bytes, i)
+            && is_unescaped_byte(bytes, i)
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             && (i + 1 >= n || bytes[i + 1] != b'$')
         {
@@ -970,67 +1176,6 @@ fn push_token(out: &mut String, prefix: &str, idx: usize) {
     out.push('\u{E001}');
 }
 
-fn parse_begin_math_env_prefix(s: &str) -> Option<(&'static str, &str)> {
-    let rest = s.strip_prefix("\\begin{")?;
-    let end_brace = rest.find('}')?;
-    let env_slice = &rest[..end_brace];
-    let &env = LATEX_MATH_ENVS.iter().find(|&&e| e == env_slice)?;
-    Some((env, &rest[end_brace + 1..]))
-}
-
-fn count_math_env_tags(line: &str, env: &str) -> (usize, usize) {
-    let begin_tag = format!("\\begin{{{env}}}");
-    let end_tag = format!("\\end{{{env}}}");
-    let bytes = line.as_bytes();
-    let mut opens = 0usize;
-    let mut closes = 0usize;
-    let mut pos = 0usize;
-    while pos < line.len() {
-        if bytes[pos] == b'\\' && is_unescaped(bytes, pos) {
-            if line[pos..].starts_with(&begin_tag) {
-                opens += 1;
-                pos += begin_tag.len();
-                continue;
-            }
-            if line[pos..].starts_with(&end_tag) {
-                closes += 1;
-                pos += end_tag.len();
-                continue;
-            }
-        }
-        let ch = line[pos..].chars().next().unwrap();
-        pos += ch.len_utf8();
-    }
-    (opens, closes)
-}
-
-fn find_matching_end_math_env(input: &str, mut pos: usize, env: &str) -> Option<usize> {
-    let begin_tag = format!("\\begin{{{env}}}");
-    let end_tag = format!("\\end{{{env}}}");
-    let bytes = input.as_bytes();
-    let mut depth = 1usize;
-    while pos < input.len() {
-        if bytes[pos] == b'\\' && is_unescaped(bytes, pos) {
-            if input[pos..].starts_with(&begin_tag) {
-                depth += 1;
-                pos += begin_tag.len();
-                continue;
-            }
-            if input[pos..].starts_with(&end_tag) {
-                depth -= 1;
-                pos += end_tag.len();
-                if depth == 0 {
-                    return Some(pos);
-                }
-                continue;
-            }
-        }
-        let ch = input[pos..].chars().next().unwrap();
-        pos += ch.len_utf8();
-    }
-    None
-}
-
 fn find_inline_code_close(bytes: &[u8], from: usize, ticks: usize) -> Option<usize> {
     let n = bytes.len();
     let mut j = from;
@@ -1056,7 +1201,7 @@ fn find_closing_double_dollar(bytes: &[u8], from: usize) -> Option<usize> {
     let n = bytes.len();
     let mut j = from;
     while j + 1 < n {
-        if bytes[j] == b'$' && bytes[j + 1] == b'$' && is_unescaped(bytes, j) {
+        if bytes[j] == b'$' && bytes[j + 1] == b'$' && is_unescaped_byte(bytes, j) {
             return Some(j);
         }
         j += 1;
@@ -1068,7 +1213,7 @@ fn find_closing_escaped_delim(bytes: &[u8], from: usize, close_char: u8) -> Opti
     let n = bytes.len();
     let mut j = from;
     while j + 1 < n {
-        if bytes[j] == b'\\' && bytes[j + 1] == close_char && is_unescaped(bytes, j) {
+        if bytes[j] == b'\\' && bytes[j + 1] == close_char && is_unescaped_byte(bytes, j) {
             return Some(j);
         }
         j += 1;
@@ -1089,7 +1234,7 @@ fn find_closing_inline_dollar(text: &str, from: usize) -> Option<usize> {
 
     let mut j = from;
     while j < n && bytes[j] != b'\n' {
-        if bytes[j] == b'$' && is_unescaped(bytes, j) {
+        if bytes[j] == b'$' && is_unescaped_byte(bytes, j) {
             // Do not close at `$$` or right before a digit (e.g. `$50–$80`, `$50-$80`)
             let next_is_dollar = j + 1 < n && bytes[j + 1] == b'$';
             let next_is_digit = j + 1 < n && bytes[j + 1].is_ascii_digit();
@@ -1107,63 +1252,6 @@ fn find_closing_inline_dollar(text: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Currency-safe heuristic aligned with `glossary::looks_like_inline_math`.
-fn looks_like_inline_math(inner: &str) -> bool {
-    let trimmed = inner.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 {
-        return false;
-    }
-    if inner.starts_with(char::is_whitespace) || inner.ends_with(char::is_whitespace) {
-        return false;
-    }
-    // Reject pure numbers / currency-like ranges (`100`, `12.50`, `1,000`, `50–`, `50-`)
-    if trimmed.chars().all(|c| {
-        c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '\u{2013}' | '\u{2014}' | '~')
-    }) {
-        return false;
-    }
-    // Any LaTeX command (`\alpha`, `\frac`, `\sum`, ...) is unambiguous math
-    if trimmed.contains('\\') {
-        return true;
-    }
-    // Single ASCII letter variable (`$x$`, `$n$`, `$T$`)
-    if trimmed.len() == 1 && trimmed.as_bytes()[0].is_ascii_alphabetic() {
-        return true;
-    }
-    // Math symbols / operators / sub-superscripts / grouping
-    let has_math_sym = trimmed.bytes().any(|b| {
-        matches!(
-            b,
-            b'^' | b'_'
-                | b'='
-                | b'<'
-                | b'>'
-                | b'+'
-                | b'-'
-                | b'*'
-                | b'/'
-                | b'{'
-                | b'}'
-                | b'('
-                | b')'
-                | b'['
-                | b']'
-                | b'|'
-                | b'!'
-                | b'\''
-        )
-    });
-    if !has_math_sym {
-        return false;
-    }
-    // Guard against multi-word English prose spanned between two currency `$` signs
-    let prose_words = trimmed
-        .split_whitespace()
-        .filter(|w| w.len() >= 3 && w.bytes().all(|b| b.is_ascii_alphabetic()))
-        .count();
-    prose_words <= 2
-}
-
 /// Recognize an unclosed trailing `$...` during streaming while keeping currency like `$100`
 /// or `$50–$80` strictly literal.
 fn looks_like_pending_inline_math(tail: &str) -> bool {
@@ -1177,7 +1265,7 @@ fn looks_like_pending_inline_math(tail: &str) -> bool {
     // appears later (e.g. `$50-$80 or $90/$100`), this opener belongs to currency prose.
     let tail_bytes = tail.as_bytes();
     for (idx, &b) in tail_bytes.iter().enumerate() {
-        if b == b'$' && is_unescaped(tail_bytes, idx) {
+        if b == b'$' && is_unescaped_byte(tail_bytes, idx) {
             return false;
         }
     }
@@ -1272,7 +1360,7 @@ pub fn sanitize_katex_text_commands(tex: &str) -> String {
     let mut i = 0usize;
 
     while i < n {
-        if bytes[i] == b'\\' && is_unescaped(bytes, i) {
+        if bytes[i] == b'\\' && is_unescaped_byte(bytes, i) {
             let cmd_start = i + 1;
             let mut cmd_end = cmd_start;
             while cmd_end < n && bytes[cmd_end].is_ascii_alphabetic() {
@@ -2011,5 +2099,97 @@ mod katex_text_sanitize_tests {
             "expected escaped ampersand inside data-tex, got: {}",
             blocks[0].html
         );
+    }
+
+    #[test]
+    fn mszip_compressed_text_assets_decompress_losslessly_and_shrink_binary_payload() {
+        let pairs = [
+            ("/index.html", "assets/preview/index.html", ASSET_INDEX_HTML_BLOB),
+            ("/preview.css", "assets/preview/preview.css", ASSET_PREVIEW_CSS_BLOB),
+            ("/preview.js", "assets/preview/preview.js", ASSET_PREVIEW_JS_BLOB),
+            ("/katex.min.css", "assets/preview/katex.min.css", ASSET_KATEX_CSS_BLOB),
+            ("/katex.min.js", "assets/preview/katex.min.js", ASSET_KATEX_JS_BLOB),
+            ("/copy-tex.min.js", "assets/preview/copy-tex.min.js", ASSET_COPY_TEX_JS_BLOB),
+        ];
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut raw_total = 0usize;
+        let mut embedded_total = 0usize;
+        for (url, rel_path, blob) in pairs {
+            let disk = std::fs::read(manifest_dir.join(rel_path))
+                .unwrap_or_else(|e| panic!("failed to read {rel_path}: {e}"));
+            let resolved = lookup_preview_asset(url).expect("asset must resolve");
+            assert_eq!(resolved.content_encoding, None);
+            assert_eq!(
+                resolved.bytes,
+                disk.as_slice(),
+                "decompressed bytes for {url} drifted from {rel_path}"
+            );
+            raw_total += disk.len();
+            embedded_total += blob.len();
+        }
+        assert!(
+            embedded_total < raw_total / 2,
+            "expected MSZIP embedded text assets ({embedded_total} B) to be < 50% of raw ({raw_total} B)"
+        );
+    }
+
+    #[test]
+    fn incremental_block_cache_reuses_unchanged_prefix_blocks_during_streaming() {
+        BLOCK_CACHE.with(|c| {
+            let mut cache = c.borrow_mut();
+            cache.entries.clear();
+            cache.order.clear();
+            cache.parse_calls = 0;
+            cache.cache_hits = 0;
+        });
+
+        let step1 = "# Title\n\nFirst paragraph with $x^2 + 1$.\n\nSecond paragraph streaming $$a +";
+        let step2 =
+            "# Title\n\nFirst paragraph with $x^2 + 1$.\n\nSecond paragraph streaming $$a + b$$";
+        let step3 = "# Title\n\nFirst paragraph with $x^2 + 1$.\n\nSecond paragraph streaming $$a + b$$\n\nThird block";
+
+        let b1 = render_markdown_blocks(step1, true);
+        let (parses1, hits1) = BLOCK_CACHE.with(|c| {
+            let cache = c.borrow();
+            (cache.parse_calls, cache.cache_hits)
+        });
+        assert_eq!(b1.len(), 3);
+        assert_eq!(parses1, 3, "first tick parses all 3 blocks");
+        assert_eq!(hits1, 0);
+
+        let b2 = render_markdown_blocks(step2, true);
+        let (parses2, hits2) = BLOCK_CACHE.with(|c| {
+            let cache = c.borrow();
+            (cache.parse_calls, cache.cache_hits)
+        });
+        assert_eq!(b2.len(), 3);
+        assert_eq!(b1[0], b2[0]);
+        assert_eq!(b1[1], b2[1]);
+        assert_eq!(parses2, 4, "second tick must only parse the changed streaming tail");
+        assert_eq!(hits2, 2, "unchanged prefix blocks 0 and 1 must hit cache");
+
+        let b3 = render_markdown_blocks(step3, false);
+        let (parses3, hits3) = BLOCK_CACHE.with(|c| {
+            let cache = c.borrow();
+            (cache.parse_calls, cache.cache_hits)
+        });
+        assert_eq!(b3.len(), 4);
+        assert_eq!(b2[0], b3[0]);
+        assert_eq!(b2[1], b3[1]);
+        assert_eq!(
+            parses3, 6,
+            "finalized render reuses cached blocks 0..2 and parses newly finalized blocks 2 and 3"
+        );
+        assert_eq!(hits3, 4);
+
+        // Re-rendering finalized text hits cache for all 4 blocks (0 new parses)
+        let b3_again = render_markdown_blocks(step3, false);
+        assert_eq!(b3_again, b3);
+        let (parses4, hits4) = BLOCK_CACHE.with(|c| {
+            let cache = c.borrow();
+            (cache.parse_calls, cache.cache_hits)
+        });
+        assert_eq!(parses4, 6);
+        assert_eq!(hits4, 8);
     }
 }

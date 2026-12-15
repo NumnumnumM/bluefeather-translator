@@ -18,7 +18,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use webview2_com_sys::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2AcceleratorKeyPressedEventArgs,
     ICoreWebView2AcceleratorKeyPressedEventHandler,
@@ -478,7 +478,10 @@ fn read_registry_string(root: HKEY, subkey: &str, value_name: &str, wow64_32: bo
     }
 }
 
-fn find_installed_webview2() -> Option<(PathBuf, String)> {
+static CACHED_INSTALLED_WEBVIEW2: OnceLock<Option<(PathBuf, String)>> = OnceLock::new();
+static CACHED_WEBVIEW2_VERSION: OnceLock<Option<String>> = OnceLock::new();
+
+fn probe_installed_webview2() -> Option<(PathBuf, String)> {
     let roots = [
         (HKEY_CURRENT_USER, false),
         (HKEY_LOCAL_MACHINE, true),
@@ -533,15 +536,26 @@ fn find_installed_webview2() -> Option<(PathBuf, String)> {
     None
 }
 
+fn find_installed_webview2() -> Option<&'static (PathBuf, String)> {
+    CACHED_INSTALLED_WEBVIEW2
+        .get_or_init(probe_installed_webview2)
+        .as_ref()
+}
+
 /// Detect an installed Microsoft Edge WebView2 Runtime version string (e.g. `"131.0.2903.86"`).
 ///
-/// Fast, side-effect-free, and safe on both `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc`
-/// (zero link-time dependency on `WebView2Loader.dll`).
+/// Fast, side-effect-free, cached in a process-wide [`OnceLock`] so repeated streaming/UI checks
+/// perform zero registry or filesystem syscalls, and safe on both `x86_64-pc-windows-gnu` and
+/// `x86_64-pc-windows-msvc` (zero link-time dependency on `WebView2Loader.dll`).
 pub fn detect_webview2_version() -> Option<String> {
-    if let Some((_, version)) = find_installed_webview2() {
-        return Some(version);
-    }
-    detect_version_via_loader_dll()
+    CACHED_WEBVIEW2_VERSION
+        .get_or_init(|| {
+            if let Some((_, version)) = find_installed_webview2() {
+                return Some(version.clone());
+            }
+            detect_version_via_loader_dll()
+        })
+        .clone()
 }
 
 fn detect_version_via_loader_dll() -> Option<String> {
@@ -592,7 +606,6 @@ fn create_environment_with_options(
     handler: &ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler,
 ) -> Result<(), String> {
     use std::ffi::c_void;
-    use std::sync::OnceLock;
     use windows::Win32::Foundation::HMODULE;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 

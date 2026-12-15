@@ -5,7 +5,169 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+const PREVIEW_TEXT_ASSETS: &[(&str, &str)] = &[
+    ("assets/preview/index.html", "preview_index.html.bin"),
+    ("assets/preview/preview.css", "preview_preview.css.bin"),
+    ("assets/preview/preview.js", "preview_preview.js.bin"),
+    ("assets/preview/katex.min.css", "preview_katex.min.css.bin"),
+    ("assets/preview/katex.min.js", "preview_katex.min.js.bin"),
+    ("assets/preview/copy-tex.min.js", "preview_copy-tex.min.js.bin"),
+];
+
+const ASSET_TAG_RAW: u8 = 0;
+const ASSET_TAG_MSZIP: u8 = 1;
+
+#[cfg(windows)]
+mod mszip {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const COMPRESS_ALGORITHM_MSZIP: u32 = 2;
+
+    type FarProc = Option<unsafe extern "system" fn() -> isize>;
+    type CreateCompressorFn =
+        unsafe extern "system" fn(u32, *const c_void, *mut *mut c_void) -> i32;
+    type CompressFn = unsafe extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        usize,
+        *mut c_void,
+        usize,
+        *mut usize,
+    ) -> i32;
+    type CloseCompressorFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const std::ffi::c_char) -> FarProc;
+        fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+
+    pub struct CabinetLib {
+        hmod: *mut c_void,
+        create: CreateCompressorFn,
+        compress: CompressFn,
+        close: CloseCompressorFn,
+    }
+
+    impl CabinetLib {
+        pub fn load() -> Option<Self> {
+            let dll: Vec<u16> = "cabinet.dll\0".encode_utf16().collect();
+            unsafe {
+                let hmod = LoadLibraryW(dll.as_ptr());
+                if hmod.is_null() {
+                    return None;
+                }
+                let create_p = GetProcAddress(hmod, c"CreateCompressor".as_ptr());
+                let compress_p = GetProcAddress(hmod, c"Compress".as_ptr());
+                let close_p = GetProcAddress(hmod, c"CloseCompressor".as_ptr());
+                let (Some(create_p), Some(compress_p), Some(close_p)) =
+                    (create_p, compress_p, close_p)
+                else {
+                    let _ = FreeLibrary(hmod);
+                    return None;
+                };
+                Some(Self {
+                    hmod,
+                    create: std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateCompressorFn>(create_p),
+                    compress: std::mem::transmute::<unsafe extern "system" fn() -> isize, CompressFn>(compress_p),
+                    close: std::mem::transmute::<unsafe extern "system" fn() -> isize, CloseCompressorFn>(close_p),
+                })
+            }
+        }
+
+        pub fn compress_mszip(&self, input: &[u8]) -> Option<Vec<u8>> {
+            if input.is_empty() {
+                return None;
+            }
+            unsafe {
+                let mut handle: *mut c_void = ptr::null_mut();
+                if (self.create)(COMPRESS_ALGORITHM_MSZIP, ptr::null(), &mut handle) == 0
+                    || handle.is_null()
+                {
+                    return None;
+                }
+                let result = (|| {
+                    let mut needed: usize = 0;
+                    let _ = (self.compress)(
+                        handle,
+                        input.as_ptr().cast(),
+                        input.len(),
+                        ptr::null_mut(),
+                        0,
+                        &mut needed,
+                    );
+                    if needed == 0 {
+                        return None;
+                    }
+                    let mut out = vec![0u8; needed];
+                    let mut written: usize = 0;
+                    let ok = (self.compress)(
+                        handle,
+                        input.as_ptr().cast(),
+                        input.len(),
+                        out.as_mut_ptr().cast(),
+                        out.len(),
+                        &mut written,
+                    );
+                    if ok == 0 || written == 0 || written > out.len() {
+                        return None;
+                    }
+                    out.truncate(written);
+                    Some(out)
+                })();
+                let _ = (self.close)(handle);
+                result
+            }
+        }
+    }
+
+    impl Drop for CabinetLib {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FreeLibrary(self.hmod);
+            }
+        }
+    }
+}
+
+fn build_preview_assets(out_dir: &Path) {
+    #[cfg(windows)]
+    let cabinet = mszip::CabinetLib::load();
+
+    for &(src_rel, dst_name) in PREVIEW_TEXT_ASSETS {
+        println!("cargo:rerun-if-changed={src_rel}");
+        let raw = fs::read(src_rel)
+            .unwrap_or_else(|e| panic!("failed to read preview asset {src_rel}: {e}"));
+
+        #[cfg(windows)]
+        let compressed = cabinet.as_ref().and_then(|c| c.compress_mszip(&raw));
+        #[cfg(not(windows))]
+        let compressed: Option<Vec<u8>> = None;
+
+        let blob = match compressed {
+            Some(c) if raw.len() <= u32::MAX as usize && c.len().saturating_add(5) < raw.len() => {
+                let mut buf = Vec::with_capacity(5 + c.len());
+                buf.push(ASSET_TAG_MSZIP);
+                buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&c);
+                buf
+            }
+            _ => {
+                let mut buf = Vec::with_capacity(1 + raw.len());
+                buf.push(ASSET_TAG_RAW);
+                buf.extend_from_slice(&raw);
+                buf
+            }
+        };
+
+        fs::write(out_dir.join(dst_name), blob)
+            .unwrap_or_else(|e| panic!("failed to write preview asset {dst_name}: {e}"));
+    }
+}
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -325,6 +487,9 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    build_preview_assets(&out_dir);
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -344,7 +509,6 @@ fn main() {
         .or_default()
         .insert(0x0409, MANIFEST.as_bytes().to_vec());
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let obj_path = out_dir.join("bluefeather_rsrc.o");
     fs::write(&obj_path, build_coff_rsrc(&tree)).expect("write COFF resource object");
     println!("cargo:rustc-link-arg-bins={}", obj_path.display());

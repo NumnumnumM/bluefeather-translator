@@ -5,7 +5,7 @@
 //! - Strict XSS sanitization and PaddleOCR-VL HTML `<table>` allowlist sanitizer.
 
 use bluefeather_translator::core::preview_html::{
-    build_render_message_json, build_theme_message_json, lookup_preview_asset,
+    build_render_message_json, build_theme_message_json_compact, lookup_preview_asset,
     render_markdown_blocks,
 };
 
@@ -414,7 +414,7 @@ fn block_keys_stay_stable_when_appending_paragraphs_and_json_builders_are_valid(
     assert_eq!(rval["blocks"].as_array().map(|a| a.len()), Some(4));
 
     // Theme JSON payload contract
-    let theme_json = build_theme_message_json(
+    let theme_json = build_theme_message_json_compact(
         true,
         "#27272B",
         "#F5F5F7",
@@ -426,11 +426,13 @@ fn block_keys_stay_stable_when_appending_paragraphs_and_json_builders_are_valid(
         "Microsoft YaHei UI",
         11.0,
         1.65,
+        false,
     );
     let tval: serde_json::Value =
         serde_json::from_str(&theme_json).expect("theme message must be valid JSON");
     assert_eq!(tval["type"].as_str(), Some("theme"));
     assert_eq!(tval["dark"].as_bool(), Some(true));
+    assert_eq!(tval["compact"].as_bool(), Some(false));
     let vars = tval["vars"].as_object().expect("vars must be JSON object");
     for required_var in [
         "--bg",

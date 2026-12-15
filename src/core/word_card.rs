@@ -4,8 +4,9 @@
 //! - Track 2: Universal streaming-safe Markdown -> styled `RichText` renderer so raw `**`,
 //!   `###`, or `- ` format markers never appear in Popup, MainWindow, Vocab Flashcards, or Anki.
 
-use crate::core::languages::{is_cjk, is_kana_or_hangul, is_word_char};
-use crate::core::rich_text::{InlineStyle, RichText, StyleSpan};
+use crate::core::languages::{is_cjk_script, is_word_char};
+use crate::core::markdown::RichBuilder;
+use crate::core::rich_text::{InlineStyle, RichText};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WordSense {
@@ -105,52 +106,11 @@ impl WordCardData {
 // Text & Markdown cleaning helpers
 // ---------------------------------------------------------------------------
 
-struct RichBuilder {
-    text: String,
-    char_len: usize,
-    spans: Vec<StyleSpan>,
-}
-
-impl RichBuilder {
-    fn new() -> Self {
-        Self {
-            text: String::new(),
-            char_len: 0,
-            spans: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, s: &str, style: InlineStyle) {
-        if s.is_empty() {
-            return;
-        }
-        let start = self.char_len;
-        let count = s.chars().count();
-        self.text.push_str(s);
-        self.char_len += count;
-        if !style.is_empty() {
-            self.spans.push(StyleSpan::new(start, self.char_len, style));
-        }
-    }
-
-    fn push_newline(&mut self) {
-        self.push("\n", InlineStyle::NONE);
-    }
-
-    fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-
-    fn build(self) -> RichText {
-        RichText::new(self.text, self.spans)
-    }
-}
-
 /// Strip inline Markdown markers (`**`, `__`, `*`, `` ` ``) into plain clean text.
 pub fn strip_inline_markdown(raw: &str) -> String {
     let mut b = RichBuilder::new();
     append_inline_markdown(&mut b, raw, InlineStyle::NONE, false);
-    b.text
+    b.into_text()
 }
 
 fn append_inline_markdown(
@@ -1117,10 +1077,6 @@ pub fn format_word_card_rich(
     }
 
     (data, b.build())
-}
-
-fn is_cjk_script(c: char) -> bool {
-    is_cjk(c) || is_kana_or_hangul(c)
 }
 
 fn is_non_cjk_alpha(c: char) -> bool {

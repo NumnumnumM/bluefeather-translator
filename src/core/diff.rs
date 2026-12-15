@@ -7,7 +7,9 @@
 //! - Uses O(N*M) LCS on trimmed differing regions with a fast line/sentence-level fallback
 //!   above 1,200 tokens so huge paragraphs never stall the UI.
 
-use crate::core::rich_text::{InlineStyle, RichText, StyleSpan};
+use crate::core::languages::is_cjk_script;
+use crate::core::markdown::RichBuilder;
+use crate::core::rich_text::{InlineStyle, RichText};
 
 /// Maximum remaining differing tokens per side for direct token-level O(N*M) LCS.
 const MAX_LCS_TOKENS: usize = 1200;
@@ -32,17 +34,7 @@ pub struct DiffSummary {
 
 #[inline]
 fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{3400}'..='\u{4DBF}'
-            | '\u{4E00}'..='\u{9FFF}'
-            | '\u{F900}'..='\u{FAFF}'
-            | '\u{20000}'..='\u{2EBEF}'
-            | '\u{3040}'..='\u{30FF}'
-            | '\u{31F0}'..='\u{31FF}'
-            | '\u{AC00}'..='\u{D7AF}'
-            | '\u{1100}'..='\u{11FF}'
-    )
+    is_cjk_script(ch)
 }
 
 #[inline]
@@ -605,18 +597,12 @@ fn normalize_hunk_order(ops: &mut [DiffOp<'_>]) {
     }
 }
 
-/// Append a contiguous run of changed tokens (`Delete` or `Insert`) into `text` and `spans`:
-/// - Preserves 100% of characters in `text`.
+/// Append a contiguous run of changed tokens (`Delete` or `Insert`) into `b`:
+/// - Preserves 100% of characters in `b`.
 /// - Keeps newline tokens unstyled so RichEdit highlight backgrounds never bleed weirdly.
 /// - Leaves leading/trailing boundary horizontal spaces unstyled when non-whitespace tokens
 ///   exist in the run, producing crisp word-hugging highlights.
-fn push_styled_run(
-    tokens: &[&str],
-    style: InlineStyle,
-    text: &mut String,
-    char_pos: &mut usize,
-    spans: &mut Vec<StyleSpan>,
-) {
+fn push_styled_run(tokens: &[&str], style: InlineStyle, b: &mut RichBuilder) {
     if tokens.is_empty() {
         return;
     }
@@ -625,24 +611,23 @@ fn push_styled_run(
     let last_non_ws = tokens.iter().rposition(|t| !is_whitespace_token(t));
 
     for (idx, &tok) in tokens.iter().enumerate() {
-        let start = *char_pos;
-        let len = tok.chars().count();
-        text.push_str(tok);
-        *char_pos += len;
-
-        if len == 0 || is_newline_token(tok) {
+        if tok.is_empty() {
             continue;
         }
-
-        let should_style = match (first_non_ws, last_non_ws) {
-            (Some(lo), Some(hi)) => idx >= lo && idx <= hi,
-            // Pure horizontal-whitespace diff run -> still highlight it so the diff is visible
-            _ => true,
-        };
-
-        if should_style {
-            spans.push(StyleSpan::new(start, *char_pos, style));
-        }
+        let should_style = !is_newline_token(tok)
+            && match (first_non_ws, last_non_ws) {
+                (Some(lo), Some(hi)) => idx >= lo && idx <= hi,
+                // Pure horizontal-whitespace diff run -> still highlight it so the diff is visible
+                _ => true,
+            };
+        b.push(
+            tok,
+            if should_style {
+                style
+            } else {
+                InlineStyle::NONE
+            },
+        );
     }
 }
 
@@ -656,16 +641,13 @@ pub fn render_inline_diff_rich(before: &str, after: &str) -> (RichText, DiffSumm
 
     let del_style = InlineStyle::DIFF_DEL.union(InlineStyle::STRIKE);
     let add_style = InlineStyle::DIFF_ADD;
-    let mut text = String::with_capacity(before.len().max(after.len()) + 32);
-    let mut spans = Vec::new();
-    let mut char_pos = 0usize;
+    let mut b = RichBuilder::with_capacity(before.len().max(after.len()) + 32);
 
     let mut i = 0usize;
     while i < ops.len() {
         match ops[i] {
             DiffOp::Equal(t) => {
-                text.push_str(t);
-                char_pos += t.chars().count();
+                b.push(t, InlineStyle::NONE);
                 i += 1;
             }
             DiffOp::Delete(_) => {
@@ -678,7 +660,7 @@ pub fn render_inline_diff_rich(before: &str, after: &str) -> (RichText, DiffSumm
                         break;
                     }
                 }
-                push_styled_run(&run, del_style, &mut text, &mut char_pos, &mut spans);
+                push_styled_run(&run, del_style, &mut b);
             }
             DiffOp::Insert(_) => {
                 let mut run = Vec::new();
@@ -690,12 +672,12 @@ pub fn render_inline_diff_rich(before: &str, after: &str) -> (RichText, DiffSumm
                         break;
                     }
                 }
-                push_styled_run(&run, add_style, &mut text, &mut char_pos, &mut spans);
+                push_styled_run(&run, add_style, &mut b);
             }
         }
     }
 
-    (RichText::new(text, spans), summary)
+    (b.build(), summary)
 }
 
 /// Render side-by-side diff `RichText` panes:
@@ -710,23 +692,15 @@ pub fn render_side_by_side_diff_rich(before: &str, after: &str) -> (RichText, Ri
     let del_style = InlineStyle::DIFF_DEL.union(InlineStyle::STRIKE);
     let add_style = InlineStyle::DIFF_ADD;
 
-    let mut left_text = String::with_capacity(before.len());
-    let mut left_spans = Vec::new();
-    let mut left_pos = 0usize;
-
-    let mut right_text = String::with_capacity(after.len());
-    let mut right_spans = Vec::new();
-    let mut right_pos = 0usize;
+    let mut left = RichBuilder::with_capacity(before.len());
+    let mut right = RichBuilder::with_capacity(after.len());
 
     let mut i = 0usize;
     while i < ops.len() {
         match ops[i] {
             DiffOp::Equal(t) => {
-                let c = t.chars().count();
-                left_text.push_str(t);
-                left_pos += c;
-                right_text.push_str(t);
-                right_pos += c;
+                left.push(t, InlineStyle::NONE);
+                right.push(t, InlineStyle::NONE);
                 i += 1;
             }
             DiffOp::Delete(_) => {
@@ -739,7 +713,7 @@ pub fn render_side_by_side_diff_rich(before: &str, after: &str) -> (RichText, Ri
                         break;
                     }
                 }
-                push_styled_run(&run, del_style, &mut left_text, &mut left_pos, &mut left_spans);
+                push_styled_run(&run, del_style, &mut left);
             }
             DiffOp::Insert(_) => {
                 let mut run = Vec::new();
@@ -751,22 +725,12 @@ pub fn render_side_by_side_diff_rich(before: &str, after: &str) -> (RichText, Ri
                         break;
                     }
                 }
-                push_styled_run(
-                    &run,
-                    add_style,
-                    &mut right_text,
-                    &mut right_pos,
-                    &mut right_spans,
-                );
+                push_styled_run(&run, add_style, &mut right);
             }
         }
     }
 
-    (
-        RichText::new(left_text, left_spans),
-        RichText::new(right_text, right_spans),
-        summary,
-    )
+    (left.build(), right.build(), summary)
 }
 
 #[cfg(test)]

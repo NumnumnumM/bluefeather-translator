@@ -4,7 +4,7 @@
 
 use bluefeather_translator::core::config::{DisplaySettings, Preferences};
 use bluefeather_translator::core::history::{export_anki_tsv, HistoryStore, VocabFilter};
-use bluefeather_translator::core::languages::{is_single_word, is_word, is_word_or_phrase};
+use bluefeather_translator::core::languages::{is_single_word, is_word};
 use bluefeather_translator::core::prompt::{
     build_word_card_prompt_template, build_word_deep_prompt_template,
 };
@@ -131,7 +131,7 @@ fn prompt_context_phrase_detection_and_json_word_card_support() {
     assert!(is_single_word("alignments"));
     assert!(is_single_word("序列比对"));
     assert!(!is_single_word("activation loop"));
-    assert!(is_word_or_phrase("activation loop"));
+    assert!(is_word("activation loop"));
     assert!(is_word("in alignment with"));
     assert!(is_word("アルゴリズム"));
     assert!(!is_word("This is definitely a complete English sentence."));
