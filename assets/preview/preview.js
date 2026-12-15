@@ -3,7 +3,15 @@
 
   var contentEl = document.getElementById("content");
   var lastReportedHeight = -1;
+  var lastReportedMathCount = -1;
   var heightRafId = 0;
+
+  function measureRenderedMathCount() {
+    if (!contentEl) {
+      return 0;
+    }
+    return contentEl.querySelectorAll(".katex-html").length;
+  }
 
   function postToHost(payload) {
     if (
@@ -33,9 +41,11 @@
     heightRafId = window.requestAnimationFrame(function () {
       heightRafId = 0;
       var h = measureCssHeight();
-      if (h !== lastReportedHeight) {
+      var mathCount = measureRenderedMathCount();
+      if (h !== lastReportedHeight || mathCount !== lastReportedMathCount) {
         lastReportedHeight = h;
-        postToHost({ type: "height", cssHeight: h });
+        lastReportedMathCount = mathCount;
+        postToHost({ type: "height", cssHeight: h, renderedMath: mathCount });
       }
     });
   }
@@ -45,6 +55,9 @@
     var dark = Boolean(msg.dark);
     root.dataset.theme = dark ? "dark" : "light";
     root.style.colorScheme = dark ? "dark" : "light";
+    if (document.body && typeof msg.compact === "boolean") {
+      document.body.dataset.compact = msg.compact ? "1" : "0";
+    }
     if (msg.vars && typeof msg.vars === "object") {
       var keys = Object.keys(msg.vars);
       for (var i = 0; i < keys.length; i++) {
@@ -204,7 +217,10 @@
       });
     }
 
-    postToHost({ type: "ready" });
+    postToHost({
+      type: "ready",
+      katexLoaded: Boolean(window.katex && typeof window.katex.render === "function")
+    });
   }
 
   if (document.readyState === "loading") {

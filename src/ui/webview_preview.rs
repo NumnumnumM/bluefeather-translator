@@ -101,10 +101,21 @@ pub fn build_preview_theme_json_with_bg(
     display: &crate::core::config::DisplaySettings,
     bg_rgb: u32,
 ) -> String {
+    build_preview_theme_json_compact(palette, display, bg_rgb, false)
+}
+
+/// Build the WebView2 `theme` JSON message with explicit card background and `compact` mode
+/// (tight margins matching inline Popup / Spotlight cards).
+pub fn build_preview_theme_json_compact(
+    palette: crate::ui::palette::Palette,
+    display: &crate::core::config::DisplaySettings,
+    bg_rgb: u32,
+    compact: bool,
+) -> String {
     let hex = |rgb: u32| format!("#{:06X}", rgb & 0x00FF_FFFF);
     let font_size_pt = display.font_size.clamp(8, 32) as f32;
-    let line_height = (1.55 + (display.spacing.clamp(0, 24) as f32) * 0.035).clamp(1.35, 2.4);
-    crate::core::preview_html::build_theme_message_json(
+    let line_height = (1.58 + (display.spacing.clamp(0, 24) as f32) * 0.035).clamp(1.38, 2.4);
+    crate::core::preview_html::build_theme_message_json_compact(
         palette.dark,
         &hex(bg_rgb),
         &hex(palette.ink),
@@ -116,6 +127,7 @@ pub fn build_preview_theme_json_with_bg(
         &display.font_family,
         font_size_pt,
         line_height,
+        compact,
     )
 }
 
@@ -260,6 +272,25 @@ pub fn parse_web_message(raw_json: &str) -> Option<PreviewHostEvent> {
             Some(PreviewHostEvent::CopyText(text.to_string()))
         }
         _ => None,
+    }
+}
+
+fn parse_web_message_diagnostics(raw_json: &str) -> Option<(Option<bool>, Option<usize>)> {
+    let parsed: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let val = match parsed {
+        serde_json::Value::String(inner) => serde_json::from_str::<serde_json::Value>(&inner).ok()?,
+        other => other,
+    };
+    let obj = val.as_object()?;
+    let katex_loaded = obj.get("katexLoaded").and_then(|v| v.as_bool());
+    let rendered_math = obj
+        .get("renderedMath")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize);
+    if katex_loaded.is_some() || rendered_math.is_some() {
+        Some((katex_loaded, rendered_math))
+    } else {
+        None
     }
 }
 
@@ -891,6 +922,8 @@ struct HostInner {
     bg_rgb: u32,
     desired_visible: bool,
     page_ready: bool,
+    katex_loaded: bool,
+    rendered_math_count: usize,
     suspended: bool,
     pending_suspend: bool,
     closed: bool,
@@ -931,6 +964,8 @@ impl WebViewPreviewHost {
             bg_rgb,
             desired_visible: true,
             page_ready: false,
+            katex_loaded: false,
+            rendered_math_count: 0,
             suspended: false,
             pending_suspend: false,
             closed: false,
@@ -1131,6 +1166,14 @@ impl WebViewPreviewHost {
     pub fn is_ready(&self) -> bool {
         let st = self.inner.borrow();
         st.page_ready && !st.closed && st.failed.is_none()
+    }
+
+    pub fn katex_loaded(&self) -> bool {
+        self.inner.borrow().katex_loaded
+    }
+
+    pub fn rendered_math_count(&self) -> usize {
+        self.inner.borrow().rendered_math_count
     }
 
     pub fn has_failed(&self) -> bool {
@@ -1632,6 +1675,17 @@ impl ICoreWebView2WebMessageReceivedEventHandler_Impl for WebMessageHandler_Impl
         let Some(event) = parse_web_message(&raw_msg) else {
             return Ok(());
         };
+
+        if let Some((katex_opt, math_count_opt)) = parse_web_message_diagnostics(&raw_msg) {
+            if let Ok(mut st) = host_rc.try_borrow_mut() {
+                if let Some(k) = katex_opt {
+                    st.katex_loaded = k;
+                }
+                if let Some(c) = math_count_opt {
+                    st.rendered_math_count = c;
+                }
+            }
+        }
 
         if matches!(event, PreviewHostEvent::Ready) {
             let (wv_for_flush, queued, should_suspend, ctrl_for_hide) = {

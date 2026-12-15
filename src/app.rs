@@ -4745,6 +4745,10 @@ impl App {
             MainAction::ToggleAutoPreviewFormula => {
                 self.preferences.auto_preview_formula = !self.preferences.auto_preview_formula;
                 let _ = save_preferences(&self.preferences, None);
+                self.popup
+                    .set_auto_preview_formula(self.preferences.auto_preview_formula);
+                self.spotlight
+                    .set_auto_preview_formula(self.preferences.auto_preview_formula);
                 self.sync_main_view();
             }
             MainAction::ToggleResultPreview => {
@@ -5490,6 +5494,24 @@ impl App {
             } => {
                 self.open_standalone_preview(&title, &raw_markdown, false);
             }
+            PopupAction::OpenExternalUrl(url) => {
+                let _ = open_shell_target(&url);
+            }
+            PopupAction::PreviewCopyText(text) => {
+                if !text.is_empty()
+                    && copy_formatted_text(self.popup.hwnd(), &RichText::plain(&text)).is_ok()
+                {
+                    self.popup.set_copied_feedback(true);
+                    unsafe {
+                        let _ = SetTimer(
+                            self.main_win.hwnd(),
+                            TIMER_POPUP_COPY_FEEDBACK,
+                            1600,
+                            None,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -5677,6 +5699,16 @@ impl App {
             SpotlightEvent::OpenPreview { raw_markdown } => {
                 self.spotlight.hide();
                 self.open_standalone_preview("聚光灯快译 · 预览", &raw_markdown, false);
+            }
+            SpotlightEvent::OpenExternalUrl(url) => {
+                let _ = open_shell_target(&url);
+            }
+            SpotlightEvent::PreviewCopyText(text) => {
+                if !text.is_empty()
+                    && copy_formatted_text(self.spotlight.hwnd(), &RichText::plain(&text)).is_ok()
+                {
+                    self.spotlight.set_copied_feedback(true);
+                }
             }
             SpotlightEvent::Hidden => {
                 self.cancel_spotlight_job();
@@ -6253,6 +6285,11 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let popup = SelectionPopup::create(palette, display.clone(), move |act| {
         bridge_popup.send(AppEvent::Popup(act));
     })?;
+    popup.attach_webview_runtime(
+        webview_env_hub.clone(),
+        Arc::clone(&preview_asset_resolver),
+    );
+    popup.set_auto_preview_formula(preferences.auto_preview_formula);
     popup.set_target_code(&initial_target);
     popup.set_recent_target_languages(preferences.recent_target_languages.clone());
 
@@ -6260,6 +6297,11 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let spotlight = SpotlightBar::create(palette, display.clone(), move |ev| {
         bridge_spotlight.send(AppEvent::Spotlight(ev));
     })?;
+    spotlight.attach_webview_runtime(
+        webview_env_hub.clone(),
+        Arc::clone(&preview_asset_resolver),
+    );
+    spotlight.set_auto_preview_formula(preferences.auto_preview_formula);
 
     let bridge_snip = bridge.clone();
     let snip_pins = SnipPinManager::new(move |ev| {

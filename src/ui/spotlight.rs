@@ -6,8 +6,10 @@
 use crate::core::config::DisplaySettings;
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::core::markdown::{
-    has_markdown_syntax, has_rich_preview_content, render_translation_markdown,
+    has_complex_formula_or_table, has_markdown_syntax, has_rich_preview_content,
+    render_translation_markdown,
 };
+use crate::core::preview_html::build_render_message_json;
 use crate::core::rich_text::RichText;
 use crate::platform::theme::{
     decorate_window, monitor_at, rgb_to_colorref, scale_px, set_window_border_color, window_dpi,
@@ -16,11 +18,15 @@ use crate::platform::theme::{
 use crate::ui::d2d::{BtnStyle, Canvas, D2dSurface, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::{handle_request_resize_notify, RichEditBox};
+use crate::ui::webview_preview::{
+    build_preview_theme_json_compact, detect_webview2_version, AssetResolver, PreviewHostEvent,
+    WebViewEnvHub, WebViewPreviewHost,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -50,9 +56,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_TOPALIGN, WA_INACTIVE,
     WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW, WNDPROC, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCDESTROY, WM_NOTIFY, WM_PAINT,
+    WM_PRINTCLIENT, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WNDPROC, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Default Spotlight card logical width at 96 DPI.
@@ -106,6 +112,10 @@ pub enum SpotlightEvent {
     ToggleSpeak { text: String },
     /// User clicked `预览` to inspect rich Markdown/LaTeX in the standalone Preview window.
     OpenPreview { raw_markdown: String },
+    /// User clicked an external `http(s)/mailto:` link inside the in-place preview pane.
+    OpenExternalUrl(String),
+    /// User clicked a code-block copy button inside the in-place preview pane.
+    PreviewCopyText(String),
     /// Spotlight window closed (via `Esc`, focus loss, or toggle-hide).
     Hidden,
 }
@@ -325,6 +335,17 @@ struct SpotlightInner {
     hits: Vec<HitBox<SpotlightHit>>,
     hover: Option<SpotlightHit>,
     pressed: Option<SpotlightHit>,
+    preview_env: Option<WebViewEnvHub>,
+    preview_resolver: Option<AssetResolver>,
+    preview_host: Option<WebViewPreviewHost>,
+    auto_preview_formula: bool,
+    preview_active: bool,
+    preview_user_override: Option<bool>,
+    preview_css_height: Option<f32>,
+    preview_last_rect: Option<RECT>,
+    last_preview_push: Option<Instant>,
+    last_preview_raw: String,
+    last_preview_streaming: bool,
     on_event: Rc<dyn Fn(SpotlightEvent)>,
 }
 
@@ -488,6 +509,17 @@ impl SpotlightBar {
             hits: Vec::new(),
             hover: None,
             pressed: None,
+            preview_env: None,
+            preview_resolver: None,
+            preview_host: None,
+            auto_preview_formula: true,
+            preview_active: false,
+            preview_user_override: None,
+            preview_css_height: None,
+            preview_last_rect: None,
+            last_preview_push: None,
+            last_preview_raw: String::new(),
+            last_preview_streaming: false,
             on_event: Rc::new(on_event),
         };
 
@@ -500,6 +532,22 @@ impl SpotlightBar {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// Attach the shared lazy WebView2 environment and embedded asset resolver so formulas
+    /// and Markdown render in-place inside Spotlight's result pane.
+    pub fn attach_webview_runtime(&self, env: WebViewEnvHub, resolver: AssetResolver) {
+        with_inner_mut(self.hwnd, |s| {
+            s.preview_env = Some(env);
+            s.preview_resolver = Some(resolver);
+        });
+    }
+
+    /// Configure whether formulas/tables automatically switch to in-place KaTeX preview.
+    pub fn set_auto_preview_formula(&self, enabled: bool) {
+        with_inner_mut(self.hwnd, |s| {
+            s.auto_preview_formula = enabled;
+        });
     }
 
     pub fn input_hwnd(&self) -> HWND {
@@ -579,6 +627,7 @@ impl SpotlightBar {
 
             s.result_box.set_plain("");
             s.result_box.set_visible(false);
+            s.deactivate_inline_preview(true);
             s.surface.discard();
             input_hwnd = s.input_box.hwnd;
         });
@@ -642,6 +691,7 @@ impl SpotlightBar {
             s.result_box.set_plain(&status_label);
             s.result_box.set_visible(true);
             s.result_box.scroll_to_top();
+            s.deactivate_inline_preview(true);
             true
         })
         .unwrap_or(false);
@@ -674,6 +724,10 @@ impl SpotlightBar {
             s.result_box.set_text_color(s.palette.ink);
             s.result_box.set_rich_text(partial);
             s.result_box.set_visible(true);
+            s.maybe_auto_activate_preview(true);
+            if s.preview_active {
+                s.push_preview_content(true, false);
+            }
             if !s.anim_running {
                 s.anim_start = Instant::now();
                 s.anim_running = true;
@@ -716,6 +770,10 @@ impl SpotlightBar {
             s.result_box.set_text_color(s.palette.ink);
             s.result_box.set_rich_text(rich);
             s.result_box.set_visible(true);
+            s.maybe_auto_activate_preview(false);
+            if s.preview_active {
+                s.push_preview_content(false, true);
+            }
             true
         })
         .unwrap_or(false);
@@ -766,6 +824,7 @@ impl SpotlightBar {
             s.result_box.set_plain(msg);
             s.result_box.set_visible(true);
             s.result_box.scroll_to_top();
+            s.deactivate_inline_preview(true);
             true
         })
         .unwrap_or(false);
@@ -828,6 +887,7 @@ impl SpotlightBar {
         let is_vis = with_inner_mut(self.hwnd, |s| {
             s.palette = palette;
             s.sync_editor_themes();
+            s.sync_preview_theme();
             s.visible
         })
         .unwrap_or(false);
@@ -845,6 +905,7 @@ impl SpotlightBar {
         let is_vis = with_inner_mut(self.hwnd, |s| {
             s.display = display;
             s.sync_editor_themes();
+            s.sync_preview_theme();
             s.visible
         })
         .unwrap_or(false);
@@ -900,6 +961,9 @@ impl Drop for SpotlightBar {
             SPOTLIGHT_INSTANCES.with(|m| {
                 if let Ok(mut map) = m.try_borrow_mut() {
                     if let Some(mut inner) = map.remove(&(self.hwnd.0 as isize)) {
+                        if let Some(mut wv) = inner.preview_host.take() {
+                            wv.close();
+                        }
                         inner.surface.discard();
                     }
                 }
@@ -912,6 +976,174 @@ impl Drop for SpotlightBar {
 impl SpotlightInner {
     fn px(&self, logical: i32) -> i32 {
         scale_px(logical, self.dpi)
+    }
+
+    fn raw_preview_text(&self) -> String {
+        if !self.raw_result.is_empty() {
+            self.raw_result.clone()
+        } else {
+            self.result.text.clone()
+        }
+    }
+
+    fn preview_can_activate(&self) -> bool {
+        self.expanded
+            && !self.is_error
+            && !self.raw_preview_text().trim().is_empty()
+            && self.preview_env.is_some()
+            && self.preview_resolver.is_some()
+            && detect_webview2_version().is_some()
+    }
+
+    fn preview_should_display(&self) -> bool {
+        self.visible
+            && self.expanded
+            && self.preview_active
+            && !self.is_error
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() }
+            && self
+                .preview_host
+                .as_ref()
+                .is_some_and(|wv| wv.is_ready() && !wv.has_failed())
+    }
+
+    fn deactivate_inline_preview(&mut self, clear_override: bool) {
+        self.preview_active = false;
+        if clear_override {
+            self.preview_user_override = None;
+        }
+        self.preview_css_height = None;
+        self.last_preview_push = None;
+        self.last_preview_raw.clear();
+        self.last_preview_streaming = false;
+        if let Some(ref mut wv) = self.preview_host {
+            wv.set_visible(false);
+            wv.suspend();
+        }
+    }
+
+    fn sync_preview_theme(&mut self) {
+        if let Some(ref mut wv) = self.preview_host {
+            wv.set_background_color(self.palette.card);
+            let theme_json =
+                build_preview_theme_json_compact(self.palette, &self.display, self.palette.card, true);
+            wv.post_theme_json(theme_json);
+        }
+    }
+
+    fn ensure_preview_host(&mut self) {
+        if let Some(ref wv) = self.preview_host {
+            if !wv.has_failed() {
+                return;
+            }
+        }
+        if let Some(mut old) = self.preview_host.take() {
+            old.close();
+        }
+        let (Some(env), Some(resolver)) =
+            (self.preview_env.clone(), self.preview_resolver.clone())
+        else {
+            return;
+        };
+        let bounds = self.preview_last_rect.unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: self.px(560),
+            bottom: self.px(180),
+        });
+        let hwnd = self.hwnd;
+        let bg = self.palette.card;
+        let mut host = env.create_host(hwnd, bounds, bg, resolver, move |ev| {
+            handle_spotlight_preview_host_event(hwnd, ev);
+        });
+        host.set_visible(false);
+        let theme_json =
+            build_preview_theme_json_compact(self.palette, &self.display, self.palette.card, true);
+        host.post_theme_json(theme_json);
+        self.preview_host = Some(host);
+    }
+
+    fn push_preview_content(&mut self, streaming: bool, force: bool) {
+        if !self.preview_active {
+            return;
+        }
+        let raw = self.raw_preview_text();
+        if raw.trim().is_empty() {
+            return;
+        }
+        if !force
+            && streaming
+            && self.last_preview_streaming
+            && self.last_preview_raw == raw
+        {
+            return;
+        }
+        if !force && streaming {
+            if let Some(last) = self.last_preview_push {
+                if last.elapsed() < Duration::from_millis(55) {
+                    return;
+                }
+            }
+        }
+        if let Some(ref mut wv) = self.preview_host {
+            if !wv.has_failed() {
+                let render_json = build_render_message_json(&raw, streaming);
+                wv.post_render_json(render_json);
+                self.last_preview_push = Some(Instant::now());
+                self.last_preview_raw = raw;
+                self.last_preview_streaming = streaming;
+            }
+        }
+    }
+
+    fn maybe_auto_activate_preview(&mut self, streaming: bool) {
+        if self.is_error
+            || !self.auto_preview_formula
+            || self.preview_user_override == Some(false)
+        {
+            return;
+        }
+        let raw = self.raw_preview_text();
+        if raw.trim().is_empty()
+            || !has_complex_formula_or_table(&raw)
+            || !self.preview_can_activate()
+        {
+            return;
+        }
+        let was_active = self.preview_active;
+        self.preview_active = true;
+        self.ensure_preview_host();
+        if let Some(ref mut wv) = self.preview_host {
+            if !was_active && wv.is_ready() {
+                wv.resume();
+            }
+        }
+        self.push_preview_content(streaming, !streaming || !was_active);
+    }
+
+    fn toggle_inline_preview(&mut self) -> bool {
+        if self.preview_active {
+            self.preview_user_override = Some(false);
+            self.deactivate_inline_preview(false);
+            self.result_box.set_visible(self.expanded);
+            return true;
+        }
+        if !self.preview_can_activate() {
+            self.status_pill = "无 WebView2".into();
+            self.status_is_error = false;
+            return false;
+        }
+        self.preview_active = true;
+        self.preview_user_override = Some(true);
+        self.ensure_preview_host();
+        self.sync_preview_theme();
+        self.push_preview_content(self.loading, true);
+        if let Some(ref mut wv) = self.preview_host {
+            if wv.is_ready() {
+                wv.resume();
+            }
+        }
+        true
     }
 
     fn sync_editor_themes(&mut self) {
@@ -965,7 +1197,13 @@ impl SpotlightInner {
         let input_content_px = self.input_box.measure_content_height(input_w);
         let res_w = (base_w - self.px(44)).max(120);
         let result_content_px = if self.expanded {
-            self.result_box.measure_content_height(res_w)
+            if self.preview_should_display() {
+                self.preview_css_height
+                    .map(|css_h| (css_h * (self.dpi as f32 / 96.0)).ceil() as i32 + self.px(8))
+                    .or_else(|| self.result_box.measure_content_height(res_w))
+            } else {
+                self.result_box.measure_content_height(res_w)
+            }
         } else {
             None
         };
@@ -1038,18 +1276,37 @@ impl SpotlightInner {
             let res_bot = (h - foot_h - self.px(10)).max(res_top + self.px(20));
             let res_left = self.px(18);
             let res_right = (w - self.px(22)).max(res_left + self.px(80));
-            let _ = self.result_box.reposition_noactivate_opts(
-                RECT {
-                    left: res_left,
-                    top: res_top,
-                    right: res_right,
-                    bottom: res_bot,
-                },
-                silent_redraw,
-            );
-            self.result_box.set_visible(true);
+            let res_rect = RECT {
+                left: res_left,
+                top: res_top,
+                right: res_right,
+                bottom: res_bot,
+            };
+            self.preview_last_rect = Some(res_rect);
+            let _ = self
+                .result_box
+                .reposition_noactivate_opts(res_rect, silent_redraw);
+            if self.preview_should_display() {
+                self.result_box.set_visible(false);
+                if let Some(ref mut wv) = self.preview_host {
+                    wv.set_bounds(res_rect);
+                    wv.set_visible(true);
+                    wv.notify_parent_window_position_changed();
+                }
+            } else {
+                if let Some(ref mut wv) = self.preview_host {
+                    if self.preview_active {
+                        wv.set_bounds(res_rect);
+                    }
+                    wv.set_visible(false);
+                }
+                self.result_box.set_visible(true);
+            }
         } else {
             self.result_box.set_visible(false);
+            if let Some(ref mut wv) = self.preview_host {
+                wv.set_visible(false);
+            }
         }
     }
 
@@ -1100,7 +1357,9 @@ impl SpotlightInner {
         } else {
             0.0
         };
-        let res_scroll = if expanded {
+        let preview_active = self.preview_active;
+        let preview_showing = self.preview_should_display();
+        let res_scroll = if expanded && !preview_showing {
             self.result_box.scroll_state()
         } else {
             None
@@ -1386,12 +1645,16 @@ impl SpotlightInner {
                             },
                             true,
                         );
-                        if has_rich_preview {
+                        if has_rich_preview || preview_active {
                             add_chip(
                                 SpotlightHit::Preview,
-                                "预览",
+                                if preview_active { "源码" } else { "预览" },
                                 Some(IconKind::Eye),
-                                BtnStyle::SoftAccent,
+                                if preview_active {
+                                    BtnStyle::SoftAccent
+                                } else {
+                                    BtnStyle::Borderless
+                                },
                                 true,
                             );
                         }
@@ -1614,6 +1877,7 @@ fn hide_spotlight_internal(hwnd: HWND) {
         s.drag_state = None;
         s.hover = None;
         s.pressed = None;
+        s.deactivate_inline_preview(true);
     });
     unsafe {
         if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
@@ -1622,6 +1886,70 @@ fn hide_spotlight_internal(hwnd: HWND) {
             let _ = KillTimer(hwnd, TIMER_DEBOUNCE);
             let _guard = SuppressDeactivateGuard::enter();
             let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn handle_spotlight_preview_host_event(hwnd: HWND, ev: PreviewHostEvent) {
+    match ev {
+        PreviewHostEvent::Ready => {
+            let should_relayout = with_inner_mut(hwnd, |s| {
+                if !s.visible || !s.preview_active || !unsafe { IsWindowVisible(s.hwnd).as_bool() } {
+                    if let Some(ref mut wv) = s.preview_host {
+                        wv.set_visible(false);
+                        wv.suspend();
+                    }
+                    false
+                } else {
+                    let loading = s.loading;
+                    s.sync_preview_theme();
+                    s.push_preview_content(loading, true);
+                    true
+                }
+            })
+            .unwrap_or(false);
+            if should_relayout {
+                apply_layout_and_bounds(hwnd, false);
+            }
+        }
+        PreviewHostEvent::HeightChanged(css_h) => {
+            let should_relayout = with_inner_mut(hwnd, |s| {
+                let prev = s.preview_css_height.unwrap_or(-100.0);
+                s.preview_css_height = Some(css_h);
+                s.preview_should_display() && (css_h - prev).abs() >= 3.0
+            })
+            .unwrap_or(false);
+            if should_relayout {
+                apply_layout_and_bounds(hwnd, false);
+            }
+        }
+        PreviewHostEvent::EscapePressed => {
+            handle_escape_dismiss(hwnd);
+        }
+        PreviewHostEvent::SubmitShortcut => {
+            trigger_translate_from_input(hwnd);
+        }
+        PreviewHostEvent::OpenExternalUrl(url) => {
+            emit_event_for(hwnd, SpotlightEvent::OpenExternalUrl(url));
+        }
+        PreviewHostEvent::CopyText(text) => {
+            emit_event_for(hwnd, SpotlightEvent::PreviewCopyText(text));
+        }
+        PreviewHostEvent::InitFailed(_) => {
+            let need_relayout = with_inner_mut(hwnd, |s| {
+                if s.preview_active {
+                    s.preview_active = false;
+                    s.preview_css_height = None;
+                    s.result_box.set_visible(s.expanded);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+            if need_relayout {
+                apply_layout_and_bounds(hwnd, false);
+            }
         }
     }
 }
@@ -2006,6 +2334,15 @@ unsafe extern "system" fn spotlight_wnd_proc(
             apply_layout_and_bounds(hwnd, false);
             return LRESULT(0);
         }
+        WM_MOVE | WM_WINDOWPOSCHANGED => {
+            with_inner(hwnd, |s| {
+                if s.preview_should_display() {
+                    if let Some(ref wv) = s.preview_host {
+                        wv.notify_parent_window_position_changed();
+                    }
+                }
+            });
+        }
         WM_SIZE => {
             if PLACING_SPOTLIGHT.with(|c| c.get()) {
                 return LRESULT(0);
@@ -2051,7 +2388,7 @@ unsafe extern "system" fn spotlight_wnd_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as i16) as i32;
             let changed = with_inner(hwnd, |s| {
-                if s.expanded {
+                if s.expanded && !s.preview_should_display() {
                     s.result_box.scroll_by_wheel(delta)
                 } else {
                     false
@@ -2195,6 +2532,7 @@ unsafe extern "system" fn spotlight_wnd_proc(
                 Submit,
                 Cancel,
                 Copy,
+                ToggleInlinePreview,
                 Event(SpotlightEvent),
             }
 
@@ -2234,13 +2572,14 @@ unsafe extern "system" fn spotlight_wnd_proc(
                     }
                     SpotlightHit::CancelFooter => ClickOutcome::Cancel,
                     SpotlightHit::Copy => ClickOutcome::Copy,
-                    SpotlightHit::Preview if !s.result.text.is_empty() || !s.raw_result.is_empty() => {
-                        let raw = if !s.raw_result.is_empty() {
-                            s.raw_result.clone()
+                    SpotlightHit::Preview
+                        if !s.result.text.is_empty() || !s.raw_result.is_empty() =>
+                    {
+                        if s.toggle_inline_preview() {
+                            ClickOutcome::ToggleInlinePreview
                         } else {
-                            s.result.text.clone()
-                        };
-                        ClickOutcome::Event(SpotlightEvent::OpenPreview { raw_markdown: raw })
+                            ClickOutcome::None
+                        }
                     }
                     SpotlightHit::Pin if !s.result.text.is_empty() => {
                         let raw_rt = if !s.raw_result.is_empty() {
@@ -2329,6 +2668,9 @@ unsafe extern "system" fn spotlight_wnd_proc(
                 ClickOutcome::Copy => {
                     trigger_copy_shortcut(hwnd);
                 }
+                ClickOutcome::ToggleInlinePreview => {
+                    apply_layout_and_bounds(hwnd, false);
+                }
                 ClickOutcome::Event(ev) => {
                     invalidate_spotlight(hwnd);
                     emit_event_for(hwnd, ev);
@@ -2346,6 +2688,9 @@ unsafe extern "system" fn spotlight_wnd_proc(
             SPOTLIGHT_INSTANCES.with(|m| {
                 if let Ok(mut map) = m.try_borrow_mut() {
                     if let Some(mut inner) = map.remove(&(hwnd.0 as isize)) {
+                        if let Some(mut wv) = inner.preview_host.take() {
+                            wv.close();
+                        }
                         inner.surface.discard();
                     }
                 }

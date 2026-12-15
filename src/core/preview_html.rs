@@ -48,16 +48,19 @@ struct ThemeMessage<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     dark: bool,
+    compact: bool,
     vars: BTreeMap<&'static str, Cow<'a, str>>,
 }
 
 // Embedded offline preview template & KaTeX 0.16.47 WOFF2-only assets.
+// Note: Served uncompressed because Chromium's WebView2 `CreateWebResourceResponse`
+// bypasses HTTP `Content-Encoding: gzip` decoding and delivers stream bytes directly to Blink/V8.
 const ASSET_INDEX_HTML: &[u8] = include_bytes!("../../assets/preview/index.html");
 const ASSET_PREVIEW_CSS: &[u8] = include_bytes!("../../assets/preview/preview.css");
 const ASSET_PREVIEW_JS: &[u8] = include_bytes!("../../assets/preview/preview.js");
-const ASSET_KATEX_CSS_GZ: &[u8] = include_bytes!("../../assets/preview/katex.min.css.gz");
-const ASSET_KATEX_JS_GZ: &[u8] = include_bytes!("../../assets/preview/katex.min.js.gz");
-const ASSET_COPY_TEX_JS_GZ: &[u8] = include_bytes!("../../assets/preview/copy-tex.min.js.gz");
+const ASSET_KATEX_CSS: &[u8] = include_bytes!("../../assets/preview/katex.min.css");
+const ASSET_KATEX_JS: &[u8] = include_bytes!("../../assets/preview/katex.min.js");
+const ASSET_COPY_TEX_JS: &[u8] = include_bytes!("../../assets/preview/copy-tex.min.js");
 
 const FONT_AMS_REGULAR: &[u8] =
     include_bytes!("../../assets/preview/fonts/KaTeX_AMS-Regular.woff2");
@@ -166,19 +169,19 @@ pub fn lookup_preview_asset(url_or_path: &str) -> Option<PreviewAsset> {
             content_encoding: None,
         },
         "katex.min.css" => PreviewAsset {
-            bytes: ASSET_KATEX_CSS_GZ,
+            bytes: ASSET_KATEX_CSS,
             content_type: "text/css; charset=utf-8",
-            content_encoding: Some("gzip"),
+            content_encoding: None,
         },
         "katex.min.js" => PreviewAsset {
-            bytes: ASSET_KATEX_JS_GZ,
+            bytes: ASSET_KATEX_JS,
             content_type: "application/javascript; charset=utf-8",
-            content_encoding: Some("gzip"),
+            content_encoding: None,
         },
         "copy-tex.min.js" => PreviewAsset {
-            bytes: ASSET_COPY_TEX_JS_GZ,
+            bytes: ASSET_COPY_TEX_JS,
             content_type: "application/javascript; charset=utf-8",
-            content_encoding: Some("gzip"),
+            content_encoding: None,
         },
         "fonts/KaTeX_AMS-Regular.woff2" => font_asset(FONT_AMS_REGULAR),
         "fonts/KaTeX_Caligraphic-Bold.woff2" => font_asset(FONT_CALIGRAPHIC_BOLD),
@@ -271,6 +274,39 @@ pub fn build_theme_message_json(
     font_size_pt: f32,
     line_height: f32,
 ) -> String {
+    build_theme_message_json_compact(
+        dark,
+        bg,
+        ink,
+        muted,
+        accent,
+        accent_soft,
+        code_bg,
+        border,
+        font_family,
+        font_size_pt,
+        line_height,
+        false,
+    )
+}
+
+/// Build the WebView2 `PostWebMessageAsJson` payload for live Light/Dark theme + typography sync,
+/// optionally enabling tight `compact` padding for inline Popup / Spotlight cards.
+#[allow(clippy::too_many_arguments)]
+pub fn build_theme_message_json_compact(
+    dark: bool,
+    bg: &str,
+    ink: &str,
+    muted: &str,
+    accent: &str,
+    accent_soft: &str,
+    code_bg: &str,
+    border: &str,
+    font_family: &str,
+    font_size_pt: f32,
+    line_height: f32,
+    compact: bool,
+) -> String {
     let clamped_pt = if font_size_pt.is_finite() {
         font_size_pt.clamp(8.0, 36.0)
     } else {
@@ -308,10 +344,11 @@ pub fn build_theme_message_json(
     let msg = ThemeMessage {
         kind: "theme",
         dark,
+        compact,
         vars,
     };
     serde_json::to_string(&msg)
-        .unwrap_or_else(|_| r#"{"type":"theme","dark":false,"vars":{}}"#.to_string())
+        .unwrap_or_else(|_| r#"{"type":"theme","dark":false,"compact":false,"vars":{}}"#.to_string())
 }
 
 fn sanitize_css_value(raw: &str) -> Cow<'_, str> {

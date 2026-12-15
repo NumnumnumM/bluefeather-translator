@@ -179,7 +179,7 @@ fn paddle_ocr_formula_and_vision_llm_table_render_across_both_layers() {
     let idx = resolver(&format!("{PREVIEW_ORIGIN}/index.html")).expect("index.html");
     assert!(idx.content_type.starts_with("text/html"));
     let katex_js = lookup_preview_asset("/katex.min.js").expect("katex.min.js");
-    assert_eq!(katex_js.content_encoding, Some("gzip"));
+    assert_eq!(katex_js.content_encoding, None);
     let font = resolver("https://bluefeather.local/fonts/KaTeX_Main-Regular.woff2")
         .expect("KaTeX_Main-Regular.woff2");
     assert_eq!(font.content_type, "font/woff2");
@@ -385,7 +385,7 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
     );
 
     let theme_json = build_preview_theme_json(Palette::for_dark(true), &DisplaySettings::default());
-    let sample_md = "# 矩阵与公式\n\n$$A = \\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}$$\n\n| 列A | 列B |\n|---|---|\n| $x^2$ | $\\sqrt{y}$ |";
+    let sample_md = "# 前向扩散过程\n\n给定数据点 $\\mathbf{x}_0 \\sim q(\\mathbf{x})$，方差调度 $\\{\\beta_t \\in (0,1)\\}_{t=1}^T$。\n\n$$q(\\mathbf{x}_t|\\mathbf{x}_{t-1}) = \\mathcal{N}(\\mathbf{x}_t; \\sqrt{1-\\beta_t}\\mathbf{x}_{t-1}, \\beta_t \\mathbf{I}) \\quad q(\\mathbf{x}_{1:T}|\\mathbf{x}_0) = \\prod_{t=1}^{T} q(\\mathbf{x}_t|\\mathbf{x}_{t-1})$$\n\n| 列A | 列B |\n|---|---|\n| $x^2$ | $\\sqrt{y}$ |";
     let render_json = build_render_message_json(sample_md, false);
     host.post_theme_json(theme_json);
     host.post_render_json(render_json);
@@ -415,10 +415,14 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
         "WebView2 host did not reach Ready with embedded KaTeX assets; events={:?}",
         events.borrow()
     );
+    assert!(
+        host.katex_loaded(),
+        "window.katex.render MUST be loaded inside WebView2 (regression check for gzip decoding)"
+    );
 
-    // Pump briefly to let KaTeX render and emit height message
-    let settle_until = Instant::now() + Duration::from_millis(400);
-    while Instant::now() < settle_until {
+    // Wait up to 3s for KaTeX to finish rendering `.katex-html` nodes and report height
+    let math_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < math_deadline {
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
@@ -426,7 +430,10 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
                 DispatchMessageW(&msg);
             }
         }
-        std::thread::sleep(Duration::from_millis(15));
+        if host.rendered_math_count() >= 5 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     assert!(
@@ -436,6 +443,56 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
             .any(|e| matches!(e, PreviewHostEvent::Ready)),
         "expected Ready event"
     );
+    assert!(
+        host.rendered_math_count() >= 5,
+        "expected KaTeX to render >=5 math expressions into .katex-html DOM nodes, got {}",
+        host.rendered_math_count()
+    );
+
+    // Also verify SelectionPopup activates in-place preview directly inside the original popup
+    // without spawning a separate OpenPreview window action.
+    let popup_actions = Rc::new(RefCell::new(Vec::new()));
+    let act_cb = Rc::clone(&popup_actions);
+    let popup = SelectionPopup::create(
+        Palette::for_dark(true),
+        DisplaySettings::default(),
+        move |a| act_cb.borrow_mut().push(a),
+    )
+    .expect("create popup");
+    popup.attach_webview_runtime(hub.clone(), build_embedded_asset_resolver());
+    popup.set_auto_preview_formula(true);
+    let pop_hwnd = popup.hwnd();
+    popup.start_card(
+        RichText::plain("Forward diffusion"),
+        0,
+        200,
+        200,
+        "截屏翻译",
+        "",
+        true,
+        false,
+    );
+    let rendered_l1 = render_translation_markdown(sample_md, false);
+    popup.complete_with_raw(&rendered_l1, sample_md, false, "1.2 s", false, None);
+    assert!(
+        popup.is_preview_active(),
+        "Popup should auto-activate in-place KaTeX preview for formula results"
+    );
+    assert!(popup.set_preview_active(false));
+    assert!(!popup.is_preview_active());
+    assert!(popup.set_preview_active(true));
+    assert!(popup.is_preview_active());
+    assert!(
+        !popup_actions
+            .borrow()
+            .iter()
+            .any(|a| matches!(a, bluefeather_translator::ui::popup::PopupAction::OpenPreview { .. })),
+        "In-place popup preview must not emit separate OpenPreview window action"
+    );
+    popup.dismiss();
+    unsafe {
+        let _ = DestroyWindow(pop_hwnd);
+    }
 
     host.suspend();
     host.resume();

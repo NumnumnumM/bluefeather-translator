@@ -9,8 +9,10 @@ use crate::core::config::DisplaySettings;
 use crate::core::document::format_popup_rich;
 use crate::core::languages::{is_word, language_label, TARGET_LANGUAGES};
 use crate::core::markdown::{
-    has_markdown_syntax, has_rich_preview_content, render_translation_markdown,
+    has_complex_formula_or_table, has_markdown_syntax, has_rich_preview_content,
+    render_translation_markdown,
 };
+use crate::core::preview_html::build_render_message_json;
 use crate::core::prompt::POLISH_CHOICES;
 use crate::core::rich_text::RichText;
 use crate::core::word_card::{
@@ -26,11 +28,15 @@ use crate::ui::d2d::{
 };
 use crate::ui::palette::Palette;
 use crate::ui::richedit::{handle_request_resize_notify, RichEditBox, StreamRevealer};
+use crate::ui::webview_preview::{
+    build_preview_theme_json_compact, detect_webview2_version, AssetResolver, PreviewHostEvent,
+    WebViewEnvHub, WebViewPreviewHost,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -53,9 +59,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, TPM_LEFTALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_TOPALIGN, WM_CAPTURECHANGED, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    WM_MOVE, WM_NCHITTEST, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const MA_NOACTIVATE: isize = 3;
@@ -228,6 +234,8 @@ pub enum PopupAction {
         title: String,
         raw_markdown: String,
     },
+    OpenExternalUrl(String),
+    PreviewCopyText(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,6 +345,17 @@ struct PopupInner {
     hover: Option<PopupHit>,
     pressed: Option<PopupHit>,
     tooltip_ready: bool,
+    preview_env: Option<WebViewEnvHub>,
+    preview_resolver: Option<AssetResolver>,
+    preview_host: Option<WebViewPreviewHost>,
+    auto_preview_formula: bool,
+    preview_active: bool,
+    preview_user_override: Option<bool>,
+    preview_css_height: Option<f32>,
+    preview_last_rect: Option<RECT>,
+    last_preview_push: Option<Instant>,
+    last_preview_raw: String,
+    last_preview_streaming: bool,
     on_action: Rc<dyn Fn(PopupAction)>,
 }
 
@@ -591,6 +610,13 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
             });
             return LRESULT(0);
         }
+        WM_MOVE | WM_WINDOWPOSCHANGED => {
+            if let Some(rc) = popup_rc(hwnd) {
+                if let Ok(p) = rc.try_borrow() {
+                    p.notify_preview_moved();
+                }
+            }
+        }
         WM_SIZE => {
             let w = (lparam.0 & 0xFFFF) as u32;
             let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
@@ -644,11 +670,15 @@ unsafe extern "system" fn popup_tooltip_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_popup_window(
     palette: Palette,
     display: DisplaySettings,
     target_code: String,
     recent_target_languages: Vec<String>,
+    preview_env: Option<WebViewEnvHub>,
+    preview_resolver: Option<AssetResolver>,
+    auto_preview_formula: bool,
     on_action: Rc<dyn Fn(PopupAction)>,
     pinned_pool: Weak<RefCell<Vec<PinnedPopupHandle>>>,
 ) -> Result<(HWND, PinnedPopupHandle), String> {
@@ -794,6 +824,17 @@ fn create_popup_window(
         hover: None,
         pressed: None,
         tooltip_ready: false,
+        preview_env,
+        preview_resolver,
+        preview_host: None,
+        auto_preview_formula,
+        preview_active: false,
+        preview_user_override: None,
+        preview_css_height: None,
+        preview_last_rect: None,
+        last_preview_push: None,
+        last_preview_raw: String::new(),
+        last_preview_streaming: false,
         on_action,
     };
     POPUP_MAP.with(|m| {
@@ -806,6 +847,9 @@ fn create_popup_window(
 pub struct SelectionPopup {
     active_hwnd: Cell<HWND>,
     pinned_windows: Rc<RefCell<Vec<PinnedPopupHandle>>>,
+    preview_env: RefCell<Option<WebViewEnvHub>>,
+    preview_resolver: RefCell<Option<AssetResolver>>,
+    auto_preview_formula: Cell<bool>,
     on_action: Rc<dyn Fn(PopupAction)>,
 }
 
@@ -828,14 +872,79 @@ impl SelectionPopup {
             display,
             "auto".into(),
             Vec::new(),
+            None,
+            None,
+            true,
             Rc::clone(&on_action),
             Rc::downgrade(&pinned_windows),
         )?;
         Ok(Self {
             active_hwnd: Cell::new(hwnd),
             pinned_windows,
+            preview_env: RefCell::new(None),
+            preview_resolver: RefCell::new(None),
+            auto_preview_formula: Cell::new(true),
             on_action,
         })
+    }
+
+    /// Attach the shared lazy WebView2 environment and embedded offline asset resolver so
+    /// formulas and Markdown render in-place inside active & forked popup cards.
+    pub fn attach_webview_runtime(&self, env: WebViewEnvHub, resolver: AssetResolver) {
+        *self.preview_env.borrow_mut() = Some(env.clone());
+        *self.preview_resolver.borrow_mut() = Some(Arc::clone(&resolver));
+        self.prune_closed_pinned();
+        let mut all_hwnds = vec![self.active_hwnd.get()];
+        all_hwnds.extend(self.pinned_windows.borrow().iter().map(|h| h.hwnd));
+        for hwnd in all_hwnds {
+            if let Some(rc) = popup_rc(hwnd) {
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    p.preview_env = Some(env.clone());
+                    p.preview_resolver = Some(Arc::clone(&resolver));
+                }
+            }
+        }
+    }
+
+    /// Configure whether formulas/tables automatically switch to in-place KaTeX preview.
+    pub fn set_auto_preview_formula(&self, enabled: bool) {
+        self.auto_preview_formula.set(enabled);
+        self.prune_closed_pinned();
+        let mut all_hwnds = vec![self.active_hwnd.get()];
+        all_hwnds.extend(self.pinned_windows.borrow().iter().map(|h| h.hwnd));
+        for hwnd in all_hwnds {
+            if let Some(rc) = popup_rc(hwnd) {
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    p.auto_preview_formula = enabled;
+                }
+            }
+        }
+    }
+
+    pub fn is_preview_active(&self) -> bool {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.preview_active))
+            .unwrap_or(false)
+    }
+
+    pub fn set_preview_active(&self, active: bool) -> bool {
+        let Some(rc) = self.active_rc() else {
+            return false;
+        };
+        let changed = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return false;
+            };
+            if p.preview_active == active {
+                return true;
+            }
+            p.toggle_inline_preview()
+        };
+        if changed {
+            place_popup_window(&rc);
+            sync_redraw_popup(self.active_hwnd.get());
+        }
+        changed
     }
 
     fn active_rc(&self) -> Option<Rc<RefCell<PopupInner>>> {
@@ -891,6 +1000,9 @@ impl SelectionPopup {
             display,
             target_code,
             recent_langs,
+            self.preview_env.borrow().clone(),
+            self.preview_resolver.borrow().clone(),
+            self.auto_preview_formula.get(),
             Rc::clone(&self.on_action),
             Rc::downgrade(&self.pinned_windows),
         ) else {
@@ -1386,6 +1498,7 @@ impl SelectionPopup {
             p.last_applied_bounds = None;
             p.target_bounds = None;
             p.bounds_gliding = false;
+            p.deactivate_inline_preview(true);
             p.result_box.set_compact_spacing(false);
             p.sync_editors();
             let muted = p.palette.muted;
@@ -1451,6 +1564,10 @@ impl SelectionPopup {
                 if let Some(first_slice) = p.revealer.advance(0.016) {
                     p.result_box
                         .set_rich_text_animated(&first_slice, 0.0, follow_bottom);
+                }
+                p.maybe_auto_activate_preview(true);
+                if p.preview_active {
+                    p.push_preview_content(true, false);
                 }
                 p.update_stream_target_bounds();
                 p.start_anim();
@@ -1549,6 +1666,10 @@ impl SelectionPopup {
                 p.revealer.finish(&formatted);
                 let stagger = if was_streaming { 14.0 } else { 10.0 };
                 p.result_box.set_rich_text_animated(&formatted, stagger, false);
+                p.maybe_auto_activate_preview(false);
+                if p.preview_active {
+                    p.push_preview_content(false, true);
+                }
 
                 if was_streaming && p.manual_bounds.is_none() && p.anim_spring.is_some() {
                     // Seamlessly glide any remaining height/footer delta (e.g. +6px action footer
@@ -1672,6 +1793,7 @@ impl SelectionPopup {
                 p.hide_tooltip();
                 p.palette = palette;
                 p.sync_editors();
+                p.sync_preview_theme();
                 if p.mode != PopupMode::Hidden {
                     let border = if p.mode == PopupMode::Badge {
                         None
@@ -1710,6 +1832,7 @@ impl SelectionPopup {
                 p.hide_tooltip();
                 p.display = display.clone();
                 p.sync_editors();
+                p.sync_preview_theme();
                 p.mode != PopupMode::Hidden
             };
             if should_place {
@@ -1883,7 +2006,13 @@ fn show_tooltip_for_hover_rc(inst: &Rc<RefCell<PopupInner>>) {
             p.hide_tooltip();
             return;
         };
-        let Some(tip_text) = popup_hit_tooltip(hov, p.pinned, p.show_original, p.copy_feedback) else {
+        let Some(tip_text) = popup_hit_tooltip(
+            hov,
+            p.pinned,
+            p.show_original,
+            p.copy_feedback,
+            p.preview_active,
+        ) else {
             p.hide_tooltip();
             return;
         };
@@ -2171,9 +2300,188 @@ impl PopupInner {
         self.raw_result.clear();
         self.word_card_data = None;
         self.word_card_drill_chips.clear();
+        self.deactivate_inline_preview(true);
         self.result_box.set_compact_spacing(false);
         self.result_box.set_visible(false);
         self.orig_box.set_visible(false);
+    }
+
+    fn preview_can_activate(&self) -> bool {
+        self.mode == PopupMode::Card
+            && !self.is_word_card
+            && !self.result_is_error
+            && !self.raw_preview_text().trim().is_empty()
+            && self.preview_env.is_some()
+            && self.preview_resolver.is_some()
+            && detect_webview2_version().is_some()
+    }
+
+    fn preview_should_display(&self) -> bool {
+        self.mode == PopupMode::Card
+            && self.preview_active
+            && !self.is_word_card
+            && !self.result_is_error
+            && self.fade_start.is_none()
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() }
+            && self
+                .preview_host
+                .as_ref()
+                .is_some_and(|wv| wv.is_ready() && !wv.has_failed())
+    }
+
+    fn deactivate_inline_preview(&mut self, clear_override: bool) {
+        self.preview_active = false;
+        if clear_override {
+            self.preview_user_override = None;
+        }
+        self.preview_css_height = None;
+        self.last_preview_push = None;
+        self.last_preview_raw.clear();
+        self.last_preview_streaming = false;
+        if let Some(ref mut wv) = self.preview_host {
+            wv.set_visible(false);
+            wv.suspend();
+        }
+    }
+
+    fn sync_preview_theme(&mut self) {
+        if let Some(ref mut wv) = self.preview_host {
+            wv.set_background_color(self.palette.card);
+            let theme_json =
+                build_preview_theme_json_compact(self.palette, &self.display, self.palette.card, true);
+            wv.post_theme_json(theme_json);
+        }
+    }
+
+    fn ensure_preview_host(&mut self) {
+        if let Some(ref wv) = self.preview_host {
+            if !wv.has_failed() {
+                return;
+            }
+        }
+        if let Some(mut old) = self.preview_host.take() {
+            old.close();
+        }
+        let (Some(env), Some(resolver)) =
+            (self.preview_env.clone(), self.preview_resolver.clone())
+        else {
+            return;
+        };
+        let bounds = self.preview_last_rect.unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: self.px(420),
+            bottom: self.px(180),
+        });
+        let hwnd = self.hwnd;
+        let bg = self.palette.card;
+        let mut host = env.create_host(hwnd, bounds, bg, resolver, move |ev| {
+            handle_popup_preview_host_event(hwnd, ev);
+        });
+        // Keep hidden until `Ready` fires and `WS_EX_LAYERED` fade-in completes.
+        host.set_visible(false);
+        let theme_json =
+            build_preview_theme_json_compact(self.palette, &self.display, self.palette.card, true);
+        host.post_theme_json(theme_json);
+        self.preview_host = Some(host);
+    }
+
+    fn push_preview_content(&mut self, streaming: bool, force: bool) {
+        if !self.preview_active {
+            return;
+        }
+        let raw = self.raw_preview_text();
+        if raw.trim().is_empty() {
+            return;
+        }
+        if !force
+            && streaming
+            && self.last_preview_streaming
+            && self.last_preview_raw == raw
+        {
+            return;
+        }
+        if !force && streaming {
+            if let Some(last) = self.last_preview_push {
+                if last.elapsed() < Duration::from_millis(55) {
+                    return;
+                }
+            }
+        }
+        if let Some(ref mut wv) = self.preview_host {
+            if !wv.has_failed() {
+                let render_json = build_render_message_json(&raw, streaming);
+                wv.post_render_json(render_json);
+                self.last_preview_push = Some(Instant::now());
+                self.last_preview_raw = raw;
+                self.last_preview_streaming = streaming;
+            }
+        }
+    }
+
+    fn maybe_auto_activate_preview(&mut self, streaming: bool) {
+        if self.is_word_card
+            || self.result_is_error
+            || !self.auto_preview_formula
+            || self.preview_user_override == Some(false)
+        {
+            return;
+        }
+        let raw = self.raw_preview_text();
+        if raw.trim().is_empty() {
+            return;
+        }
+        let has_math_or_table =
+            has_complex_formula_or_table(&raw) || self.heading.contains("公式");
+        if !has_math_or_table || !self.preview_can_activate() {
+            return;
+        }
+        let was_active = self.preview_active;
+        self.preview_active = true;
+        self.ensure_preview_host();
+        if let Some(ref mut wv) = self.preview_host {
+            if !was_active && wv.is_ready() {
+                wv.resume();
+            }
+        }
+        self.push_preview_content(streaming, !streaming || !was_active);
+    }
+
+    fn toggle_inline_preview(&mut self) -> bool {
+        if self.preview_active {
+            self.preview_user_override = Some(false);
+            self.deactivate_inline_preview(false);
+            self.result_box.set_visible(true);
+            self.repaint();
+            return true;
+        }
+        if !self.preview_can_activate() {
+            self.status = "未检测到 WebView2 运行时，当前使用内置基础渲染。".into();
+            self.status_error = false;
+            self.repaint();
+            return false;
+        }
+        let _ = self.stop_fade_in();
+        self.preview_active = true;
+        self.preview_user_override = Some(true);
+        self.ensure_preview_host();
+        self.sync_preview_theme();
+        self.push_preview_content(self.running, true);
+        if let Some(ref mut wv) = self.preview_host {
+            if wv.is_ready() {
+                wv.resume();
+            }
+        }
+        self.repaint();
+        true
+    }
+
+    fn notify_preview_moved(&self) {
+        if self.preview_should_display() {
+            if let Some(ref wv) = self.preview_host {
+                wv.notify_parent_window_position_changed();
+            }
+        }
     }
 
     fn sync_editors(&mut self) {
@@ -2376,7 +2684,18 @@ impl PopupInner {
         }
         let work = self.monitor.work;
         let gap = self.px(10);
-        let base_w_log = if self.is_word_card {
+        let raw_for_width = self.raw_preview_text();
+        let has_display_math_or_table = self.preview_active
+            && (raw_for_width.contains("$$")
+                || raw_for_width.contains("\\[")
+                || raw_for_width.contains("\\begin{")
+                || raw_for_width.contains("<table")
+                || raw_for_width.contains("|---"));
+        let base_w_log = if has_display_math_or_table {
+            580
+        } else if self.preview_active {
+            512
+        } else if self.is_word_card {
             476
         } else if self.is_screenshot {
             464
@@ -2402,6 +2721,12 @@ impl PopupInner {
         let body_spacing = self.display.spacing;
 
         let measure_body = |this: &Self, width_px: i32| -> i32 {
+            if this.preview_should_display() {
+                if let Some(css_h) = this.preview_css_height {
+                    let phys_h = (css_h * (this.dpi as f32 / 96.0)).ceil() as i32 + this.px(8);
+                    return phys_h.max(this.px(44));
+                }
+            }
             let inner_w = (width_px - this.px(36)).max(this.px(120));
             this.result_box
                 .measure_content_height(inner_w)
@@ -2541,6 +2866,9 @@ impl PopupInner {
         if self.mode != PopupMode::Card {
             self.result_box.set_visible(false);
             self.orig_box.set_visible(false);
+            if let Some(ref mut wv) = self.preview_host {
+                wv.set_visible(false);
+            }
             return;
         }
         let head_h = self.px(42);
@@ -2554,6 +2882,7 @@ impl PopupInner {
         let pad_x = self.px(18);
         let top = head_h + banner_h + self.px(12);
         let bottom = (h - foot_h - drill_h - self.px(10)).max(top + self.px(24));
+        let show_wv = self.preview_should_display();
 
         if self.show_original && !self.selection.text.is_empty() {
             let avail = (bottom - top).max(self.px(48));
@@ -2564,16 +2893,32 @@ impl PopupInner {
                 (avail / 3).clamp(self.px(44), self.px(220))
             };
             let res_bottom = (bottom - orig_box_h - self.px(36)).max(top + self.px(24));
-            let _ = self.result_box.reposition_noactivate_opts(
-                RECT {
-                    left: pad_x,
-                    top,
-                    right: w - pad_x,
-                    bottom: res_bottom,
-                },
-                silent_redraw,
-            );
-            self.result_box.set_visible(true);
+            let res_rect = RECT {
+                left: pad_x,
+                top,
+                right: w - pad_x,
+                bottom: res_bottom,
+            };
+            self.preview_last_rect = Some(res_rect);
+            let _ = self
+                .result_box
+                .reposition_noactivate_opts(res_rect, silent_redraw);
+            if show_wv {
+                self.result_box.set_visible(false);
+                if let Some(ref mut wv) = self.preview_host {
+                    wv.set_bounds(res_rect);
+                    wv.set_visible(true);
+                    wv.notify_parent_window_position_changed();
+                }
+            } else {
+                if let Some(ref mut wv) = self.preview_host {
+                    if self.preview_active {
+                        wv.set_bounds(res_rect);
+                    }
+                    wv.set_visible(false);
+                }
+                self.result_box.set_visible(true);
+            }
             let orig_top = res_bottom + self.px(30);
             let _ = self.orig_box.reposition_noactivate_opts(
                 RECT {
@@ -2586,16 +2931,32 @@ impl PopupInner {
             );
             self.orig_box.set_visible(true);
         } else {
-            let _ = self.result_box.reposition_noactivate_opts(
-                RECT {
-                    left: pad_x,
-                    top,
-                    right: w - pad_x,
-                    bottom,
-                },
-                silent_redraw,
-            );
-            self.result_box.set_visible(true);
+            let res_rect = RECT {
+                left: pad_x,
+                top,
+                right: w - pad_x,
+                bottom,
+            };
+            self.preview_last_rect = Some(res_rect);
+            let _ = self
+                .result_box
+                .reposition_noactivate_opts(res_rect, silent_redraw);
+            if show_wv {
+                self.result_box.set_visible(false);
+                if let Some(ref mut wv) = self.preview_host {
+                    wv.set_bounds(res_rect);
+                    wv.set_visible(true);
+                    wv.notify_parent_window_position_changed();
+                }
+            } else {
+                if let Some(ref mut wv) = self.preview_host {
+                    if self.preview_active {
+                        wv.set_bounds(res_rect);
+                    }
+                    wv.set_visible(false);
+                }
+                self.result_box.set_visible(true);
+            }
             self.orig_box.set_visible(false);
         }
     }
@@ -2627,6 +2988,8 @@ impl PopupInner {
         } else {
             self.result.text.as_str()
         };
+        let preview_active = self.preview_active;
+        let preview_showing = self.preview_should_display();
         let has_rich_preview = !raw_for_preview.trim().is_empty()
             && (has_rich_preview_content(raw_for_preview) || self.heading.contains("公式"));
         let is_scr = self.is_screenshot;
@@ -2647,7 +3010,7 @@ impl PopupInner {
         let latency = self.latency_badge.clone();
         let dpi = self.dpi;
 
-        let res_scroll = if self.bounds_gliding && self.auto_fit_without_scroll() {
+        let res_scroll = if preview_showing || (self.bounds_gliding && self.auto_fit_without_scroll()) {
             None
         } else {
             self.result_box.scroll_state()
@@ -3237,7 +3600,13 @@ impl PopupInner {
                     let chip_h = 26.0 * sc;
                     let cy = fy + (foot_h - chip_h) * 0.5;
                     let eligible = if is_forked {
-                        collect_forked_footer_chips(is_scr, has_sel, src_copied, has_rich_preview)
+                        collect_forked_footer_chips(
+                            is_scr,
+                            has_sel,
+                            src_copied,
+                            has_rich_preview,
+                            preview_active,
+                        )
                     } else if is_wc {
                         let has_deep = wc_data
                             .as_ref()
@@ -3253,6 +3622,7 @@ impl PopupInner {
                             fav,
                             speaking,
                             has_rich_preview,
+                            preview_active,
                         )
                     };
                     let right_text = if !status.is_empty() {
@@ -3583,6 +3953,109 @@ impl PopupInner {
     }
 }
 
+fn handle_popup_preview_host_event(hwnd: HWND, ev: PreviewHostEvent) {
+    let Some(rc) = popup_rc(hwnd) else {
+        return;
+    };
+    match ev {
+        PreviewHostEvent::Ready => {
+            let mut should_place = false;
+            let mut should_relayout = false;
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                if !p.preview_active
+                    || p.mode != PopupMode::Card
+                    || !unsafe { IsWindowVisible(p.hwnd).as_bool() }
+                {
+                    if let Some(ref mut wv) = p.preview_host {
+                        wv.set_visible(false);
+                        wv.suspend();
+                    }
+                } else {
+                    let running = p.running;
+                    p.sync_preview_theme();
+                    p.push_preview_content(running, true);
+                    if p.preview_should_display() {
+                        should_place = p.manual_bounds.is_none();
+                        should_relayout = !should_place;
+                    }
+                    p.repaint();
+                }
+            }
+            if should_place {
+                place_popup_window(&rc);
+                sync_redraw_popup(hwnd);
+            } else if should_relayout {
+                let mut client = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut client);
+                }
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    p.layout_children(client.right - client.left, client.bottom - client.top);
+                    p.repaint();
+                }
+            }
+        }
+        PreviewHostEvent::HeightChanged(css_h) => {
+            let mut should_place = false;
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                let prev_h = p.preview_css_height.unwrap_or(-100.0);
+                p.preview_css_height = Some(css_h);
+                if p.preview_should_display()
+                    && p.manual_bounds.is_none()
+                    && (css_h - prev_h).abs() >= 3.0
+                {
+                    if p.running {
+                        p.update_stream_target_bounds();
+                        p.start_anim();
+                    } else {
+                        should_place = true;
+                    }
+                }
+            }
+            if should_place {
+                place_popup_window(&rc);
+                sync_redraw_popup(hwnd);
+            }
+        }
+        PreviewHostEvent::EscapePressed => {
+            let is_forked = rc.try_borrow().ok().is_some_and(|p| p.is_forked);
+            if is_forked {
+                destroy_popup_window_cleanly(hwnd);
+            } else {
+                dispatch_popup_action(&rc, PopupAction::Close);
+            }
+        }
+        PreviewHostEvent::OpenExternalUrl(url) => {
+            dispatch_popup_action(&rc, PopupAction::OpenExternalUrl(url));
+        }
+        PreviewHostEvent::CopyText(text) => {
+            dispatch_popup_action(&rc, PopupAction::PreviewCopyText(text));
+        }
+        PreviewHostEvent::InitFailed(_) => {
+            let mut should_relayout = false;
+            if let Ok(mut p) = rc.try_borrow_mut() {
+                if p.preview_active {
+                    p.preview_active = false;
+                    p.preview_css_height = None;
+                    p.result_box.set_visible(true);
+                    p.repaint();
+                    should_relayout = true;
+                }
+            }
+            if should_relayout {
+                let mut client = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut client);
+                }
+                if let Ok(mut p) = rc.try_borrow_mut() {
+                    p.layout_children(client.right - client.left, client.bottom - client.top);
+                }
+            }
+        }
+        PreviewHostEvent::SubmitShortcut => {}
+    }
+}
+
 fn is_drag_hit(hit: PopupHit) -> bool {
     matches!(
         hit,
@@ -3637,27 +4110,42 @@ unsafe extern "system" fn popup_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_FADE {
-                let needs_sync_redraw = popup_rc(hwnd)
+                let (needs_sync_redraw, reveal_preview) = popup_rc(hwnd)
                     .and_then(|rc| {
                         rc.try_borrow_mut().ok().map(|mut p| {
-                            if let Some(start) = p.fade_start {
+                            let finished = if let Some(start) = p.fade_start {
                                 let t = (start.elapsed().as_secs_f32() / POPUP_FADE_SECS)
                                     .clamp(0.0, 1.0);
                                 if t >= 1.0 {
-                                    p.stop_fade_in()
+                                    (p.stop_fade_in(), true)
                                 } else {
                                     let eased = 1.0 - (1.0 - t).powi(3);
                                     let alpha = (48.0 + 207.0 * eased).round() as u8;
                                     p.set_alpha(alpha);
-                                    false
+                                    (false, false)
                                 }
                             } else {
-                                p.stop_fade_in()
-                            }
+                                (p.stop_fade_in(), true)
+                            };
+                            let reveal = finished.1 && p.preview_should_display();
+                            (finished.0, reveal)
                         })
                     })
-                    .unwrap_or(false);
-                if needs_sync_redraw {
+                    .unwrap_or((false, false));
+                if reveal_preview {
+                    if let Some(rc) = popup_rc(hwnd) {
+                        let mut client = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut client);
+                        if let Ok(mut p) = rc.try_borrow_mut() {
+                            p.layout_children(
+                                client.right - client.left,
+                                client.bottom - client.top,
+                            );
+                            p.repaint();
+                        }
+                    }
+                }
+                if needs_sync_redraw || reveal_preview {
                     sync_redraw_popup(hwnd);
                 }
                 return LRESULT(0);
@@ -3762,6 +4250,9 @@ unsafe extern "system" fn popup_wnd_proc(
                     } else {
                         false
                     };
+                    if !use_orig && p.preview_should_display() {
+                        return Some(false);
+                    }
                     let changed = if use_orig {
                         p.orig_box.scroll_by_wheel(delta)
                     } else {
@@ -3819,6 +4310,13 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
             }
             return LRESULT(0);
+        }
+        WM_MOVE | WM_WINDOWPOSCHANGED => {
+            if let Some(rc) = popup_rc(hwnd) {
+                if let Ok(p) = rc.try_borrow() {
+                    p.notify_preview_moved();
+                }
+            }
         }
         WM_SIZE => {
             if is_placing_hwnd(hwnd) {
@@ -4028,6 +4526,7 @@ unsafe extern "system" fn popup_wnd_proc(
                                         p.pinned,
                                         p.show_original,
                                         p.copy_feedback,
+                                        p.preview_active,
                                     )
                                     .is_some()
                                     {
@@ -4118,7 +4617,8 @@ unsafe extern "system" fn popup_wnd_proc(
             };
             let mut action: Option<PopupAction> = None;
             let mut pending_lang_menu: Option<(D2D_RECT_F, String, Vec<String>)> = None;
-            let mut pending_more_menu: Option<(D2D_RECT_F, Vec<PopupHit>, bool, bool, bool)> = None;
+            let mut pending_more_menu: Option<(D2D_RECT_F, Vec<PopupHit>, bool, bool, bool, bool)> =
+                None;
             let mut pending_polish_menu: Option<D2D_RECT_F> = None;
             let mut place_and_redraw = false;
             let mut ended_drag = false;
@@ -4260,17 +4760,8 @@ unsafe extern "system" fn popup_wnd_proc(
                             }
                             PopupHit::Compare if !is_forked => action = Some(PopupAction::CompareReview),
                             PopupHit::Preview => {
-                                let raw = p.raw_preview_text();
-                                if !raw.trim().is_empty() {
-                                    let title = if p.heading.trim().is_empty() {
-                                        "浮窗预览".to_string()
-                                    } else {
-                                        format!("{} · 预览", p.heading.trim())
-                                    };
-                                    action = Some(PopupAction::OpenPreview {
-                                        title,
-                                        raw_markdown: raw,
-                                    });
+                                if p.toggle_inline_preview() {
+                                    place_and_redraw = true;
                                 }
                             }
                             PopupHit::Polish if !is_forked => {
@@ -4291,6 +4782,7 @@ unsafe extern "system" fn popup_wnd_proc(
                                         p.source_copied_feedback,
                                         p.is_favourite,
                                         p.speaking,
+                                        p.preview_active,
                                     ));
                                 }
                             }
@@ -4355,39 +4847,38 @@ unsafe extern "system" fn popup_wnd_proc(
                 }
             }
 
-            if let Some((anchor, items, src_copied, is_fav, speaking)) = pending_more_menu {
-                let picked =
-                    show_overflow_menu(hwnd, anchor, &items, src_copied, is_fav, speaking);
+            if let Some((anchor, items, src_copied, is_fav, speaking, preview_active)) =
+                pending_more_menu
+            {
+                let picked = show_overflow_menu(
+                    hwnd,
+                    anchor,
+                    &items,
+                    src_copied,
+                    is_fav,
+                    speaking,
+                    preview_active,
+                );
                 if picked == Some(PopupHit::Polish) {
                     pending_polish_menu = Some(anchor);
+                } else if picked == Some(PopupHit::Preview) {
+                    let toggled = rc
+                        .try_borrow_mut()
+                        .ok()
+                        .is_some_and(|mut p| {
+                            p.menu_open = false;
+                            p.toggle_inline_preview()
+                        });
+                    if toggled {
+                        place_popup_window(&rc);
+                        sync_redraw_popup(hwnd);
+                    }
                 } else {
-                    let preview_payload = if picked == Some(PopupHit::Preview) {
-                        rc.try_borrow().ok().and_then(|p| {
-                            let raw = p.raw_preview_text();
-                            if raw.trim().is_empty() {
-                                None
-                            } else {
-                                let title = if p.heading.trim().is_empty() {
-                                    "浮窗预览".to_string()
-                                } else {
-                                    format!("{} · 预览", p.heading.trim())
-                                };
-                                Some((title, raw))
-                            }
-                        })
-                    } else {
-                        None
-                    };
                     if let Ok(mut p) = rc.try_borrow_mut() {
                         p.menu_open = false;
                         p.repaint();
                     }
-                    if let Some((title, raw_markdown)) = preview_payload {
-                        action = Some(PopupAction::OpenPreview {
-                            title,
-                            raw_markdown,
-                        });
-                    } else if let Some(chosen) = picked {
+                    if let Some(chosen) = picked {
                         action = overflow_hit_to_action(chosen);
                     }
                 }
@@ -4422,6 +4913,9 @@ unsafe extern "system" fn popup_wnd_proc(
                     p.hide_tooltip();
                     let _ = KillTimer(hwnd, TIMER_COPY_FEEDBACK);
                     let _ = KillTimer(hwnd, TIMER_SRC_COPY_FEEDBACK);
+                    if let Some(mut wv) = p.preview_host.take() {
+                        wv.close();
+                    }
                     p.surface.discard();
                     tip = p.tooltip_hwnd;
                     p.tooltip_hwnd = HWND::default();
@@ -4505,14 +4999,15 @@ fn collect_forked_footer_chips(
     has_sel: bool,
     src_copied: bool,
     has_rich_preview: bool,
+    preview_active: bool,
 ) -> Vec<FooterChipSpec> {
     let mut chips = Vec::with_capacity(3);
-    if has_rich_preview {
+    if has_rich_preview || preview_active {
         chips.push(FooterChipSpec {
             id: PopupHit::Preview,
-            label: "预览",
+            label: if preview_active { "源码" } else { "预览" },
             icon: IconKind::Eye,
-            active: true,
+            active: preview_active,
         });
     }
     if is_scr && has_sel {
@@ -4542,14 +5037,15 @@ fn collect_footer_chips(
     fav: bool,
     speaking: bool,
     has_rich_preview: bool,
+    preview_active: bool,
 ) -> Vec<FooterChipSpec> {
     let mut chips = Vec::with_capacity(9);
-    if has_rich_preview {
+    if has_rich_preview || preview_active {
         chips.push(FooterChipSpec {
             id: PopupHit::Preview,
-            label: "预览",
+            label: if preview_active { "源码" } else { "预览" },
             icon: IconKind::Eye,
-            active: true,
+            active: preview_active,
         });
     }
     if is_scr {
@@ -4614,7 +5110,7 @@ fn collect_footer_chips(
             active: false,
         });
     }
-    if !has_rich_preview {
+    if !has_rich_preview && !preview_active {
         chips.push(FooterChipSpec {
             id: PopupHit::Preview,
             label: "预览",
@@ -4787,6 +5283,7 @@ fn overflow_menu_label(
     src_copied: bool,
     is_fav: bool,
     speaking: bool,
+    preview_active: bool,
 ) -> Option<&'static str> {
     match hit {
         PopupHit::EditSource => Some("校正原文"),
@@ -4800,7 +5297,11 @@ fn overflow_menu_label(
         PopupHit::Speech => Some(if speaking { "停止朗读" } else { "朗读" }),
         PopupHit::Compare => Some("多引擎复核"),
         PopupHit::Polish => Some("润色…"),
-        PopupHit::Preview => Some("预览公式 / Markdown"),
+        PopupHit::Preview => Some(if preview_active {
+            "切回源码 / 原生文本"
+        } else {
+            "原地预览公式 / Markdown"
+        }),
         _ => None,
     }
 }
@@ -4839,6 +5340,7 @@ fn popup_hit_tooltip(
     pinned: bool,
     show_original: bool,
     copied: bool,
+    preview_active: bool,
 ) -> Option<&'static str> {
     match hit {
         PopupHit::Pin => Some(if pinned { "取消置顶" } else { "置顶浮窗" }),
@@ -4854,7 +5356,11 @@ fn popup_hit_tooltip(
         PopupHit::WordCardDeep => Some("展开词根记忆与近义辨析"),
         PopupHit::WordCardRefresh => Some("忽略缓存重新生成"),
         PopupHit::DrillChip(_) => Some("点击下钻查词"),
-        PopupHit::Preview => Some("在独立窗口预览公式与 Markdown 排版"),
+        PopupHit::Preview => Some(if preview_active {
+            "切回源码 / 原生文本"
+        } else {
+            "在当前窗口渲染公式与 Markdown"
+        }),
         PopupHit::Badge => Some("点击翻译选中文本"),
         _ => None,
     }
@@ -5025,12 +5531,15 @@ fn show_overflow_menu(
     src_copied: bool,
     is_fav: bool,
     speaking: bool,
+    preview_active: bool,
 ) -> Option<PopupHit> {
     let mut mapped: Vec<PopupHit> = Vec::with_capacity(items.len());
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         for &hit in items {
-            if let Some(label) = overflow_menu_label(hit, src_copied, is_fav, speaking) {
+            if let Some(label) =
+                overflow_menu_label(hit, src_copied, is_fav, speaking, preview_active)
+            {
                 mapped.push(hit);
                 let wlabel = HSTRING::from(label);
                 let _ = AppendMenuW(menu, MF_STRING, mapped.len(), &wlabel);
@@ -5135,7 +5644,8 @@ mod tests {
         let max_right = w - 54.0 * sc;
 
         // 9 eligible chips (all flags enabled + Preview chip)
-        let eligible_all = collect_footer_chips(true, true, true, true, false, false, false, true);
+        let eligible_all =
+            collect_footer_chips(true, true, true, true, false, false, false, true, false);
         assert_eq!(eligible_all.len(), 9);
         assert_eq!(eligible_all[0].id, PopupHit::Preview);
         let layout_all = layout_footer_chips(&eligible_all, 10.0, 100.0, 24.0, max_right, sc);
@@ -5162,7 +5672,8 @@ mod tests {
         }
 
         // 8 eligible chips (is_scr=true, has_sel=true, is_word_sel=true, has_seg=false)
-        let eligible_7 = collect_footer_chips(true, true, true, false, false, true, true, false);
+        let eligible_7 =
+            collect_footer_chips(true, true, true, false, false, true, true, false, false);
         assert_eq!(eligible_7.len(), 8);
         let layout_7 = layout_footer_chips(&eligible_7, 10.0, 100.0, 24.0, max_right, sc);
         assert!(layout_7.more_button.is_some());
@@ -5172,7 +5683,8 @@ mod tests {
         );
 
         // 7 eligible chips (is_scr=true, has_sel=true, is_word_sel=false, has_seg=false)
-        let eligible_6 = collect_footer_chips(true, true, false, false, false, false, false, false);
+        let eligible_6 =
+            collect_footer_chips(true, true, false, false, false, false, false, false, false);
         assert_eq!(eligible_6.len(), 7);
         let layout_6 = layout_footer_chips(&eligible_6, 10.0, 100.0, 24.0, max_right, sc);
         assert!(layout_6.more_button.is_some());
@@ -5183,7 +5695,7 @@ mod tests {
 
         // Every overflow chip has a label and maps to an action or menu
         for &hit in &layout_all.overflow {
-            assert!(overflow_menu_label(hit, false, false, false).is_some());
+            assert!(overflow_menu_label(hit, false, false, false, false).is_some());
             assert!(
                 hit == PopupHit::Polish
                     || hit == PopupHit::Preview
@@ -5194,7 +5706,8 @@ mod tests {
 
     #[test]
     fn footer_chips_fit_cleanly_without_more_button_when_wide() {
-        let eligible = collect_footer_chips(false, true, false, false, false, false, false, false);
+        let eligible =
+            collect_footer_chips(false, true, false, false, false, false, false, false, false);
         assert_eq!(eligible.len(), 5);
         let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 460.0 - 54.0, 1.0);
         assert!(layout.more_button.is_none());
@@ -5204,7 +5717,8 @@ mod tests {
 
     #[test]
     fn footer_chips_extremely_narrow_still_keeps_all_items_in_overflow() {
-        let eligible = collect_footer_chips(true, true, true, true, false, false, false, true);
+        let eligible =
+            collect_footer_chips(true, true, true, true, false, false, false, true, false);
         let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 60.0, 1.0);
         assert!(layout.more_button.is_some());
         assert_eq!(layout.visible.len() + layout.overflow.len(), eligible.len());
@@ -5259,24 +5773,27 @@ mod tests {
 
     #[test]
     fn popup_tooltips_and_overflow_labels_reflect_active_state() {
-        assert_eq!(popup_hit_tooltip(PopupHit::Pin, false, false, false), Some("置顶浮窗"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Pin, true, false, false), Some("取消置顶"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, false, false), Some("查看原文"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, true, false), Some("隐藏原文"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, false), Some("复制译文"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, true), Some("已复制"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Close, false, false, false), Some("关闭 (Esc)"));
-        assert_eq!(popup_hit_tooltip(PopupHit::MoreMenu, false, false, false), Some("更多操作"));
-        assert_eq!(popup_hit_tooltip(PopupHit::TargetLang, false, false, false), Some("切换目标语言"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Badge, false, false, false), Some("点击翻译选中文本"));
-        assert_eq!(popup_hit_tooltip(PopupHit::DragHeader, false, false, false), None);
+        assert_eq!(popup_hit_tooltip(PopupHit::Pin, false, false, false, false), Some("置顶浮窗"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Pin, true, false, false, false), Some("取消置顶"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, false, false, false), Some("查看原文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, true, false, false), Some("隐藏原文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, false, false), Some("复制译文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, true, false), Some("已复制"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Close, false, false, false, false), Some("关闭 (Esc)"));
+        assert_eq!(popup_hit_tooltip(PopupHit::MoreMenu, false, false, false, false), Some("更多操作"));
+        assert_eq!(popup_hit_tooltip(PopupHit::TargetLang, false, false, false, false), Some("切换目标语言"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Badge, false, false, false, false), Some("点击翻译选中文本"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, false), Some("在当前窗口渲染公式与 Markdown"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, true), Some("切回源码 / 原生文本"));
+        assert_eq!(popup_hit_tooltip(PopupHit::DragHeader, false, false, false, false), None);
 
-        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, false, false), Some("收藏"));
-        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, true, false), Some("取消收藏"));
-        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, false), Some("朗读"));
-        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, true), Some("停止朗读"));
-        assert_eq!(overflow_menu_label(PopupHit::CopySource, false, false, false), Some("复制原文"));
-        assert_eq!(overflow_menu_label(PopupHit::CopySource, true, false, false), Some("已复制原文"));
+        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, false, false, false), Some("收藏"));
+        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, true, false, false), Some("取消收藏"));
+        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, false, false), Some("朗读"));
+        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, true, false), Some("停止朗读"));
+        assert_eq!(overflow_menu_label(PopupHit::CopySource, false, false, false, false), Some("复制原文"));
+        assert_eq!(overflow_menu_label(PopupHit::CopySource, true, false, false, false), Some("已复制原文"));
+        assert_eq!(overflow_menu_label(PopupHit::Preview, false, false, false, true), Some("切回源码 / 原生文本"));
     }
 
     #[test]

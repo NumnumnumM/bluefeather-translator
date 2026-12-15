@@ -61,6 +61,25 @@ body {
   overflow-x: hidden;
 }
 
+body[data-compact="1"] {
+  padding: 2px 4px 8px;
+}
+
+body[data-compact="1"] p {
+  margin: 0.42em 0;
+}
+
+body[data-compact="1"] h1,
+body[data-compact="1"] h2,
+body[data-compact="1"] h3 {
+  margin: 0.68em 0 0.36em;
+}
+
+body[data-compact="1"] .bf-math[data-display="1"] {
+  margin: 0.72em 0;
+  padding: 0.34em 0.16em;
+}
+
 ::selection {
   background: var(--accent-soft);
 }
@@ -378,9 +397,14 @@ hr {
   text-align: right;
 }
 
-/* KaTeX math */
+/* KaTeX math — publication-grade academic typography */
 .bf-math[data-display="0"] {
   display: inline;
+}
+
+.bf-math[data-display="0"] .katex {
+  font-size: 1.11em;
+  padding: 0 0.08em;
 }
 
 .bf-math[data-display="1"] {
@@ -388,8 +412,8 @@ hr {
   overflow-x: auto;
   overflow-y: hidden;
   text-align: center;
-  padding: 0.42em 0.25em;
-  margin: 0.65em 0;
+  padding: 0.48em 0.3em;
+  margin: 0.85em 0;
   max-width: 100%;
 }
 
@@ -397,9 +421,22 @@ hr {
   margin: 0;
 }
 
+.bf-math[data-display="1"] .katex {
+  font-size: 1.18em;
+}
+
 .katex {
-  font-size: 1.08em;
+  font-size: 1.12em;
+  line-height: 1.24;
   color: var(--ink);
+}
+
+:root[data-theme="dark"] .katex {
+  color: #f6f7fb;
+}
+
+:root[data-theme="light"] .katex {
+  color: #111114;
 }
 
 /* Streaming unclosed formula placeholder */

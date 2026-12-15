@@ -80,11 +80,19 @@ fn embedded_assets_resolve_with_valid_gzip_and_woff2_headers_and_compact_budget(
     ] {
         let asset = lookup_preview_asset(path).unwrap_or_else(|| panic!("missing asset {path}"));
         assert_eq!(asset.content_type, expected_ct);
-        assert_eq!(asset.content_encoding, Some("gzip"));
-        assert!(
-            asset.bytes.len() >= 10 && asset.bytes[0] == 0x1f && asset.bytes[1] == 0x8b,
-            "{path} must carry valid gzip magic header 0x1f 0x8b"
+        assert_eq!(
+            asset.content_encoding, None,
+            "{path} must be served uncompressed for WebView2 CreateWebResourceResponse compatibility"
         );
+        let text = std::str::from_utf8(asset.bytes)
+            .unwrap_or_else(|e| panic!("{path} must be valid UTF-8: {e}"));
+        assert!(!text.is_empty(), "{path} must be non-empty");
+        if path == "/katex.min.css" {
+            assert!(text.contains("@font-face") && text.contains(".woff2"));
+            assert!(!text.contains(".ttf"), "katex.min.css should strip .ttf fallbacks");
+        } else if path == "/katex.min.js" {
+            assert!(text.contains("katex"), "katex.min.js must define katex");
+        }
         // Also verify full virtual origin lookup with query string
         let with_origin = lookup_preview_asset(&format!("https://bluefeather.local{path}?cb=1"))
             .expect("origin + query lookup must succeed");
@@ -106,8 +114,8 @@ fn embedded_assets_resolve_with_valid_gzip_and_woff2_headers_and_compact_budget(
     }
 
     assert!(
-        total_bytes < 560 * 1024,
-        "embedded preview bundle must stay lean (<560 KB), got {total_bytes} bytes"
+        total_bytes < 640 * 1024,
+        "embedded preview bundle must stay lean (<640 KB), got {total_bytes} bytes"
     );
 }
 
