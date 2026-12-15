@@ -4,7 +4,7 @@
 use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::theme::monitor_at;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -33,6 +33,27 @@ static MOUSE_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Return the current global mouse click/wheel activity sequence number.
 pub fn mouse_activity_seq() -> u64 {
     MOUSE_ACTIVITY_SEQ.load(Ordering::Acquire)
+}
+
+/// Fast atomic guard checked on high-rate (up to 1000 Hz) `WM_MOUSEMOVE` events
+/// before touching thread-local `RefCell` state; `true` only while an eligible
+/// left-button press is actively tracked for drag detection.
+static PRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Controls whether `WM_LBUTTONDOWN` / `WM_LBUTTONUP` selection-popup events wake
+/// the UI thread (`MouseEvent::Press` / `MouseEvent::Gesture`). Defaults to `true`
+/// for backward compatibility; when `false`, idle global clicks skip window/DPI
+/// queries and main-thread wakeups while `MOUSE_ACTIVITY_SEQ` and side buttons stay active.
+static POPUP_DISPATCH_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+/// Enable or disable dispatching left-button selection-popup events to the main thread.
+pub fn set_popup_dispatch_active(active: bool) {
+    POPUP_DISPATCH_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Return whether left-button selection-popup event dispatch is currently enabled.
+pub fn is_popup_dispatch_active() -> bool {
+    POPUP_DISPATCH_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Extract the Win32 mouse side button index (`1` for `XBUTTON1`, `2` for `XBUTTON2`)
@@ -136,10 +157,25 @@ struct HookContext {
     serial: u64,
     press: Option<PressState>,
     prev_click: Option<PressState>,
+    cached_thresholds: Option<(u32, DpiThresholds)>,
     callback: Arc<dyn Fn(MouseEvent)>,
     side_btn_mask: Arc<AtomicU8>,
     side_btn_cb: Arc<Mutex<Option<SideButtonCallback>>>,
     swallowed_xbuttons: u8,
+}
+
+impl HookContext {
+    fn thresholds_for_dpi(&mut self, dpi: u32) -> DpiThresholds {
+        let eff_dpi = if dpi >= 72 { dpi } else { 96 };
+        if let Some((cached_dpi, thresholds)) = self.cached_thresholds {
+            if cached_dpi == eff_dpi {
+                return thresholds;
+            }
+        }
+        let thresholds = thresholds_for_dpi(eff_dpi);
+        self.cached_thresholds = Some((eff_dpi, thresholds));
+        thresholds
+    }
 }
 
 thread_local! {
@@ -231,7 +267,25 @@ unsafe extern "system" fn low_level_mouse_proc(
             return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
         }
 
+        if msg == WM_MOUSEMOVE && !PRESS_ACTIVE.load(Ordering::Relaxed) {
+            return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+        }
+
         if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP || msg == WM_MOUSEMOVE {
+            if !POPUP_DISPATCH_ACTIVE.load(Ordering::Acquire) {
+                if PRESS_ACTIVE.swap(false, Ordering::Relaxed) {
+                    HOOK_CTX.with(|cell| {
+                        if let Ok(mut borrow) = cell.try_borrow_mut() {
+                            if let Some(ctx) = borrow.as_mut() {
+                                ctx.press = None;
+                                ctx.prev_click = None;
+                            }
+                        }
+                    });
+                }
+                return CallNextHookEx(HHOOK::default(), code, wparam, lparam);
+            }
+
             let pt = (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt;
             type PendingMouseEvent = Option<(Arc<dyn Fn(MouseEvent)>, MouseEvent)>;
             let mut pending_event: PendingMouseEvent = None;
@@ -251,6 +305,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                             {
                                 p.dragged = true;
                             }
+                        } else {
+                            PRESS_ACTIVE.store(false, Ordering::Relaxed);
                         }
                     }
                     WM_LBUTTONDOWN => {
@@ -265,6 +321,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                             },
                         ));
                         ctx.press = None;
+                        PRESS_ACTIVE.store(false, Ordering::Relaxed);
                         let hwnd = WindowFromPoint(POINT { x: pt.x, y: pt.y });
                         let root = root_window(hwnd);
                         let mut pid = 0u32;
@@ -276,7 +333,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                             return;
                         }
                         let mon_dpi = monitor_at(pt.x, pt.y).dpi;
-                        let thresholds = thresholds_for_dpi(mon_dpi);
+                        let thresholds = ctx.thresholds_for_dpi(mon_dpi);
                         let double_dur = Duration::from_millis(GetDoubleClickTime().max(200) as u64);
                         let now = Instant::now();
                         let multi_click = ctx.prev_click.is_some_and(|prev| {
@@ -295,8 +352,10 @@ unsafe extern "system" fn low_level_mouse_proc(
                             multi_click,
                             dragged: false,
                         });
+                        PRESS_ACTIVE.store(true, Ordering::Relaxed);
                     }
                     WM_LBUTTONUP => {
+                        PRESS_ACTIVE.store(false, Ordering::Relaxed);
                         let Some(mut p) = ctx.press.take() else {
                             return;
                         };
@@ -360,11 +419,13 @@ impl MouseHook {
                 let _ = PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_NOREMOVE);
                 let tid = GetCurrentThreadId();
 
+                PRESS_ACTIVE.store(false, Ordering::Relaxed);
                 let ctx = HookContext {
                     pid: std::process::id(),
                     serial: 0,
                     press: None,
                     prev_click: None,
+                    cached_thresholds: None,
                     callback: Arc::new(callback),
                     side_btn_mask: side_btn_mask_bg,
                     side_btn_cb: side_btn_cb_bg,
@@ -395,6 +456,7 @@ impl MouseHook {
                 while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {}
 
                 let _ = UnhookWindowsHookEx(hook);
+                PRESS_ACTIVE.store(false, Ordering::Relaxed);
                 HOOK_CTX.with(|c| {
                     if let Ok(mut g) = c.try_borrow_mut() {
                         *g = None;
@@ -461,8 +523,13 @@ impl Drop for MouseHook {
 mod tests {
     use super::*;
 
+    static PROC_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn low_level_mouse_proc_does_not_panic_on_reentrant_borrow() {
+        let _guard_lock = PROC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_popup_dispatch_active(true);
+        PRESS_ACTIVE.store(true, Ordering::Relaxed);
         HOOK_CTX.with(|cell| {
             let _guard = cell.borrow_mut();
             let ms = MSLLHOOKSTRUCT::default();
@@ -472,8 +539,114 @@ mod tests {
                     WPARAM(WM_MOUSEMOVE as usize),
                     LPARAM(&ms as *const MSLLHOOKSTRUCT as isize),
                 );
+                let _ = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_LBUTTONDOWN as usize),
+                    LPARAM(&ms as *const MSLLHOOKSTRUCT as isize),
+                );
             }
         });
+        PRESS_ACTIVE.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn dpi_threshold_cache_reuses_same_dpi_and_updates_on_change() {
+        let mut ctx = HookContext {
+            pid: std::process::id(),
+            serial: 0,
+            press: None,
+            prev_click: None,
+            cached_thresholds: None,
+            callback: Arc::new(|_| {}),
+            side_btn_mask: Arc::new(AtomicU8::new(0)),
+            side_btn_cb: Arc::new(Mutex::new(None)),
+            swallowed_xbuttons: 0,
+        };
+        assert!(ctx.cached_thresholds.is_none());
+        let t96 = ctx.thresholds_for_dpi(96);
+        assert_eq!(ctx.cached_thresholds, Some((96, t96)));
+        assert_eq!(ctx.thresholds_for_dpi(0), t96); // invalid DPI normalizes to 96 -> cache hit
+        assert_eq!(ctx.cached_thresholds, Some((96, t96)));
+
+        let t192 = ctx.thresholds_for_dpi(192);
+        assert_eq!(ctx.cached_thresholds, Some((192, t192)));
+        assert!(t192.drag_x > t96.drag_x);
+    }
+
+    #[test]
+    fn popup_dispatch_flag_suppresses_idle_click_wakeups_while_keeping_activity_seq() {
+        let _guard_lock = PROC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(is_popup_dispatch_active(), "default must stay true for backward compat");
+
+        std::thread::spawn(|| {
+            let events = Arc::new(Mutex::new(Vec::<MouseEvent>::new()));
+            let events_bg = Arc::clone(&events);
+            HOOK_CTX.with(|cell| {
+                *cell.borrow_mut() = Some(HookContext {
+                    pid: std::process::id(),
+                    serial: 0,
+                    press: None,
+                    prev_click: None,
+                    cached_thresholds: None,
+                    callback: Arc::new(move |ev| {
+                        events_bg.lock().unwrap().push(ev);
+                    }),
+                    side_btn_mask: Arc::new(AtomicU8::new(0)),
+                    side_btn_cb: Arc::new(Mutex::new(None)),
+                    swallowed_xbuttons: 0,
+                });
+            });
+
+            // Disabled: clicks still bump MOUSE_ACTIVITY_SEQ but emit zero MouseEvents.
+            set_popup_dispatch_active(false);
+            assert!(!is_popup_dispatch_active());
+            let seq_before = mouse_activity_seq();
+            let ms = MSLLHOOKSTRUCT {
+                pt: POINT { x: 100, y: 100 },
+                ..Default::default()
+            };
+            unsafe {
+                let _ = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_LBUTTONDOWN as usize),
+                    LPARAM(&ms as *const MSLLHOOKSTRUCT as isize),
+                );
+                let _ = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_LBUTTONUP as usize),
+                    LPARAM(&ms as *const MSLLHOOKSTRUCT as isize),
+                );
+            }
+            assert!(mouse_activity_seq() > seq_before);
+            assert!(events.lock().unwrap().is_empty());
+            assert!(!PRESS_ACTIVE.load(Ordering::Relaxed));
+
+            // Re-enabled: WM_LBUTTONDOWN emits MouseEvent::Press again.
+            set_popup_dispatch_active(true);
+            assert!(is_popup_dispatch_active());
+            unsafe {
+                let _ = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_LBUTTONDOWN as usize),
+                    LPARAM(&ms as *const MSLLHOOKSTRUCT as isize),
+                );
+                let _ = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_LBUTTONUP as usize),
+                    LPARAM(&ms as *const MSLLHOOKSTRUCT as isize),
+                );
+            }
+            assert_eq!(events.lock().unwrap().len(), 1);
+            assert!(matches!(events.lock().unwrap()[0], MouseEvent::Press { .. }));
+            assert!(!PRESS_ACTIVE.load(Ordering::Relaxed));
+
+            HOOK_CTX.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        })
+        .join()
+        .unwrap();
+        set_popup_dispatch_active(true);
     }
 
     #[test]
@@ -504,6 +677,7 @@ mod tests {
 
     #[test]
     fn low_level_mouse_proc_increments_activity_seq_and_swallows_enabled_xbutton() {
+        let _guard_lock = PROC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::thread::spawn(|| {
             let captured = Arc::new(Mutex::new(Vec::<(u8, i32, i32)>::new()));
             let captured_bg = Arc::clone(&captured);
@@ -520,6 +694,7 @@ mod tests {
                     serial: 0,
                     press: None,
                     prev_click: None,
+                    cached_thresholds: None,
                     callback: Arc::new(|_| {}),
                     side_btn_mask: Arc::clone(&mask),
                     side_btn_cb: Arc::clone(&cb),

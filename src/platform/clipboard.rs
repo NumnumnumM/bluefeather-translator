@@ -928,7 +928,7 @@ pub fn paste_replacement_to_foreground(
 }
 
 // ---------------------------------------------------------------------------
-// Clipboard DIB / DIBV5 Image Reader -> 8-bit Grayscale (Item #6)
+// Clipboard DIB / DIBV5 Image Reader -> Opaque 32-bit BGRA (Item #6)
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -973,343 +973,18 @@ fn blend_channel_over_white(c: u8, a: u8) -> u8 {
     }
 }
 
-#[inline]
-fn rgb_to_gray(r: u8, g: u8, b: u8) -> u8 {
-    ((29u32 * b as u32 + 150u32 * g as u32 + 77u32 * r as u32) >> 8) as u8
-}
-
-/// Decode a raw Win32 `CF_DIB` or `CF_DIBV5` memory block (starting at `BITMAPINFOHEADER`)
-/// into top-down 8-bit grayscale `(width, height, pixels)`.
-///
-/// Supports 24-bit and 32-bit `BI_RGB` / `BI_BITFIELDS` (plus 8-bit paletted DIBs),
-/// both bottom-up (`biHeight > 0`) and top-down (`biHeight < 0`), with strict
-/// `<= 8192 × 8192` bounds checking.
-pub fn dib_bytes_to_gray(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
-    if dib.len() < 40 {
-        return Err("剪贴板图像数据不完整。".into());
-    }
-    let header_size = read_le_u32(dib, 0) as usize;
-    if header_size < 40 || header_size > dib.len() {
-        return Err("剪贴板图像头无效。".into());
-    }
-    let width = read_le_i32(dib, 4);
-    let raw_height = read_le_i32(dib, 8);
-    let bpp = read_le_u16(dib, 14);
-    let compression = read_le_u32(dib, 16);
-    let clr_used = read_le_u32(dib, 32) as usize;
-
-    let top_down = raw_height < 0;
-    let abs_height = raw_height.unsigned_abs();
-    if width <= 0
-        || width > MAX_CLIPBOARD_IMAGE_DIM
-        || abs_height == 0
-        || abs_height > MAX_CLIPBOARD_IMAGE_DIM as u32
-    {
-        return Err("剪贴板图像尺寸超出允许范围（最大 8192×8192）。".into());
-    }
-    let height = abs_height as i32;
-
-    // Color masks live at bytes 40..52 for BITMAPINFOHEADER+BI_BITFIELDS AND inside
-    // BITMAPV2/V3/V4/V5 headers at the exact same offsets (40..52), with alpha mask at 52..56.
-    let (r_mask, g_mask, b_mask, a_mask, extra_mask_bytes) = match compression {
-        BI_RGB_U32 => {
-            let a = if header_size >= 56 && dib.len() >= 56 {
-                read_le_u32(dib, 52)
-            } else {
-                0
-            };
-            (0x00FF_0000u32, 0x0000_FF00u32, 0x0000_00FFu32, a, 0usize)
-        }
-        BI_BITFIELDS_U32 | BI_ALPHABITFIELDS_U32 => {
-            if bpp != 32 {
-                return Err("暂不支持该位深的位域图像格式。".into());
-            }
-            let needed = if compression == BI_ALPHABITFIELDS_U32 {
-                56
-            } else {
-                52
-            };
-            if header_size > 40 && header_size < needed {
-                return Err("剪贴板位域图像头长度无效。".into());
-            }
-            if dib.len() < needed {
-                return Err("剪贴板位域图像掩码不完整。".into());
-            }
-            let r = read_le_u32(dib, 40);
-            let g = read_le_u32(dib, 44);
-            let b = read_le_u32(dib, 48);
-            if r == 0 && g == 0 && b == 0 {
-                return Err("剪贴板图像色彩掩码无效。".into());
-            }
-            let a = if (compression == BI_ALPHABITFIELDS_U32 || header_size >= 56) && dib.len() >= 56
-            {
-                read_le_u32(dib, 52)
-            } else {
-                0
-            };
-            let extra = if header_size == 40 {
-                if compression == BI_ALPHABITFIELDS_U32 {
-                    16
-                } else {
-                    12
-                }
-            } else {
-                0
-            };
-            (r, g, b, a, extra)
-        }
-        _ => return Err("暂不支持该压缩格式的剪贴板图像。".into()),
-    };
-
-    let palette_entries = match bpp {
-        8 => {
-            if clr_used == 0 {
-                256
-            } else if clr_used <= 256 {
-                clr_used
-            } else {
-                return Err("剪贴板图像调色板无效。".into());
-            }
-        }
-        24 | 32 => {
-            if clr_used <= 256 {
-                clr_used
-            } else {
-                return Err("剪贴板图像调色板无效。".into());
-            }
-        }
-        _ => return Err("暂不支持该位深的剪贴板图像（支持 24/32 位）。".into()),
-    };
-
-    let palette_offset = header_size
-        .checked_add(extra_mask_bytes)
-        .ok_or_else(|| "剪贴板图像偏移溢出。".to_string())?;
-    let palette_bytes = palette_entries
-        .checked_mul(4)
-        .ok_or_else(|| "剪贴板图像调色板溢出。".to_string())?;
-    let pixel_offset = palette_offset
-        .checked_add(palette_bytes)
-        .ok_or_else(|| "剪贴板图像偏移溢出。".to_string())?;
-
-    let row_bits = (width as usize)
-        .checked_mul(bpp as usize)
-        .and_then(|v| v.checked_add(31))
-        .ok_or_else(|| "剪贴板图像行宽溢出。".to_string())?;
-    let row_stride = (row_bits / 32)
-        .checked_mul(4)
-        .ok_or_else(|| "剪贴板图像行跨度溢出。".to_string())?;
-    let total_src_bytes = row_stride
-        .checked_mul(height as usize)
-        .ok_or_else(|| "剪贴板图像字节数溢出。".to_string())?;
-    let end_offset = pixel_offset
-        .checked_add(total_src_bytes)
-        .ok_or_else(|| "剪贴板图像字节范围溢出。".to_string())?;
-    if end_offset > dib.len() {
-        return Err("剪贴板图像像素数据不完整。".into());
-    }
-
-    let pixel_count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or_else(|| "剪贴板图像像素数溢出。".to_string())?;
-    let mut gray = vec![0u8; pixel_count];
-
-    let w_usize = width as usize;
-    let h_usize = height as usize;
-
-    match bpp {
-        24 => {
-            for y in 0..h_usize {
-                let src_y = if top_down { y } else { h_usize - 1 - y };
-                let row = &dib[pixel_offset + src_y * row_stride..][..w_usize * 3];
-                let dst = &mut gray[y * w_usize..(y + 1) * w_usize];
-                for (d, px) in dst.iter_mut().zip(row.as_chunks::<3>().0) {
-                    *d = rgb_to_gray(px[2], px[1], px[0]);
-                }
-            }
-        }
-        32 => {
-            let standard_bgra = compression == BI_RGB_U32
-                || (r_mask == 0x00FF_0000 && g_mask == 0x0000_FF00 && b_mask == 0x0000_00FF);
-            let standard_alpha = a_mask == 0xFF00_0000;
-
-            // Only composite alpha over white when an explicit alpha mask is present and
-            // the alpha channel is meaningful (ignoring legacy GDI DIBV5 captures where
-            // RGB has real pixels while every alpha byte was left uninitialized at 0).
-            let use_alpha = if a_mask != 0 {
-                let mut any_nonzero_alpha = false;
-                let mut any_nonzero_rgb = false;
-                'scan: for y in 0..h_usize {
-                    let row = &dib[pixel_offset + y * row_stride..][..w_usize * 4];
-                    for px in row.as_chunks::<4>().0 {
-                        let (r, g, b, a) = if standard_bgra && standard_alpha {
-                            (px[2], px[1], px[0], px[3])
-                        } else {
-                            let word = u32::from_le_bytes(*px);
-                            (
-                                extract_masked_channel(word, r_mask),
-                                extract_masked_channel(word, g_mask),
-                                extract_masked_channel(word, b_mask),
-                                extract_masked_channel(word, a_mask),
-                            )
-                        };
-                        if a != 0 {
-                            any_nonzero_alpha = true;
-                            break 'scan;
-                        }
-                        if r != 0 || g != 0 || b != 0 {
-                            any_nonzero_rgb = true;
-                        }
-                    }
-                }
-                any_nonzero_alpha || !any_nonzero_rgb
-            } else {
-                false
-            };
-
-            for y in 0..h_usize {
-                let src_y = if top_down { y } else { h_usize - 1 - y };
-                let row = &dib[pixel_offset + src_y * row_stride..][..w_usize * 4];
-                let dst = &mut gray[y * w_usize..(y + 1) * w_usize];
-                if standard_bgra && (!use_alpha || standard_alpha) {
-                    for (d, px) in dst.iter_mut().zip(row.as_chunks::<4>().0) {
-                        if use_alpha {
-                            let a = px[3];
-                            let r = blend_channel_over_white(px[2], a);
-                            let g = blend_channel_over_white(px[1], a);
-                            let b = blend_channel_over_white(px[0], a);
-                            *d = rgb_to_gray(r, g, b);
-                        } else {
-                            *d = rgb_to_gray(px[2], px[1], px[0]);
-                        }
-                    }
-                } else {
-                    for (d, px) in dst.iter_mut().zip(row.as_chunks::<4>().0) {
-                        let word = u32::from_le_bytes(*px);
-                        let mut r = extract_masked_channel(word, r_mask);
-                        let mut g = extract_masked_channel(word, g_mask);
-                        let mut b = extract_masked_channel(word, b_mask);
-                        if use_alpha {
-                            let a = extract_masked_channel(word, a_mask);
-                            r = blend_channel_over_white(r, a);
-                            g = blend_channel_over_white(g, a);
-                            b = blend_channel_over_white(b, a);
-                        }
-                        *d = rgb_to_gray(r, g, b);
-                    }
-                }
-            }
-        }
-        8 => {
-            let pal = &dib[palette_offset..palette_offset + palette_bytes];
-            let mut lut = [0u8; 256];
-            for (i, entry) in pal.as_chunks::<4>().0.iter().enumerate() {
-                lut[i] = rgb_to_gray(entry[2], entry[1], entry[0]);
-            }
-            for y in 0..h_usize {
-                let src_y = if top_down { y } else { h_usize - 1 - y };
-                let row = &dib[pixel_offset + src_y * row_stride..][..w_usize];
-                let dst = &mut gray[y * w_usize..(y + 1) * w_usize];
-                for (d, &idx) in dst.iter_mut().zip(row.iter()) {
-                    *d = lut[idx as usize];
-                }
-            }
-        }
-        _ => unreachable!(),
-    }
-
-    Ok((width, height, gray))
-}
-
 /// Returns `true` when the Windows clipboard currently contains `CF_UNICODETEXT`
 /// (e.g. plain text or rich Excel/Word/browser copy that also includes a `CF_DIB` preview).
 pub fn clipboard_has_unicode_text() -> bool {
     unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() }
 }
 
-/// Read an image (`PNG`, `CF_DIBV5`, or `CF_DIB`) from the Windows clipboard and convert it
-/// directly into top-down 8-bit grayscale `(width, height, Vec<u8>)`.
+/// Decode a raw Win32 `CF_DIB` or `CF_DIBV5` memory block (starting at `BITMAPINFOHEADER`)
+/// into opaque top-down 32-bit BGRA `(width, height, bgra)` composited over white.
 ///
-/// Returns `Ok(None)` when the clipboard does not currently hold an image.
-pub fn read_clipboard_image_gray(
-    owner_hwnd: HWND,
-) -> Result<Option<(i32, i32, Vec<u8>)>, String> {
-    let png_fmt = cf_png();
-    let has_png = png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt).is_ok() };
-    let has_dibv5 = unsafe { IsClipboardFormatAvailable(CF_DIBV5).is_ok() };
-    let has_dib = unsafe { IsClipboardFormatAvailable(CF_DIB).is_ok() };
-    if !has_png && !has_dibv5 && !has_dib {
-        return Ok(None);
-    }
-
-    open_clipboard_retry(owner_hwnd)?;
-    let res = (|| -> Result<Option<(i32, i32, Vec<u8>)>, String> {
-        let mut last_err: Option<String> = None;
-
-        // Prefer registered "PNG" format when available (preserves full alpha metadata cleanly).
-        if png_fmt != 0 && unsafe { IsClipboardFormatAvailable(png_fmt).is_ok() } {
-            if let Ok(handle) = unsafe { GetClipboardData(png_fmt) } {
-                let hg = HGLOBAL(handle.0);
-                let size = unsafe { GlobalSize(hg) };
-                if size >= 8 {
-                    let ptr = unsafe { GlobalLock(hg) };
-                    if !ptr.is_null() {
-                        let png_bytes = unsafe {
-                            let bytes = std::slice::from_raw_parts(ptr as *const u8, size).to_vec();
-                            let _ = GlobalUnlock(hg);
-                            bytes
-                        };
-                        match crate::platform::screenshot::decode_image_bytes_gray(&png_bytes) {
-                            Ok(img) => return Ok(Some(img)),
-                            Err(e) => last_err = Some(e),
-                        }
-                    }
-                }
-            }
-        }
-
-        for fmt in [CF_DIBV5, CF_DIB] {
-            if unsafe { IsClipboardFormatAvailable(fmt).is_err() } {
-                continue;
-            }
-            let Ok(handle) = (unsafe { GetClipboardData(fmt) }) else {
-                continue;
-            };
-            let hg = HGLOBAL(handle.0);
-            let size = unsafe { GlobalSize(hg) };
-            if size < 40 {
-                last_err = Some("剪贴板图像数据为空。".into());
-                continue;
-            }
-            let ptr = unsafe { GlobalLock(hg) };
-            if ptr.is_null() {
-                last_err = Some("无法锁定剪贴板图像内存。".into());
-                continue;
-            }
-            let decoded = unsafe {
-                let slice = std::slice::from_raw_parts(ptr as *const u8, size);
-                let out = dib_bytes_to_gray(slice);
-                let _ = GlobalUnlock(hg);
-                out
-            };
-            match decoded {
-                Ok(img) => return Ok(Some(img)),
-                Err(e) => last_err = Some(e),
-            }
-        }
-        match last_err {
-            Some(e) => Err(e),
-            None => Ok(None),
-        }
-    })();
-
-    unsafe {
-        let _ = CloseClipboard();
-    }
-    res
-}
-
-/// Decode a raw Win32 `CF_DIB` or `CF_DIBV5` memory block into opaque top-down
-/// 32-bit BGRA `(width, height, bgra)` composited over white.
+/// Supports 24-bit and 32-bit `BI_RGB` / `BI_BITFIELDS` (plus 8-bit paletted DIBs),
+/// both bottom-up (`biHeight > 0`) and top-down (`biHeight < 0`), with strict
+/// `<= 8192 × 8192` bounds checking.
 pub fn dib_bytes_to_bgra(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
     if dib.len() < 40 {
         return Err("剪贴板图像数据不完整。".into());
@@ -1528,18 +1203,16 @@ pub fn dib_bytes_to_bgra(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
         }
         8 => {
             let pal = &dib[palette_offset..palette_offset + palette_bytes];
+            let mut lut = [[0u8, 0, 0, 255]; 256];
+            for (dst, entry) in lut.iter_mut().zip(pal.as_chunks::<4>().0) {
+                *dst = [entry[0], entry[1], entry[2], 255];
+            }
             for y in 0..h_usize {
                 let src_y = if top_down { y } else { h_usize - 1 - y };
                 let row = &dib[pixel_offset + src_y * row_stride..][..w_usize];
                 let dst = &mut bgra[y * w_usize * 4..(y + 1) * w_usize * 4];
                 for (d, &idx) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row.iter()) {
-                    let off = (idx as usize) * 4;
-                    if off + 3 < pal.len() {
-                        d[0] = pal[off];
-                        d[1] = pal[off + 1];
-                        d[2] = pal[off + 2];
-                    }
-                    d[3] = 255;
+                    *d = lut[idx as usize];
                 }
             }
         }
@@ -1691,15 +1364,22 @@ mod tests {
 
         // Dark text (0,0,0,255) on transparent background (0,0,0,0) + 50% black (0,0,0,128)
         let transparent = make_v5(&[[0, 0, 0, 255], [0, 0, 0, 0], [0, 0, 0, 128]]);
-        let (w, h, gray) = dib_bytes_to_gray(&transparent).unwrap();
+        let (w, h, bgra) = dib_bytes_to_bgra(&transparent).unwrap();
         assert_eq!((w, h), (3, 1));
+        assert_eq!(&bgra[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&bgra[4..8], &[255, 255, 255, 255]);
+        assert!((bgra[8] as i32 - 127).abs() <= 1, "got {}", bgra[8]);
+        assert_eq!(bgra[11], 255);
+        let gray = crate::platform::screenshot::composite_bgra_over_white_to_gray(&bgra, false);
         assert_eq!(gray[0], 0);
         assert_eq!(gray[1], 255);
         assert!((gray[2] as i32 - 127).abs() <= 1, "got {}", gray[2]);
 
         // Legacy GDI DIBV5 with RGB colors but every alpha byte left 0 must NOT blank to white
         let legacy_gdi = make_v5(&[[0, 0, 255, 0], [0, 255, 0, 0]]);
-        let (_, _, g2) = dib_bytes_to_gray(&legacy_gdi).unwrap();
+        let (_, _, bgra2) = dib_bytes_to_bgra(&legacy_gdi).unwrap();
+        assert_eq!(bgra2, vec![0, 0, 255, 255, 0, 255, 0, 255]);
+        let g2 = crate::platform::screenshot::composite_bgra_over_white_to_gray(&bgra2, false);
         assert_eq!(g2, vec![76, 149]);
     }
 }

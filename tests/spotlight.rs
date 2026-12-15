@@ -7,7 +7,7 @@ use bluefeather_translator::core::config::{DisplaySettings, Hotkey, InteractionS
 use bluefeather_translator::core::rich_text::{InlineStyle, RichText, StyleSpan};
 use bluefeather_translator::platform::hotkeys::{
     default_spotlight_hotkey, hotkey_from_live_key_extended, hotkey_vk, parse_hotkey_extended,
-    HotkeyBindingSet, HotkeyManager, HotkeySlot, DEFAULT_SPOTLIGHT_HOTKEY,
+    HotkeyBindingSet, HotkeyManager, HotkeySlot,
 };
 use bluefeather_translator::platform::theme::scale_px;
 use bluefeather_translator::ui::palette::Palette;
@@ -52,13 +52,12 @@ fn window_size(hwnd: HWND) -> (i32, i32) {
 
 #[test]
 fn five_slot_hotkey_manager_suspend_resume_reconfigure_and_conflict_isolation() {
-    // 1. Default Spotlight constant & Space VK parsing/live recording
-    assert_eq!(DEFAULT_SPOTLIGHT_HOTKEY, "Ctrl+Alt+Space");
+    // 1. Default Spotlight hotkey & Space VK parsing/live recording
     let def_sp = default_spotlight_hotkey();
     assert_eq!(def_sp.label(), "Ctrl + Alt + Space");
     assert_eq!(hotkey_vk(&def_sp), VK_SPACE.0 as u32);
     assert_eq!(
-        parse_hotkey_extended(DEFAULT_SPOTLIGHT_HOTKEY).expect("parse Ctrl+Alt+Space"),
+        parse_hotkey_extended("Ctrl+Alt+Space").expect("parse Ctrl+Alt+Space"),
         def_sp
     );
     assert_eq!(

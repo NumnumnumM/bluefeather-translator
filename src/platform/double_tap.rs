@@ -5,7 +5,6 @@
 //! thread is created. Calling [`DoubleTapHook::set_modifier`] dynamically
 //! starts or stops the hook thread on demand.
 
-use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::mouse_hook::mouse_activity_seq;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -333,9 +332,10 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 });
 
                 if let Some(cb) = pending_cb {
-                    if !is_foreground_fullscreen(&[]) {
-                        cb();
-                    }
+                    // Never invoke Explorer RPC (`SHQueryUserNotificationState`) inside
+                    // `WH_KEYBOARD_LL` (risks `LowLevelHooksTimeout` unhooking); fullscreen
+                    // suppression is handled on the UI thread after dispatch.
+                    cb();
                 }
             }
         }

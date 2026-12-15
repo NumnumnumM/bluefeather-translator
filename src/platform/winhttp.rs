@@ -319,8 +319,98 @@ unsafe fn query_header_string(req: *mut c_void, query_flag: u32) -> Option<Strin
     None
 }
 
-/// Run `op` while monitoring up to two `AtomicBool` cancel flags on a scoped helper thread;
-/// if either flag becomes `true`, `slot.abort()` closes the WinHTTP request handle immediately.
+struct WatchEntry {
+    id: u64,
+    slot: Arc<RequestSlot>,
+    // Safety: valid while this entry remains in `CancelWatcher::entries`;
+    // `WatchGuard::drop` always acquires `entries` and removes it before the
+    // caller's stack frame exits (including on unwind).
+    cancel_a: *const AtomicBool,
+    cancel_b: *const AtomicBool,
+}
+
+unsafe impl Send for WatchEntry {}
+
+struct CancelWatcher {
+    next_id: AtomicU64,
+    entries: Mutex<Vec<WatchEntry>>,
+    cvar: Condvar,
+}
+
+impl CancelWatcher {
+    fn global() -> Option<&'static Arc<Self>> {
+        static INSTANCE: OnceLock<Option<Arc<CancelWatcher>>> = OnceLock::new();
+        INSTANCE
+            .get_or_init(|| {
+                let state = Arc::new(Self {
+                    next_id: AtomicU64::new(1),
+                    entries: Mutex::new(Vec::new()),
+                    cvar: Condvar::new(),
+                });
+                let bg = Arc::clone(&state);
+                std::thread::Builder::new()
+                    .name("winhttp-cancel-watcher".into())
+                    .spawn(move || loop {
+                        let to_abort = {
+                            let mut guard = bg.entries.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.is_empty() {
+                                guard = bg.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            let mut aborted = Vec::new();
+                            let mut i = 0;
+                            while i < guard.len() {
+                                let cancelled = unsafe {
+                                    (!guard[i].cancel_a.is_null()
+                                        && (*guard[i].cancel_a).load(Ordering::Relaxed))
+                                        || (!guard[i].cancel_b.is_null()
+                                            && (*guard[i].cancel_b).load(Ordering::Relaxed))
+                                };
+                                if cancelled {
+                                    aborted.push(guard.swap_remove(i).slot);
+                                } else {
+                                    i += 1;
+                                }
+                            }
+                            if aborted.is_empty() && !guard.is_empty() {
+                                let _ = bg
+                                    .cvar
+                                    .wait_timeout(guard, Duration::from_millis(10))
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
+                            aborted
+                        };
+                        // Abort outside the registry lock so `WatchGuard::drop` can never block
+                        // behind `WinHttpCloseHandle`.
+                        for slot in to_abort {
+                            slot.abort();
+                        }
+                    })
+                    .ok()?;
+                Some(state)
+            })
+            .as_ref()
+    }
+}
+
+struct WatchGuard<'a> {
+    watcher: &'a CancelWatcher,
+    id: u64,
+}
+
+impl Drop for WatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .watcher
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.id != self.id);
+    }
+}
+
+/// Run `op` while monitoring up to two `AtomicBool` cancel flags on a single lazily-spawned
+/// shared cancel watcher (0% idle CPU, zero per-request thread spawns); if either flag becomes
+/// `true`, `slot.abort()` closes the WinHTTP request handle within `<=10ms`.
 fn with_cancel_watcher<T, F>(
     slot: &Arc<RequestSlot>,
     cancel_a: Option<&AtomicBool>,
@@ -333,34 +423,36 @@ where
     if cancel_a.is_none() && cancel_b.is_none() {
         return op();
     }
-    let done = (Mutex::new(false), Condvar::new());
-    std::thread::scope(|scope| {
-        let done_ref = &done;
-        let slot_ref = Arc::clone(slot);
-        scope.spawn(move || {
-            let (lock, cvar) = done_ref;
-            let mut finished = lock.lock().unwrap_or_else(|e| e.into_inner());
-            while !*finished {
-                if cancel_a.is_some_and(|c| c.load(Ordering::Relaxed))
-                    || cancel_b.is_some_and(|c| c.load(Ordering::Relaxed))
-                {
-                    slot_ref.abort();
-                    break;
-                }
-                let (guard, _) = cvar
-                    .wait_timeout(finished, Duration::from_millis(10))
-                    .unwrap_or_else(|e| e.into_inner());
-                finished = guard;
-            }
+    if cancel_a.is_some_and(|c| c.load(Ordering::Relaxed))
+        || cancel_b.is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        slot.abort();
+        return op();
+    }
+    let Some(watcher) = CancelWatcher::global() else {
+        return op();
+    };
+    let ptr_a = cancel_a.map_or(std::ptr::null(), |c| c as *const AtomicBool);
+    let ptr_b = match cancel_b {
+        Some(c) if !std::ptr::eq(c as *const AtomicBool, ptr_a) => c as *const AtomicBool,
+        _ => std::ptr::null(),
+    };
+    let id = watcher.next_id.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut guard = watcher.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let was_empty = guard.is_empty();
+        guard.push(WatchEntry {
+            id,
+            slot: Arc::clone(slot),
+            cancel_a: ptr_a,
+            cancel_b: ptr_b,
         });
-        let result = op();
-        {
-            let mut finished = done.0.lock().unwrap_or_else(|e| e.into_inner());
-            *finished = true;
-            done.1.notify_one();
+        if was_empty {
+            watcher.cvar.notify_one();
         }
-        result
-    })
+    }
+    let _watch_guard = WatchGuard { watcher, id };
+    op()
 }
 
 /// Thread-safe native WinHTTP session wrapper.
@@ -668,18 +760,33 @@ impl HttpClient {
             );
         }
 
+        let status_u16 = status as u16;
         let content_type =
             unsafe { query_header_string(h, WINHTTP_QUERY_CONTENT_TYPE) }.unwrap_or_default();
         let content_length = unsafe { query_header_string(h, WINHTTP_QUERY_CONTENT_LENGTH) }
             .and_then(|s| s.parse::<u64>().ok());
-        let retry_after = unsafe { query_header_string(h, WINHTTP_QUERY_RETRY_AFTER) };
-        let content_range = unsafe { query_header_string(h, WINHTTP_QUERY_CONTENT_RANGE) };
-        let location = unsafe { query_header_string(h, WINHTTP_QUERY_LOCATION) };
+        // Gate optional response-header queries by HTTP status so normal 200 OK requests
+        // skip 3 unnecessary `WinHttpQueryHeaders` syscalls.
+        let retry_after = if matches!(status_u16, 429 | 502 | 503 | 504) {
+            unsafe { query_header_string(h, WINHTTP_QUERY_RETRY_AFTER) }
+        } else {
+            None
+        };
+        let content_range = if matches!(status_u16, 206 | 416) {
+            unsafe { query_header_string(h, WINHTTP_QUERY_CONTENT_RANGE) }
+        } else {
+            None
+        };
+        let location = if (300..400).contains(&status_u16) {
+            unsafe { query_header_string(h, WINHTTP_QUERY_LOCATION) }
+        } else {
+            None
+        };
 
         Ok(HttpResponseStream {
             req,
             _conn: conn,
-            status: status as u16,
+            status: status_u16,
             content_type,
             content_length,
             retry_after,
@@ -1173,6 +1280,13 @@ mod tests {
                 let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd";
                 let _ = s.write_all(resp.as_bytes());
             }
+            // Request 3: 200 OK skips status-gated headers (Retry-After / Content-Range / Location)
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nRetry-After: 99\r\nLocation: https://example.com\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                let _ = s.write_all(resp.as_bytes());
+            }
         });
 
         let client = HttpClient::new().unwrap();
@@ -1190,6 +1304,17 @@ mod tests {
         assert_eq!(resp2.content_range.as_deref(), Some("bytes 0-3/10"));
         let bytes = resp2.read_bounded(1024, None).unwrap();
         assert_eq!(bytes, b"abcd");
+        drop(resp2);
+
+        let url3 = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/ok")).unwrap();
+        let resp3 = client.get_stream(&url3, &[], 5000).unwrap();
+        assert_eq!(resp3.status, 200);
+        assert_eq!(resp3.content_type, "text/plain");
+        assert_eq!(resp3.content_length, Some(2));
+        assert_eq!(resp3.retry_after, None);
+        assert_eq!(resp3.content_range, None);
+        assert_eq!(resp3.location, None);
+        drop(resp3);
 
         let _ = server.join();
     }
@@ -1217,5 +1342,83 @@ mod tests {
         );
         drop(resp);
         let _ = server.join();
+    }
+
+    #[test]
+    fn shared_cancel_watcher_isolates_concurrent_requests_and_cleans_up_on_unwind() {
+        // 1. Panic inside `with_cancel_watcher` must unregister via RAII `WatchGuard`
+        let dummy_slot = Arc::new(RequestSlot::new(std::ptr::null_mut()));
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let local_cancel = AtomicBool::new(false);
+            with_cancel_watcher(&dummy_slot, Some(&local_cancel), None, || {
+                panic!("simulated panic");
+            });
+        }));
+        assert!(panic_res.is_err());
+
+        // 2. Concurrent requests: cancelling A must NOT abort B
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_server);
+        let (ready_tx, ready_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let stop_c = Arc::clone(&stop_bg);
+                let tx_c = ready_tx.clone();
+                handlers.push(std::thread::spawn(move || {
+                    let mut buf = [0u8; 512];
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&buf[..n]);
+                    if req_head.contains("/stall") {
+                        let _ = tx_c.send(());
+                        while !stop_c.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(120));
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let client = Arc::new(HttpClient::new().unwrap());
+        let cancel_a = Arc::new(AtomicBool::new(false));
+        let cancel_b = Arc::new(AtomicBool::new(false));
+        let url_a = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/stall")).unwrap();
+        let url_b = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/ok")).unwrap();
+
+        let (res_a, res_b) = std::thread::scope(|scope| {
+            let ca = Arc::clone(&client);
+            let cb = Arc::clone(&client);
+            let fa = Arc::clone(&cancel_a);
+            let fb = Arc::clone(&cancel_b);
+            let t_a = scope.spawn(move || ca.get_json(&url_a, &[], 15_000, Some(&fa)));
+            let t_b = scope.spawn(move || cb.get_json(&url_b, &[], 15_000, Some(&fb)));
+
+            let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+            cancel_a.store(true, Ordering::Relaxed);
+
+            (t_a.join().unwrap(), t_b.join().unwrap())
+        });
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = server.join();
+
+        assert!(matches!(res_a, Err(HttpError::Cancelled)), "A got {res_a:?}");
+        let (st_b, body_b) = res_b.expect("request B must succeed unaffected by A's cancel");
+        assert_eq!(st_b, 200);
+        assert_eq!(body_b, b"{}");
+        assert_eq!(client.active_request_count(), 0);
     }
 }

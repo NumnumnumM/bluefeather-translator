@@ -20,7 +20,8 @@ use bluefeather_translator::platform::hotkeys::{
     hotkey_from_live_key_extended, hotkey_vk, parse_hotkey_extended, HotkeyManager,
 };
 use bluefeather_translator::platform::mouse_hook::{
-    extract_xbutton, mouse_activity_seq, MouseHook,
+    extract_xbutton, is_popup_dispatch_active, mouse_activity_seq, set_popup_dispatch_active,
+    MouseHook,
 };
 use bluefeather_translator::platform::tray::{
     should_dedup_tray_select, TrayQuickEvent, TRAY_SELECT_DEDUP_MS,
@@ -164,8 +165,8 @@ fn interaction_settings_roundtrips_single_function_keys_and_registers_with_mod_n
     assert!(dup.has_duplicate_hotkeys());
 
     // Live HotkeyManager registers/accounts for all 4 slots including bare F-keys cleanly.
-    let (_mgr, report) =
-        HotkeyManager::start_with_report(reloaded, |_| {}).expect("start hotkey manager");
+    let (_mgr, report) = HotkeyManager::start_with_spotlight(reloaded, None, |_| {})
+        .expect("start hotkey manager");
     assert_eq!(report.registered.len() + report.conflicts.len(), 4);
 }
 
@@ -543,6 +544,12 @@ fn mouse_hook_extracts_xbuttons_exposes_activity_seq_and_updates_side_button_han
     assert_eq!(extract_xbutton(3u32 << 16), None);
 
     let _seq = mouse_activity_seq();
+
+    assert!(is_popup_dispatch_active());
+    set_popup_dispatch_active(false);
+    assert!(!is_popup_dispatch_active());
+    set_popup_dispatch_active(true);
+    assert!(is_popup_dispatch_active());
 
     let hook = MouseHook::start(|_| {}).expect("MouseHook should start cleanly");
     hook.set_side_button_handler(true, false, |_btn, _x, _y| {});

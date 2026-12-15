@@ -38,6 +38,22 @@ pub fn is_excluded_shell_class(class_name: &str) -> bool {
         || class_name.eq_ignore_ascii_case("WorkerW")
 }
 
+#[inline]
+fn eq_utf16_ascii_case(wide: &[u16], ascii: &[u8]) -> bool {
+    wide.len() == ascii.len()
+        && wide
+            .iter()
+            .zip(ascii.iter())
+            .all(|(&w, &a)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&a))
+}
+
+fn is_excluded_shell_class_utf16(wide: &[u16]) -> bool {
+    eq_utf16_ascii_case(wide, b"Shell_TrayWnd")
+        || eq_utf16_ascii_case(wide, b"Shell_SecondaryTrayWnd")
+        || eq_utf16_ascii_case(wide, b"Progman")
+        || eq_utf16_ascii_case(wide, b"WorkerW")
+}
+
 /// Detect whether the current foreground application is running fullscreen
 /// (exclusive Direct3D game, presentation mode, or borderless fullscreen window).
 ///
@@ -73,13 +89,10 @@ pub fn is_foreground_fullscreen(ignore_hwnds: &[HWND]) -> bool {
             return false;
         }
 
-        let mut class_buf = [0u16; 128];
+        let mut class_buf = [0u16; 64];
         let class_len = GetClassNameW(fg, &mut class_buf);
-        if class_len > 0 {
-            let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
-            if is_excluded_shell_class(&class_name) {
-                return false;
-            }
+        if class_len > 0 && is_excluded_shell_class_utf16(&class_buf[..class_len as usize]) {
+            return false;
         }
 
         let mut win_rc = RECT::default();
@@ -163,5 +176,16 @@ mod tests {
         assert!(is_excluded_shell_class("WorkerW"));
         assert!(!is_excluded_shell_class("Chrome_WidgetWin_1"));
         assert!(!is_excluded_shell_class(""));
+
+        let to_u16 = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert!(is_excluded_shell_class_utf16(&to_u16("Shell_TrayWnd")));
+        assert!(is_excluded_shell_class_utf16(&to_u16("SHELL_TRAYWND")));
+        assert!(is_excluded_shell_class_utf16(&to_u16("Shell_SecondaryTrayWnd")));
+        assert!(is_excluded_shell_class_utf16(&to_u16("progman")));
+        assert!(is_excluded_shell_class_utf16(&to_u16("WorkerW")));
+        assert!(!is_excluded_shell_class_utf16(&to_u16("Chrome_WidgetWin_1")));
+        assert!(!is_excluded_shell_class_utf16(&to_u16("Shell_TrayWnd2")));
+        assert!(!is_excluded_shell_class_utf16(&to_u16("桌面")));
+        assert!(!is_excluded_shell_class_utf16(&[]));
     }
 }

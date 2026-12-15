@@ -1,9 +1,9 @@
 //! Wave 1 Track B integration tests: SAPI5 speech helpers, clipboard DIB grayscale
 //! decoding, WinRT native image file decoding, and upgraded overlay action bar geometry.
 
-use bluefeather_translator::platform::clipboard::dib_bytes_to_gray;
+use bluefeather_translator::platform::clipboard::dib_bytes_to_bgra;
 use bluefeather_translator::platform::screenshot::{
-    decode_image_file_gray, is_supported_image_file,
+    composite_bgra_over_white_to_gray, decode_image_file_bgra, is_supported_image_file,
 };
 use bluefeather_translator::platform::speech::{
     detect_speech_lang, rate_code_to_sapi, SPEECH_RATES,
@@ -199,7 +199,7 @@ fn make_rgba_png(width: u32, height: u32, rgba: &[(u8, u8, u8, u8)]) -> Vec<u8> 
 }
 
 #[test]
-fn decode_image_file_gray_decodes_real_bmp_and_rgba_png_via_winrt() {
+fn decode_image_file_bgra_decodes_real_bmp_and_rgba_png_via_winrt() {
     let dir = std::env::temp_dir().join(format!("bf-wave1-img-{}", std::process::id()));
     let _ = fs::create_dir_all(&dir);
 
@@ -222,9 +222,10 @@ fn decode_image_file_gray_decodes_real_bmp_and_rgba_png_via_winrt() {
     let bmp_path = dir.join("sample_odd.bmp");
     fs::write(&bmp_path, make_24bit_bmp(7, 5, &bmp_pixels)).unwrap();
 
-    let (bw, bh, bgray) = decode_image_file_gray(&bmp_path).expect("WinRT BMP decode failed");
+    let (bw, bh, bbgra) = decode_image_file_bgra(&bmp_path).expect("WinRT BMP decode failed");
     assert_eq!((bw, bh), (7, 5));
-    assert_eq!(bgray.len(), 35);
+    assert_eq!(bbgra.len(), 35 * 4);
+    let bgray = composite_bgra_over_white_to_gray(&bbgra, false);
     assert_eq!(bgray[0], 0);
     assert_eq!(bgray[1], 255);
     assert!((bgray[2] as i32 - 128).abs() <= 2, "mid gray got {}", bgray[2]);
@@ -256,9 +257,10 @@ fn decode_image_file_gray_decodes_real_bmp_and_rgba_png_via_winrt() {
     let png_path = dir.join("sample_rgba.png");
     fs::write(&png_path, make_rgba_png(4, 3, &rgba)).unwrap();
 
-    let (pw, ph, pgray) = decode_image_file_gray(&png_path).expect("WinRT PNG decode failed");
+    let (pw, ph, pbgra) = decode_image_file_bgra(&png_path).expect("WinRT PNG decode failed");
     assert_eq!((pw, ph), (4, 3));
-    assert_eq!(pgray.len(), 12);
+    assert_eq!(pbgra.len(), 12 * 4);
+    let pgray = composite_bgra_over_white_to_gray(&pbgra, false);
     assert_eq!(pgray[0], 0);
     assert_eq!(pgray[1], 255);
     assert!((pgray[2] as i32 - 64).abs() <= 2);
@@ -268,17 +270,17 @@ fn decode_image_file_gray_decodes_real_bmp_and_rgba_png_via_winrt() {
     // 3. Error paths
     let bad_ext = dir.join("not_image.txt");
     fs::write(&bad_ext, b"hello").unwrap();
-    assert!(decode_image_file_gray(&bad_ext).is_err());
+    assert!(decode_image_file_bgra(&bad_ext).is_err());
 
     let corrupt = dir.join("corrupt.png");
     fs::write(&corrupt, b"not a real png").unwrap();
-    assert!(decode_image_file_gray(&corrupt).is_err());
+    assert!(decode_image_file_bgra(&corrupt).is_err());
 
     let empty = dir.join("empty.bmp");
     fs::write(&empty, b"").unwrap();
-    assert!(decode_image_file_gray(&empty).is_err());
+    assert!(decode_image_file_bgra(&empty).is_err());
 
-    assert!(decode_image_file_gray(&dir.join("missing.png")).is_err());
+    assert!(decode_image_file_bgra(&dir.join("missing.png")).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -313,8 +315,9 @@ fn clipboard_dib_24bit_bottom_up_and_top_down() {
     // Stored top row second (y=0): Black, White, Gray(100)
     dib.extend_from_slice(&[0, 0, 0, 255, 255, 255, 100, 100, 100, 0, 0, 0]);
 
-    let (w, h, gray) = dib_bytes_to_gray(&dib).unwrap();
+    let (w, h, bgra) = dib_bytes_to_bgra(&dib).unwrap();
     assert_eq!((w, h), (3, 2));
+    let gray = composite_bgra_over_white_to_gray(&bgra, false);
     // Row 0: Black=0, White=255, Gray(100)=(29+150+77)*100>>8 = 100
     assert_eq!(gray[0], 0);
     assert_eq!(gray[1], 255);
@@ -327,8 +330,9 @@ fn clipboard_dib_24bit_bottom_up_and_top_down() {
     // Same buffer with negative height (-2 = top-down): row 0 and row 1 swap!
     let mut dib_td = dib.clone();
     dib_td[8..12].copy_from_slice(&(-2i32).to_le_bytes());
-    let (w2, h2, gray_td) = dib_bytes_to_gray(&dib_td).unwrap();
+    let (w2, h2, bgra_td) = dib_bytes_to_bgra(&dib_td).unwrap();
     assert_eq!((w2, h2), (3, 2));
+    let gray_td = composite_bgra_over_white_to_gray(&bgra_td, false);
     assert_eq!(gray_td, vec![28, 149, 76, 0, 255, 100]);
 }
 
@@ -338,9 +342,10 @@ fn clipboard_dib_32bit_rgb_and_bitfields_and_v5() {
     let mut dib_rgb = make_dib_header(40, 2, -1, 32, 0);
     dib_rgb.extend_from_slice(&[0, 0, 255, 255]); // Red in BGRA -> 76
     dib_rgb.extend_from_slice(&[0, 255, 0, 255]); // Green in BGRA -> 149
-    let (w, h, g) = dib_bytes_to_gray(&dib_rgb).unwrap();
+    let (w, h, b) = dib_bytes_to_bgra(&dib_rgb).unwrap();
     assert_eq!((w, h), (2, 1));
-    assert_eq!(g, vec![76, 149]);
+    assert_eq!(b, vec![0, 0, 255, 255, 0, 255, 0, 255]);
+    assert_eq!(composite_bgra_over_white_to_gray(&b, false), vec![76, 149]);
 
     // 2. 32-bit BI_BITFIELDS with 40-byte BITMAPINFOHEADER + 12-byte RGBA masks
     // (R = low byte 0x000000FF, G = 0x0000FF00, B = 0x00FF0000)
@@ -352,9 +357,10 @@ fn clipboard_dib_32bit_rgb_and_bitfields_and_v5() {
     dib_bf.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
     // Pixel 1: R=0, G=0, B=255 -> 0x00FF0000
     dib_bf.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
-    let (w2, h2, g2) = dib_bytes_to_gray(&dib_bf).unwrap();
+    let (w2, h2, b2) = dib_bytes_to_bgra(&dib_bf).unwrap();
     assert_eq!((w2, h2), (2, 1));
-    assert_eq!(g2, vec![76, 28]);
+    assert_eq!(b2, vec![0, 0, 255, 255, 255, 0, 0, 255]);
+    assert_eq!(composite_bgra_over_white_to_gray(&b2, false), vec![76, 28]);
 
     // 3. 32-bit BITMAPV5HEADER (124 bytes) with BI_BITFIELDS masks inside header at 40..52
     let mut dib_v5 = make_dib_header(124, 2, -1, 32, 3);
@@ -364,39 +370,40 @@ fn clipboard_dib_32bit_rgb_and_bitfields_and_v5() {
     dib_v5[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // A
     dib_v5.extend_from_slice(&[255, 255, 255, 255]); // White -> 255
     dib_v5.extend_from_slice(&[0, 255, 0, 255]); // Green -> 149
-    let (w3, h3, g3) = dib_bytes_to_gray(&dib_v5).unwrap();
+    let (w3, h3, b3) = dib_bytes_to_bgra(&dib_v5).unwrap();
     assert_eq!((w3, h3), (2, 1));
-    assert_eq!(g3, vec![255, 149]);
+    assert_eq!(b3, vec![255, 255, 255, 255, 0, 255, 0, 255]);
+    assert_eq!(composite_bgra_over_white_to_gray(&b3, false), vec![255, 149]);
 }
 
 #[test]
 fn clipboard_dib_enforces_bounds_and_rejects_malformed() {
     // Too small
-    assert!(dib_bytes_to_gray(&[0u8; 20]).is_err());
+    assert!(dib_bytes_to_bgra(&[0u8; 20]).is_err());
 
     // Width > 8192
     let big_w = make_dib_header(40, 8193, 1, 32, 0);
-    assert!(dib_bytes_to_gray(&big_w).is_err());
+    assert!(dib_bytes_to_bgra(&big_w).is_err());
 
     // Height > 8192 (both positive and negative)
     let big_h = make_dib_header(40, 1, 8193, 32, 0);
-    assert!(dib_bytes_to_gray(&big_h).is_err());
+    assert!(dib_bytes_to_bgra(&big_h).is_err());
     let big_neg_h = make_dib_header(40, 1, -8193, 32, 0);
-    assert!(dib_bytes_to_gray(&big_neg_h).is_err());
+    assert!(dib_bytes_to_bgra(&big_neg_h).is_err());
 
     // Zero dimensions
     let zero_w = make_dib_header(40, 0, 10, 32, 0);
-    assert!(dib_bytes_to_gray(&zero_w).is_err());
+    assert!(dib_bytes_to_bgra(&zero_w).is_err());
 
     // Truncated pixel data
     let mut trunc = make_dib_header(40, 4, 4, 32, 0);
     trunc.extend_from_slice(&[0u8; 16]); // needs 64 bytes
-    assert!(dib_bytes_to_gray(&trunc).is_err());
+    assert!(dib_bytes_to_bgra(&trunc).is_err());
 
     // Malformed BI_BITFIELDS header size between 40 and 52
     let mut bad_bf = make_dib_header(44, 1, -1, 32, 3);
     bad_bf.extend_from_slice(&[0xFFu8; 32]);
-    assert!(dib_bytes_to_gray(&bad_bf).is_err());
+    assert!(dib_bytes_to_bgra(&bad_bf).is_err());
 }
 
 // ---------------------------------------------------------------------------

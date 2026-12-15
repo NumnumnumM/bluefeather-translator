@@ -19,9 +19,9 @@ use bluefeather_translator::core::crypto::base64_decode;
 use bluefeather_translator::core::glossary::{Glossary, GlossaryEntry};
 use bluefeather_translator::core::local_engine::LlamaCppBackend;
 use bluefeather_translator::platform::screenshot::{
-    crop_snapshots_bgra, decode_image_bytes_gray, decode_image_file_gray,
-    encode_bgra_to_png_bytes, encode_bgra_to_png_data_uri, encode_png_data_uri,
-    MonitorSnapshotBgra, DEFAULT_VISION_MAX_EDGE, PNG_SIGNATURE,
+    composite_bgra_over_white_to_gray, crop_snapshots_bgra, decode_image_bytes_bgra,
+    decode_image_file_bgra, encode_bgra_to_png_bytes, encode_png_data_uri, MonitorSnapshotBgra,
+    DEFAULT_VISION_MAX_EDGE, PNG_SIGNATURE,
 };
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -120,16 +120,17 @@ fn bgra_to_png_encoding_header_roundtrip_downscaling_and_validation() {
     assert!(png.starts_with(&PNG_SIGNATURE), "missing PNG magic signature");
     assert_eq!(parse_png_ihdr_dimensions(&png), Some((4, 2)));
 
-    // Write to a temporary PNG file and round-trip decode via `decode_image_file_gray`
+    // Write to a temporary PNG file and round-trip decode via `decode_image_file_bgra`
     let tmp_path = std::env::temp_dir().join(format!(
         "bluefeather-vision-test-{}.png",
         std::process::id()
     ));
     std::fs::write(&tmp_path, &png).expect("write temp PNG");
-    let decoded = decode_image_file_gray(&tmp_path);
+    let decoded = decode_image_file_bgra(&tmp_path);
     let _ = std::fs::remove_file(&tmp_path);
-    let (w, h, gray) = decoded.expect("round-trip decode PNG via WinRT BitmapDecoder");
+    let (w, h, dec_bgra) = decoded.expect("round-trip decode PNG via WinRT BitmapDecoder");
     assert_eq!((w, h), (4, 2));
+    let gray = composite_bgra_over_white_to_gray(&dec_bgra, false);
     assert_eq!(gray[0], 0, "opaque black must stay 0");
     assert_eq!(gray[1], 255, "transparent pixel must composite over white");
     assert!(
@@ -162,8 +163,6 @@ fn bgra_to_png_encoding_header_roundtrip_downscaling_and_validation() {
         .expect("expected data:image/png;base64, prefix");
     let decoded_png = base64_decode(b64).expect("valid base64 payload");
     assert_eq!(decoded_png, png);
-    let uri2 = encode_bgra_to_png_data_uri(4, 2, &bgra, DEFAULT_VISION_MAX_EDGE).unwrap();
-    assert_eq!(uri2, uri);
 
     // 3. Downscale large landscape (2400x1200 -> 800x400) preserving aspect ratio
     let landscape = [30u8, 120, 210, 255].repeat(2400 * 1200);
@@ -171,8 +170,9 @@ fn bgra_to_png_encoding_header_roundtrip_downscaling_and_validation() {
         encode_bgra_to_png_bytes(2400, 1200, &landscape, 800).expect("downscale landscape");
     assert!(scaled_land.starts_with(&PNG_SIGNATURE));
     assert_eq!(parse_png_ihdr_dimensions(&scaled_land), Some((800, 400)));
-    let (lw, lh, lgray) = decode_image_bytes_gray(&scaled_land).expect("decode landscape PNG");
+    let (lw, lh, lbgra) = decode_image_bytes_bgra(&scaled_land).expect("decode landscape PNG");
     assert_eq!((lw, lh), (800, 400));
+    let lgray = composite_bgra_over_white_to_gray(&lbgra, false);
     let expected_luma = ((29u32 * 30 + 150 * 120 + 77 * 210) >> 8) as i32;
     assert!((lgray[0] as i32 - expected_luma).abs() <= 2);
     assert!((lgray[lgray.len() - 1] as i32 - expected_luma).abs() <= 2);

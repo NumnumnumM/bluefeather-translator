@@ -281,11 +281,6 @@ pub fn windows_version() -> (u32, u32, u32) {
     })
 }
 
-/// Return the true Windows OS build number from `RtlGetVersion` (e.g. `19045` or `22631`).
-pub fn windows_build_number() -> u32 {
-    windows_version().2
-}
-
 /// Undocumented `uxtheme.dll` ordinals `#133` (`AllowDarkModeForWindow`), `#135`
 /// (`SetPreferredAppMode`), and `#136` (`FlushMenuThemes`) only have the stable 1903+
 /// signatures on Windows 10 build 18362 and newer.
@@ -471,7 +466,6 @@ mod tests {
         let (major, _minor, build) = windows_version();
         assert!(major >= 10, "expected Windows 10+, got major={major}");
         assert!(build >= 10240, "expected valid Windows build, got {build}");
-        assert_eq!(windows_build_number(), build);
 
         // Pre-1903 builds (Win7, Win8.1, Win10 1607 LTSC, Win10 1809) MUST NOT load ordinals #133/#135/#136
         assert!(!supports_uxtheme_dark_ordinals(6, 7601));

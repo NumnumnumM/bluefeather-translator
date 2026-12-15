@@ -4,12 +4,14 @@
 pub use crate::core::crypto::base64_encode;
 use crate::core::languages::is_han;
 use crate::platform::theme::{all_monitors, monitor_at};
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -188,33 +190,6 @@ pub fn capture_region_bgra(bounds: RECT) -> Result<(i32, i32, Vec<u8>), String> 
     Ok((w, h, bgra))
 }
 
-/// Snapshot all monitors into compact grayscale before showing the dim selection overlay.
-pub fn snapshot_all_monitors() -> Vec<MonitorSnapshot> {
-    let monitors = all_monitors();
-    let total_pixels: i64 = monitors
-        .iter()
-        .map(|m| ((m.bounds.right - m.bounds.left) as i64) * ((m.bounds.bottom - m.bounds.top) as i64))
-        .sum();
-    if total_pixels > MAX_SNAPSHOT_PIXELS {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(monitors.len());
-    for mon in monitors {
-        if let Ok((w, h, gray, _)) = capture_region_internal(mon.bounds, true, false) {
-            out.push(MonitorSnapshot {
-                bounds: mon.bounds,
-                width: w,
-                height: h,
-                gray,
-                bgra: Vec::new(),
-            });
-        } else {
-            return Vec::new();
-        }
-    }
-    out
-}
-
 /// Snapshot all monitors into full-color 32-bit BGRA in a single `BitBlt` pass
 /// (shared between the frozen screenshot overlay and on-demand OCR cropping).
 pub fn snapshot_all_monitors_bgra() -> Vec<MonitorSnapshotBgra> {
@@ -243,10 +218,14 @@ pub fn snapshot_all_monitors_bgra() -> Vec<MonitorSnapshotBgra> {
     out
 }
 
-fn crop_snapshots_impl(
-    snapshots: &[MonitorSnapshot],
+/// Crop `bounds` from single-pass 32-bit BGRA monitor snapshots directly into 8-bit grayscale
+/// on demand (only converting the cropped selection pixels to luma).
+///
+/// Returns `Err` when `snapshots` is empty or zero monitor pixels intersect `bounds`
+/// so callers fall back to live `capture_region_gray(bounds)` instead of OCRing blank white.
+pub fn crop_snapshots_bgra_to_gray(
+    snapshots: &[MonitorSnapshotBgra],
     bounds: RECT,
-    prefer_bgra: bool,
 ) -> Result<(i32, i32, Vec<u8>), String> {
     if snapshots.is_empty() {
         return Err("屏幕快照为空，将改用实时截取。".into());
@@ -264,9 +243,9 @@ fn crop_snapshots_impl(
             continue;
         }
         let snap_px = (snap.width as usize).saturating_mul(snap.height as usize);
-        let has_gray = snap.gray.len() >= snap_px;
         let has_bgra = snap.bgra.len() >= snap_px.saturating_mul(4);
-        if !has_gray && !has_bgra {
+        let has_gray = snap.gray.len() >= snap_px;
+        if !has_bgra && !has_gray {
             continue;
         }
 
@@ -278,13 +257,12 @@ fn crop_snapshots_impl(
             continue;
         }
         let row_len = (right - left) as usize;
-        let use_bgra = if prefer_bgra { has_bgra } else { !has_gray };
 
         for row in top..bottom {
             let src_px_off =
                 ((row - snap.bounds.top) * snap.width + (left - snap.bounds.left)) as usize;
             let dst_off = ((row - bounds.top) * width + (left - bounds.left)) as usize;
-            if use_bgra {
+            if has_bgra {
                 let src_bytes = &snap.bgra[src_px_off * 4..(src_px_off + row_len) * 4];
                 for (dst, px) in pixels[dst_off..dst_off + row_len]
                     .iter_mut()
@@ -304,26 +282,6 @@ fn crop_snapshots_impl(
         return Err("框选区域未与屏幕快照重叠，将改用实时截取。".into());
     }
     Ok((width, height, pixels))
-}
-
-/// Crop `bounds` from pre-captured monitor snapshots into 8-bit grayscale.
-///
-/// Returns `Err` when `snapshots` is empty or zero monitor pixels intersect `bounds`
-/// so callers fall back to live `capture_region_gray(bounds)` instead of OCRing blank white.
-pub fn crop_snapshots_gray(
-    snapshots: &[MonitorSnapshot],
-    bounds: RECT,
-) -> Result<(i32, i32, Vec<u8>), String> {
-    crop_snapshots_impl(snapshots, bounds, false)
-}
-
-/// Crop `bounds` from single-pass 32-bit BGRA monitor snapshots directly into 8-bit grayscale
-/// on demand (only converting the cropped selection pixels to luma).
-pub fn crop_snapshots_bgra_to_gray(
-    snapshots: &[MonitorSnapshotBgra],
-    bounds: RECT,
-) -> Result<(i32, i32, Vec<u8>), String> {
-    crop_snapshots_impl(snapshots, bounds, true)
 }
 
 /// Crop `bounds` from pre-captured 32-bit BGRA monitor snapshots into top-down opaque 32-bit BGRA
@@ -385,7 +343,12 @@ pub fn crop_snapshots_bgra(
 
 /// Composite straight-alpha 32-bit BGRA pixels over an opaque white `(255, 255, 255)` backdrop,
 /// returning top-down opaque BGRA (`A = 255`) consistent with `composite_bgra_over_white_to_gray`.
-fn composite_bgra_over_white_opaque(bgra: &[u8]) -> Vec<u8> {
+///
+/// Zero-copy fast path: borrows `bgra` directly when every pixel is already opaque (`A == 255`).
+fn composite_bgra_over_white_opaque(bgra: &[u8]) -> Cow<'_, [u8]> {
+    if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
+        return Cow::Borrowed(bgra);
+    }
     let mut out = vec![255u8; bgra.len()];
     for (dst, src) in out.as_chunks_mut::<4>().0.iter_mut().zip(bgra.as_chunks::<4>().0) {
         let a = src[3];
@@ -408,7 +371,7 @@ fn composite_bgra_over_white_opaque(bgra: &[u8]) -> Vec<u8> {
             dst[3] = 255;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Compute aspect-ratio-preserving target dimensions bounded by `max_edge`
@@ -450,79 +413,109 @@ fn downsample_bgra_area(
     let dw = dst_w as usize;
     let dh = dst_h as usize;
 
-    // Pass 1: Horizontal area resample (sw x sh -> dw x sh)
-    let horiz = if sw == dw {
-        src.to_vec()
+    // Pass 1: Horizontal area resample (sw x sh -> dw x sh) with precomputed normalized f32 weights.
+    let horiz: Cow<'_, [u8]> = if sw == dw {
+        Cow::Borrowed(src)
     } else {
         let scale_x = sw as f64 / dw as f64;
-        let mut ranges: Vec<(usize, usize, f64, f64)> = Vec::with_capacity(dw);
+        let mut h_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(dw);
+        let mut h_weights: Vec<f32> = Vec::with_capacity(dw * ((scale_x.ceil() as usize) + 2));
         for dx in 0..dw {
             let left = dx as f64 * scale_x;
             let right = (dx + 1) as f64 * scale_x;
             let i0 = left.floor() as usize;
             let i1 = (right.ceil() as usize).min(sw);
-            ranges.push((i0, i1, left, right));
+            let w_off = h_weights.len();
+            let mut wsum = 0.0f64;
+            for sx in i0..i1 {
+                let w = (right.min((sx + 1) as f64) - left.max(sx as f64)).max(0.0);
+                wsum += w;
+                h_weights.push(w as f32);
+            }
+            let len = i1.saturating_sub(i0);
+            if wsum > 0.0 {
+                let inv = (1.0 / wsum) as f32;
+                for w in &mut h_weights[w_off..w_off + len] {
+                    *w *= inv;
+                }
+            }
+            h_ranges.push((i0, len, w_off));
         }
+
         let mut tmp = vec![255u8; dw * sh * 4];
         for y in 0..sh {
             let src_row = &src[y * sw * 4..(y + 1) * sw * 4];
             let dst_row = &mut tmp[y * dw * 4..(y + 1) * dw * 4];
-            for (dx, &(i0, i1, left, right)) in ranges.iter().enumerate() {
-                let (mut sb, mut sg, mut sr, mut wsum) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-                for sx in i0..i1 {
-                    let w = right.min((sx + 1) as f64) - left.max(sx as f64);
-                    if w > 0.0 {
-                        let off = sx * 4;
-                        sb += src_row[off] as f64 * w;
-                        sg += src_row[off + 1] as f64 * w;
-                        sr += src_row[off + 2] as f64 * w;
-                        wsum += w;
-                    }
+            for (dx, &(i0, len, w_off)) in h_ranges.iter().enumerate() {
+                let weights = &h_weights[w_off..w_off + len];
+                let src_slice = &src_row[i0 * 4..(i0 + len) * 4];
+                let (mut sb, mut sg, mut sr) = (0.0f32, 0.0f32, 0.0f32);
+                for (px, &w) in src_slice.as_chunks::<4>().0.iter().zip(weights) {
+                    sb += px[0] as f32 * w;
+                    sg += px[1] as f32 * w;
+                    sr += px[2] as f32 * w;
                 }
                 let doff = dx * 4;
-                if wsum > 0.0 {
-                    dst_row[doff] = (sb / wsum + 0.5).clamp(0.0, 255.0) as u8;
-                    dst_row[doff + 1] = (sg / wsum + 0.5).clamp(0.0, 255.0) as u8;
-                    dst_row[doff + 2] = (sr / wsum + 0.5).clamp(0.0, 255.0) as u8;
-                    dst_row[doff + 3] = 255;
-                }
+                dst_row[doff] = (sb + 0.5).clamp(0.0, 255.0) as u8;
+                dst_row[doff + 1] = (sg + 0.5).clamp(0.0, 255.0) as u8;
+                dst_row[doff + 2] = (sr + 0.5).clamp(0.0, 255.0) as u8;
+                dst_row[doff + 3] = 255;
             }
         }
-        tmp
+        Cow::Owned(tmp)
     };
 
     if sh == dh {
-        return horiz;
+        return horiz.into_owned();
     }
 
-    // Pass 2: Vertical area resample (dw x sh -> dw x dh)
+    // Pass 2: Vertical area resample (dw x sh -> dw x dh).
+    // Vertical overlap weights are hoisted per output row and accumulated sequentially
+    // across horizontal scanlines in f32 for cache locality.
     let scale_y = sh as f64 / dh as f64;
     let mut out = vec![255u8; dw * dh * 4];
+    let mut v_weights: Vec<(usize, f32)> = Vec::with_capacity((scale_y.ceil() as usize) + 2);
+    let mut row_acc: Vec<[f32; 3]> = vec![[0.0; 3]; dw];
+    let horiz_slice = horiz.as_ref();
+
     for dy in 0..dh {
         let top = dy as f64 * scale_y;
         let bottom = (dy + 1) as f64 * scale_y;
         let j0 = top.floor() as usize;
         let j1 = (bottom.ceil() as usize).min(sh);
+        v_weights.clear();
+        let mut wsum = 0.0f64;
+        for sy in j0..j1 {
+            let w = (bottom.min((sy + 1) as f64) - top.max(sy as f64)).max(0.0);
+            if w > 0.0 {
+                wsum += w;
+                v_weights.push((sy, w as f32));
+            }
+        }
+        if wsum <= 0.0 {
+            continue;
+        }
+        let inv = (1.0 / wsum) as f32;
+        for (_, w) in &mut v_weights {
+            *w *= inv;
+        }
+
+        row_acc.fill([0.0; 3]);
+        for &(sy, w) in &v_weights {
+            let src_row = &horiz_slice[sy * dw * 4..(sy + 1) * dw * 4];
+            for (acc, px) in row_acc.iter_mut().zip(src_row.as_chunks::<4>().0) {
+                acc[0] += px[0] as f32 * w;
+                acc[1] += px[1] as f32 * w;
+                acc[2] += px[2] as f32 * w;
+            }
+        }
+
         let dst_row = &mut out[dy * dw * 4..(dy + 1) * dw * 4];
-        for dx in 0..dw {
-            let (mut sb, mut sg, mut sr, mut wsum) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-            for sy in j0..j1 {
-                let w = bottom.min((sy + 1) as f64) - top.max(sy as f64);
-                if w > 0.0 {
-                    let off = (sy * dw + dx) * 4;
-                    sb += horiz[off] as f64 * w;
-                    sg += horiz[off + 1] as f64 * w;
-                    sr += horiz[off + 2] as f64 * w;
-                    wsum += w;
-                }
-            }
-            let doff = dx * 4;
-            if wsum > 0.0 {
-                dst_row[doff] = (sb / wsum + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[doff + 1] = (sg / wsum + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[doff + 2] = (sr / wsum + 0.5).clamp(0.0, 255.0) as u8;
-                dst_row[doff + 3] = 255;
-            }
+        for (dst_px, acc) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(&row_acc) {
+            dst_px[0] = (acc[0] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[1] = (acc[1] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[2] = (acc[2] + 0.5).clamp(0.0, 255.0) as u8;
+            dst_px[3] = 255;
         }
     }
     out
@@ -566,8 +559,8 @@ pub fn encode_bgra_to_png_bytes(
 
     let opaque = composite_bgra_over_white_opaque(bgra);
     let (dst_w, dst_h) = scaled_dimensions(width, height, max_edge);
-    let pixels = if dst_w != width || dst_h != height {
-        downsample_bgra_area(&opaque, width, height, dst_w, dst_h)
+    let pixels: Cow<'_, [u8]> = if dst_w != width || dst_h != height {
+        Cow::Owned(downsample_bgra_area(&opaque, width, height, dst_w, dst_h))
     } else {
         opaque
     };
@@ -647,25 +640,40 @@ pub fn encode_bgra_to_png_bytes(
     res
 }
 
-/// Encode PNG bytes as an RFC 2397 data URI (`data:image/png;base64,...`) for
-/// OpenAI-compatible Vision-LLM `image_url.url` payloads.
+/// Encode PNG bytes as an RFC 2397 data URI (`data:image/png;base64,...`) in a single
+/// allocation for OpenAI-compatible Vision-LLM `image_url.url` payloads.
 pub fn encode_png_data_uri(png: &[u8]) -> String {
-    let b64 = base64_encode(png);
-    let mut out = String::with_capacity("data:image/png;base64,".len() + b64.len());
-    out.push_str("data:image/png;base64,");
-    out.push_str(&b64);
-    out
-}
+    const PREFIX: &str = "data:image/png;base64,";
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Convenience wrapper combining [`encode_bgra_to_png_bytes`] and [`encode_png_data_uri`].
-pub fn encode_bgra_to_png_data_uri(
-    width: u32,
-    height: u32,
-    bgra: &[u8],
-    max_edge: u32,
-) -> Result<String, String> {
-    let png = encode_bgra_to_png_bytes(width, height, bgra, max_edge)?;
-    Ok(encode_png_data_uri(&png))
+    let mut out = String::with_capacity(PREFIX.len() + png.len().div_ceil(3) * 4);
+    out.push_str(PREFIX);
+    let (chunks, rem) = png.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(B64[((n >> 18) & 63) as usize] as char);
+        out.push(B64[((n >> 12) & 63) as usize] as char);
+        out.push(B64[((n >> 6) & 63) as usize] as char);
+        out.push(B64[(n & 63) as usize] as char);
+    }
+    match rem {
+        [b0] => {
+            let n = (*b0 as u32) << 16;
+            out.push(B64[((n >> 18) & 63) as usize] as char);
+            out.push(B64[((n >> 12) & 63) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [b0, b1] => {
+            let n = ((*b0 as u32) << 16) | ((*b1 as u32) << 8);
+            out.push(B64[((n >> 18) & 63) as usize] as char);
+            out.push(B64[((n >> 12) & 63) as usize] as char);
+            out.push(B64[((n >> 6) & 63) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Encode top-down 8-bit grayscale pixels as a standard 256-color grayscale BMP
@@ -734,17 +742,6 @@ pub fn effective_dpi_for_rect(bounds: RECT) -> u32 {
     let cx = ((bounds.left as i64 + bounds.right as i64) / 2) as i32;
     let cy = ((bounds.top as i64 + bounds.bottom as i64) / 2) as i32;
     sanitize_ocr_dpi(monitor_at(cx, cy).dpi)
-}
-
-/// Run bundled Tesseract OCR (`eng+chi_sim`) on a grayscale BMP using the primary monitor's DPI.
-pub fn run_tesseract_ocr(
-    app_dir: &Path,
-    bmp_bytes: &[u8],
-    layout: &str,
-    cancel: Option<&AtomicBool>,
-) -> Result<String, String> {
-    let dpi = sanitize_ocr_dpi(monitor_at(0, 0).dpi);
-    run_tesseract_ocr_with_dpi(app_dir, bmp_bytes, layout, dpi, cancel)
 }
 
 /// Run bundled Tesseract OCR (`eng+chi_sim`) on a grayscale BMP with an explicit monitor DPI.
@@ -840,15 +837,19 @@ pub fn run_tesseract_ocr_with_dpi(
     }
 }
 
+static WINRT_OCR_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
 /// Check whether Windows 10/11 native WinRT `Windows.Media.Ocr` is available on this system.
 pub fn winrt_ocr_available() -> bool {
-    use windows::Media::Ocr::OcrEngine;
-    if OcrEngine::TryCreateFromUserProfileLanguages().is_ok() {
-        return true;
-    }
-    OcrEngine::AvailableRecognizerLanguages()
-        .map(|langs| langs.Size().unwrap_or(0) > 0)
-        .unwrap_or(false)
+    *WINRT_OCR_AVAILABLE.get_or_init(|| {
+        use windows::Media::Ocr::OcrEngine;
+        if OcrEngine::TryCreateFromUserProfileLanguages().is_ok() {
+            return true;
+        }
+        OcrEngine::AvailableRecognizerLanguages()
+            .map(|langs| langs.Size().unwrap_or(0) > 0)
+            .unwrap_or(false)
+    })
 }
 
 /// Run Windows 10/11 native WinRT `Windows.Media.Ocr` directly on an 8-bit grayscale buffer
@@ -1017,7 +1018,7 @@ pub fn strip_cjk_ocr_spaces(text: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Native WinRT Image File Decoder -> 8-bit Grayscale (Item #6)
+// Native WinRT Image File Decoder -> Opaque 32-bit BGRA (Item #6)
 // ---------------------------------------------------------------------------
 
 /// Return `true` if `path` has a supported raster image extension
@@ -1031,223 +1032,6 @@ pub fn is_supported_image_file(path: &Path) -> bool {
                 "png" | "jpg" | "jpeg" | "bmp" | "webp"
             )
         })
-}
-
-/// Decode in-memory raster image bytes (PNG / JPG / BMP / WebP) via Windows WinRT
-/// `BitmapDecoder` into compact top-down 8-bit grayscale `(width, height, gray_u8)`.
-pub fn decode_image_bytes_gray(bytes: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
-    use windows::Graphics::Imaging::{
-        BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, SoftwareBitmap,
-    };
-    use windows::Storage::Streams::{Buffer, DataReader, DataWriter, InMemoryRandomAccessStream};
-    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
-
-    if bytes.is_empty() {
-        return Err("图片数据为空。".into());
-    }
-    if (bytes.len() as u64) > MAX_IMAGE_FILE_BYTES {
-        return Err("图片文件过大（最大支持 20 MB）。".into());
-    }
-
-    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let need_uninit = hr.is_ok();
-
-    let res = (|| -> Result<(i32, i32, Vec<u8>), String> {
-        let stream = InMemoryRandomAccessStream::new()
-            .map_err(|e| format!("无法创建图像内存流：{e}"))?;
-        let writer = DataWriter::CreateDataWriter(&stream)
-            .map_err(|e| format!("无法创建图像流写入器：{e}"))?;
-        writer
-            .WriteBytes(bytes)
-            .map_err(|e| format!("写入图像数据失败：{e}"))?;
-        writer
-            .StoreAsync()
-            .map_err(|e| format!("提交图像数据失败：{e}"))?
-            .get()
-            .map_err(|e| format!("等待图像写入失败：{e}"))?;
-        let _ = writer.FlushAsync().and_then(|op| op.get());
-        let _ = writer.DetachStream();
-        stream
-            .Seek(0)
-            .map_err(|e| format!("重置图像流位置失败：{e}"))?;
-
-        let decoder = BitmapDecoder::CreateAsync(&stream)
-            .map_err(|e| format!("无法初始化图像解码器：{e}"))?
-            .get()
-            .map_err(|e| format!("无法解析图片格式，请确认图片未损坏：{e}"))?;
-
-        let pw = decoder
-            .PixelWidth()
-            .map_err(|e| format!("读取图片宽度失败：{e}"))? as i64;
-        let ph = decoder
-            .PixelHeight()
-            .map_err(|e| format!("读取图片高度失败：{e}"))? as i64;
-        if pw < 1
-            || ph < 1
-            || pw > MAX_IMAGE_DIM as i64
-            || ph > MAX_IMAGE_DIM as i64
-            || pw * ph > MAX_SNAPSHOT_PIXELS
-        {
-            return Err("图片分辨率超出允许范围（最大 8192×8192）。".into());
-        }
-
-        let raw_bmp = decoder
-            .GetSoftwareBitmapAsync()
-            .map_err(|e| format!("无法解码图片像素：{e}"))?
-            .get()
-            .map_err(|e| format!("解码图片像素失败：{e}"))?;
-        let width = raw_bmp
-            .PixelWidth()
-            .map_err(|e| format!("读取位图宽度失败：{e}"))?;
-        let height = raw_bmp
-            .PixelHeight()
-            .map_err(|e| format!("读取位图高度失败：{e}"))?;
-        if width < 1 || height < 1 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
-            return Err("图片尺寸无效。".into());
-        }
-        let pixel_count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or_else(|| "图片像素数溢出。".to_string())?;
-
-        let raw_fmt = raw_bmp.BitmapPixelFormat().ok();
-        let raw_alpha = raw_bmp.BitmapAlphaMode().ok();
-
-        // Fast path for images with no alpha channel (Gray8 or opaque BMP/JPEG).
-        if raw_fmt == Some(BitmapPixelFormat::Gray8) {
-            let ibuf = Buffer::Create(pixel_count as u32)
-                .map_err(|e| format!("无法分配灰度缓冲：{e}"))?;
-            raw_bmp
-                .CopyToBuffer(&ibuf)
-                .map_err(|e| format!("复制灰度像素失败：{e}"))?;
-            let reader = DataReader::FromBuffer(&ibuf)
-                .map_err(|e| format!("无法读取灰度缓冲：{e}"))?;
-            let mut gray = vec![0u8; pixel_count];
-            reader
-                .ReadBytes(&mut gray)
-                .map_err(|e| format!("读取灰度像素失败：{e}"))?;
-            return Ok((width, height, gray));
-        }
-
-        if raw_alpha == Some(BitmapAlphaMode::Ignore) {
-            if let Ok(gbmp) = SoftwareBitmap::ConvertWithAlpha(
-                &raw_bmp,
-                BitmapPixelFormat::Gray8,
-                BitmapAlphaMode::Ignore,
-            )
-            .or_else(|_| SoftwareBitmap::Convert(&raw_bmp, BitmapPixelFormat::Gray8))
-            {
-                let ibuf = Buffer::Create(pixel_count as u32)
-                    .map_err(|e| format!("无法分配灰度缓冲：{e}"))?;
-                gbmp.CopyToBuffer(&ibuf)
-                    .map_err(|e| format!("复制灰度像素失败：{e}"))?;
-                let reader = DataReader::FromBuffer(&ibuf)
-                    .map_err(|e| format!("无法读取灰度缓冲：{e}"))?;
-                let mut gray = vec![0u8; pixel_count];
-                reader
-                    .ReadBytes(&mut gray)
-                    .map_err(|e| format!("读取灰度像素失败：{e}"))?;
-                return Ok((width, height, gray));
-            }
-        }
-
-        // Alpha-bearing formats (transparent PNG / WebP) or codecs that cannot convert directly
-        // to Gray8: decode as Bgra8 while preserving alpha, then composite over white (255)
-        // before BT.601 luma conversion so dark text on transparent backgrounds stays crisp.
-        let (bgra_bmp, has_alpha, premultiplied) =
-            if raw_alpha == Some(BitmapAlphaMode::Ignore) {
-                let bmp = if raw_fmt == Some(BitmapPixelFormat::Bgra8) {
-                    raw_bmp
-                } else {
-                    SoftwareBitmap::ConvertWithAlpha(
-                        &raw_bmp,
-                        BitmapPixelFormat::Bgra8,
-                        BitmapAlphaMode::Ignore,
-                    )
-                    .or_else(|_| SoftwareBitmap::Convert(&raw_bmp, BitmapPixelFormat::Bgra8))
-                    .map_err(|e| format!("转换图片像素格式失败：{e}"))?
-                };
-                (bmp, false, false)
-            } else if raw_fmt == Some(BitmapPixelFormat::Bgra8)
-                && raw_alpha == Some(BitmapAlphaMode::Premultiplied)
-            {
-                (raw_bmp, true, true)
-            } else if raw_fmt == Some(BitmapPixelFormat::Bgra8)
-                && raw_alpha == Some(BitmapAlphaMode::Straight)
-            {
-                (raw_bmp, true, false)
-            } else if let Ok(bmp) = SoftwareBitmap::ConvertWithAlpha(
-                &raw_bmp,
-                BitmapPixelFormat::Bgra8,
-                BitmapAlphaMode::Premultiplied,
-            ) {
-                (bmp, true, true)
-            } else if let Ok(bmp) = SoftwareBitmap::ConvertWithAlpha(
-                &raw_bmp,
-                BitmapPixelFormat::Bgra8,
-                BitmapAlphaMode::Straight,
-            ) {
-                (bmp, true, false)
-            } else {
-                let bmp = SoftwareBitmap::Convert(&raw_bmp, BitmapPixelFormat::Bgra8)
-                    .map_err(|e| format!("转换图片像素格式失败：{e}"))?;
-                let pm = bmp.BitmapAlphaMode().ok() == Some(BitmapAlphaMode::Premultiplied);
-                let alpha = bmp.BitmapAlphaMode().ok() != Some(BitmapAlphaMode::Ignore);
-                (bmp, alpha, pm)
-            };
-
-        let bgra_len = pixel_count
-            .checked_mul(4)
-            .ok_or_else(|| "图片缓冲大小溢出。".to_string())?;
-        let ibuf =
-            Buffer::Create(bgra_len as u32).map_err(|e| format!("无法分配图像缓冲：{e}"))?;
-        bgra_bmp
-            .CopyToBuffer(&ibuf)
-            .map_err(|e| format!("复制图像像素失败：{e}"))?;
-        let reader =
-            DataReader::FromBuffer(&ibuf).map_err(|e| format!("无法读取图像缓冲：{e}"))?;
-        let mut bgra = vec![0u8; bgra_len];
-        reader
-            .ReadBytes(&mut bgra)
-            .map_err(|e| format!("读取图像像素失败：{e}"))?;
-
-        let gray = if has_alpha {
-            composite_bgra_over_white_to_gray(&bgra, premultiplied)
-        } else {
-            let mut out = vec![0u8; pixel_count];
-            for (dst, px) in out.iter_mut().zip(bgra.as_chunks::<4>().0) {
-                *dst = bgra_pixel_to_gray(px[0], px[1], px[2]);
-            }
-            out
-        };
-        Ok((width, height, gray))
-    })();
-
-    if need_uninit {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-    res
-}
-
-/// Decode a local image file (`.png`, `.jpg`, `.jpeg`, `.bmp`, `.webp`, `<= 20 MB`)
-/// into top-down 8-bit grayscale `(width, height, gray_u8)` using native Windows WinRT imaging.
-pub fn decode_image_file_gray(path: &Path) -> Result<(i32, i32, Vec<u8>), String> {
-    if !is_supported_image_file(path) {
-        return Err("不支持的图片格式，请选择 PNG、JPG、BMP 或 WebP 图片。".into());
-    }
-    let meta = std::fs::metadata(path).map_err(|_| "无法访问所选图片文件。".to_string())?;
-    if !meta.is_file() {
-        return Err("所选路径不是有效的图片文件。".into());
-    }
-    if meta.len() == 0 {
-        return Err("图片文件为空。".into());
-    }
-    if meta.len() > MAX_IMAGE_FILE_BYTES {
-        return Err("图片文件过大（最大支持 20 MB）。".into());
-    }
-    let bytes = std::fs::read(path).map_err(|_| "读取图片文件失败。".to_string())?;
-    decode_image_bytes_gray(&bytes)
 }
 
 /// Decode in-memory raster image bytes (PNG / JPG / BMP / WebP) via Windows WinRT
@@ -1456,22 +1240,6 @@ mod tests {
     }
 
     #[test]
-    fn crop_snapshots_gray_returns_err_when_empty_or_non_intersecting() {
-        let bounds = rect(10, 10, 30, 30);
-        // Empty snapshots MUST error so callers fall back to live capture instead of blank white!
-        assert!(crop_snapshots_gray(&[], bounds).is_err());
-
-        let offscreen = MonitorSnapshot {
-            bounds: rect(1000, 1000, 1100, 1100),
-            width: 100,
-            height: 100,
-            gray: vec![42u8; 100 * 100],
-            bgra: Vec::new(),
-        };
-        assert!(crop_snapshots_gray(&[offscreen], bounds).is_err());
-    }
-
-    #[test]
     fn crop_snapshots_bgra_to_gray_crops_on_demand_and_handles_multi_monitor() {
         // Left monitor: 2x2 solid red (B=0, G=0, R=255, A=0 -> luma 76)
         let left_mon = MonitorSnapshotBgra {
@@ -1498,6 +1266,14 @@ mod tests {
 
         // Empty or non-intersecting BGRA snapshots must return Err
         assert!(crop_snapshots_bgra_to_gray(&[], rect(0, 0, 2, 2)).is_err());
+        let offscreen = MonitorSnapshot {
+            bounds: rect(1000, 1000, 1100, 1100),
+            width: 100,
+            height: 100,
+            gray: vec![42u8; 100 * 100],
+            bgra: Vec::new(),
+        };
+        assert!(crop_snapshots_bgra_to_gray(&[offscreen], rect(10, 10, 30, 30)).is_err());
     }
 
     #[test]
@@ -1589,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_image_bytes_gray_composites_transparent_rgba_png_over_white() {
+    fn decode_image_bytes_bgra_composites_transparent_rgba_png_over_white() {
         let png = make_test_rgba_png(
             4,
             1,
@@ -1600,8 +1376,9 @@ mod tests {
                 (255, 255, 255, 255), // opaque white -> 255
             ],
         );
-        let (w, h, gray) = decode_image_bytes_gray(&png).expect("decode transparent PNG");
+        let (w, h, bgra) = decode_image_bytes_bgra(&png).expect("decode transparent PNG");
         assert_eq!((w, h), (4, 1));
+        let gray = composite_bgra_over_white_to_gray(&bgra, false);
         assert_eq!(gray[0], 0, "opaque black must remain 0");
         assert_eq!(gray[1], 255, "transparent pixel must composite to white (255)");
         assert!(
@@ -1626,6 +1403,46 @@ mod tests {
     }
 
     #[test]
+    fn opaque_fast_path_single_alloc_data_uri_and_area_downsampler_work() {
+        // 1. Cow::Borrowed zero-copy fast path when every alpha byte is 255
+        let opaque_in = [10u8, 20, 30, 255, 40, 50, 60, 255];
+        assert!(matches!(
+            composite_bgra_over_white_opaque(&opaque_in),
+            Cow::Borrowed(_)
+        ));
+        let alpha_in = [0u8, 0, 0, 128, 40, 50, 60, 255];
+        assert!(matches!(
+            composite_bgra_over_white_opaque(&alpha_in),
+            Cow::Owned(_)
+        ));
+
+        // 2. Single-alloc encode_png_data_uri matches base64_encode across all remainder lengths
+        for len in 0..=64usize {
+            let sample: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            let expected = format!("data:image/png;base64,{}", base64_encode(&sample));
+            assert_eq!(encode_png_data_uri(&sample), expected);
+        }
+
+        // 3. Separable f32 area downsampler: 4x4 (top half 0, bottom half 200) -> 2x2
+        let mut img = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4 {
+            let v = if y < 2 { 0u8 } else { 200u8 };
+            for _ in 0..4 {
+                img.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let ds = downsample_bgra_area(&img, 4, 4, 2, 2);
+        assert_eq!(ds.len(), 2 * 2 * 4);
+        assert_eq!(&ds[0..8], &[0, 0, 0, 255, 0, 0, 0, 255]);
+        assert_eq!(&ds[8..16], &[200, 200, 200, 255, 200, 200, 200, 255]);
+
+        // Vertical-only downsample (sw == dw borrows src without copying)
+        let ds_v = downsample_bgra_area(&img, 4, 4, 4, 1);
+        assert_eq!(ds_v.len(), 4 * 4);
+        assert_eq!(&ds_v[0..4], &[100, 100, 100, 255]);
+    }
+
+    #[test]
     fn encode_bgra_to_png_roundtrips_alpha_and_downscales_preserving_aspect() {
         // 4x1 straight-alpha BGRA: opaque black, transparent black, 50% black, opaque white
         let bgra = [
@@ -1636,8 +1453,9 @@ mod tests {
         ];
         let png = encode_bgra_to_png_bytes(4, 1, &bgra, 1600).expect("encode PNG");
         assert!(png.starts_with(&PNG_SIGNATURE));
-        let (w, h, gray) = decode_image_bytes_gray(&png).expect("decode encoded PNG");
+        let (w, h, dec_bgra) = decode_image_bytes_bgra(&png).expect("decode encoded PNG");
         assert_eq!((w, h), (4, 1));
+        let gray = composite_bgra_over_white_to_gray(&dec_bgra, false);
         assert_eq!(gray[0], 0);
         assert_eq!(gray[1], 255);
         assert!((gray[2] as i32 - 127).abs() <= 2, "got {}", gray[2]);
@@ -1650,8 +1468,9 @@ mod tests {
         let big = [40u8, 80, 200, 255].repeat(600 * 300);
         let scaled_png = encode_bgra_to_png_bytes(600, 300, &big, 150).expect("encode scaled PNG");
         assert!(scaled_png.starts_with(&PNG_SIGNATURE));
-        let (sw, sh, sgray) = decode_image_bytes_gray(&scaled_png).expect("decode scaled PNG");
+        let (sw, sh, sbgra) = decode_image_bytes_bgra(&scaled_png).expect("decode scaled PNG");
         assert_eq!((sw, sh), (150, 75));
+        let sgray = composite_bgra_over_white_to_gray(&sbgra, false);
         let expected_y = bgra_pixel_to_gray(40, 80, 200);
         assert!((sgray[0] as i32 - expected_y as i32).abs() <= 2);
 

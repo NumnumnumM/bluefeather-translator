@@ -4,8 +4,8 @@
 
 use crate::core::languages::is_han;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Media::Speech::{
@@ -186,10 +186,179 @@ enum SpeechCmd {
     Shutdown,
 }
 
-pub struct Speech {
+type ErrorCallback = Box<dyn Fn(String) + Send + 'static>;
+type FinishedCallback = Box<dyn Fn() + Send + 'static>;
+
+struct SpeechWorker {
     tx: mpsc::Sender<SpeechCmd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct SpeechState {
+    worker: Option<SpeechWorker>,
+    callbacks: Option<(ErrorCallback, FinishedCallback)>,
+}
+
+fn spawn_speech_worker(
+    speaking_bg: Arc<AtomicBool>,
+    initial_rate: i32,
+    on_error: ErrorCallback,
+    on_finished: FinishedCallback,
+) -> Option<SpeechWorker> {
+    let (tx, rx) = mpsc::channel::<SpeechCmd>();
+    let handle = thread::Builder::new()
+        .name("sapi-speech".into())
+        .spawn(move || unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let mut voice: Option<ISpVoice> = None;
+            let mut default_voice: Option<ISpObjectToken> = None;
+            let mut voice_cache: HashMap<&'static str, Option<ISpObjectToken>> = HashMap::new();
+            let mut current_rate: i32 = initial_rate.clamp(-10, 10);
+            let mut active_speaking = false;
+
+            loop {
+                let cmd = if active_speaking {
+                    match rx.try_recv() {
+                        Ok(c) => Some(c),
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => {
+                            if let Some(ref v) = voice {
+                                let _ = v.WaitUntilDone(120);
+                                let mut st = SPVOICESTATUS::default();
+                                let done = if v
+                                    .GetStatus(&mut st, std::ptr::null_mut())
+                                    .is_ok()
+                                {
+                                    st.dwRunningState == (SPRS_DONE.0 as u32)
+                                } else {
+                                    true
+                                };
+                                if done {
+                                    active_speaking = false;
+                                    match rx.try_recv() {
+                                        Ok(next_cmd) => Some(next_cmd),
+                                        Err(mpsc::TryRecvError::Disconnected) => break,
+                                        Err(mpsc::TryRecvError::Empty) => {
+                                            speaking_bg.store(false, Ordering::Relaxed);
+                                            on_finished();
+                                            None
+                                        }
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                active_speaking = false;
+                                speaking_bg.store(false, Ordering::Relaxed);
+                                on_finished();
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(c) => Some(c),
+                        Err(_) => break,
+                    }
+                };
+
+                let Some(cmd) = cmd else {
+                    continue;
+                };
+
+                match cmd {
+                    SpeechCmd::Shutdown => {
+                        if let Some(ref v) = voice {
+                            let _ = v.Speak(
+                                PCWSTR::null(),
+                                (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32,
+                                None,
+                            );
+                        }
+                        speaking_bg.store(false, Ordering::Relaxed);
+                        break;
+                    }
+                    SpeechCmd::Stop => {
+                        if let Some(ref v) = voice {
+                            let _ = v.Speak(
+                                PCWSTR::null(),
+                                (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32,
+                                None,
+                            );
+                        }
+                        active_speaking = false;
+                        speaking_bg.store(false, Ordering::Relaxed);
+                    }
+                    SpeechCmd::SetRate(rate) => {
+                        current_rate = rate.clamp(-10, 10);
+                        if let Some(ref v) = voice {
+                            let _ = v.SetRate(current_rate);
+                        }
+                    }
+                    SpeechCmd::Speak(text) => {
+                        if voice.is_none() {
+                            match CoCreateInstance::<_, ISpVoice>(&SpVoice, None, CLSCTX_ALL) {
+                                Ok(v) => {
+                                    default_voice = v.GetVoice().ok();
+                                    let _ = v.SetRate(current_rate);
+                                    voice = Some(v);
+                                }
+                                Err(_) => {
+                                    active_speaking = false;
+                                    speaking_bg.store(false, Ordering::Relaxed);
+                                    on_error(
+                                        "Windows 朗读不可用，请检查系统语音功能。".into(),
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(ref v) = voice {
+                            let _ = v.SetRate(current_rate);
+                            let lang = detect_speech_lang(&text);
+                            let matched = voice_cache
+                                .entry(lang)
+                                .or_insert_with(|| find_sapi_voice_for_lang(lang));
+                            if let Some(ref tok) = matched {
+                                let _ = v.SetVoice(tok);
+                            } else if let Some(ref def_tok) = default_voice {
+                                let _ = v.SetVoice(def_tok);
+                            }
+
+                            let wide = HSTRING::from(text);
+                            let flags = (SPF_ASYNC.0
+                                | SPF_PURGEBEFORESPEAK.0
+                                | SPF_IS_NOT_XML.0)
+                                as u32;
+                            if v.Speak(PCWSTR(wide.as_ptr()), flags, None).is_err() {
+                                active_speaking = false;
+                                speaking_bg.store(false, Ordering::Relaxed);
+                                on_error("Windows 朗读失败，请检查系统语音包。".into());
+                            } else {
+                                active_speaking = true;
+                                speaking_bg.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            }
+
+            voice_cache.clear();
+            drop(default_voice);
+            drop(voice);
+            CoUninitialize();
+        })
+        .ok()?;
+    Some(SpeechWorker {
+        tx,
+        handle: Some(handle),
+    })
+}
+
+pub struct Speech {
     speaking: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    rate: AtomicI32,
+    state: Mutex<SpeechState>,
 }
 
 impl Speech {
@@ -200,195 +369,66 @@ impl Speech {
         Self::new_with_callbacks(on_error, || {})
     }
 
+    /// Create a lazily-initialized SAPI5 speech controller.
+    ///
+    /// Zero background thread or COM apartment is created until the first non-empty
+    /// [`Self::speak`] call, keeping cold startup lightweight.
     pub fn new_with_callbacks<F, G>(on_error: F, on_finished: G) -> Self
     where
         F: Fn(String) + Send + 'static,
         G: Fn() + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<SpeechCmd>();
-        let speaking = Arc::new(AtomicBool::new(false));
-        let speaking_bg = Arc::clone(&speaking);
-
-        let worker = thread::Builder::new()
-            .name("sapi-speech".into())
-            .spawn(move || {
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-                    let mut voice: Option<ISpVoice> = None;
-                    let mut default_voice: Option<ISpObjectToken> = None;
-                    let mut voice_cache: HashMap<&'static str, Option<ISpObjectToken>> =
-                        HashMap::new();
-                    let mut current_rate: i32 = 0;
-                    let mut active_speaking = false;
-
-                    loop {
-                        let cmd = if active_speaking {
-                            match rx.try_recv() {
-                                Ok(c) => Some(c),
-                                Err(mpsc::TryRecvError::Disconnected) => break,
-                                Err(mpsc::TryRecvError::Empty) => {
-                                    if let Some(ref v) = voice {
-                                        let _ = v.WaitUntilDone(120);
-                                        let mut st = SPVOICESTATUS::default();
-                                        let done = if v
-                                            .GetStatus(&mut st, std::ptr::null_mut())
-                                            .is_ok()
-                                        {
-                                            st.dwRunningState == (SPRS_DONE.0 as u32)
-                                        } else {
-                                            true
-                                        };
-                                        if done {
-                                            active_speaking = false;
-                                            match rx.try_recv() {
-                                                Ok(next_cmd) => Some(next_cmd),
-                                                Err(mpsc::TryRecvError::Disconnected) => break,
-                                                Err(mpsc::TryRecvError::Empty) => {
-                                                    speaking_bg.store(false, Ordering::Relaxed);
-                                                    on_finished();
-                                                    None
-                                                }
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        active_speaking = false;
-                                        speaking_bg.store(false, Ordering::Relaxed);
-                                        on_finished();
-                                        None
-                                    }
-                                }
-                            }
-                        } else {
-                            match rx.recv() {
-                                Ok(c) => Some(c),
-                                Err(_) => break,
-                            }
-                        };
-
-                        let Some(cmd) = cmd else {
-                            continue;
-                        };
-
-                        match cmd {
-                            SpeechCmd::Shutdown => {
-                                if let Some(ref v) = voice {
-                                    let _ = v.Speak(
-                                        PCWSTR::null(),
-                                        (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32,
-                                        None,
-                                    );
-                                }
-                                speaking_bg.store(false, Ordering::Relaxed);
-                                break;
-                            }
-                            SpeechCmd::Stop => {
-                                if let Some(ref v) = voice {
-                                    let _ = v.Speak(
-                                        PCWSTR::null(),
-                                        (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32,
-                                        None,
-                                    );
-                                }
-                                active_speaking = false;
-                                speaking_bg.store(false, Ordering::Relaxed);
-                            }
-                            SpeechCmd::SetRate(rate) => {
-                                current_rate = rate.clamp(-10, 10);
-                                if let Some(ref v) = voice {
-                                    let _ = v.SetRate(current_rate);
-                                }
-                            }
-                            SpeechCmd::Speak(text) => {
-                                if voice.is_none() {
-                                    match CoCreateInstance::<_, ISpVoice>(
-                                        &SpVoice,
-                                        None,
-                                        CLSCTX_ALL,
-                                    ) {
-                                        Ok(v) => {
-                                            default_voice = v.GetVoice().ok();
-                                            let _ = v.SetRate(current_rate);
-                                            voice = Some(v);
-                                        }
-                                        Err(_) => {
-                                            active_speaking = false;
-                                            speaking_bg.store(false, Ordering::Relaxed);
-                                            on_error(
-                                                "Windows 朗读不可用，请检查系统语音功能。".into(),
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                }
-                                if let Some(ref v) = voice {
-                                    let _ = v.SetRate(current_rate);
-                                    let lang = detect_speech_lang(&text);
-                                    let matched = voice_cache
-                                        .entry(lang)
-                                        .or_insert_with(|| find_sapi_voice_for_lang(lang));
-                                    if let Some(ref tok) = matched {
-                                        let _ = v.SetVoice(tok);
-                                    } else if let Some(ref def_tok) = default_voice {
-                                        let _ = v.SetVoice(def_tok);
-                                    }
-
-                                    let wide = HSTRING::from(text);
-                                    let flags = (SPF_ASYNC.0
-                                        | SPF_PURGEBEFORESPEAK.0
-                                        | SPF_IS_NOT_XML.0)
-                                        as u32;
-                                    if v.Speak(PCWSTR(wide.as_ptr()), flags, None).is_err() {
-                                        active_speaking = false;
-                                        speaking_bg.store(false, Ordering::Relaxed);
-                                        on_error(
-                                            "Windows 朗读失败，请检查系统语音包。".into(),
-                                        );
-                                    } else {
-                                        active_speaking = true;
-                                        speaking_bg.store(true, Ordering::Relaxed);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    voice_cache.clear();
-                    drop(default_voice);
-                    drop(voice);
-                    CoUninitialize();
-                }
-            })
-            .ok();
-
         Self {
-            tx,
-            speaking,
-            worker,
+            speaking: Arc::new(AtomicBool::new(false)),
+            rate: AtomicI32::new(0),
+            state: Mutex::new(SpeechState {
+                worker: None,
+                callbacks: Some((Box::new(on_error), Box::new(on_finished))),
+            }),
         }
     }
 
     pub fn set_rate(&self, rate_code: &str) {
-        let rate = rate_code_to_sapi(rate_code);
-        let _ = self.tx.send(SpeechCmd::SetRate(rate));
-    }
-
-    pub fn is_speaking(&self) -> bool {
-        self.speaking.load(Ordering::Relaxed)
+        let rate = rate_code_to_sapi(rate_code).clamp(-10, 10);
+        self.rate.store(rate, Ordering::Relaxed);
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref worker) = guard.worker {
+            let _ = worker.tx.send(SpeechCmd::SetRate(rate));
+        }
     }
 
     pub fn speak(&self, text: &str) {
         if text.trim().is_empty() {
             return;
         }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.worker.is_none() {
+            let Some((on_error, on_finished)) = guard.callbacks.take() else {
+                return;
+            };
+            let initial_rate = self.rate.load(Ordering::Relaxed);
+            let Some(worker) = spawn_speech_worker(
+                Arc::clone(&self.speaking),
+                initial_rate,
+                on_error,
+                on_finished,
+            ) else {
+                return;
+            };
+            guard.worker = Some(worker);
+        }
         self.speaking.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(SpeechCmd::Speak(text.to_string()));
+        if let Some(ref worker) = guard.worker {
+            let _ = worker.tx.send(SpeechCmd::Speak(text.to_string()));
+        }
     }
 
     pub fn stop(&self) {
         self.speaking.store(false, Ordering::Relaxed);
-        let _ = self.tx.send(SpeechCmd::Stop);
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref worker) = guard.worker {
+            let _ = worker.tx.send(SpeechCmd::Stop);
+        }
     }
 
     pub fn toggle(&self, text: &str) {
@@ -398,13 +438,54 @@ impl Speech {
             self.speak(text);
         }
     }
+
+    #[cfg(test)]
+    fn is_worker_spawned(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker
+            .is_some()
+    }
 }
 
 impl Drop for Speech {
     fn drop(&mut self) {
-        let _ = self.tx.send(SpeechCmd::Shutdown);
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+        let worker = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .worker
+            .take();
+        if let Some(mut w) = worker {
+            let _ = w.tx.send(SpeechCmd::Shutdown);
+            if let Some(h) = w.handle.take() {
+                let _ = h.join();
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_worker_is_lazy_until_first_non_empty_speak() {
+        let speech = Speech::new_with_callbacks(|_| {}, || {});
+        assert!(!speech.is_worker_spawned());
+
+        speech.set_rate("1.25x");
+        assert_eq!(speech.rate.load(Ordering::Relaxed), 2);
+        assert!(!speech.is_worker_spawned());
+
+        speech.stop();
+        assert!(!speech.is_worker_spawned());
+
+        speech.speak("   \t\n  ");
+        assert!(!speech.is_worker_spawned());
+        assert!(!speech.speaking.load(Ordering::Relaxed));
+
+        drop(speech);
     }
 }

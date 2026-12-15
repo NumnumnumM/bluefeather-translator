@@ -374,10 +374,6 @@ pub struct SingleInstance {
 unsafe impl Send for SingleInstance {}
 
 impl SingleInstance {
-    pub fn acquire() -> Result<Self, String> {
-        Self::acquire_with_wait(0)
-    }
-
     pub fn acquire_with_wait(wait_ms: u32) -> Result<Self, String> {
         let sid = current_user_sid()?;
         let show_name = HSTRING::from(format!(r"Local\Bluefeather-Translator.{sid}.Show"));
