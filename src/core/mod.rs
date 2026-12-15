@@ -12,6 +12,7 @@ pub mod local_engine;
 pub mod local_ocr_engine;
 pub mod markdown;
 pub mod model_manager;
+pub mod preview_html;
 pub mod prompt;
 pub mod rich_text;
 pub mod srs;
