@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use windows::core::{w, HSTRING};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_BEZIER_SEGMENT, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
-    D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BEZIER_SEGMENT, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1PathGeometry,
@@ -20,11 +20,12 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
     D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -36,7 +37,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, UpdateLayeredWindow, ULW_ALPHA};
 use windows::Foundation::Numerics::Matrix3x2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,7 @@ pub enum IconKind {
     Eye,
     EyeOff,
     MoreHoriz,
+    Formula,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -383,6 +385,240 @@ impl D2dSurface {
         } else {
             self.discard();
         }
+    }
+}
+
+/// Premultiplied-alpha 32-bit BGRA Direct2D surface for `WS_EX_LAYERED` windows committed
+/// atomically via `UpdateLayeredWindow(..., ULW_ALPHA)`. Enables true full-stadium capsules,
+/// diffused drop shadows, and single-sided edge ears on both Windows 10 and Windows 11.
+pub struct LayeredD2dSurface {
+    target: Option<ID2D1DCRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    buf_w: i32,
+    buf_h: i32,
+    formats: RefCell<HashMap<TextKey, IDWriteTextFormat>>,
+}
+
+impl Default for LayeredD2dSurface {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for LayeredD2dSurface {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+impl LayeredD2dSurface {
+    pub fn new() -> Self {
+        Self {
+            target: None,
+            brush: None,
+            mem_dc: HDC::default(),
+            mem_bmp: HBITMAP::default(),
+            buf_w: 0,
+            buf_h: 0,
+            formats: RefCell::new(HashMap::new()),
+        }
+    }
+
+    pub fn discard(&mut self) {
+        self.brush = None;
+        self.target = None;
+        unsafe {
+            if !self.mem_dc.0.is_null() {
+                let _ = DeleteDC(self.mem_dc);
+                self.mem_dc = HDC::default();
+            }
+            if !self.mem_bmp.0.is_null() {
+                let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                self.mem_bmp = HBITMAP::default();
+            }
+        }
+        self.buf_w = 0;
+        self.buf_h = 0;
+    }
+
+    fn ensure_target(&mut self) -> Result<(), ()> {
+        if self.target.is_some() {
+            return Ok(());
+        }
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            ..Default::default()
+        };
+        let rt = unsafe {
+            factories()
+                .d2d
+                .CreateDCRenderTarget(&rt_props)
+                .map_err(|_| ())?
+        };
+        unsafe {
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            rt.SetDpi(96.0, 96.0);
+        }
+        let brush = unsafe {
+            rt.CreateSolidColorBrush(&d2d_color(0x000000, 1.0), None)
+                .map_err(|_| ())?
+        };
+        self.target = Some(rt);
+        self.brush = Some(brush);
+        Ok(())
+    }
+
+    fn ensure_backbuffer(&mut self, screen_dc: HDC, w: i32, h: i32) -> bool {
+        let (alloc_w, alloc_h) = bucketed_backbuffer_size(w, h, self.buf_w, self.buf_h);
+        if !self.mem_dc.0.is_null()
+            && !self.mem_bmp.0.is_null()
+            && self.buf_w == alloc_w
+            && self.buf_h == alloc_h
+        {
+            return true;
+        }
+        unsafe {
+            if self.mem_dc.0.is_null() {
+                self.mem_dc = CreateCompatibleDC(screen_dc);
+                if self.mem_dc.0.is_null() {
+                    return false;
+                }
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: alloc_w,
+                    biHeight: -alloc_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            match CreateDIBSection(self.mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bmp) => {
+                    SelectObject(self.mem_dc, HGDIOBJ(bmp.0));
+                    if !self.mem_bmp.0.is_null() {
+                        let _ = DeleteObject(HGDIOBJ(self.mem_bmp.0));
+                    }
+                    self.mem_bmp = bmp;
+                    self.buf_w = alloc_w;
+                    self.buf_h = alloc_h;
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    /// Render premultiplied-alpha content into the offscreen 32-bit BGRA DIB and commit
+    /// position, size, and per-pixel alpha atomically to `hwnd` via `UpdateLayeredWindow`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_layered<F>(
+        &mut self,
+        hwnd: HWND,
+        dst_x: i32,
+        dst_y: i32,
+        w: i32,
+        h: i32,
+        constant_alpha: u8,
+        draw_fn: F,
+    ) -> bool
+    where
+        F: FnOnce(&mut Canvas<'_>),
+    {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let w = w.max(1);
+        let h = h.max(1);
+        let screen_dc = unsafe { GetDC(HWND::default()) };
+        if screen_dc.0.is_null() {
+            return false;
+        }
+        if self.ensure_target().is_err() || !self.ensure_backbuffer(screen_dc, w, h) {
+            unsafe {
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+            }
+            return false;
+        }
+        let rt = self.target.as_ref().unwrap().clone();
+        let brush = self.brush.as_ref().unwrap().clone();
+        let bind_rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        if unsafe { rt.BindDC(self.mem_dc, &bind_rc) }.is_err() {
+            self.discard();
+            unsafe {
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+            }
+            return false;
+        }
+        unsafe {
+            rt.BeginDraw();
+            rt.SetTransform(&Matrix3x2::identity());
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
+        }
+        {
+            let mut canvas = Canvas {
+                rt: &rt,
+                brush: &brush,
+                formats: &self.formats,
+            };
+            draw_fn(&mut canvas);
+        }
+        let end_res = unsafe { rt.EndDraw(None, None) };
+        let ok = if end_res.is_ok() {
+            let dst_pt = POINT { x: dst_x, y: dst_y };
+            let win_sz = SIZE { cx: w, cy: h };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: constant_alpha,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            unsafe {
+                UpdateLayeredWindow(
+                    hwnd,
+                    screen_dc,
+                    Some(&dst_pt),
+                    Some(&win_sz),
+                    self.mem_dc,
+                    Some(&src_pt),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .is_ok()
+            }
+        } else {
+            self.discard();
+            false
+        };
+        unsafe {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+        }
+        ok
     }
 }
 
@@ -778,6 +1014,28 @@ impl<'a> Canvas<'a> {
         self.draw_feather_glyph(r, 0x0A6FE8);
     }
 
+    /// Circular Bluefeather brand emblem for floating pill handles and collapsed feather orbs.
+    pub fn draw_brand_circle(&self, r: D2D_RECT_F) {
+        let size = (r.right - r.left).min(r.bottom - r.top);
+        let rad = size * 0.5;
+        let sq = D2D_RECT_F {
+            left: (r.left + r.right - size) * 0.5,
+            top: (r.top + r.bottom - size) * 0.5,
+            right: (r.left + r.right + size) * 0.5,
+            bottom: (r.top + r.bottom + size) * 0.5,
+        };
+        self.fill_round_rect_vgrad(sq, rad, 0x2694FF, 0x0064E0, 1.0);
+        self.stroke_round_rect(sq, rad, 0xFFFFFF, 0.24, 0.9);
+        let inset = size * 0.08;
+        let inner = D2D_RECT_F {
+            left: sq.left + inset,
+            top: sq.top + inset,
+            right: sq.right - inset,
+            bottom: sq.bottom - inset,
+        };
+        self.draw_feather_glyph(inner, 0x0A6FE8);
+    }
+
     /// Full-bleed borderless Bluefeather hover badge (relies on DWM rounded corners, zero outer frame).
     pub fn draw_brand_badge_full(&self, r: D2D_RECT_F, bg_rgb: u32) {
         self.clear(bg_rgb);
@@ -1102,6 +1360,18 @@ impl<'a> Canvas<'a> {
                     let (cx, cy) = p(dx, 12.0);
                     self.fill_circle(cx, cy, dot_r, rgb, 1.0);
                 }
+            }
+            IconKind::Formula => {
+                // Crisp centered mathematical Sigma (∑) with subtle top/bottom serifs
+                poly(&[
+                    (18.2, 6.7),
+                    (18.2, 4.5),
+                    (6.0, 4.5),
+                    (12.8, 12.0),
+                    (6.0, 19.5),
+                    (18.2, 19.5),
+                    (18.2, 17.3),
+                ]);
             }
             IconKind::Brand => {}
         }

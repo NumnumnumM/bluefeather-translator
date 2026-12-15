@@ -4,6 +4,7 @@ pub mod main_window;
 pub mod overlay;
 pub mod palette;
 pub mod popup;
+pub mod quick_bar;
 pub mod richedit;
 pub mod snip_pin;
 pub mod spotlight;
