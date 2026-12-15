@@ -478,6 +478,13 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
         popup.is_preview_active(),
         "Popup should auto-activate in-place KaTeX preview for formula results"
     );
+    // Must never flash ugly Layer 1 Unicode-compiled formula text when auto-preview activates
+    // (either WebView2 displays KaTeX directly or shows the clean rendering placeholder while warming).
+    let pre_toggle_text = popup.visible_result_box_text();
+    assert!(
+        !pre_toggle_text.contains("∏"),
+        "Popup should not flash Layer 1 Unicode formula before KaTeX displays, got: {pre_toggle_text}"
+    );
     assert!(popup.set_preview_active(false));
     assert!(!popup.is_preview_active());
     let source_mode_text = popup.visible_result_box_text();

@@ -925,6 +925,8 @@ struct HostInner {
     katex_loaded: bool,
     rendered_math_count: usize,
     suspended: bool,
+    suspending_in_flight: bool,
+    resume_requested: bool,
     pending_suspend: bool,
     closed: bool,
     failed: Option<String>,
@@ -967,6 +969,8 @@ impl WebViewPreviewHost {
             katex_loaded: false,
             rendered_math_count: 0,
             suspended: false,
+            suspending_in_flight: false,
+            resume_requested: false,
             pending_suspend: false,
             closed: false,
             failed: None,
@@ -1075,7 +1079,7 @@ impl WebViewPreviewHost {
             if st.closed || st.failed.is_some() {
                 return;
             }
-            if st.page_ready && !st.suspended {
+            if st.page_ready && !st.suspended && !st.suspending_in_flight {
                 st.webview.clone()
             } else {
                 st.pending.set_theme(json);
@@ -1093,7 +1097,7 @@ impl WebViewPreviewHost {
             if st.closed || st.failed.is_some() {
                 return;
             }
-            if st.page_ready && !st.suspended {
+            if st.page_ready && !st.suspended && !st.suspending_in_flight {
                 st.webview.clone()
             } else {
                 st.pending.set_render(json);
@@ -1105,19 +1109,28 @@ impl WebViewPreviewHost {
         }
     }
 
+    /// Clear rendered blocks cleanly so stale content never flashes when reusing a warm host.
+    pub fn clear_content(&mut self) {
+        self.post_render_json(r#"{"type":"render","streaming":false,"blocks":[]}"#.to_string());
+    }
+
     /// Hide and call `ICoreWebView2_3::TrySuspend` to reclaim renderer memory when inactive.
     pub fn suspend(&mut self) {
         let (ctrl, wv) = {
             let mut st = self.inner.borrow_mut();
-            if st.closed || st.failed.is_some() || st.suspended {
+            if st.closed || st.failed.is_some() || st.suspended || st.suspending_in_flight {
+                st.desired_visible = false;
+                st.resume_requested = false;
                 return;
             }
             st.desired_visible = false;
+            st.resume_requested = false;
             if !st.page_ready {
                 st.pending_suspend = true;
                 return;
             }
             st.pending_suspend = false;
+            st.suspending_in_flight = true;
             (st.controller.clone(), st.webview.clone())
         };
         if let Some(ctrl) = ctrl {
@@ -1135,7 +1148,13 @@ impl WebViewPreviewHost {
         let (wv_to_resume, queued) = {
             let mut st = self.inner.borrow_mut();
             st.pending_suspend = false;
+            st.resume_requested = true;
             if st.closed || st.failed.is_some() {
+                return;
+            }
+            if st.suspending_in_flight {
+                // TrySuspendHandler::Invoke will observe `resume_requested == true` and
+                // immediately call `Resume()` + flush queued messages once TrySuspend finishes.
                 return;
             }
             let wv = if st.suspended {
@@ -1149,7 +1168,10 @@ impl WebViewPreviewHost {
             } else {
                 Vec::new()
             };
-            (wv.or_else(|| if !queued.is_empty() { st.webview.clone() } else { None }), queued)
+            (
+                wv.or_else(|| if !queued.is_empty() { st.webview.clone() } else { None }),
+                queued,
+            )
         };
         if let Some(wv) = wv_to_resume {
             unsafe {
@@ -1194,6 +1216,8 @@ impl WebViewPreviewHost {
             st.closed = true;
             st.page_ready = false;
             st.suspended = false;
+            st.suspending_in_flight = false;
+            st.resume_requested = false;
             st.pending_suspend = false;
             st.pending.clear();
             st.env = None;
@@ -1702,6 +1726,9 @@ impl ICoreWebView2WebMessageReceivedEventHandler_Impl for WebMessageHandler_Impl
                 };
                 let should_suspend = st.pending_suspend;
                 st.pending_suspend = false;
+                if should_suspend {
+                    st.suspending_in_flight = true;
+                }
                 let ctrl = if should_suspend {
                     st.controller.clone()
                 } else {
@@ -1736,38 +1763,59 @@ struct TrySuspendHandler {
 
 impl ICoreWebView2TrySuspendCompletedHandler_Impl for TrySuspendHandler_Impl {
     fn Invoke(&self, errorcode: HRESULT, result: BOOL) -> windows::core::Result<()> {
-        if errorcode.is_ok() && result.as_bool() {
-            if let Some(host_rc) = self.host.upgrade() {
-                let resume_plan = if let Ok(mut st) = host_rc.try_borrow_mut() {
-                    if st.closed {
-                        None
-                    } else if st.desired_visible {
-                        // Re-shown while TrySuspend was still in flight: immediately resume
-                        // and flush queued messages so the visible WebView2 never stays frozen.
+        let Some(host_rc) = self.host.upgrade() else {
+            return Ok(());
+        };
+        let succeeded = errorcode.is_ok() && result.as_bool();
+        let action: Option<(ICoreWebView2, bool, Vec<String>)> =
+            if let Ok(mut st) = host_rc.try_borrow_mut() {
+                st.suspending_in_flight = false;
+                if st.closed {
+                    None
+                } else if succeeded {
+                    if st.desired_visible || st.resume_requested {
+                        // Re-shown or resumed while TrySuspend was still in flight:
+                        // immediately resume and flush queued messages so WebView2 never stalls.
                         st.suspended = false;
+                        st.resume_requested = false;
                         let queued = if st.page_ready {
                             st.pending.take_ordered()
                         } else {
                             Vec::new()
                         };
-                        st.webview.clone().map(|wv| (wv, queued))
+                        st.webview.clone().map(|wv| (wv, true, queued))
                     } else {
                         st.suspended = true;
                         None
                     }
                 } else {
-                    None
-                };
-                if let Some((wv, queued)) = resume_plan {
-                    unsafe {
-                        if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
-                            let _ = wv3.Resume();
-                        }
-                    }
-                    for msg in queued {
-                        post_json_to_webview(&wv, &msg);
+                    st.suspended = false;
+                    let queued = if st.page_ready && (st.desired_visible || st.resume_requested) {
+                        st.resume_requested = false;
+                        st.pending.take_ordered()
+                    } else {
+                        Vec::new()
+                    };
+                    if queued.is_empty() {
+                        None
+                    } else {
+                        st.webview.clone().map(|wv| (wv, false, queued))
                     }
                 }
+            } else {
+                None
+            };
+
+        if let Some((wv, call_resume, queued)) = action {
+            if call_resume {
+                unsafe {
+                    if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                        let _ = wv3.Resume();
+                    }
+                }
+            }
+            for msg in queued {
+                post_json_to_webview(&wv, &msg);
             }
         }
         Ok(())

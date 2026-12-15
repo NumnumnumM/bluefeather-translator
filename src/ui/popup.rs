@@ -1505,7 +1505,8 @@ impl SelectionPopup {
             p.last_applied_bounds = None;
             p.target_bounds = None;
             p.bounds_gliding = false;
-            p.deactivate_inline_preview(true);
+            p.deactivate_inline_preview(true, false);
+            p.prewarm_preview_if_likely();
             p.result_box.set_compact_spacing(false);
             p.sync_editors();
             let muted = p.palette.muted;
@@ -1563,22 +1564,34 @@ impl SelectionPopup {
                         format_popup_rich(partial)
                     }
                 };
-                let ink = p.palette.ink;
-                if !p.revealer.is_active() {
-                    p.result_box.set_text_color(ink);
-                    p.result_box.set_plain("");
-                } else {
-                    p.result_box.set_text_color(ink);
-                }
-                p.revealer.push_partial(&formatted);
-                let follow_bottom = !p.auto_fit_without_scroll();
-                if let Some(first_slice) = p.revealer.advance(0.016) {
-                    p.result_box
-                        .set_rich_text_animated(&first_slice, 0.0, follow_bottom);
-                }
                 p.maybe_auto_activate_preview(true);
                 if p.preview_active {
                     p.push_preview_content(true, false);
+                    if p.preview_should_display() {
+                        p.revealer.reset();
+                        p.result_box.clear_fade();
+                        p.layout_children_current();
+                    } else {
+                        let muted = p.palette.muted;
+                        p.revealer.reset();
+                        p.result_box.clear_fade();
+                        p.result_box.set_text_color(muted);
+                        p.result_box.set_plain("正在渲染公式排版…");
+                    }
+                } else {
+                    let ink = p.palette.ink;
+                    if !p.revealer.is_active() {
+                        p.result_box.set_text_color(ink);
+                        p.result_box.set_plain("");
+                    } else {
+                        p.result_box.set_text_color(ink);
+                    }
+                    p.revealer.push_partial(&formatted);
+                    let follow_bottom = !p.auto_fit_without_scroll();
+                    if let Some(first_slice) = p.revealer.advance(0.016) {
+                        p.result_box
+                            .set_rich_text_animated(&first_slice, 0.0, follow_bottom);
+                    }
                 }
                 p.update_stream_target_bounds();
                 p.start_anim();
@@ -1670,55 +1683,68 @@ impl SelectionPopup {
                         format_popup_rich(result)
                     }
                 };
-                let ink = p.palette.ink;
-                if !was_streaming {
-                    // Replace "正在翻译…" placeholder cleanly before fading in the final result
-                    p.result_box.set_text_color(ink);
-                    p.result_box.set_plain("");
-                } else {
-                    p.result_box.set_text_color(ink);
-                }
-                p.revealer.finish(&formatted);
-                let stagger = if was_streaming { 14.0 } else { 10.0 };
-                p.result_box.set_rich_text_animated(&formatted, stagger, false);
                 p.maybe_auto_activate_preview(false);
                 if p.preview_active {
+                    p.revealer.reset();
+                    p.result_box.clear_fade();
+                    p.anim_spring = None;
+                    p.target_bounds = None;
+                    p.bounds_gliding = false;
+                    p.stop_anim();
                     p.push_preview_content(false, true);
-                }
-
-                if was_streaming && p.manual_bounds.is_none() && p.anim_spring.is_some() {
-                    // Seamlessly glide any remaining height/footer delta (e.g. +6px action footer
-                    // or trailing line wrap) instead of snapping abruptly when streaming completes.
-                    let final_target = p.compute_card_bounds();
-                    p.target_bounds = Some(final_target);
-                    let cur = p
-                        .last_applied_bounds
-                        .unwrap_or_else(|| p.anim_spring.unwrap().current_rect());
-                    let cur_w = (cur.right - cur.left).max(1);
-                    let cur_h = (cur.bottom - cur.top).max(1);
-                    p.layout_children_opts(cur_w, cur_h, true);
-                    if cur != final_target {
-                        p.bounds_gliding = true;
-                        p.start_anim();
+                    if !p.preview_should_display() {
+                        let muted = p.palette.muted;
+                        p.result_box.set_text_color(muted);
+                        p.result_box.set_plain("正在渲染公式排版…");
+                    }
+                    (true, true)
+                } else {
+                    let ink = p.palette.ink;
+                    if !was_streaming {
+                        // Replace "正在翻译…" placeholder cleanly before fading in the final result
+                        p.result_box.set_text_color(ink);
+                        p.result_box.set_plain("");
                     } else {
+                        p.result_box.set_text_color(ink);
+                    }
+                    p.revealer.finish(&formatted);
+                    let stagger = if was_streaming { 14.0 } else { 10.0 };
+                    p.result_box.set_rich_text_animated(&formatted, stagger, false);
+
+                    if was_streaming && p.manual_bounds.is_none() && p.anim_spring.is_some() {
+                        // Seamlessly glide any remaining height/footer delta (e.g. +6px action footer
+                        // or trailing line wrap) instead of snapping abruptly when streaming completes.
+                        let final_target = p.compute_card_bounds();
+                        p.target_bounds = Some(final_target);
+                        let cur = p
+                            .last_applied_bounds
+                            .unwrap_or_else(|| p.anim_spring.unwrap().current_rect());
+                        let cur_w = (cur.right - cur.left).max(1);
+                        let cur_h = (cur.bottom - cur.top).max(1);
+                        p.layout_children_opts(cur_w, cur_h, true);
+                        if cur != final_target {
+                            p.bounds_gliding = true;
+                            p.start_anim();
+                        } else {
+                            p.bounds_gliding = false;
+                            if p.result_box.has_active_fade() {
+                                p.start_anim();
+                            } else {
+                                p.stop_anim();
+                            }
+                        }
+                        (false, true)
+                    } else {
+                        p.anim_spring = None;
+                        p.target_bounds = None;
                         p.bounds_gliding = false;
                         if p.result_box.has_active_fade() {
                             p.start_anim();
                         } else {
                             p.stop_anim();
                         }
+                        (true, true)
                     }
-                    (false, true)
-                } else {
-                    p.anim_spring = None;
-                    p.target_bounds = None;
-                    p.bounds_gliding = false;
-                    if p.result_box.has_active_fade() {
-                        p.start_anim();
-                    } else {
-                        p.stop_anim();
-                    }
-                    (true, true)
                 }
             }
         };
@@ -2321,7 +2347,7 @@ impl PopupInner {
         self.raw_result.clear();
         self.word_card_data = None;
         self.word_card_drill_chips.clear();
-        self.deactivate_inline_preview(true);
+        self.deactivate_inline_preview(true, true);
         self.result_box.set_compact_spacing(false);
         self.result_box.set_visible(false);
         self.orig_box.set_visible(false);
@@ -2350,7 +2376,7 @@ impl PopupInner {
                 .is_some_and(|wv| wv.is_ready() && !wv.has_failed())
     }
 
-    fn deactivate_inline_preview(&mut self, clear_override: bool) {
+    fn deactivate_inline_preview(&mut self, clear_override: bool, suspend_host: bool) {
         self.preview_active = false;
         if clear_override {
             self.preview_user_override = None;
@@ -2361,7 +2387,48 @@ impl PopupInner {
         self.last_preview_streaming = false;
         if let Some(ref mut wv) = self.preview_host {
             wv.set_visible(false);
-            wv.suspend();
+            if suspend_host {
+                wv.suspend();
+            } else {
+                wv.clear_content();
+            }
+        }
+    }
+
+    /// Pre-warm (or wake) the hidden WebView2 host in parallel with OCR / LLM translation
+    /// whenever formulas or tables are likely (screenshot, formula OCR, LaTeX source, or
+    /// previously warmed host), eliminating the post-translation delay before KaTeX appears.
+    fn prewarm_preview_if_likely(&mut self) {
+        if !self.auto_preview_formula
+            || self.is_word_card
+            || self.preview_env.is_none()
+            || self.preview_resolver.is_none()
+            || detect_webview2_version().is_none()
+        {
+            return;
+        }
+        let likely = self.is_screenshot
+            || self.heading.contains("公式")
+            || has_complex_formula_or_table(&self.selection.text);
+        if self.preview_host.is_some() {
+            if let Some(ref mut wv) = self.preview_host {
+                if !wv.has_failed() {
+                    wv.resume();
+                }
+            }
+            self.sync_preview_theme();
+        } else if likely {
+            self.ensure_preview_host();
+        }
+    }
+
+    fn layout_children_current(&mut self) {
+        let mut rc = RECT::default();
+        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_ok()
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+        {
+            self.layout_children_opts(rc.right - rc.left, rc.bottom - rc.top, true);
         }
     }
 
@@ -2460,10 +2527,18 @@ impl PopupInner {
         let was_active = self.preview_active;
         self.preview_active = true;
         self.ensure_preview_host();
-        if let Some(ref mut wv) = self.preview_host {
-            if !was_active && wv.is_ready() {
+        let ready_now = if let Some(ref mut wv) = self.preview_host {
+            if !was_active && !wv.has_failed() {
                 wv.resume();
             }
+            wv.is_ready() && !wv.has_failed()
+        } else {
+            false
+        };
+        if ready_now {
+            // Clear transient `WS_EX_LAYERED` fade-in immediately so KaTeX displays on Frame 0
+            // without flashing RichEdit text first.
+            let _ = self.stop_fade_in();
         }
         self.push_preview_content(streaming, !streaming || !was_active);
     }
@@ -2471,7 +2546,7 @@ impl PopupInner {
     fn toggle_inline_preview(&mut self) -> bool {
         if self.preview_active {
             self.preview_user_override = Some(false);
-            self.deactivate_inline_preview(false);
+            self.deactivate_inline_preview(false, true);
             self.revealer.reset();
             self.result_box.clear_fade();
             let raw = self.raw_preview_text();
@@ -3989,15 +4064,23 @@ fn handle_popup_preview_host_event(hwnd: HWND, ev: PreviewHostEvent) {
             let mut should_place = false;
             let mut should_relayout = false;
             if let Ok(mut p) = rc.try_borrow_mut() {
-                if !p.preview_active
-                    || p.mode != PopupMode::Card
-                    || !unsafe { IsWindowVisible(p.hwnd).as_bool() }
-                {
+                if p.mode != PopupMode::Card || !unsafe { IsWindowVisible(p.hwnd).as_bool() } {
                     if let Some(ref mut wv) = p.preview_host {
                         wv.set_visible(false);
                         wv.suspend();
                     }
+                } else if !p.preview_active {
+                    // Pre-warmed while OCR/LLM is running: stay hidden & warm (do NOT suspend
+                    // mid-flight while `running == true` so Frame-0 KaTeX switch is instant!).
+                    let running = p.running;
+                    if let Some(ref mut wv) = p.preview_host {
+                        wv.set_visible(false);
+                        if !running {
+                            wv.suspend();
+                        }
+                    }
                 } else {
+                    let _ = p.stop_fade_in();
                     let running = p.running;
                     p.sync_preview_theme();
                     p.push_preview_content(running, true);
@@ -4064,6 +4147,14 @@ fn handle_popup_preview_host_event(hwnd: HWND, ev: PreviewHostEvent) {
                 if p.preview_active {
                     p.preview_active = false;
                     p.preview_css_height = None;
+                    let fallback = if p.preview_user_override == Some(false) {
+                        RichText::plain(p.raw_preview_text())
+                    } else {
+                        format_popup_rich(&p.result)
+                    };
+                    let ink = p.palette.ink;
+                    p.result_box.set_text_color(ink);
+                    p.result_box.set_rich_text(&fallback);
                     p.result_box.set_visible(true);
                     p.repaint();
                     should_relayout = true;

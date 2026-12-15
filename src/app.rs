@@ -1605,6 +1605,15 @@ impl App {
         self.main_win.set_result_preview_raw("", false);
     }
 
+    fn prepare_main_result_preview_for_job(&mut self, likely_formula: bool) {
+        self.main_result_preview_user_override = None;
+        let prewarm = !self.main_is_word_card
+            && self.preferences.auto_preview_formula
+            && self.webview2_version.is_some()
+            && likely_formula;
+        self.main_win.prepare_result_preview_for_new_job(prewarm);
+    }
+
     fn maybe_auto_preview_main_result(&mut self, raw: &str, streaming: bool) {
         self.main_win.set_result_preview_raw(raw, streaming);
         if self.main_is_word_card || raw.trim().is_empty() {
@@ -1959,7 +1968,8 @@ impl App {
         self.main_favourite = false;
         self.main_is_polish = false;
         self.main_is_word_card = word_card;
-        self.reset_main_result_preview();
+        let likely_formula = !word_card && has_complex_formula_or_table(&source.text);
+        self.prepare_main_result_preview_for_job(likely_formula);
 
         let profile = self.profiles.current();
         self.main_win.with_state(|s| {
@@ -2908,7 +2918,7 @@ impl App {
             s.status_is_success = false;
         });
         if try_vision {
-            self.reset_main_result_preview();
+            self.prepare_main_result_preview_for_job(true);
             self.main_win.with_state(|s| s.result_can_preview = true);
             self.main_win.set_result_compact(false);
             self.main_win.set_result_rich(&RichText::default());
@@ -3792,13 +3802,16 @@ impl App {
                             self.main_win.stream_result_rich(&formatted);
                             self.main_win.set_result_preview_raw("", false);
                         } else {
-                            let rendered = if self.main_result_preview_user_override == Some(false) {
-                                RichText::plain(&partial.text)
-                            } else {
-                                self.format_regular_result(&partial, true)
-                            };
-                            self.main_win.stream_result_rich(&rendered);
                             self.maybe_auto_preview_main_result(&partial.text, true);
+                            if !self.main_win.is_result_preview_active() {
+                                let rendered = if self.main_result_preview_user_override == Some(false)
+                                {
+                                    RichText::plain(&partial.text)
+                                } else {
+                                    self.format_regular_result(&partial, true)
+                                };
+                                self.main_win.stream_result_rich(&rendered);
+                            }
                         }
                         self.set_main_status(&status, false, false);
                     }

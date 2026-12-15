@@ -749,6 +749,38 @@ impl MainWindow {
         })
     }
 
+    /// Prepare the Result preview host for a brand-new translation job: hides and clears
+    /// stale rendered DOM without calling `TrySuspend`, and optionally pre-warms/resumes
+    /// the hidden WebView2 host while OCR/LLM runs so KaTeX renders with zero lag.
+    pub fn prepare_result_preview_for_new_job(&self, prewarm: bool) {
+        MAIN_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(m) = b.as_mut() {
+                    m.state.result_preview_active = false;
+                    m.state.result_has_formula_or_table = false;
+                    m.result_raw_text.clear();
+                    m.result_last_pushed_raw.clear();
+                    m.result_last_streaming = false;
+                    m.result_last_pushed_streaming = false;
+                    m.result_last_push_at = None;
+                    m.clear_preview_flush_timer();
+                    let can_warm = prewarm && m.window_is_visible() && !m.state.settings_open;
+                    if let Some(ref mut wv) = m.result_preview {
+                        wv.set_visible(false);
+                        wv.clear_content();
+                        if can_warm {
+                            wv.resume();
+                        }
+                    } else if can_warm && m.result_preview_failed.is_none() {
+                        let _ = m.ensure_result_preview_host();
+                    }
+                    m.layout();
+                    m.repaint();
+                }
+            }
+        });
+    }
+
     /// Toggle the Source pane between inline WebView2 KaTeX Preview and editable RichEdit source.
     pub fn set_source_preview_active(&self, active: bool) -> Result<(), String> {
         MAIN_INST.with(|c| {
@@ -5655,8 +5687,14 @@ fn handle_inline_preview_event(is_source: bool, ev: PreviewHostEvent) {
                         } else {
                             m.result_preview_ready = true;
                             if !m.result_showing_webview() {
+                                let keep_warm = m.state.translating
+                                    && m.window_is_visible()
+                                    && !m.state.settings_open;
                                 if let Some(ref mut wv) = m.result_preview {
-                                    wv.suspend();
+                                    wv.set_visible(false);
+                                    if !keep_warm {
+                                        wv.suspend();
+                                    }
                                 }
                             }
                         }
