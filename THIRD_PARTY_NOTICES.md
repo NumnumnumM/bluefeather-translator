@@ -8,7 +8,8 @@
 | llama.cpp | b12306，共享 CPU / Vulkan 推理 | [发布页](https://github.com/ggml-org/llama.cpp/releases/tag/b12306)；MIT，见 `licenses/LICENSE-llama.cpp.txt` |
 | Tesseract OCR | 5.5.4，MSYS2 UCRT64 构建 | [发布页](https://github.com/tesseract-ocr/tesseract/releases/tag/5.5.4)；Apache-2.0，许可及依赖说明见 `licenses/ocr/` |
 | tessdata_fast | 4.1.0，英语和简体中文识别数据 | [发布页](https://github.com/tesseract-ocr/tessdata_fast/releases/tag/4.1.0)；Apache-2.0，见 `licenses/ocr/tessdata-LICENSE.txt` |
-| Rust crates (`windows`, `serde`, `serde_json`) | Windows API 绑定与 JSON 序列化（静态编译） | [crates.io](https://crates.io/)；MIT / Apache-2.0 双许可 |
+| Rust crates (`windows`, `windows-core`, `serde`, `serde_json`, `pulldown-cmark`, `webview2-com-sys`) | Windows API / WebView2 绑定、GFM Markdown 解析与 JSON 序列化（静态编译） | [crates.io](https://crates.io/)；MIT / Apache-2.0（`pulldown-cmark`、`webview2-com-sys` 为 MIT） |
+| KaTeX | 0.16.47（WOFF2-only 离线嵌入于 `assets/preview/`，零 CDN 请求），数学公式排版渲染 | [KaTeX](https://github.com/KaTeX/KaTeX)；MIT，见 `assets/preview/LICENSE-KATEX.txt` |
 | LLVM OpenMP / Microsoft VC Runtime | 本地推理及运行库依赖 | 见 `licenses/LICENSE-LLVM-OpenMP` 和 `licenses/LICENSE-Microsoft-VC-Runtime.txt` |
 
 > 注：自 2.0.0 起已全面迁移为原生 Rust + Win32 / Direct2D 架构，不再捆绑 Python、Tcl/Tk 或 PyInstaller 运行时。

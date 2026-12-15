@@ -11,10 +11,11 @@ use crate::core::cloud::{
     cloud_models_url, fetch_cloud_models_with_client, CloudBackend, CloudClientPool,
 };
 use crate::core::config::{
-    cloud_provider_origin, load_display_settings, load_glossary, load_interaction_settings,
-    load_legacy_model_settings, load_preferences, save_display_settings, save_glossary,
-    save_interaction_settings, save_preferences, validate_cloud_settings, DisplaySettings,
-    InteractionSettings, ModelProfile, ModelProfilesStore, ModelSettings, Preferences,
+    app_data_dir, cloud_provider_origin, load_display_settings, load_glossary,
+    load_interaction_settings, load_legacy_model_settings, load_preferences, save_display_settings,
+    save_glossary, save_interaction_settings, save_preferences, validate_cloud_settings,
+    DisplaySettings, InteractionSettings, ModelProfile, ModelProfilesStore, ModelSettings,
+    Preferences,
 };
 use crate::core::diff::render_inline_diff_rich;
 use crate::core::doc_file::{
@@ -27,7 +28,10 @@ use crate::core::languages::{
 };
 use crate::core::local_engine::{app_directory, LocalEngine, MODEL_FILE};
 use crate::core::local_ocr_engine::{LocalOcrEngine, LocalOcrTask, LOCAL_OCR_MAX_EDGE};
-use crate::core::markdown::{has_markdown_syntax, render_translation_markdown};
+use crate::core::markdown::{
+    has_complex_formula_or_table, has_markdown_syntax, render_translation_markdown,
+};
+use crate::core::preview_html::build_render_message_json;
 use crate::core::prompt::{
     build_polish_instruction, build_word_card_prompt_template, build_word_deep_prompt_template,
     compose_effective_prompt, compose_prompt_with_tm_hints, polish_prompt_template, PolishMode,
@@ -60,12 +64,13 @@ use crate::platform::tray::{TrayEvent, TrayIcon};
 use crate::platform::uia::UiaReader;
 use crate::platform::winhttp::ProxyMode;
 use crate::ui::dialogs::{
-    confirm_yes_no, open_aligned_reading, open_cloud_model_picker_dialog, open_compare_dialog,
-    open_glossary_dialog, open_history_dialog, open_interaction_dialog_with_spotlight,
-    open_model_manager_dialog, open_profile_name_dialog, open_prompt_dialog, open_source_editor,
-    open_update_dialog, open_update_mirror_dialog, open_update_status_dialog,
-    open_vocab_review_dialog, pick_gguf_file, pick_image_or_doc_file, show_error, show_info,
-    CompareUpdate, UpdateDialogOutcome, UpdateStatusAction, UpdateStatusKind,
+    confirm_yes_no, open_aligned_reading, open_cloud_model_picker_dialog,
+    open_compare_dialog_with_events, open_glossary_dialog, open_history_dialog,
+    open_interaction_dialog_with_spotlight, open_model_manager_dialog, open_profile_name_dialog,
+    open_prompt_dialog, open_source_editor, open_update_dialog, open_update_mirror_dialog,
+    open_update_status_dialog, open_vocab_review_dialog, pick_gguf_file, pick_image_or_doc_file,
+    show_error, show_info, CompareEvent, CompareUpdate, PreviewDialog, UpdateDialogOutcome,
+    UpdateStatusAction, UpdateStatusKind,
 };
 use crate::ui::main_window::{MainAction, MainViewState, MainWindow, SettingsSection, WM_APP_EVENT};
 use crate::ui::overlay::{
@@ -77,6 +82,10 @@ use crate::ui::snip_pin::{
     copy_bgra_to_clipboard, crop_snapshots_to_bgra, PinnedImage, SnipPinEvent, SnipPinManager,
 };
 use crate::ui::spotlight::{SpotlightBar, SpotlightEvent};
+use crate::ui::webview_preview::{
+    build_embedded_asset_resolver, build_preview_theme_json, detect_webview2_version,
+    is_allowed_external_url, AssetResolver, WebViewEnvHub,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -207,6 +216,7 @@ enum AppEvent {
         ocr_id: u64,
         cursor: POINT,
         ocr_only: bool,
+        is_formula: bool,
         result: Result<String, String>,
     },
     OcrFallbackReady {
@@ -1409,6 +1419,11 @@ struct App {
     popup: SelectionPopup,
     spotlight: SpotlightBar,
     snip_pins: SnipPinManager,
+    webview_env_hub: WebViewEnvHub,
+    preview_asset_resolver: AssetResolver,
+    webview2_version: Option<String>,
+    preview_dialog: Rc<RefCell<Option<PreviewDialog>>>,
+    main_result_preview_user_override: Option<bool>,
     tray: Option<TrayIcon>,
     hotkeys: Option<HotkeyManager>,
     mouse_hook: Option<MouseHook>,
@@ -1545,6 +1560,73 @@ impl App {
         format_regular_markdown(raw, self.preferences.markdown_render_enabled, is_streaming)
     }
 
+    fn preview_dialog_contains_hwnd(&self, hwnd: HWND) -> bool {
+        self.preview_dialog
+            .try_borrow()
+            .ok()
+            .is_some_and(|slot| slot.as_ref().is_some_and(|dlg| dlg.contains_hwnd(hwnd)))
+    }
+
+    fn open_standalone_preview(&self, title: &str, raw_markdown: &str, streaming: bool) {
+        open_standalone_preview_shared(
+            &self.preview_dialog,
+            self.main_win.hwnd(),
+            &self.webview_env_hub,
+            &self.preview_asset_resolver,
+            self.palette,
+            &self.display,
+            title,
+            raw_markdown,
+            streaming,
+        );
+    }
+
+    fn sync_preview_dialog_theme(&self) {
+        if let Ok(slot) = self.preview_dialog.try_borrow() {
+            if let Some(ref dlg) = *slot {
+                let theme_json = build_preview_theme_json(self.palette, &self.display);
+                dlg.set_theme(self.palette, &theme_json);
+            }
+        }
+    }
+
+    fn sync_preview_dialog_display(&self) {
+        if let Ok(slot) = self.preview_dialog.try_borrow() {
+            if let Some(ref dlg) = *slot {
+                let theme_json = build_preview_theme_json(self.palette, &self.display);
+                dlg.set_display(self.display.clone(), &theme_json);
+            }
+        }
+    }
+
+    fn reset_main_result_preview(&mut self) {
+        self.main_result_preview_user_override = None;
+        let _ = self.main_win.set_result_preview_active(false);
+        self.main_win.set_result_preview_raw("", false);
+    }
+
+    fn maybe_auto_preview_main_result(&mut self, raw: &str, streaming: bool) {
+        self.main_win.set_result_preview_raw(raw, streaming);
+        if self.main_is_word_card || raw.trim().is_empty() {
+            let _ = self.main_win.set_result_preview_active(false);
+            return;
+        }
+        if self.main_is_polish
+            && self.polish_diff_enabled
+            && self.main_result_preview_user_override != Some(true)
+        {
+            let _ = self.main_win.set_result_preview_active(false);
+            return;
+        }
+        if self.main_result_preview_user_override.is_none()
+            && self.preferences.auto_preview_formula
+            && self.webview2_version.is_some()
+            && has_complex_formula_or_table(raw)
+        {
+            let _ = self.main_win.set_result_preview_active(true);
+        }
+    }
+
     fn refresh_live_counts(&self) {
         let due = self.history.vocab_srs_stats(now_unix_secs()).due_now;
         let tm_count = self.history.tm_entry_count();
@@ -1564,7 +1646,8 @@ impl App {
                     render_inline_diff_rich(&self.main_source.text, &self.main_result.text);
                 self.main_win.set_result_rich(&diff_rt);
             } else {
-                self.main_win.set_result_rich(&self.main_result);
+                let rendered = self.format_regular_result(&self.main_result, false);
+                self.main_win.set_result_rich(&rendered);
             }
         } else {
             let rendered = self.format_regular_result(&self.main_result, false);
@@ -1797,6 +1880,7 @@ impl App {
         let vocab_due_count = self.history.vocab_srs_stats(now_unix_secs()).due_now;
         let tm_entry_count = self.history.tm_entry_count();
         let polish_diff_enabled = self.polish_diff_enabled;
+        let webview2_version = self.webview2_version.clone();
 
         self.main_win.with_state(|s| {
             s.palette = palette;
@@ -1819,6 +1903,7 @@ impl App {
             s.vocab_due_count = vocab_due_count;
             s.tm_entry_count = tm_entry_count;
             s.polish_diff_enabled = polish_diff_enabled;
+            s.webview2_version = webview2_version;
         });
         if let Some(ref tray) = self.tray {
             tray.set_startup_enabled(startup_en);
@@ -1867,6 +1952,7 @@ impl App {
         self.main_favourite = false;
         self.main_is_polish = false;
         self.main_is_word_card = word_card;
+        self.reset_main_result_preview();
 
         let profile = self.profiles.current();
         self.main_win.with_state(|s| {
@@ -1874,6 +1960,7 @@ impl App {
             s.has_result = false;
             s.has_segments = false;
             s.is_polish_result = false;
+            s.result_can_preview = !word_card;
             s.is_favourite = false;
             s.result_badge.clear();
             s.glossary_hits = hits;
@@ -1939,6 +2026,7 @@ impl App {
         self.main_favourite = false;
         self.main_is_polish = true;
         self.main_is_word_card = false;
+        self.reset_main_result_preview();
 
         let profile = self.profiles.current();
         self.main_win.with_state(|s| {
@@ -1946,6 +2034,7 @@ impl App {
             s.has_result = false;
             s.has_segments = false;
             s.is_polish_result = false;
+            s.result_can_preview = true;
             s.is_favourite = false;
             s.result_badge.clear();
             s.glossary_hits = 0;
@@ -1999,6 +2088,7 @@ impl App {
         self.main_favourite = false;
         self.main_is_polish = false;
         self.main_is_word_card = false;
+        self.reset_main_result_preview();
 
         let profile = self.profiles.current();
         let lang_lbl = language_label(&back_target).unwrap_or("原文语言");
@@ -2007,6 +2097,7 @@ impl App {
             s.has_result = false;
             s.has_segments = false;
             s.is_polish_result = false;
+            s.result_can_preview = true;
             s.is_favourite = false;
             s.result_badge.clear();
             s.status_text = format!("正在回译校验为{lang_lbl}…");
@@ -2354,6 +2445,7 @@ impl App {
                         ocr_id,
                         cursor,
                         ocr_only: true,
+                        is_formula: false,
                         result,
                     });
                 });
@@ -2681,6 +2773,7 @@ impl App {
                 ocr_id,
                 cursor,
                 ocr_only: true,
+                is_formula: false,
                 result,
             });
         });
@@ -2739,6 +2832,7 @@ impl App {
                 ocr_id,
                 cursor,
                 ocr_only: true,
+                is_formula: true,
                 result,
             });
         });
@@ -2807,6 +2901,8 @@ impl App {
             s.status_is_success = false;
         });
         if try_vision {
+            self.reset_main_result_preview();
+            self.main_win.with_state(|s| s.result_can_preview = true);
             self.main_win.set_result_compact(false);
             self.main_win.set_result_rich(&RichText::default());
         }
@@ -3085,11 +3181,18 @@ impl App {
         let last_selected_cb = Arc::clone(&last_selected);
 
         let owner = self.visible_modal_owner();
+        let preview_slot_cb = Rc::clone(&self.preview_dialog);
+        let preview_main_hwnd = self.main_win.hwnd();
+        let preview_hub_cb = self.webview_env_hub.clone();
+        let preview_resolver_cb = Arc::clone(&self.preview_asset_resolver);
+        let preview_palette_cb = self.palette;
+        let preview_display_cb = self.display.clone();
+
         self.compare_review_open = true;
         unsafe {
             let _ = KillTimer(self.main_win.hwnd(), TIMER_IDLE_UNLOAD);
         }
-        let adopted = open_compare_dialog(
+        let adopted = open_compare_dialog_with_events(
             owner,
             &source_text,
             &active_name,
@@ -3212,6 +3315,24 @@ impl App {
                     }
                 });
             },
+            move |cev| match cev {
+                CompareEvent::OpenPreview {
+                    title,
+                    raw_markdown,
+                } => {
+                    open_standalone_preview_shared(
+                        &preview_slot_cb,
+                        preview_main_hwnd,
+                        &preview_hub_cb,
+                        &preview_resolver_cb,
+                        preview_palette_cb,
+                        &preview_display_cb,
+                        &title,
+                        &raw_markdown,
+                        false,
+                    );
+                }
+            },
         );
 
         // Restore active local engine model preference if compare switched local models
@@ -3237,23 +3358,32 @@ impl App {
             if from_popup {
                 let _ = copy_formatted_text(self.popup.hwnd(), &rt);
                 let display = self.format_regular_result(&rt, false);
-                self.popup
-                    .complete(&display, false, "已采用复核", false, None);
+                self.popup.complete_with_raw(
+                    &display,
+                    &rt.text,
+                    false,
+                    "已采用复核",
+                    false,
+                    None,
+                );
             } else {
                 self.main_is_polish = false;
                 self.main_is_word_card = false;
+                self.reset_main_result_preview();
                 self.main_result = rt.clone();
                 let display = self.format_regular_result(&rt, false);
                 self.main_win.set_result_compact(false);
                 self.main_win.set_result_rich(&display);
                 self.main_win.with_state(|s| {
                     s.has_result = !rt.text.is_empty();
+                    s.result_can_preview = !rt.text.is_empty();
                     s.is_polish_result = false;
                     s.result_badge = "已采用复核译文".into();
                     s.status_text = "已采用复核译文。".into();
                     s.status_is_error = false;
                     s.status_is_success = true;
                 });
+                self.maybe_auto_preview_main_result(&rt.text, false);
             }
         }
     }
@@ -3313,6 +3443,7 @@ impl App {
                         && !self.popup.contains_hwnd(fg_hwnd)
                         && !self.snip_pins.contains_hwnd(fg_hwnd)
                         && !self.spotlight.contains_hwnd(fg_hwnd)
+                        && !self.preview_dialog_contains_hwnd(fg_hwnd)
                     {
                         self.cancel_popup_job();
                         self.popup.dismiss();
@@ -3382,6 +3513,7 @@ impl App {
                 ocr_id,
                 cursor,
                 ocr_only,
+                is_formula,
                 result,
             } => {
                 let is_active = self.ocr_job.as_ref().is_some_and(|j| j.id == ocr_id);
@@ -3392,17 +3524,25 @@ impl App {
                 match result {
                     Ok(text) => {
                         if ocr_only {
-                            let rt = RichText::plain(text);
-                            let copied_ok = copy_formatted_text(self.main_win.hwnd(), &rt).is_ok();
-                            let chars = rt.text.chars().count();
-                            let heading = if copied_ok {
+                            let raw_rt = RichText::plain(text);
+                            let copied_ok =
+                                copy_formatted_text(self.main_win.hwnd(), &raw_rt).is_ok();
+                            let chars = raw_rt.text.chars().count();
+                            let heading = if is_formula {
+                                if copied_ok {
+                                    "公式识别 (LaTeX · 已复制)"
+                                } else {
+                                    "公式识别 (LaTeX)"
+                                }
+                            } else if copied_ok {
                                 "截屏识字（已复制）"
                             } else {
                                 "截屏识字"
                             };
+                            let display_rt = self.format_regular_result(&raw_rt, false);
                             self.popup_is_screenshot = false;
                             self.popup.start_card(
-                                rt.clone(),
+                                raw_rt.clone(),
                                 0,
                                 cursor.x,
                                 cursor.y,
@@ -3411,8 +3551,9 @@ impl App {
                                 false,
                                 false,
                             );
-                            self.popup.complete(
-                                &rt,
+                            self.popup.complete_with_raw(
+                                &display_rt,
+                                &raw_rt.text,
                                 false,
                                 &format!("{chars} 字"),
                                 false,
@@ -3530,8 +3671,15 @@ impl App {
                         false,
                         false,
                     );
-                    self.popup
-                        .complete(&translated, false, "已复制", false, Some("原地替换（已复制）"));
+                    let display = self.format_regular_result(&translated, false);
+                    self.popup.complete_with_raw(
+                        &display,
+                        &translated.text,
+                        false,
+                        "已复制",
+                        false,
+                        Some("原地替换（已复制）"),
+                    );
                     self.popup.update_waiting(&msg);
                 }
             },
@@ -3635,29 +3783,28 @@ impl App {
                             let (_, formatted) =
                                 format_word_card_rich(&self.main_source.text, &partial.text, true, true);
                             self.main_win.stream_result_rich(&formatted);
-                        } else if origin.polish_mode().is_none() {
+                            self.main_win.set_result_preview_raw("", false);
+                        } else {
                             let rendered = self.format_regular_result(&partial, true);
                             self.main_win.stream_result_rich(&rendered);
-                        } else {
-                            self.main_win.stream_result_rich(&partial);
+                            self.maybe_auto_preview_main_result(&partial.text, true);
                         }
                         self.set_main_status(&status, false, false);
                     }
                 } else if origin.is_spotlight() {
                     if self.spotlight_job.as_ref().is_some_and(|j| j.id == id) {
                         let rendered = self.format_regular_result(&partial, true);
-                        self.spotlight.set_streaming_text(&rendered);
+                        self.spotlight
+                            .set_streaming_text_with_raw(&rendered, &partial.text);
                     }
                 } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
-                    let rendered = if !origin.is_word_card()
-                        && !origin.is_word_card_deep()
-                        && origin.polish_mode().is_none()
-                    {
-                        self.format_regular_result(&partial, true)
+                    if !origin.is_word_card() && !origin.is_word_card_deep() {
+                        let rendered = self.format_regular_result(&partial, true);
+                        self.popup
+                            .update_progress_with_raw(&rendered, &partial.text, &status);
                     } else {
-                        partial
-                    };
-                    self.popup.update_progress(&rendered, &status);
+                        self.popup.update_progress(&partial, &status);
+                    }
                 }
             }
             AppEvent::TranslateProgress {
@@ -3670,26 +3817,21 @@ impl App {
                 let status = format!("正在翻译第 {done}/{total} 段…");
                 if origin.is_main() {
                     if self.main_job.as_ref().is_some_and(|j| j.id == id) {
-                        let rendered = if origin.polish_mode().is_none() {
-                            self.format_regular_result(&partial, true)
-                        } else {
-                            partial
-                        };
+                        let rendered = self.format_regular_result(&partial, true);
                         self.main_win.stream_result_rich(&rendered);
+                        self.maybe_auto_preview_main_result(&partial.text, true);
                         self.set_main_status(&status, false, false);
                     }
                 } else if origin.is_spotlight() {
                     if self.spotlight_job.as_ref().is_some_and(|j| j.id == id) {
                         let rendered = self.format_regular_result(&partial, true);
-                        self.spotlight.set_streaming_text(&rendered);
+                        self.spotlight
+                            .set_streaming_text_with_raw(&rendered, &partial.text);
                     }
                 } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
-                    let rendered = if origin.polish_mode().is_none() {
-                        self.format_regular_result(&partial, true)
-                    } else {
-                        partial
-                    };
-                    self.popup.update_progress(&rendered, &status);
+                    let rendered = self.format_regular_result(&partial, true);
+                    self.popup
+                        .update_progress_with_raw(&rendered, &partial.text, &status);
                 }
             }
             AppEvent::TranslateDone {
@@ -3745,7 +3887,7 @@ impl App {
                         let shown = if self.polish_diff_enabled {
                             diff_rt
                         } else {
-                            result.clone()
+                            self.format_regular_result(&result, false)
                         };
                         (result.clone(), shown, Some(summary))
                     } else {
@@ -3805,18 +3947,22 @@ impl App {
                     };
                     let is_fav = self.main_favourite;
                     let diff_on = self.polish_diff_enabled;
+                    let can_preview = !self.main_is_word_card && !self.main_result.text.is_empty();
                     self.main_win.with_state(|s| {
                         s.translating = false;
                         s.has_result = !self.main_result.text.is_empty();
                         s.has_segments = has_segs;
                         s.is_polish_result = is_polish;
                         s.polish_diff_enabled = diff_on;
+                        s.result_can_preview = can_preview;
                         s.is_favourite = is_fav;
                         s.result_badge = result_badge;
                         s.status_text = status_text;
                         s.status_is_error = false;
                         s.status_is_success = true;
                     });
+                    let final_raw = self.main_result.text.clone();
+                    self.maybe_auto_preview_main_result(&final_raw, false);
                 } else if origin.is_spotlight() {
                     if !self.spotlight_job.as_ref().is_some_and(|j| j.id == id) {
                         return;
@@ -3824,8 +3970,12 @@ impl App {
                     self.spotlight_job = None;
                     let rendered = self.format_regular_result(&result, false);
                     let single_word = is_word(&source.text);
-                    self.spotlight
-                        .set_result_rich(&rendered, elapsed_ms, single_word);
+                    self.spotlight.set_result_rich_with_raw(
+                        &rendered,
+                        &result.text,
+                        elapsed_ms,
+                        single_word,
+                    );
                 } else if origin == JobOrigin::Replace {
                     if !self.popup_job.as_ref().is_some_and(|j| j.id == id) {
                         return;
@@ -3881,17 +4031,22 @@ impl App {
                     } else {
                         None
                     };
-                    let display_result = if !origin.is_word_card()
-                        && !origin.is_word_card_deep()
-                        && origin.polish_mode().is_none()
-                    {
-                        self.format_regular_result(&result, false)
-                    } else {
-                        result
-                    };
+                    let is_wc = origin.is_word_card() || origin.is_word_card_deep();
                     self.popup.set_favourite_state(self.popup_favourite);
-                    self.popup
-                        .complete(&display_result, false, &popup_badge, has_segs, heading);
+                    if is_wc {
+                        self.popup
+                            .complete(&result, false, &popup_badge, has_segs, heading);
+                    } else {
+                        let display_result = self.format_regular_result(&result, false);
+                        self.popup.complete_with_raw(
+                            &display_result,
+                            &result.text,
+                            false,
+                            &popup_badge,
+                            has_segs,
+                            heading,
+                        );
+                    }
                 }
             }
             AppEvent::TranslateCancelled { id, origin } => {
@@ -4194,6 +4349,7 @@ impl App {
                 self.main_favourite = false;
                 self.main_is_polish = false;
                 self.main_is_word_card = false;
+                self.reset_main_result_preview();
                 self.main_win.set_source_text("");
                 self.main_win.set_result_compact(false);
                 self.main_win.set_result_rich(&RichText::default());
@@ -4202,6 +4358,7 @@ impl App {
                     s.has_result = false;
                     s.has_segments = false;
                     s.is_polish_result = false;
+                    s.result_can_preview = false;
                     s.is_favourite = false;
                     s.result_badge.clear();
                     s.glossary_hits = 0;
@@ -4223,6 +4380,7 @@ impl App {
                 self.main_favourite = false;
                 self.main_is_polish = false;
                 self.main_is_word_card = false;
+                self.reset_main_result_preview();
                 self.main_win.set_source_text(&next_src);
                 self.main_win.set_result_compact(false);
                 self.main_win.set_result_rich(&RichText::default());
@@ -4231,6 +4389,7 @@ impl App {
                     s.has_result = false;
                     s.has_segments = false;
                     s.is_polish_result = false;
+                    s.result_can_preview = false;
                     s.is_favourite = false;
                     s.result_badge.clear();
                     s.status_text = "已将译文互换至原文框，按 Ctrl+Enter 即可重新翻译或润色。".into();
@@ -4246,8 +4405,16 @@ impl App {
             MainAction::TogglePolishDiff => {
                 self.polish_diff_enabled = !self.polish_diff_enabled;
                 let on = self.polish_diff_enabled;
+                if on && self.main_win.is_result_preview_active() {
+                    self.main_result_preview_user_override = Some(false);
+                    let _ = self.main_win.set_result_preview_active(false);
+                }
                 self.main_win.with_state(|s| s.polish_diff_enabled = on);
                 self.refresh_main_result_display();
+                if !on {
+                    let raw = self.main_result.text.clone();
+                    self.maybe_auto_preview_main_result(&raw, false);
+                }
             }
             MainAction::CompareReview => self.open_compare_review(false),
             MainAction::OpenHistory => {
@@ -4562,6 +4729,7 @@ impl App {
                 let _ = save_display_settings(&self.display, None);
                 self.popup.update_display_settings(next.clone());
                 self.spotlight.update_display_settings(next);
+                self.sync_preview_dialog_display();
                 self.sync_main_view();
             }
             MainAction::ToggleMarkdownRender => {
@@ -4569,6 +4737,47 @@ impl App {
                 let _ = save_preferences(&self.preferences, None);
                 self.sync_main_view();
                 self.refresh_main_result_display();
+                self.popup
+                    .refresh_markdown_render(self.preferences.markdown_render_enabled);
+                self.spotlight
+                    .refresh_markdown_render(self.preferences.markdown_render_enabled);
+            }
+            MainAction::ToggleAutoPreviewFormula => {
+                self.preferences.auto_preview_formula = !self.preferences.auto_preview_formula;
+                let _ = save_preferences(&self.preferences, None);
+                self.sync_main_view();
+            }
+            MainAction::ToggleResultPreview => {
+                let next = !self.main_win.is_result_preview_active();
+                self.main_result_preview_user_override = Some(next);
+                if let Err(hint) = self.main_win.set_result_preview_active(next) {
+                    self.set_main_status(&hint, false, false);
+                }
+            }
+            MainAction::ToggleSourcePreview => {
+                let next = !self.main_win.is_source_preview_active();
+                if let Err(hint) = self.main_win.set_source_preview_active(next) {
+                    self.set_main_status(&hint, false, false);
+                }
+            }
+            MainAction::PreviewCopyText(text) => {
+                if !text.is_empty()
+                    && copy_formatted_text(self.main_win.hwnd(), &RichText::plain(&text)).is_ok()
+                {
+                    self.main_win.with_state(|s| s.copied_feedback = true);
+                    self.set_main_status("已复制选中内容到剪贴板。", false, true);
+                    unsafe {
+                        let _ = SetTimer(
+                            self.main_win.hwnd(),
+                            TIMER_MAIN_COPY_FEEDBACK,
+                            1600,
+                            None,
+                        );
+                    }
+                }
+            }
+            MainAction::PreviewFallbackHint(msg) => {
+                self.set_main_status(&msg, false, false);
             }
             MainAction::SetThemeMode(mode) => {
                 let normalized = match mode.as_str() {
@@ -4584,6 +4793,7 @@ impl App {
                 self.popup.update_theme(self.palette);
                 self.spotlight.update_palette(self.palette);
                 self.snip_pins.update_palette(self.palette);
+                self.sync_preview_dialog_theme();
                 self.sync_main_view();
             }
             MainAction::SetSpeechRate(rate) => {
@@ -4879,6 +5089,7 @@ impl App {
                     self.popup.update_theme(self.palette);
                     self.spotlight.update_palette(self.palette);
                     self.snip_pins.update_palette(self.palette);
+                    self.sync_preview_dialog_theme();
                     self.sync_main_view();
                 }
             }
@@ -5273,6 +5484,12 @@ impl App {
                     );
                 }
             }
+            PopupAction::OpenPreview {
+                title,
+                raw_markdown,
+            } => {
+                self.open_standalone_preview(&title, &raw_markdown, false);
+            }
         }
     }
 
@@ -5375,8 +5592,14 @@ impl App {
                 self.popup.set_speaking_state(false);
                 self.popup.set_pinned(true);
                 let display = self.format_regular_result(&result, false);
-                self.popup
-                    .complete(&display, false, "已固定", false, Some("译文"));
+                self.popup.complete_with_raw(
+                    &display,
+                    &result.text,
+                    false,
+                    "已固定",
+                    false,
+                    Some("译文"),
+                );
             }
             SpotlightEvent::OpenInMain {
                 source,
@@ -5394,17 +5617,10 @@ impl App {
                 self.main_favourite = false;
                 self.main_is_polish = false;
                 self.main_is_word_card = false;
+                self.reset_main_result_preview();
                 self.main_win.set_source_text(&source);
                 self.main_win.set_result_compact(false);
-                let display = if !result.spans.is_empty() {
-                    if self.preferences.markdown_render_enabled {
-                        result
-                    } else {
-                        RichText::plain(&result.text)
-                    }
-                } else {
-                    self.format_regular_result(&self.main_result, false)
-                };
+                let display = self.format_regular_result(&self.main_result, false);
                 self.main_win.set_result_rich(&display);
                 let lang_name = language_label(&target).unwrap_or("译文");
                 let has_res = !self.main_result.text.is_empty();
@@ -5414,12 +5630,15 @@ impl App {
                     s.has_result = has_res;
                     s.has_segments = false;
                     s.is_polish_result = false;
+                    s.result_can_preview = has_res;
                     s.is_favourite = false;
                     s.result_badge = format!("{lang_name} · 聚光灯");
                     s.status_text = "已从聚光灯快译载入。".into();
                     s.status_is_error = false;
                     s.status_is_success = true;
                 });
+                let final_raw = self.main_result.text.clone();
+                self.maybe_auto_preview_main_result(&final_raw, false);
                 self.main_win.show(self.preferences.maximized);
             }
             SpotlightEvent::OpenWordCard { word, target } => {
@@ -5454,6 +5673,10 @@ impl App {
                         self.spotlight.set_speaking_state(true);
                     }
                 }
+            }
+            SpotlightEvent::OpenPreview { raw_markdown } => {
+                self.spotlight.hide();
+                self.open_standalone_preview("聚光灯快译 · 预览", &raw_markdown, false);
             }
             SpotlightEvent::Hidden => {
                 self.cancel_spotlight_job();
@@ -5600,6 +5823,7 @@ impl App {
                     && !self.snip_pins.contains_point(x, y)
                     && !self.snip_pins.contains_hwnd(pt_hwnd)
                     && !self.spotlight.contains_hwnd(pt_hwnd)
+                    && !self.preview_dialog_contains_hwnd(pt_hwnd)
                 {
                     self.cancel_popup_job();
                     self.popup.dismiss();
@@ -5629,6 +5853,7 @@ impl App {
         self.main_favourite = rec.favourite;
         self.main_is_polish = false;
         self.main_is_word_card = false;
+        self.reset_main_result_preview();
         self.target_code = rec.target.clone();
 
         self.main_win.set_source_text(&rec.source.text);
@@ -5636,19 +5861,23 @@ impl App {
         let display = self.format_regular_result(&rec.result, false);
         self.main_win.set_result_rich(&display);
         let lang_name = language_label(&rec.target).unwrap_or("译文");
+        let has_res = !rec.result.text.is_empty();
         self.main_win.with_state(|s| {
             s.settings_open = false;
             s.target_code = rec.target;
             s.translating = false;
-            s.has_result = !rec.result.text.is_empty();
+            s.has_result = has_res;
             s.has_segments = rec.segments.len() > 1;
             s.is_polish_result = false;
+            s.result_can_preview = has_res;
             s.is_favourite = rec.favourite;
             s.result_badge = format!("{lang_name} · 历史回填");
             s.status_text = "已从历史记录载入。".into();
             s.status_is_error = false;
             s.status_is_success = true;
         });
+        let raw_hist = rec.result.text;
+        self.maybe_auto_preview_main_result(&raw_hist, false);
     }
 
     fn flush_pending_geom(&mut self) {
@@ -5691,6 +5920,12 @@ impl App {
         self.popup.close_all_pinned();
         self.popup.dismiss();
         self.snip_pins.close_all();
+        if let Ok(mut slot) = self.preview_dialog.try_borrow_mut() {
+            if let Some(dlg) = slot.take() {
+                dlg.destroy();
+            }
+        }
+        self.main_win.destroy_previews();
         self.main_win.hide();
         self.speech.stop();
         self.mouse_hook.take();
@@ -5786,8 +6021,73 @@ fn should_hijack_ctrl_v_as_image_ocr(settings_open: bool, clipboard_has_text: bo
     !settings_open && !clipboard_has_text
 }
 
+#[allow(clippy::too_many_arguments)]
+fn open_standalone_preview_shared(
+    slot: &Rc<RefCell<Option<PreviewDialog>>>,
+    clipboard_owner_hwnd: HWND,
+    env_hub: &WebViewEnvHub,
+    asset_resolver: &AssetResolver,
+    palette: Palette,
+    display: &DisplaySettings,
+    title: &str,
+    raw_markdown: &str,
+    streaming: bool,
+) {
+    let mut created_now = false;
+    {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return;
+        };
+        if guard.is_none() {
+            let owner_raw = clipboard_owner_hwnd.0 as isize;
+            let on_copy: Box<dyn Fn(&str)> = Box::new(move |raw: &str| {
+                let _ = copy_formatted_text(HWND(owner_raw as _), &RichText::plain(raw));
+            });
+            let on_url: Box<dyn Fn(&str)> = Box::new(|url: &str| {
+                if is_allowed_external_url(url) {
+                    let _ = open_shell_target(url);
+                }
+            });
+            match PreviewDialog::new(
+                windows::Win32::Foundation::HINSTANCE::default(),
+                env_hub.clone(),
+                Arc::clone(asset_resolver),
+                palette,
+                display.clone(),
+                on_copy,
+                on_url,
+            ) {
+                Ok(dlg) => {
+                    *guard = Some(dlg);
+                    created_now = true;
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
+    let render_json = build_render_message_json(raw_markdown, streaming);
+    let fallback_rich = if has_markdown_syntax(raw_markdown) {
+        render_translation_markdown(raw_markdown, streaming)
+    } else {
+        RichText::plain(raw_markdown)
+    };
+    let theme_json = build_preview_theme_json(palette, display);
+    if let Ok(guard) = slot.try_borrow() {
+        if let Some(ref dlg) = *guard {
+            if created_now {
+                dlg.set_theme(palette, &theme_json);
+            }
+            dlg.open_or_update(title, raw_markdown, &render_json, &fallback_rich, streaming);
+        }
+    }
+}
+
 fn format_regular_markdown(raw: &RichText, enabled: bool, is_streaming: bool) -> RichText {
-    if enabled && raw.spans.is_empty() && (is_streaming || has_markdown_syntax(&raw.text)) {
+    if !enabled {
+        return raw.clone();
+    }
+    if has_markdown_syntax(&raw.text) || (is_streaming && raw.spans.is_empty()) {
         render_translation_markdown(&raw.text, is_streaming)
     } else {
         raw.clone()
@@ -5880,6 +6180,12 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         has_segments: false,
         is_polish_result: false,
         polish_diff_enabled: true,
+        result_can_preview: false,
+        result_preview_active: false,
+        result_has_formula_or_table: false,
+        source_preview_active: false,
+        source_has_formula_or_table: false,
+        webview2_version: detect_webview2_version(),
         is_favourite: false,
         copied_feedback: false,
         source_chars: 0,
@@ -5913,6 +6219,11 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let engine_for_end = Arc::clone(&engine);
     let ocr_vl_for_end = Arc::clone(&ocr_vl_engine);
     let cloud_for_end = Arc::clone(&cloud_pool);
+    let webview_env_hub = WebViewEnvHub::new(app_data_dir().join("webview2"));
+    let preview_asset_resolver = build_embedded_asset_resolver();
+    let webview2_version = initial_view.webview2_version.clone();
+    let preview_dialog: Rc<RefCell<Option<PreviewDialog>>> = Rc::new(RefCell::new(None));
+
     let main_win = MainWindow::create(initial_view, move |act| {
         if matches!(act, MainAction::DrainAppEvents) {
             if let Some(ref f) = *drain_for_wnd.borrow() {
@@ -5932,6 +6243,10 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
             bridge_main.send(AppEvent::Main(act));
         }
     })?;
+    main_win.attach_webview_runtime(
+        webview_env_hub.clone(),
+        Arc::clone(&preview_asset_resolver),
+    );
     bridge.attach_hwnd(main_win.hwnd());
 
     let bridge_popup = bridge.clone();
@@ -6026,6 +6341,11 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         popup,
         spotlight,
         snip_pins,
+        webview_env_hub,
+        preview_asset_resolver,
+        webview2_version,
+        preview_dialog,
+        main_result_preview_user_override: None,
         tray,
         hotkeys,
         mouse_hook,
@@ -6350,5 +6670,36 @@ mod tests {
         // Disabled flag preserves raw text untouched
         let disabled = format_regular_markdown(&partial_bold, false, true);
         assert_eq!(disabled.text, "Hello **wor");
+    }
+
+    #[test]
+    fn format_regular_markdown_renders_markdown_and_latex_even_when_uia_spans_attached() {
+        use crate::core::rich_text::{InlineStyle, StyleSpan};
+
+        // UIA selection capture often attaches BOLD/ITALIC spans; Markdown/LaTeX must still render
+        let with_uia_md = RichText::new(
+            "公式 $E = mc^2$ 与 **加粗**",
+            vec![StyleSpan {
+                start: 0,
+                end: 6,
+                styles: InlineStyle::BOLD,
+            }],
+        );
+        let rendered = format_regular_markdown(&with_uia_md, true, false);
+        assert!(rendered.text.contains("E = mc2") || rendered.text.contains("E = mc²"));
+        assert!(!rendered.text.contains("**"));
+        assert!(rendered.spans.iter().any(|s| s.styles.contains(InlineStyle::MATH)));
+
+        // Non-Markdown UIA plain text still preserves its original UIA spans untouched
+        let plain_uia = RichText::new(
+            "Price is $50 to $80.",
+            vec![StyleSpan {
+                start: 0,
+                end: 5,
+                styles: InlineStyle::BOLD,
+            }],
+        );
+        let preserved = format_regular_markdown(&plain_uia, true, false);
+        assert_eq!(preserved, plain_uia);
     }
 }

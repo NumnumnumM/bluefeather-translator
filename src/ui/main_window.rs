@@ -9,6 +9,8 @@ use crate::core::config::{
 use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::core::local_engine::MODEL_FILE;
+use crate::core::markdown::has_complex_formula_or_table;
+use crate::core::preview_html::build_render_message_json;
 use crate::core::prompt::{TranslationTone, POLISH_CHOICES, TONE_CHOICES};
 use crate::core::updater::UPDATE_MIRROR_PRESETS;
 use crate::core::{APP_VERSION, COMPONENTS, CONTACT_EMAIL, PRODUCT_NAME};
@@ -20,6 +22,10 @@ use crate::ui::d2d::{BtnStyle, Canvas, CaptionBtnKind, D2dSurface, HitBox, IconK
 use crate::ui::dialogs::short_mirror_label;
 use crate::ui::palette::{blend_rgb, Palette};
 use crate::ui::richedit::{RichEditBox, StreamRevealer};
+use crate::ui::webview_preview::{
+    build_preview_theme_json_with_bg, detect_webview2_version, AssetResolver, PreviewHostEvent,
+    WebViewEnvHub, WebViewPreviewHost, WEBVIEW2_DOWNLOAD_URL,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -59,8 +65,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
     WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFONT,
-    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_TABSTOP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
 };
 
 pub const WM_APP_EVENT: u32 = WM_APP + 1;
@@ -74,8 +80,10 @@ const EN_CHANGE: u16 = 0x0300;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const TIMER_MAIN_TOOLTIP: usize = 2001;
 const TIMER_MAIN_ANIM: usize = 2002;
+const TIMER_PREVIEW_FLUSH: usize = 2003;
 const TOOLTIP_DELAY_MS: u32 = 400;
 const ANIM_TICK_MS: u32 = 16;
+const PREVIEW_STREAM_THROTTLE_MS: u64 = 55;
 const HOVER_FADE_SECS: f32 = 0.12;
 const TOGGLE_SLIDE_SECS: f32 = 0.16;
 
@@ -158,6 +166,11 @@ pub enum MainAction {
     EditGlossary,
     UpdateDisplay(DisplaySettings),
     ToggleMarkdownRender,
+    ToggleAutoPreviewFormula,
+    ToggleResultPreview,
+    ToggleSourcePreview,
+    PreviewCopyText(String),
+    PreviewFallbackHint(String),
     SetThemeMode(String),
     SetSpeechRate(String),
     CheckUpdate,
@@ -209,12 +222,14 @@ enum MainHit {
     HistoryBtn,
     SettingsBtn,
     PolishBtn,
+    SourcePreviewBtn,
     ClearSourceBtn,
     EditSourceBtn,
     SpeakSourceBtn,
     SwapBtn,
     BackTranslateBtn,
     PolishDiffBtn,
+    ResultPreviewBtn,
     FavBtn,
     CopyBtn,
     ScreenshotBtn,
@@ -267,6 +282,8 @@ enum MainHit {
     ThemeLight,
     ThemeDark,
     ToggleMarkdownRender,
+    ToggleAutoPreviewFormula,
+    DownloadWebView2Btn,
     // Settings: Interaction
     EditRulesBtn,
     TogglePopup,
@@ -322,6 +339,12 @@ pub struct MainViewState {
     pub has_segments: bool,
     pub is_polish_result: bool,
     pub polish_diff_enabled: bool,
+    pub result_can_preview: bool,
+    pub result_preview_active: bool,
+    pub result_has_formula_or_table: bool,
+    pub source_preview_active: bool,
+    pub source_has_formula_or_table: bool,
+    pub webview2_version: Option<String>,
     pub is_favourite: bool,
     pub copied_feedback: bool,
     pub source_chars: usize,
@@ -355,6 +378,22 @@ struct MainInner {
     source_box: RichEditBox,
     result_box: RichEditBox,
     result_revealer: StreamRevealer,
+    // Inline lazy WebView2 preview hosts (zero overhead until toggled or auto-previewed)
+    webview_env_hub: Option<WebViewEnvHub>,
+    preview_asset_resolver: Option<AssetResolver>,
+    result_preview: Option<WebViewPreviewHost>,
+    result_preview_ready: bool,
+    result_preview_failed: Option<String>,
+    result_raw_text: String,
+    result_last_streaming: bool,
+    result_last_pushed_raw: String,
+    result_last_pushed_streaming: bool,
+    result_last_push_at: Option<Instant>,
+    result_flush_pending: bool,
+    source_preview: Option<WebViewPreviewHost>,
+    source_preview_ready: bool,
+    source_preview_failed: Option<String>,
+    source_last_pushed_raw: String,
     // Native single-line Edit controls shown only inside Settings -> Model -> Cloud
     cloud_url_edit: HWND,
     cloud_model_edit: HWND,
@@ -557,6 +596,21 @@ impl MainWindow {
             source_box,
             result_box,
             result_revealer: StreamRevealer::new(),
+            webview_env_hub: None,
+            preview_asset_resolver: None,
+            result_preview: None,
+            result_preview_ready: false,
+            result_preview_failed: None,
+            result_raw_text: String::new(),
+            result_last_streaming: false,
+            result_last_pushed_raw: String::new(),
+            result_last_pushed_streaming: false,
+            result_last_push_at: None,
+            result_flush_pending: false,
+            source_preview: None,
+            source_preview_ready: false,
+            source_preview_failed: None,
+            source_last_pushed_raw: String::new(),
             cloud_url_edit,
             cloud_model_edit,
             cloud_key_edit,
@@ -591,6 +645,117 @@ impl MainWindow {
 
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// Attach the app's shared lazy WebView2 environment hub and embedded offline asset resolver.
+    pub fn attach_webview_runtime(&self, env_hub: WebViewEnvHub, asset_resolver: AssetResolver) {
+        MAIN_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(m) = b.as_mut() {
+                    m.webview_env_hub = Some(env_hub);
+                    m.preview_asset_resolver = Some(asset_resolver);
+                }
+            }
+        });
+    }
+
+    /// Cleanly close any lazily-created inline WebView2 preview hosts on application exit.
+    pub fn destroy_previews(&self) {
+        MAIN_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(m) = b.as_mut() {
+                    m.clear_preview_flush_timer();
+                    if let Some(mut wv) = m.result_preview.take() {
+                        wv.close();
+                    }
+                    if let Some(mut wv) = m.source_preview.take() {
+                        wv.close();
+                    }
+                    m.result_preview_ready = false;
+                    m.source_preview_ready = false;
+                    m.state.result_preview_active = false;
+                    m.state.source_preview_active = false;
+                }
+            }
+        });
+    }
+
+    pub fn is_result_preview_active(&self) -> bool {
+        MAIN_INST.with(|c| {
+            c.try_borrow()
+                .ok()
+                .is_some_and(|b| b.as_ref().is_some_and(|m| m.state.result_preview_active))
+        })
+    }
+
+    pub fn is_source_preview_active(&self) -> bool {
+        MAIN_INST.with(|c| {
+            c.try_borrow()
+                .ok()
+                .is_some_and(|b| b.as_ref().is_some_and(|m| m.state.source_preview_active))
+        })
+    }
+
+    /// Update the verbatim raw Markdown/LaTeX snapshot backing the Result pane's inline Preview.
+    /// Throttles WebView2 IPC during streaming (~55 ms) and flushes immediately on completion.
+    pub fn set_result_preview_raw(&self, raw: &str, streaming: bool) {
+        MAIN_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(m) = b.as_mut() {
+                    m.result_raw_text = raw.to_string();
+                    m.result_last_streaming = streaming;
+                    let has_complex = has_complex_formula_or_table(raw);
+                    let changed_flag = m.state.result_has_formula_or_table != has_complex;
+                    m.state.result_has_formula_or_table = has_complex;
+                    if raw.is_empty() {
+                        if m.state.result_preview_active {
+                            m.state.result_preview_active = false;
+                            m.clear_preview_flush_timer();
+                            if let Some(ref mut wv) = m.result_preview {
+                                wv.suspend();
+                            }
+                            m.layout();
+                        }
+                        m.result_last_pushed_raw.clear();
+                        m.result_last_pushed_streaming = false;
+                        m.repaint();
+                        return;
+                    }
+                    if m.state.result_preview_active && !m.state.settings_open {
+                        m.push_result_preview(streaming);
+                    }
+                    if changed_flag {
+                        m.repaint();
+                    }
+                }
+            }
+        });
+    }
+
+    /// Toggle the Result pane between inline WebView2 KaTeX Preview and RichEdit source/Layer 1.
+    pub fn set_result_preview_active(&self, active: bool) -> Result<(), String> {
+        MAIN_INST.with(|c| {
+            let Ok(mut b) = c.try_borrow_mut() else {
+                return Ok(());
+            };
+            let Some(m) = b.as_mut() else {
+                return Ok(());
+            };
+            m.set_result_preview_active_inner(active)
+        })
+    }
+
+    /// Toggle the Source pane between inline WebView2 KaTeX Preview and editable RichEdit source.
+    pub fn set_source_preview_active(&self, active: bool) -> Result<(), String> {
+        MAIN_INST.with(|c| {
+            let Ok(mut b) = c.try_borrow_mut() else {
+                return Ok(());
+            };
+            let Some(m) = b.as_mut() else {
+                return Ok(());
+            };
+            m.set_source_preview_active_inner(active)
+        })
     }
 
     pub fn source_hwnd(&self) -> HWND {
@@ -648,6 +813,16 @@ impl MainWindow {
             let _ = ShowWindow(self.hwnd, if maximized { SW_MAXIMIZE } else { SW_RESTORE });
             let _ = SetForegroundWindow(self.hwnd);
         }
+        MAIN_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(m) = b.as_mut() {
+                    if !m.state.settings_open {
+                        m.resume_active_previews();
+                    }
+                    m.layout();
+                }
+            }
+        });
         self.repaint();
     }
 
@@ -666,6 +841,16 @@ impl MainWindow {
             let _ = ShowWindow(self.hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(self.hwnd);
         }
+        MAIN_INST.with(|c| {
+            if let Ok(mut b) = c.try_borrow_mut() {
+                if let Some(m) = b.as_mut() {
+                    if !m.state.settings_open {
+                        m.resume_active_previews();
+                    }
+                    m.layout();
+                }
+            }
+        });
         self.repaint();
     }
 
@@ -678,6 +863,7 @@ impl MainWindow {
                 if let Some(m) = b.as_mut() {
                     m.clear_tooltip();
                     m.stop_anim();
+                    m.suspend_all_previews();
                     m.result_box.finish_fade_immediately();
                     m.hover = None;
                     m.hover_t.clear();
@@ -707,6 +893,19 @@ impl MainWindow {
             if let Some(m) = c.borrow_mut().as_mut() {
                 m.source_box.set_plain(text);
                 m.state.source_chars = text.chars().count();
+                m.state.source_has_formula_or_table = has_complex_formula_or_table(text);
+                if text.trim().is_empty() {
+                    if m.state.source_preview_active {
+                        m.state.source_preview_active = false;
+                        if let Some(ref mut wv) = m.source_preview {
+                            wv.suspend();
+                        }
+                        m.layout();
+                    }
+                    m.source_last_pushed_raw.clear();
+                } else if m.state.source_preview_active && !m.state.settings_open {
+                    m.push_source_preview_now(text);
+                }
                 m.repaint();
             }
         });
@@ -836,6 +1035,9 @@ impl MainWindow {
                     if m.state.settings_open != prev_open || m.state.section != prev_sec {
                         m.seed_toggle_targets();
                     }
+                    if prev_open && !m.state.settings_open {
+                        m.resume_active_previews();
+                    }
                     m.settings_scroll_y = 0.0;
                     m.layout();
                 } else if m.state.status_text.is_empty() != prev_status_empty {
@@ -910,6 +1112,317 @@ impl MainInner {
             self.state.display.font_size,
             self.state.display.spacing,
         );
+        if let Some(ref mut wv) = self.result_preview {
+            let theme_json =
+                build_preview_theme_json_with_bg(pal, &self.state.display, pal.card_result);
+            wv.set_background_color(pal.card_result);
+            wv.post_theme_json(theme_json);
+        }
+        if let Some(ref mut wv) = self.source_preview {
+            let theme_json = build_preview_theme_json_with_bg(pal, &self.state.display, pal.card);
+            wv.set_background_color(pal.card);
+            wv.post_theme_json(theme_json);
+        }
+    }
+
+    fn result_showing_webview(&self) -> bool {
+        !self.state.settings_open
+            && self.state.result_preview_active
+            && self.result_preview_ready
+            && self.result_preview_failed.is_none()
+            && self.result_preview.is_some()
+    }
+
+    fn source_showing_webview(&self) -> bool {
+        !self.state.settings_open
+            && self.state.source_preview_active
+            && self.source_preview_ready
+            && self.source_preview_failed.is_none()
+            && self.source_preview.is_some()
+    }
+
+    fn clear_preview_flush_timer(&mut self) {
+        if self.result_flush_pending {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_PREVIEW_FLUSH);
+            }
+            self.result_flush_pending = false;
+        }
+    }
+
+    fn compute_card_preview_rects(&self, w: i32, h: i32) -> (RECT, RECT) {
+        let topbar_h = self.px(52);
+        let footer_h = self.px(54);
+        let status_h = if self.state.status_text.is_empty() {
+            0
+        } else {
+            self.px(24)
+        };
+        let pad_x = self.px(20);
+        let pad_y = self.px(14);
+        let gap = self.px(16);
+        let card_top = topbar_h + pad_y;
+        let card_bot = (h - footer_h - status_h - pad_y).max(card_top + self.px(110));
+        let card_w = ((w - pad_x * 2 - gap) / 2).max(self.px(200));
+        let card_head = self.px(42);
+        let card_foot = self.px(34);
+        let inset_x = self.px(2).max(1);
+        let inset_y = self.px(1).max(1);
+
+        let top = card_top + card_head + inset_y;
+        let bottom = (card_bot - card_foot - inset_y).max(top + self.px(28));
+        let src_rect = RECT {
+            left: pad_x + inset_x,
+            top,
+            right: (pad_x + card_w - inset_x).max(pad_x + inset_x + self.px(80)),
+            bottom,
+        };
+        let res_left = pad_x + card_w + gap + inset_x;
+        let res_rect = RECT {
+            left: res_left,
+            top,
+            right: (w - pad_x - inset_x).max(res_left + self.px(80)),
+            bottom,
+        };
+        (src_rect, res_rect)
+    }
+
+    fn current_preview_rects(&self) -> (RECT, RECT) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        self.compute_card_preview_rects(w, h)
+    }
+
+    fn ensure_result_preview_host(&mut self) -> Result<(), String> {
+        if let Some(ref reason) = self.result_preview_failed {
+            return Err(reason.clone());
+        }
+        if self.result_preview.is_some() {
+            return Ok(());
+        }
+        if self.state.webview2_version.is_none() && detect_webview2_version().is_none() {
+            let msg = "未检测到 Edge WebView2 运行时，已保持原生轻量渲染（可在设置→显示中下载）。".to_string();
+            self.result_preview_failed = Some(msg.clone());
+            return Err(msg);
+        }
+        let (Some(env_hub), Some(resolver)) = (
+            self.webview_env_hub.clone(),
+            self.preview_asset_resolver.clone(),
+        ) else {
+            return Err("WebView2 预览组件尚未挂载。".into());
+        };
+        let (_, res_rect) = self.current_preview_rects();
+        let pal = self.state.palette;
+        let theme_json =
+            build_preview_theme_json_with_bg(pal, &self.state.display, pal.card_result);
+        let mut host = WebViewPreviewHost::create(
+            &env_hub,
+            self.hwnd,
+            res_rect,
+            pal.card_result,
+            resolver,
+            move |ev| handle_inline_preview_event(false, ev),
+        );
+        host.set_visible(false);
+        host.post_theme_json(theme_json);
+        self.result_preview = Some(host);
+        Ok(())
+    }
+
+    fn ensure_source_preview_host(&mut self) -> Result<(), String> {
+        if let Some(ref reason) = self.source_preview_failed {
+            return Err(reason.clone());
+        }
+        if self.source_preview.is_some() {
+            return Ok(());
+        }
+        if self.state.webview2_version.is_none() && detect_webview2_version().is_none() {
+            let msg = "未检测到 Edge WebView2 运行时，已保持原生原文视图（可在设置→显示中下载）。".to_string();
+            self.source_preview_failed = Some(msg.clone());
+            return Err(msg);
+        }
+        let (Some(env_hub), Some(resolver)) = (
+            self.webview_env_hub.clone(),
+            self.preview_asset_resolver.clone(),
+        ) else {
+            return Err("WebView2 预览组件尚未挂载。".into());
+        };
+        let (src_rect, _) = self.current_preview_rects();
+        let pal = self.state.palette;
+        let theme_json = build_preview_theme_json_with_bg(pal, &self.state.display, pal.card);
+        let mut host = WebViewPreviewHost::create(
+            &env_hub,
+            self.hwnd,
+            src_rect,
+            pal.card,
+            resolver,
+            move |ev| handle_inline_preview_event(true, ev),
+        );
+        host.set_visible(false);
+        host.post_theme_json(theme_json);
+        self.source_preview = Some(host);
+        Ok(())
+    }
+
+    fn flush_result_preview_now(&mut self) {
+        self.clear_preview_flush_timer();
+        if self.result_raw_text.is_empty() {
+            return;
+        }
+        let streaming = self.result_last_streaming;
+        if self.result_raw_text == self.result_last_pushed_raw
+            && streaming == self.result_last_pushed_streaming
+        {
+            return;
+        }
+        if let Some(ref mut wv) = self.result_preview {
+            let payload = build_render_message_json(&self.result_raw_text, streaming);
+            wv.post_render_json(payload);
+            self.result_last_pushed_raw = self.result_raw_text.clone();
+            self.result_last_pushed_streaming = streaming;
+            self.result_last_push_at = Some(Instant::now());
+        }
+    }
+
+    fn push_result_preview(&mut self, streaming: bool) {
+        if self.result_preview.is_none() {
+            return;
+        }
+        if !streaming {
+            self.flush_result_preview_now();
+            return;
+        }
+        if self.result_raw_text == self.result_last_pushed_raw
+            && self.result_last_pushed_streaming
+        {
+            return;
+        }
+        let ready_to_send = self
+            .result_last_push_at
+            .is_none_or(|t| t.elapsed().as_millis() as u64 >= PREVIEW_STREAM_THROTTLE_MS);
+        if ready_to_send {
+            self.flush_result_preview_now();
+        } else if !self.result_flush_pending {
+            self.result_flush_pending = true;
+            unsafe {
+                let _ = SetTimer(
+                    self.hwnd,
+                    TIMER_PREVIEW_FLUSH,
+                    PREVIEW_STREAM_THROTTLE_MS as u32,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn push_source_preview_now(&mut self, raw: &str) {
+        if raw.is_empty() {
+            return;
+        }
+        if raw == self.source_last_pushed_raw {
+            return;
+        }
+        if let Some(ref mut wv) = self.source_preview {
+            let payload = build_render_message_json(raw, false);
+            wv.post_render_json(payload);
+            self.source_last_pushed_raw = raw.to_string();
+        }
+    }
+
+    fn set_result_preview_active_inner(&mut self, active: bool) -> Result<(), String> {
+        if !active {
+            self.state.result_preview_active = false;
+            self.clear_preview_flush_timer();
+            if let Some(ref mut wv) = self.result_preview {
+                wv.suspend();
+            }
+            self.layout();
+            self.repaint();
+            return Ok(());
+        }
+        if !self.state.has_result || !self.state.result_can_preview || self.result_raw_text.is_empty()
+        {
+            self.state.result_preview_active = false;
+            self.layout();
+            self.repaint();
+            return Ok(());
+        }
+        self.ensure_result_preview_host()?;
+        self.state.result_preview_active = true;
+        if let Some(ref mut wv) = self.result_preview {
+            wv.resume();
+        }
+        self.flush_result_preview_now();
+        self.layout();
+        self.repaint();
+        Ok(())
+    }
+
+    fn set_source_preview_active_inner(&mut self, active: bool) -> Result<(), String> {
+        if !active {
+            self.state.source_preview_active = false;
+            if let Some(ref mut wv) = self.source_preview {
+                wv.suspend();
+            }
+            self.layout();
+            self.repaint();
+            return Ok(());
+        }
+        let raw = self.source_box.get_text();
+        if raw.trim().is_empty() {
+            self.state.source_preview_active = false;
+            self.layout();
+            self.repaint();
+            return Ok(());
+        }
+        self.ensure_source_preview_host()?;
+        self.state.source_preview_active = true;
+        if let Some(ref mut wv) = self.source_preview {
+            wv.resume();
+        }
+        self.push_source_preview_now(&raw);
+        self.layout();
+        self.repaint();
+        Ok(())
+    }
+
+    fn suspend_all_previews(&mut self) {
+        self.clear_preview_flush_timer();
+        if let Some(ref mut wv) = self.result_preview {
+            wv.suspend();
+        }
+        if let Some(ref mut wv) = self.source_preview {
+            wv.suspend();
+        }
+    }
+
+    fn resume_active_previews(&mut self) {
+        if self.state.result_preview_active {
+            if let Some(ref mut wv) = self.result_preview {
+                wv.resume();
+            }
+            self.flush_result_preview_now();
+        }
+        if self.state.source_preview_active {
+            let raw = self.source_box.get_text();
+            if let Some(ref mut wv) = self.source_preview {
+                wv.resume();
+            }
+            self.push_source_preview_now(&raw);
+        }
+    }
+
+    fn notify_preview_window_moved(&self) {
+        if let Some(ref wv) = self.result_preview {
+            wv.notify_parent_window_position_changed();
+        }
+        if let Some(ref wv) = self.source_preview {
+            wv.notify_parent_window_position_changed();
+        }
     }
 
     fn reset_cloud_key_visibility(&mut self) {
@@ -1123,13 +1636,27 @@ impl MainInner {
             let ed_h = (card_bot - card_foot - inner_pad_bot - ed_top).max(self.px(28));
             let ed_w = (card_w - inner_pad_x * 2).max(self.px(80));
 
+            let (src_wv_rect, res_wv_rect) = self.compute_card_preview_rects(w, h);
+            let show_src_wv = self.source_showing_webview();
+            let show_res_wv = self.result_showing_webview();
+
             self.source_box.set_bounds(left_x, ed_top, ed_w, ed_h);
             self.result_box.set_bounds(right_x, ed_top, ed_w, ed_h);
-            self.source_box.set_visible(true);
-            self.result_box.set_visible(true);
+            self.source_box.set_visible(!show_src_wv);
+            self.result_box.set_visible(!show_res_wv);
+
+            if let Some(ref mut wv) = self.source_preview {
+                wv.set_bounds(src_wv_rect);
+                wv.set_visible(show_src_wv);
+            }
+            if let Some(ref mut wv) = self.result_preview {
+                wv.set_bounds(res_wv_rect);
+                wv.set_visible(show_res_wv);
+            }
         } else {
             self.source_box.set_visible(false);
             self.result_box.set_visible(false);
+            self.suspend_all_previews();
             self.clamp_settings_scroll(w, h);
             let show_cloud = self.state.section == SettingsSection::Model
                 && self.state.model_settings.backend == "cloud";
@@ -1232,12 +1759,12 @@ impl MainInner {
         let cloud_key_visible = self.cloud_key_visible;
         let focused_cloud_edit = self.focused_cloud_edit;
 
-        let src_scroll = if !self.state.settings_open {
+        let src_scroll = if !self.state.settings_open && !self.source_showing_webview() {
             self.source_box.scroll_state()
         } else {
             None
         };
-        let res_scroll = if !self.state.settings_open {
+        let res_scroll = if !self.state.settings_open && !self.result_showing_webview() {
             self.result_box.scroll_state()
         } else {
             None
@@ -1388,12 +1915,14 @@ impl MainInner {
                                 && matches!(
                                     hov,
                                     MainHit::PolishBtn
+                                        | MainHit::SourcePreviewBtn
                                         | MainHit::ClearSourceBtn
                                         | MainHit::EditSourceBtn
                                         | MainHit::SpeakSourceBtn
                                         | MainHit::SwapBtn
                                         | MainHit::BackTranslateBtn
                                         | MainHit::PolishDiffBtn
+                                        | MainHit::ResultPreviewBtn
                                         | MainHit::FavBtn
                                         | MainHit::CopyBtn
                                 ) {
@@ -1469,7 +1998,7 @@ fn show_popup_menu_hwnd(hwnd: HWND, anchor: D2D_RECT_F, items: &[(String, bool)]
     }
 }
 
-fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 8] {
+fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 9] {
     [
         (MainHit::TogglePopup, st.preferences.popup_enabled),
         (
@@ -1483,6 +2012,10 @@ fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 8] {
         (
             MainHit::ToggleMarkdownRender,
             st.preferences.markdown_render_enabled,
+        ),
+        (
+            MainHit::ToggleAutoPreviewFormula,
+            st.preferences.auto_preview_formula,
         ),
         (MainHit::ToggleAutoUpdate, st.preferences.auto_check_updates),
     ]
@@ -2114,10 +2647,57 @@ fn paint_translation_view(
         enabled: st.source_chars > 0,
     });
 
+    let mut leftmost_src_btn = clear_src_r.left;
+    if st.source_has_formula_or_table || st.source_preview_active {
+        let src_prev_w = 54.0 * sc;
+        let src_prev_r = D2D_RECT_F {
+            left: leftmost_src_btn - 3.0 * sc - src_prev_w,
+            top: mb_y,
+            right: leftmost_src_btn - 3.0 * sc,
+            bottom: mb_y + mb_h,
+        };
+        if src_prev_r.left >= left_card.left + 52.0 * sc {
+            c.draw_pill_button_fade(
+                src_prev_r,
+                if st.source_preview_active { "源码" } else { "预览" },
+                Some(if st.source_preview_active {
+                    IconKind::Type
+                } else {
+                    IconKind::Eye
+                }),
+                if st.source_preview_active {
+                    BtnStyle::SoftAccent
+                } else {
+                    BtnStyle::Borderless
+                },
+                ht(MainHit::SourcePreviewBtn),
+                pressed == Some(MainHit::SourcePreviewBtn),
+                st.source_chars == 0,
+                dpi,
+                &pal,
+            );
+            if !st.source_preview_active && st.source_has_formula_or_table && st.source_chars > 0 {
+                c.fill_circle(
+                    src_prev_r.right - 4.5 * sc,
+                    src_prev_r.top + 4.5 * sc,
+                    2.6 * sc,
+                    pal.accent,
+                    0.92,
+                );
+            }
+            hits.push(HitBox {
+                id: MainHit::SourcePreviewBtn,
+                rect: src_prev_r,
+                enabled: st.source_chars > 0,
+            });
+            leftmost_src_btn = src_prev_r.left;
+        }
+    }
+
     let polish_r = D2D_RECT_F {
-        left: clear_src_r.left - 3.0 * sc - 58.0 * sc,
+        left: leftmost_src_btn - 3.0 * sc - 58.0 * sc,
         top: mb_y,
-        right: clear_src_r.left - 3.0 * sc,
+        right: leftmost_src_btn - 3.0 * sc,
         bottom: mb_y + mb_h,
     };
     if polish_r.left >= left_card.left + 52.0 * sc {
@@ -2292,6 +2872,51 @@ fn paint_translation_view(
     });
 
     let mut leftmost_res_btn = fav_r.left;
+    if st.result_can_preview && st.has_result {
+        let prev_w = 56.0 * sc;
+        let prev_r = D2D_RECT_F {
+            left: leftmost_res_btn - 3.0 * sc - prev_w,
+            top: mb_y,
+            right: leftmost_res_btn - 3.0 * sc,
+            bottom: mb_y + mb_h,
+        };
+        if prev_r.left >= right_card.left + 52.0 * sc {
+            c.draw_pill_button_fade(
+                prev_r,
+                if st.result_preview_active { "源码" } else { "预览" },
+                Some(if st.result_preview_active {
+                    IconKind::Type
+                } else {
+                    IconKind::Eye
+                }),
+                if st.result_preview_active {
+                    BtnStyle::SoftAccent
+                } else {
+                    BtnStyle::Borderless
+                },
+                ht(MainHit::ResultPreviewBtn),
+                pressed == Some(MainHit::ResultPreviewBtn),
+                false,
+                dpi,
+                &pal,
+            );
+            if !st.result_preview_active && st.result_has_formula_or_table {
+                c.fill_circle(
+                    prev_r.right - 4.5 * sc,
+                    prev_r.top + 4.5 * sc,
+                    2.6 * sc,
+                    pal.accent,
+                    0.92,
+                );
+            }
+            hits.push(HitBox {
+                id: MainHit::ResultPreviewBtn,
+                rect: prev_r,
+                enabled: true,
+            });
+            leftmost_res_btn = prev_r.left;
+        }
+    }
     if st.is_polish_result && st.has_result {
         let diff_r = D2D_RECT_F {
             left: leftmost_res_btn - 3.0 * sc - 68.0 * sc,
@@ -2704,7 +3329,7 @@ fn settings_content_bottom_logical(st: &MainViewState, w_log: f32) -> f32 {
                 530.0
             }
         }
-        SettingsSection::Display => 486.0,
+        SettingsSection::Display => 606.0,
         SettingsSection::Interaction => 498.0,
         SettingsSection::Data => 696.0 + data_ocr_engine_extra_h_logical(cw_log),
         SettingsSection::About => 340.0 + (COMPONENTS.len() as f32) * 52.0 + 16.0 + 14.0 + 30.0 + 28.0,
@@ -3318,12 +3943,12 @@ fn paint_settings_view(
             };
             c.draw_brand_logo(badge_r);
 
-            // Card 2: Markdown / Code Rendering Toggle
+            // Card 2: Markdown / Formula / WebView2 Rendering Settings
             let md_card = D2D_RECT_F {
                 left: cx,
                 top: 392.0 * sc + sy,
                 right: cx + cw,
-                bottom: 458.0 * sc + sy,
+                bottom: 582.0 * sc + sy,
             };
             c.draw_card(md_card, card_rad, pal.card, pal.border, pal.dark);
             draw_toggle_row(
@@ -3332,13 +3957,103 @@ fn paint_settings_view(
                 md_card.right,
                 md_card.top + 13.0 * sc,
                 "译文 Markdown / 代码渲染",
-                "将常规译文中的代码块、行内代码、粗体、列表与标题渲染为排版样式（复制仍为纯文本）。",
+                "将常规译文中的代码块、行内代码、粗体、列表、公式与表格渲染为排版样式（复制仍为原始源码）。",
                 tt(MainHit::ToggleMarkdownRender, st.preferences.markdown_render_enabled),
                 MainHit::ToggleMarkdownRender,
                 sc,
                 &pal,
                 hits,
             );
+            c.draw_line(
+                md_card.left + 18.0 * sc,
+                md_card.top + 68.0 * sc,
+                md_card.right - 18.0 * sc,
+                md_card.top + 68.0 * sc,
+                hairline_rgb,
+                hairline_alpha,
+                1.0,
+            );
+            draw_toggle_row(
+                c,
+                md_card.left,
+                md_card.right,
+                md_card.top + 80.0 * sc,
+                "公式 / 表格自动渲染预览",
+                "检测到 LaTeX 数学公式或 Markdown / HTML 表格时自动切换离线 KaTeX 渲染预览。",
+                tt(MainHit::ToggleAutoPreviewFormula, st.preferences.auto_preview_formula),
+                MainHit::ToggleAutoPreviewFormula,
+                sc,
+                &pal,
+                hits,
+            );
+            c.draw_line(
+                md_card.left + 18.0 * sc,
+                md_card.top + 136.0 * sc,
+                md_card.right - 18.0 * sc,
+                md_card.top + 136.0 * sc,
+                hairline_rgb,
+                hairline_alpha,
+                1.0,
+            );
+            let wv_row_y = md_card.top + 144.0 * sc;
+            let wv_dot_y = wv_row_y + 16.0 * sc;
+            if let Some(ref ver) = st.webview2_version {
+                c.fill_circle(md_card.left + 23.0 * sc, wv_dot_y, 4.0 * sc, pal.success, 1.0);
+                let msg = format!("WebView2 渲染引擎已就绪 (v{ver}) · 100% 离线 KaTeX 公式与表格渲染");
+                c.draw_text(
+                    &msg,
+                    D2D_RECT_F {
+                        left: md_card.left + 35.0 * sc,
+                        top: wv_row_y + 4.0 * sc,
+                        right: md_card.right - 18.0 * sc,
+                        bottom: wv_row_y + 28.0 * sc,
+                    },
+                    11.5 * sc,
+                    0,
+                    0,
+                    pal.muted,
+                    false,
+                );
+            } else {
+                c.fill_circle(md_card.left + 23.0 * sc, wv_dot_y, 4.0 * sc, pal.error, 0.9);
+                let dl_w = 136.0 * sc;
+                let dl_r = D2D_RECT_F {
+                    left: md_card.right - 18.0 * sc - dl_w,
+                    top: wv_row_y + 2.0 * sc,
+                    right: md_card.right - 18.0 * sc,
+                    bottom: wv_row_y + 30.0 * sc,
+                };
+                c.draw_text(
+                    "未检测到 Edge WebView2 运行时（当前使用原生轻量排版兜底）",
+                    D2D_RECT_F {
+                        left: md_card.left + 35.0 * sc,
+                        top: wv_row_y + 4.0 * sc,
+                        right: dl_r.left - 10.0 * sc,
+                        bottom: wv_row_y + 28.0 * sc,
+                    },
+                    11.5 * sc,
+                    0,
+                    0,
+                    pal.muted,
+                    false,
+                );
+                c.draw_pill_button_fade(
+                    dl_r,
+                    "下载 WebView2 运行时",
+                    None,
+                    BtnStyle::SoftAccent,
+                    ht(MainHit::DownloadWebView2Btn),
+                    pressed == Some(MainHit::DownloadWebView2Btn),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                hits.push(HitBox {
+                    id: MainHit::DownloadWebView2Btn,
+                    rect: dl_r,
+                    enabled: true,
+                });
+            }
         }
 
         SettingsSection::Interaction => {
@@ -3850,6 +4565,20 @@ unsafe extern "system" fn main_wnd_proc(
                 });
                 return LRESULT(0);
             }
+            if wparam.0 == TIMER_PREVIEW_FLUSH {
+                MAIN_INST.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(m) = b.as_mut() {
+                            m.result_flush_pending = false;
+                            let _ = KillTimer(m.hwnd, TIMER_PREVIEW_FLUSH);
+                            if m.state.result_preview_active && !m.state.settings_open {
+                                m.flush_result_preview_now();
+                            }
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
             dispatch_main_action(MainAction::Timer(wparam.0));
             return LRESULT(0);
         }
@@ -3953,8 +4682,25 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_MOVE => {
+            MAIN_INST.with(|c| {
+                if let Ok(b) = c.try_borrow() {
+                    if let Some(m) = b.as_ref() {
+                        m.notify_preview_window_moved();
+                    }
+                }
+            });
             notify_window_geometry(hwnd);
             return LRESULT(0);
+        }
+        WM_WINDOWPOSCHANGED => {
+            MAIN_INST.with(|c| {
+                if let Ok(b) = c.try_borrow() {
+                    if let Some(m) = b.as_ref() {
+                        m.notify_preview_window_moved();
+                    }
+                }
+            });
+            // Fall through to DefWindowProcW so WM_SIZE and WM_MOVE are still delivered.
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wparam.0 as _);
@@ -3981,6 +4727,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if let Some(m) = b.as_mut() {
                             let txt = m.source_box.get_text();
                             m.state.source_chars = txt.chars().count();
+                            m.state.source_has_formula_or_table = has_complex_formula_or_table(&txt);
                             m.repaint();
                         }
                     }
@@ -4024,6 +4771,7 @@ unsafe extern "system" fn main_wnd_proc(
                                 m.hover = None;
                                 m.reset_cloud_key_visibility();
                                 m.state.settings_open = false;
+                                m.resume_active_previews();
                                 m.layout();
                                 m.repaint();
                             }
@@ -4172,7 +4920,13 @@ unsafe extern "system" fn main_wnd_proc(
                             let _ = GetClientRect(hwnd, &mut rc);
                             let mid_x = (rc.right - rc.left) / 2;
                             let changed = if pt.x <= mid_x {
-                                m.source_box.scroll_by_wheel(delta)
+                                if m.source_showing_webview() {
+                                    false
+                                } else {
+                                    m.source_box.scroll_by_wheel(delta)
+                                }
+                            } else if m.result_showing_webview() {
+                                false
                             } else {
                                 m.result_box.scroll_by_wheel(delta)
                             };
@@ -4365,6 +5119,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                 m.hover_t.clear();
                 m.reset_cloud_key_visibility();
                 m.state.settings_open = false;
+                m.resume_active_previews();
                 m.settings_scroll_y = 0.0;
                 m.layout();
             }
@@ -4420,12 +5175,14 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                     .collect();
                 pending_menu = Some((m.hwnd, anchor, MainHit::PolishBtn, items));
             }
+            MainHit::SourcePreviewBtn => act = Some(MainAction::ToggleSourcePreview),
             MainHit::ClearSourceBtn => act = Some(MainAction::ClearSource),
             MainHit::EditSourceBtn => act = Some(MainAction::EditMainSource),
             MainHit::SpeakSourceBtn => act = Some(MainAction::SpeakSource),
             MainHit::SwapBtn => act = Some(MainAction::SwapSourceResult),
             MainHit::BackTranslateBtn => act = Some(MainAction::BackTranslate),
             MainHit::PolishDiffBtn => act = Some(MainAction::TogglePolishDiff),
+            MainHit::ResultPreviewBtn => act = Some(MainAction::ToggleResultPreview),
             MainHit::FavBtn => act = Some(MainAction::ToggleFavourite),
             MainHit::CopyBtn => act = Some(MainAction::CopyResult),
             MainHit::ScreenshotBtn => act = Some(MainAction::Screenshot),
@@ -4546,6 +5303,10 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::ThemeLight => act = Some(MainAction::SetThemeMode("light".into())),
             MainHit::ThemeDark => act = Some(MainAction::SetThemeMode("dark".into())),
             MainHit::ToggleMarkdownRender => act = Some(MainAction::ToggleMarkdownRender),
+            MainHit::ToggleAutoPreviewFormula => act = Some(MainAction::ToggleAutoPreviewFormula),
+            MainHit::DownloadWebView2Btn => {
+                act = Some(MainAction::OpenExternal(WEBVIEW2_DOWNLOAD_URL.to_string()));
+            }
 
             // Settings: Interaction & Data & About
             MainHit::EditRulesBtn => act = Some(MainAction::EditInteraction),
@@ -4763,6 +5524,11 @@ fn main_hit_tooltip(
         }),
         MainHit::MirrorPicker => Some("选择 GitHub 直连或加速镜像源"),
         MainHit::PolishBtn => Some("AI 写作润色"),
+        MainHit::SourcePreviewBtn => Some(if st.source_preview_active {
+            "切回原文源码（可编辑）"
+        } else {
+            "离线 KaTeX 渲染预览原文公式与表格"
+        }),
         MainHit::ClearSourceBtn => Some("清空原文"),
         MainHit::EditSourceBtn => Some("校正原文文本"),
         MainHit::SpeakSourceBtn => Some("朗读原文"),
@@ -4773,6 +5539,12 @@ fn main_hit_tooltip(
         } else {
             "开启差异对比（高亮增删改）"
         }),
+        MainHit::ResultPreviewBtn => Some(if st.result_preview_active {
+            "切回译文源码 / 原生排版视图"
+        } else {
+            "离线 KaTeX 渲染预览公式、表格与 Markdown"
+        }),
+        MainHit::DownloadWebView2Btn => Some("打开 Microsoft Edge WebView2 官方下载页"),
         MainHit::FavBtn => Some(if st.is_favourite {
             "取消收藏"
         } else {
@@ -4820,6 +5592,78 @@ fn build_main_lang_menu(
     }
 
     (items, codes)
+}
+
+fn handle_inline_preview_event(is_source: bool, ev: PreviewHostEvent) {
+    match ev {
+        PreviewHostEvent::Ready => {
+            MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        if is_source {
+                            m.source_preview_ready = true;
+                        } else {
+                            m.result_preview_ready = true;
+                        }
+                        m.layout();
+                        m.repaint();
+                    }
+                }
+            });
+        }
+        PreviewHostEvent::InitFailed(msg) => {
+            MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        if is_source {
+                            m.source_preview_failed = Some(msg.clone());
+                            m.source_preview_ready = false;
+                            m.state.source_preview_active = false;
+                        } else {
+                            m.result_preview_failed = Some(msg.clone());
+                            m.result_preview_ready = false;
+                            m.state.result_preview_active = false;
+                        }
+                        m.layout();
+                        m.repaint();
+                    }
+                }
+            });
+            dispatch_main_action(MainAction::PreviewFallbackHint(msg));
+        }
+        PreviewHostEvent::EscapePressed => {
+            let closed_settings = MAIN_INST.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(m) = b.as_mut() {
+                        if m.state.settings_open {
+                            m.clear_tooltip();
+                            m.hover = None;
+                            m.reset_cloud_key_visibility();
+                            m.state.settings_open = false;
+                            m.resume_active_previews();
+                            m.layout();
+                            m.repaint();
+                            return true;
+                        }
+                    }
+                }
+                false
+            });
+            if !closed_settings {
+                dispatch_main_action(MainAction::HideToTray);
+            }
+        }
+        PreviewHostEvent::SubmitShortcut => {
+            dispatch_main_action(MainAction::Translate);
+        }
+        PreviewHostEvent::CopyText(text) => {
+            dispatch_main_action(MainAction::PreviewCopyText(text));
+        }
+        PreviewHostEvent::OpenExternalUrl(url) => {
+            dispatch_main_action(MainAction::OpenExternal(url));
+        }
+        PreviewHostEvent::HeightChanged(_) => {}
+    }
 }
 
 fn dispatch_main_action(act: MainAction) {
@@ -4897,6 +5741,12 @@ mod tests {
             has_segments: false,
             is_polish_result: false,
             polish_diff_enabled: true,
+            result_can_preview: false,
+            result_preview_active: false,
+            result_has_formula_or_table: false,
+            source_preview_active: false,
+            source_has_formula_or_table: false,
+            webview2_version: None,
             is_favourite: false,
             copied_feedback: false,
             source_chars: 5,
@@ -5003,6 +5853,12 @@ mod tests {
             has_segments: false,
             is_polish_result: false,
             polish_diff_enabled: true,
+            result_can_preview: false,
+            result_preview_active: false,
+            result_has_formula_or_table: false,
+            source_preview_active: false,
+            source_has_formula_or_table: false,
+            webview2_version: None,
             is_favourite: false,
             copied_feedback: false,
             source_chars: 0,

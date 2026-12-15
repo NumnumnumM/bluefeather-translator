@@ -7,7 +7,9 @@ use super::host::{
     draw_dropdown_pill, rect_contains, run_fluent_dialog, show_dropdown_menu, FluentDialogModel,
 };
 use crate::core::diff::{render_side_by_side_diff_rich, DiffSummary};
-use crate::core::markdown::{has_markdown_syntax, render_translation_markdown};
+use crate::core::markdown::{
+    has_markdown_syntax, has_rich_preview_content, render_translation_markdown,
+};
 use crate::core::rich_text::RichText;
 use crate::platform::clipboard::copy_formatted_text;
 use crate::platform::theme::scale_px;
@@ -34,12 +36,21 @@ const ID_PROFILE_PICKER: u32 = 11;
 const ID_RERUN: u32 = 12;
 const ID_TOGGLE_DIFF: u32 = 13;
 const ID_COPY: u32 = 20;
+const ID_PREVIEW: u32 = 21;
 
 #[derive(Debug, Clone)]
 pub enum CompareUpdate {
     Partial(String),
     Done { text: String, elapsed_ms: u64 },
     Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompareEvent {
+    OpenPreview {
+        title: String,
+        raw_markdown: String,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +61,7 @@ enum CompareDrag {
 }
 
 type ReviewRunner = Box<dyn Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>)>;
+type CompareEventCallback = Box<dyn Fn(CompareEvent)>;
 
 struct CompareModel {
     hwnd: HWND,
@@ -72,6 +84,7 @@ struct CompareModel {
     active_cancel: Option<Arc<AtomicBool>>,
     rx: Option<mpsc::Receiver<CompareUpdate>>,
     run_review: ReviewRunner,
+    on_event: Option<CompareEventCallback>,
     source_box: RichEditBox,
     primary_box: RichEditBox,
     review_box: RichEditBox,
@@ -245,7 +258,13 @@ fn format_latency(ms: u64) -> String {
 
 fn render_compare_clean(text: &str, streaming: bool) -> RichText {
     if has_markdown_syntax(text)
-        || (streaming && (text.contains("```") || text.contains("**") || text.contains('`')))
+        || (streaming
+            && (text.contains("```")
+                || text.contains("**")
+                || text.contains('`')
+                || text.contains('$')
+                || text.contains("\\[")
+                || text.contains("\\(")))
     {
         render_translation_markdown(text, streaming)
     } else {
@@ -710,9 +729,22 @@ impl FluentDialogModel for CompareModel {
             right: b_adopt.left - 10.0 * sc,
             bottom: by + bh,
         };
+        let can_preview = has_review || !self.primary_text.trim().is_empty();
+        let preview_src = if has_review {
+            self.review_text.as_str()
+        } else {
+            self.primary_text.as_str()
+        };
+        let preview_rich = can_preview && has_rich_preview_content(preview_src);
+        let b_preview = D2D_RECT_F {
+            left: b_copy.left - 10.0 * sc - 76.0 * sc,
+            top: by,
+            right: b_copy.left - 10.0 * sc,
+            bottom: by + bh,
+        };
 
         let mut status_left = pad_x;
-        let status_right = (b_copy.left - 14.0 * sc).max(160.0 * sc);
+        let status_right = (b_preview.left - 14.0 * sc).max(160.0 * sc);
         if let Some(summary) = self.diff_summary {
             if !self.running && self.error_msg.is_none() {
                 let badge_txt = format_diff_summary_pill(summary);
@@ -760,6 +792,21 @@ impl FluentDialogModel for CompareModel {
         }
 
         c.draw_pill_button(
+            b_preview,
+            "预览",
+            Some(IconKind::Eye),
+            if preview_rich {
+                BtnStyle::SoftAccent
+            } else {
+                BtnStyle::Secondary
+            },
+            hover == Some(ID_PREVIEW),
+            pressed == Some(ID_PREVIEW),
+            !can_preview,
+            dpi,
+            &pal,
+        );
+        c.draw_pill_button(
             b_copy,
             "复制复核译文",
             Some(IconKind::Copy),
@@ -793,6 +840,11 @@ impl FluentDialogModel for CompareModel {
             &pal,
         );
 
+        hits.push(HitBox {
+            id: ID_PREVIEW,
+            rect: b_preview,
+            enabled: can_preview,
+        });
         hits.push(HitBox {
             id: ID_COPY,
             rect: b_copy,
@@ -848,6 +900,26 @@ impl FluentDialogModel for CompareModel {
                     self.status_is_error = false;
                 } else {
                     self.apply_diff_mode_to_panes();
+                }
+                false
+            }
+            ID_PREVIEW => {
+                let payload = if !self.review_text.trim().is_empty() && self.error_msg.is_none() {
+                    let lbl = self.current_profile().unwrap_or("复核译文");
+                    Some((format!("复核预览 · {lbl}"), self.review_text.clone()))
+                } else if !self.primary_text.trim().is_empty() {
+                    Some((
+                        format!("主译文预览 · {}", self.primary_label),
+                        self.primary_text.clone(),
+                    ))
+                } else {
+                    None
+                };
+                if let (Some((title, raw_markdown)), Some(ref cb)) = (payload, &self.on_event) {
+                    cb(CompareEvent::OpenPreview {
+                        title,
+                        raw_markdown,
+                    });
                 }
                 false
             }
@@ -1126,6 +1198,35 @@ pub fn open_compare_dialog<F>(
 where
     F: Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>) + 'static,
 {
+    open_compare_dialog_with_events(
+        owner,
+        source,
+        primary_label,
+        primary_result,
+        profiles,
+        initial_review_profile,
+        palette,
+        run_review,
+        |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_compare_dialog_with_events<F, E>(
+    owner: HWND,
+    source: &str,
+    primary_label: &str,
+    primary_result: &str,
+    profiles: &[String],
+    initial_review_profile: &str,
+    palette: Palette,
+    run_review: F,
+    on_event: E,
+) -> Option<String>
+where
+    F: Fn(String, Arc<AtomicBool>, mpsc::Sender<CompareUpdate>) + 'static,
+    E: Fn(CompareEvent) + 'static,
+{
     let mut profile_list: Vec<String> = profiles
         .iter()
         .map(|s| s.trim().to_string())
@@ -1162,6 +1263,7 @@ where
     let prim_res = primary_result.to_string();
     let prim_chars = primary_result.chars().count();
     let runner: ReviewRunner = Box::new(run_review);
+    let event_cb: CompareEventCallback = Box::new(on_event);
 
     run_fluent_dialog(
         owner,
@@ -1233,6 +1335,7 @@ where
                 active_cancel: None,
                 rx: None,
                 run_review: runner,
+                on_event: Some(event_cb),
                 source_box,
                 primary_box,
                 review_box,

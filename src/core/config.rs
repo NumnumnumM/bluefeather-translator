@@ -198,6 +198,8 @@ pub struct Preferences {
     #[serde(default = "default_true")]
     pub markdown_render_enabled: bool,
     #[serde(default = "default_true")]
+    pub auto_preview_formula: bool,
+    #[serde(default = "default_true")]
     pub tm_enabled: bool,
 }
 
@@ -229,6 +231,7 @@ impl Default for Preferences {
             proxy_mode: default_proxy_mode(),
             vision_mode: default_vision_mode(),
             markdown_render_enabled: true,
+            auto_preview_formula: true,
             tm_enabled: true,
         }
     }
@@ -408,6 +411,12 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
         .and_then(|v| v.as_bool())
     {
         pref.markdown_render_enabled = b;
+    }
+    if let Some(b) = obj
+        .get("auto_preview_formula")
+        .and_then(|v| v.as_bool())
+    {
+        pref.auto_preview_formula = b;
     }
     if let Some(b) = obj.get("tm_enabled").and_then(|v| v.as_bool()) {
         pref.tm_enabled = b;

@@ -8,6 +8,9 @@
 use crate::core::config::DisplaySettings;
 use crate::core::document::format_popup_rich;
 use crate::core::languages::{is_word, language_label, TARGET_LANGUAGES};
+use crate::core::markdown::{
+    has_markdown_syntax, has_rich_preview_content, render_translation_markdown,
+};
 use crate::core::prompt::POLISH_CHOICES;
 use crate::core::rich_text::RichText;
 use crate::core::word_card::{
@@ -221,6 +224,10 @@ pub enum PopupAction {
     ToggleSpeech,
     CompareReview,
     Polish(String),
+    OpenPreview {
+        title: String,
+        raw_markdown: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +254,7 @@ enum PopupHit {
     Speech,
     Compare,
     Polish,
+    Preview,
     MoreMenu,
     GripBR,
     GripTL,
@@ -288,6 +296,7 @@ struct PopupInner {
     show_original: bool,
     pub selection: RichText,
     pub result: RichText,
+    raw_result: String,
     heading: String,
     status: String,
     status_error: bool,
@@ -744,6 +753,7 @@ fn create_popup_window(
         show_original: false,
         selection: RichText::default(),
         result: RichText::default(),
+        raw_result: String::new(),
         heading: "译文".into(),
         status: String::new(),
         status_error: false,
@@ -1186,6 +1196,12 @@ impl SelectionPopup {
             .unwrap_or_default()
     }
 
+    pub fn raw_result(&self) -> String {
+        self.active_rc()
+            .and_then(|rc| rc.try_borrow().ok().map(|p| p.raw_preview_text()))
+            .unwrap_or_default()
+    }
+
     pub fn is_word_card(&self) -> bool {
         self.active_rc()
             .and_then(|rc| rc.try_borrow().ok().map(|p| p.is_word_card))
@@ -1348,6 +1364,7 @@ impl SelectionPopup {
             p.running = true;
             p.anim_start = Instant::now();
             p.result = RichText::default();
+            p.raw_result.clear();
             p.latency_badge.clear();
             p.copy_feedback = false;
             p.source_copied_feedback = false;
@@ -1401,6 +1418,10 @@ impl SelectionPopup {
     }
 
     pub fn update_progress(&self, partial: &RichText, status: &str) {
+        self.update_progress_with_raw(partial, &partial.text, status);
+    }
+
+    pub fn update_progress_with_raw(&self, partial: &RichText, raw_markdown: &str, status: &str) {
         if let Some(rc) = self.active_rc() {
             if let Ok(mut p) = rc.try_borrow_mut() {
                 p.status = status.to_string();
@@ -1414,6 +1435,7 @@ impl SelectionPopup {
                     p.result = formatted.clone();
                     formatted
                 } else {
+                    p.raw_result = raw_markdown.to_string();
                     p.result = partial.clone();
                     format_popup_rich(partial)
                 };
@@ -1440,6 +1462,25 @@ impl SelectionPopup {
     pub fn complete(
         &self,
         result: &RichText,
+        error: bool,
+        latency_label: &str,
+        has_segments: bool,
+        heading_override: Option<&str>,
+    ) {
+        self.complete_with_raw(
+            result,
+            &result.text,
+            error,
+            latency_label,
+            has_segments,
+            heading_override,
+        );
+    }
+
+    pub fn complete_with_raw(
+        &self,
+        result: &RichText,
+        raw_markdown: &str,
         error: bool,
         latency_label: &str,
         has_segments: bool,
@@ -1493,6 +1534,7 @@ impl SelectionPopup {
                     p.result = formatted.clone();
                     formatted
                 } else {
+                    p.raw_result = raw_markdown.to_string();
                     p.result = result.clone();
                     format_popup_rich(result)
                 };
@@ -1669,6 +1711,50 @@ impl SelectionPopup {
                 p.display = display.clone();
                 p.sync_editors();
                 p.mode != PopupMode::Hidden
+            };
+            if should_place {
+                place_popup_window(&rc);
+                sync_redraw_popup(hwnd);
+            }
+        }
+    }
+
+    /// Re-render visible active + pinned popups immediately when the user toggles
+    /// `markdown_render_enabled`, preserving verbatim `raw_result` for Copy and Preview.
+    pub fn refresh_markdown_render(&self, enabled: bool) {
+        self.prune_closed_pinned();
+        let mut all_hwnds = vec![self.active_hwnd.get()];
+        all_hwnds.extend(self.pinned_windows.borrow().iter().map(|h| h.hwnd));
+        for hwnd in all_hwnds {
+            let Some(rc) = popup_rc(hwnd) else {
+                continue;
+            };
+            let should_place = {
+                let Ok(mut p) = rc.try_borrow_mut() else {
+                    continue;
+                };
+                if p.mode != PopupMode::Card
+                    || p.is_word_card
+                    || p.running
+                    || p.result_is_error
+                    || p.raw_result.is_empty()
+                {
+                    false
+                } else {
+                    let display = if enabled && has_markdown_syntax(&p.raw_result) {
+                        render_translation_markdown(&p.raw_result, false)
+                    } else {
+                        RichText::plain(&p.raw_result)
+                    };
+                    let formatted = format_popup_rich(&display);
+                    p.result = display;
+                    p.revealer.reset();
+                    p.result_box.clear_fade();
+                    let ink = p.palette.ink;
+                    p.result_box.set_text_color(ink);
+                    p.result_box.set_rich_text(&formatted);
+                    true
+                }
             };
             if should_place {
                 place_popup_window(&rc);
@@ -2011,8 +2097,22 @@ impl PopupInner {
                 &self.selection.text,
                 &self.word_card_raw,
             ))
+        } else if !self.raw_result.is_empty() {
+            if self.raw_result == self.result.text && !self.result.spans.is_empty() {
+                self.result.clone()
+            } else {
+                RichText::plain(&self.raw_result)
+            }
         } else {
             self.result.clone()
+        }
+    }
+
+    fn raw_preview_text(&self) -> String {
+        if !self.raw_result.is_empty() {
+            self.raw_result.clone()
+        } else {
+            self.effective_result().text
         }
     }
 
@@ -2068,6 +2168,7 @@ impl PopupInner {
         self.word_card_can_back = false;
         self.word_card_deep_loading = false;
         self.word_card_raw.clear();
+        self.raw_result.clear();
         self.word_card_data = None;
         self.word_card_drill_chips.clear();
         self.result_box.set_compact_spacing(false);
@@ -2521,6 +2622,13 @@ impl PopupInner {
         let elapsed_s = self.anim_start.elapsed().as_secs_f32();
         let has_result = !self.result.text.is_empty();
         let has_sel = !self.selection.text.is_empty();
+        let raw_for_preview = if !self.raw_result.is_empty() {
+            self.raw_result.as_str()
+        } else {
+            self.result.text.as_str()
+        };
+        let has_rich_preview = !raw_for_preview.trim().is_empty()
+            && (has_rich_preview_content(raw_for_preview) || self.heading.contains("公式"));
         let is_scr = self.is_screenshot;
         let is_wc = self.is_word_card;
         let wc_can_back = self.word_card_can_back;
@@ -3129,7 +3237,7 @@ impl PopupInner {
                     let chip_h = 26.0 * sc;
                     let cy = fy + (foot_h - chip_h) * 0.5;
                     let eligible = if is_forked {
-                        collect_forked_footer_chips(is_scr, has_sel, src_copied)
+                        collect_forked_footer_chips(is_scr, has_sel, src_copied, has_rich_preview)
                     } else if is_wc {
                         let has_deep = wc_data
                             .as_ref()
@@ -3144,6 +3252,7 @@ impl PopupInner {
                             src_copied,
                             fav,
                             speaking,
+                            has_rich_preview,
                         )
                     };
                     let right_text = if !status.is_empty() {
@@ -4150,6 +4259,20 @@ unsafe extern "system" fn popup_wnd_proc(
                                 }
                             }
                             PopupHit::Compare if !is_forked => action = Some(PopupAction::CompareReview),
+                            PopupHit::Preview => {
+                                let raw = p.raw_preview_text();
+                                if !raw.trim().is_empty() {
+                                    let title = if p.heading.trim().is_empty() {
+                                        "浮窗预览".to_string()
+                                    } else {
+                                        format!("{} · 预览", p.heading.trim())
+                                    };
+                                    action = Some(PopupAction::OpenPreview {
+                                        title,
+                                        raw_markdown: raw,
+                                    });
+                                }
+                            }
                             PopupHit::Polish if !is_forked => {
                                 if let Some(hb) = p.hits.iter().find(|h| h.id == PopupHit::Polish).copied() {
                                     p.menu_open = true;
@@ -4238,11 +4361,33 @@ unsafe extern "system" fn popup_wnd_proc(
                 if picked == Some(PopupHit::Polish) {
                     pending_polish_menu = Some(anchor);
                 } else {
+                    let preview_payload = if picked == Some(PopupHit::Preview) {
+                        rc.try_borrow().ok().and_then(|p| {
+                            let raw = p.raw_preview_text();
+                            if raw.trim().is_empty() {
+                                None
+                            } else {
+                                let title = if p.heading.trim().is_empty() {
+                                    "浮窗预览".to_string()
+                                } else {
+                                    format!("{} · 预览", p.heading.trim())
+                                };
+                                Some((title, raw))
+                            }
+                        })
+                    } else {
+                        None
+                    };
                     if let Ok(mut p) = rc.try_borrow_mut() {
                         p.menu_open = false;
                         p.repaint();
                     }
-                    if let Some(chosen) = picked {
+                    if let Some((title, raw_markdown)) = preview_payload {
+                        action = Some(PopupAction::OpenPreview {
+                            title,
+                            raw_markdown,
+                        });
+                    } else if let Some(chosen) = picked {
                         action = overflow_hit_to_action(chosen);
                     }
                 }
@@ -4359,8 +4504,17 @@ fn collect_forked_footer_chips(
     is_scr: bool,
     has_sel: bool,
     src_copied: bool,
+    has_rich_preview: bool,
 ) -> Vec<FooterChipSpec> {
-    let mut chips = Vec::with_capacity(2);
+    let mut chips = Vec::with_capacity(3);
+    if has_rich_preview {
+        chips.push(FooterChipSpec {
+            id: PopupHit::Preview,
+            label: "预览",
+            icon: IconKind::Eye,
+            active: true,
+        });
+    }
     if is_scr && has_sel {
         chips.push(FooterChipSpec {
             id: PopupHit::CopySource,
@@ -4387,8 +4541,17 @@ fn collect_footer_chips(
     src_copied: bool,
     fav: bool,
     speaking: bool,
+    has_rich_preview: bool,
 ) -> Vec<FooterChipSpec> {
-    let mut chips = Vec::with_capacity(8);
+    let mut chips = Vec::with_capacity(9);
+    if has_rich_preview {
+        chips.push(FooterChipSpec {
+            id: PopupHit::Preview,
+            label: "预览",
+            icon: IconKind::Eye,
+            active: true,
+        });
+    }
     if is_scr {
         chips.push(FooterChipSpec {
             id: PopupHit::EditSource,
@@ -4448,6 +4611,14 @@ fn collect_footer_chips(
             id: PopupHit::Polish,
             label: "润色",
             icon: IconKind::Wand,
+            active: false,
+        });
+    }
+    if !has_rich_preview {
+        chips.push(FooterChipSpec {
+            id: PopupHit::Preview,
+            label: "预览",
+            icon: IconKind::Eye,
             active: false,
         });
     }
@@ -4629,6 +4800,7 @@ fn overflow_menu_label(
         PopupHit::Speech => Some(if speaking { "停止朗读" } else { "朗读" }),
         PopupHit::Compare => Some("多引擎复核"),
         PopupHit::Polish => Some("润色…"),
+        PopupHit::Preview => Some("预览公式 / Markdown"),
         _ => None,
     }
 }
@@ -4682,6 +4854,7 @@ fn popup_hit_tooltip(
         PopupHit::WordCardDeep => Some("展开词根记忆与近义辨析"),
         PopupHit::WordCardRefresh => Some("忽略缓存重新生成"),
         PopupHit::DrillChip(_) => Some("点击下钻查词"),
+        PopupHit::Preview => Some("在独立窗口预览公式与 Markdown 排版"),
         PopupHit::Badge => Some("点击翻译选中文本"),
         _ => None,
     }
@@ -4961,9 +5134,10 @@ mod tests {
         let w = 360.0;
         let max_right = w - 54.0 * sc;
 
-        // 8 eligible chips (all flags enabled)
-        let eligible_all = collect_footer_chips(true, true, true, true, false, false, false);
-        assert_eq!(eligible_all.len(), 8);
+        // 9 eligible chips (all flags enabled + Preview chip)
+        let eligible_all = collect_footer_chips(true, true, true, true, false, false, false, true);
+        assert_eq!(eligible_all.len(), 9);
+        assert_eq!(eligible_all[0].id, PopupHit::Preview);
         let layout_all = layout_footer_chips(&eligible_all, 10.0, 100.0, 24.0, max_right, sc);
         assert!(layout_all.more_button.is_some());
         assert!(!layout_all.overflow.is_empty());
@@ -4987,9 +5161,9 @@ mod tests {
             assert!(last_vis.rect.right + 4.0 <= more_r.left + 0.01);
         }
 
-        // 7 eligible chips (is_scr=true, has_sel=true, is_word_sel=true, has_seg=false)
-        let eligible_7 = collect_footer_chips(true, true, true, false, false, true, true);
-        assert_eq!(eligible_7.len(), 7);
+        // 8 eligible chips (is_scr=true, has_sel=true, is_word_sel=true, has_seg=false)
+        let eligible_7 = collect_footer_chips(true, true, true, false, false, true, true, false);
+        assert_eq!(eligible_7.len(), 8);
         let layout_7 = layout_footer_chips(&eligible_7, 10.0, 100.0, 24.0, max_right, sc);
         assert!(layout_7.more_button.is_some());
         assert_eq!(
@@ -4997,9 +5171,9 @@ mod tests {
             eligible_7.len()
         );
 
-        // 6 eligible chips (is_scr=true, has_sel=true, is_word_sel=false, has_seg=false)
-        let eligible_6 = collect_footer_chips(true, true, false, false, false, false, false);
-        assert_eq!(eligible_6.len(), 6);
+        // 7 eligible chips (is_scr=true, has_sel=true, is_word_sel=false, has_seg=false)
+        let eligible_6 = collect_footer_chips(true, true, false, false, false, false, false, false);
+        assert_eq!(eligible_6.len(), 7);
         let layout_6 = layout_footer_chips(&eligible_6, 10.0, 100.0, 24.0, max_right, sc);
         assert!(layout_6.more_button.is_some());
         assert_eq!(
@@ -5007,26 +5181,30 @@ mod tests {
             eligible_6.len()
         );
 
-        // Every overflow chip has a label and maps to an action or Polish menu
+        // Every overflow chip has a label and maps to an action or menu
         for &hit in &layout_all.overflow {
             assert!(overflow_menu_label(hit, false, false, false).is_some());
-            assert!(hit == PopupHit::Polish || overflow_hit_to_action(hit).is_some());
+            assert!(
+                hit == PopupHit::Polish
+                    || hit == PopupHit::Preview
+                    || overflow_hit_to_action(hit).is_some()
+            );
         }
     }
 
     #[test]
     fn footer_chips_fit_cleanly_without_more_button_when_wide() {
-        let eligible = collect_footer_chips(false, true, false, false, false, false, false);
-        assert_eq!(eligible.len(), 4);
-        let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 420.0 - 54.0, 1.0);
+        let eligible = collect_footer_chips(false, true, false, false, false, false, false, false);
+        assert_eq!(eligible.len(), 5);
+        let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 460.0 - 54.0, 1.0);
         assert!(layout.more_button.is_none());
         assert!(layout.overflow.is_empty());
-        assert_eq!(layout.visible.len(), 4);
+        assert_eq!(layout.visible.len(), 5);
     }
 
     #[test]
     fn footer_chips_extremely_narrow_still_keeps_all_items_in_overflow() {
-        let eligible = collect_footer_chips(true, true, true, true, false, false, false);
+        let eligible = collect_footer_chips(true, true, true, true, false, false, false, true);
         let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 60.0, 1.0);
         assert!(layout.more_button.is_some());
         assert_eq!(layout.visible.len() + layout.overflow.len(), eligible.len());

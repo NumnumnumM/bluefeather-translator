@@ -83,6 +83,50 @@ pub struct ResolvedAsset {
 /// (e.g. `preview_html::lookup_preview_asset`).
 pub type AssetResolver = Arc<dyn Fn(&str) -> Option<ResolvedAsset> + Send + Sync>;
 
+/// Build the shared offline [`AssetResolver`] backed by embedded `assets/preview/` bytes.
+pub fn build_embedded_asset_resolver() -> AssetResolver {
+    Arc::new(|url_or_path: &str| {
+        crate::core::preview_html::lookup_preview_asset(url_or_path).map(|a| ResolvedAsset {
+            bytes: a.bytes,
+            content_type: a.content_type,
+            content_encoding: a.content_encoding,
+        })
+    })
+}
+
+/// Build the WebView2 `theme` JSON message from [`crate::ui::palette::Palette`] and
+/// [`crate::core::config::DisplaySettings`] with a caller-specified card background `bg_rgb`.
+pub fn build_preview_theme_json_with_bg(
+    palette: crate::ui::palette::Palette,
+    display: &crate::core::config::DisplaySettings,
+    bg_rgb: u32,
+) -> String {
+    let hex = |rgb: u32| format!("#{:06X}", rgb & 0x00FF_FFFF);
+    let font_size_pt = display.font_size.clamp(8, 32) as f32;
+    let line_height = (1.55 + (display.spacing.clamp(0, 24) as f32) * 0.035).clamp(1.35, 2.4);
+    crate::core::preview_html::build_theme_message_json(
+        palette.dark,
+        &hex(bg_rgb),
+        &hex(palette.ink),
+        &hex(palette.muted),
+        &hex(palette.accent),
+        &hex(palette.accent_soft),
+        &hex(palette.subtle),
+        &hex(palette.border),
+        &display.font_family,
+        font_size_pt,
+        line_height,
+    )
+}
+
+/// Build the WebView2 `theme` JSON message for Result cards / standalone `PreviewDialog`.
+pub fn build_preview_theme_json(
+    palette: crate::ui::palette::Palette,
+    display: &crate::core::config::DisplaySettings,
+) -> String {
+    build_preview_theme_json_with_bg(palette, display, palette.card_result)
+}
+
 /// Events emitted from [`WebViewPreviewHost`] back to Win32 UI surfaces.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PreviewHostEvent {

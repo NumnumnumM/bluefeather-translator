@@ -5,6 +5,9 @@
 
 use crate::core::config::DisplaySettings;
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
+use crate::core::markdown::{
+    has_markdown_syntax, has_rich_preview_content, render_translation_markdown,
+};
 use crate::core::rich_text::RichText;
 use crate::platform::theme::{
     decorate_window, monitor_at, rgb_to_colorref, scale_px, set_window_border_color, window_dpi,
@@ -101,6 +104,8 @@ pub enum SpotlightEvent {
     OpenWordCard { word: String, target: String },
     /// User clicked `朗读` / `停止` to toggle TTS playback.
     ToggleSpeak { text: String },
+    /// User clicked `预览` to inspect rich Markdown/LaTeX in the standalone Preview window.
+    OpenPreview { raw_markdown: String },
     /// Spotlight window closed (via `Esc`, focus loss, or toggle-hide).
     Hidden,
 }
@@ -209,6 +214,7 @@ enum SpotlightHit {
     TargetLang,
     SubmitOrCancel,
     Copy,
+    Preview,
     Pin,
     OpenMain,
     WordCard,
@@ -305,6 +311,7 @@ struct SpotlightInner {
     target_code: String,
     recent_targets: Vec<String>,
     result: RichText,
+    raw_result: String,
     status_pill: String,
     status_is_error: bool,
     anim_start: Instant,
@@ -467,6 +474,7 @@ impl SpotlightBar {
             target_code: "auto".into(),
             recent_targets: Vec::new(),
             result: RichText::default(),
+            raw_result: String::new(),
             status_pill: String::new(),
             status_is_error: false,
             anim_start: Instant::now(),
@@ -555,6 +563,7 @@ impl SpotlightBar {
             s.hover = None;
             s.pressed = None;
             s.result = RichText::default();
+            s.raw_result.clear();
             s.status_pill.clear();
             s.status_is_error = false;
             s.anim_running = false;
@@ -624,6 +633,7 @@ impl SpotlightBar {
             s.is_error = false;
             s.copied_feedback = false;
             s.result = RichText::default();
+            s.raw_result.clear();
             s.status_pill = status_label.clone();
             s.status_is_error = false;
             s.anim_start = Instant::now();
@@ -647,11 +657,16 @@ impl SpotlightBar {
     /// Stream incremental translation text into the expanded result box and smoothly grow
     /// the card height up to [`SPOTLIGHT_MAX_TOTAL_HEIGHT_DIP`].
     pub fn set_streaming_text(&mut self, partial: &RichText) {
+        self.set_streaming_text_with_raw(partial, &partial.text);
+    }
+
+    pub fn set_streaming_text_with_raw(&mut self, partial: &RichText, raw_markdown: &str) {
         let should_resize = with_inner_mut(self.hwnd, |s| {
             s.expanded = true;
             s.loading = true;
             s.is_error = false;
             s.result = partial.clone();
+            s.raw_result = raw_markdown.to_string();
             if s.status_pill.is_empty() {
                 s.status_pill = "翻译中…".into();
             }
@@ -678,6 +693,16 @@ impl SpotlightBar {
     /// Display the final rich-text translation result with elapsed latency badge and
     /// optional single-word `词卡` action chip.
     pub fn set_result_rich(&mut self, rich: &RichText, elapsed_ms: u64, is_single_word: bool) {
+        self.set_result_rich_with_raw(rich, &rich.text, elapsed_ms, is_single_word);
+    }
+
+    pub fn set_result_rich_with_raw(
+        &mut self,
+        rich: &RichText,
+        raw_markdown: &str,
+        elapsed_ms: u64,
+        is_single_word: bool,
+    ) {
         let should_resize = with_inner_mut(self.hwnd, |s| {
             s.expanded = true;
             s.loading = false;
@@ -685,6 +710,7 @@ impl SpotlightBar {
             s.anim_running = false;
             s.is_single_word = is_single_word;
             s.result = rich.clone();
+            s.raw_result = raw_markdown.to_string();
             s.status_pill = format_latency_pill(elapsed_ms);
             s.status_is_error = false;
             s.result_box.set_text_color(s.palette.ink);
@@ -702,6 +728,28 @@ impl SpotlightBar {
         }
     }
 
+    /// Re-render the visible Spotlight result when `markdown_render_enabled` is toggled.
+    pub fn refresh_markdown_render(&self, enabled: bool) {
+        let should_resize = with_inner_mut(self.hwnd, |s| {
+            if !s.visible || !s.expanded || s.loading || s.is_error || s.raw_result.is_empty() {
+                return false;
+            }
+            let display = if enabled && has_markdown_syntax(&s.raw_result) {
+                render_translation_markdown(&s.raw_result, false)
+            } else {
+                RichText::plain(&s.raw_result)
+            };
+            s.result = display.clone();
+            s.result_box.set_text_color(s.palette.ink);
+            s.result_box.set_rich_text(&display);
+            true
+        })
+        .unwrap_or(false);
+        if should_resize {
+            apply_layout_and_bounds(self.hwnd, false);
+        }
+    }
+
     /// Show an error message cleanly in the expanded result pane.
     pub fn set_error(&mut self, msg: &str) {
         let should_resize = with_inner_mut(self.hwnd, |s| {
@@ -711,6 +759,7 @@ impl SpotlightBar {
             s.anim_running = false;
             s.is_single_word = false;
             s.result = RichText::default();
+            s.raw_result.clear();
             s.status_pill = "翻译失败".into();
             s.status_is_error = true;
             s.result_box.set_text_color(s.palette.error);
@@ -1033,6 +1082,12 @@ impl SpotlightInner {
         let copied = self.copied_feedback;
         let speaking = self.speaking;
         let has_result = !self.result.text.is_empty();
+        let raw_for_preview = if !self.raw_result.is_empty() {
+            self.raw_result.as_str()
+        } else {
+            self.result.text.as_str()
+        };
+        let has_rich_preview = has_result && has_rich_preview_content(raw_for_preview);
         let has_input = !self.input_box.get_text().trim().is_empty();
         let target_label = format!("{} ▾", short_lang_pill(&self.target_code));
         let status_pill = self.status_pill.clone();
@@ -1331,6 +1386,15 @@ impl SpotlightInner {
                             },
                             true,
                         );
+                        if has_rich_preview {
+                            add_chip(
+                                SpotlightHit::Preview,
+                                "预览",
+                                Some(IconKind::Eye),
+                                BtnStyle::SoftAccent,
+                                true,
+                            );
+                        }
                         add_chip(
                             SpotlightHit::Pin,
                             "钉住到桌面",
@@ -1590,11 +1654,16 @@ fn trigger_translate_from_input(hwnd: HWND) {
 
 fn trigger_copy_shortcut(hwnd: HWND) {
     let payload = with_inner_mut(hwnd, |s| {
-        if s.result.text.is_empty() {
+        let raw_rt = if !s.raw_result.is_empty() {
+            RichText::plain(&s.raw_result)
+        } else {
+            s.result.clone()
+        };
+        if raw_rt.text.is_empty() {
             None
         } else {
             s.copied_feedback = true;
-            Some((s.result.clone(), Rc::clone(&s.on_event)))
+            Some((raw_rt, Rc::clone(&s.on_event)))
         }
     })
     .flatten();
@@ -2165,17 +2234,35 @@ unsafe extern "system" fn spotlight_wnd_proc(
                     }
                     SpotlightHit::CancelFooter => ClickOutcome::Cancel,
                     SpotlightHit::Copy => ClickOutcome::Copy,
+                    SpotlightHit::Preview if !s.result.text.is_empty() || !s.raw_result.is_empty() => {
+                        let raw = if !s.raw_result.is_empty() {
+                            s.raw_result.clone()
+                        } else {
+                            s.result.text.clone()
+                        };
+                        ClickOutcome::Event(SpotlightEvent::OpenPreview { raw_markdown: raw })
+                    }
                     SpotlightHit::Pin if !s.result.text.is_empty() => {
+                        let raw_rt = if !s.raw_result.is_empty() {
+                            RichText::plain(&s.raw_result)
+                        } else {
+                            s.result.clone()
+                        };
                         ClickOutcome::Event(SpotlightEvent::PinToDesktop {
                             source: s.input_box.get_text().trim().to_string(),
-                            result: s.result.clone(),
+                            result: raw_rt,
                             target: s.target_code.clone(),
                         })
                     }
                     SpotlightHit::OpenMain if !s.result.text.is_empty() => {
+                        let raw_rt = if !s.raw_result.is_empty() {
+                            RichText::plain(&s.raw_result)
+                        } else {
+                            s.result.clone()
+                        };
                         ClickOutcome::Event(SpotlightEvent::OpenInMain {
                             source: s.input_box.get_text().trim().to_string(),
-                            result: s.result.clone(),
+                            result: raw_rt,
                             target: s.target_code.clone(),
                         })
                     }
