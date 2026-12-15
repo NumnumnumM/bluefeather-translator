@@ -30,6 +30,7 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, HFONT};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible, KillTimer, SetTimer};
 
 const COMPARE_TIMER_ID: usize = 93;
@@ -251,6 +252,11 @@ impl CompareModel {
                     if self.preview_pane.is_active() {
                         self.preview_pane.deactivate(false, true);
                         self.review_box.set_visible(true);
+                        unsafe {
+                            let _ = SetFocus(hwnd);
+                        }
+                        self.status = "已切回源码视图。".into();
+                        self.status_is_error = false;
                         need_repaint = true;
                     }
                 }
@@ -1023,7 +1029,7 @@ impl FluentDialogModel for CompareModel {
         hits.push(HitBox {
             id: ID_PREVIEW,
             rect: b_preview,
-            enabled: can_preview,
+            enabled: can_preview || preview_active,
         });
         hits.push(HitBox {
             id: ID_COPY,
@@ -1200,6 +1206,10 @@ impl FluentDialogModel for CompareModel {
                 Err(err) => {
                     self.review_revealer.reset();
                     self.review_box.clear_fade();
+                    if self.preview_pane.is_active() {
+                        self.preview_pane.deactivate(false, true);
+                        self.review_box.set_visible(true);
+                    }
                     self.diff_summary = None;
                     self.primary_box
                         .set_rich_text(&render_compare_clean(&self.primary_text, false));
@@ -1255,6 +1265,10 @@ impl FluentDialogModel for CompareModel {
             if self.review_text.trim().is_empty() {
                 self.review_revealer.reset();
                 self.review_box.clear_fade();
+                if self.preview_pane.is_active() {
+                    self.preview_pane.deactivate(false, true);
+                    self.review_box.set_visible(true);
+                }
                 self.diff_summary = None;
                 self.primary_box
                     .set_rich_text(&render_compare_clean(&self.primary_text, false));
@@ -1277,6 +1291,9 @@ impl FluentDialogModel for CompareModel {
                 };
                 self.review_revealer.finish(&rt);
                 self.review_box.set_rich_text_animated(&rt, 12.0, false);
+                if self.preview_pane.is_active() {
+                    let _ = self.preview_pane.push_content(&self.review_text, false, true);
+                }
                 let ms = self
                     .started_at
                     .map(|t| t.elapsed().as_millis() as u64)

@@ -1101,6 +1101,19 @@ pub(super) fn run_fluent_dialog<F>(
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Drop modal model (e.g. WebView2 preview controller close + KillTimer)
+        // and discard D2D surface while `hwnd` is still valid, outside the TLS borrow
+        // so synchronous teardown messages sent to `hwnd` never collide with FLUENT_MODALS.
+        let extracted_model = FLUENT_MODALS.with(|s| {
+            let mut v = s.borrow_mut();
+            if let Some(m) = v.iter_mut().rev().find(|m| m.hwnd == hwnd) {
+                m.surface.discard();
+                m.model.take()
+            } else {
+                None
+            }
+        });
+        drop(extracted_model);
         if !owner.0.is_null() {
             let _ = EnableWindow(owner, true);
             let _ = SetForegroundWindow(owner);
