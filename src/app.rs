@@ -8,7 +8,8 @@ use crate::core::backend::{
     MAX_SOURCE_CHARS,
 };
 use crate::core::cloud::{
-    cloud_models_url, fetch_cloud_models_with_client, CloudBackend, CloudClientPool,
+    cloud_models_url, fetch_cloud_models_with_client, is_qwen_mt_model, CloudBackend,
+    CloudClientPool,
 };
 use crate::core::config::{
     app_data_dir, cloud_provider_origin, load_display_settings, load_glossary,
@@ -24,7 +25,8 @@ use crate::core::doc_file::{
 use crate::core::glossary::Glossary;
 use crate::core::history::{cache_key, now_unix_secs, HistoryRecord, HistoryStore};
 use crate::core::languages::{
-    is_single_word, is_word, language_label, resolve_document_target, resolve_target,
+    is_single_word, is_word, language_label, looks_like_wrong_target_language,
+    resolve_document_target, resolve_target,
 };
 use crate::core::local_engine::{app_directory, LocalEngine, MODEL_FILE};
 use crate::core::local_ocr_engine::{
@@ -1009,15 +1011,18 @@ fn run_translation_job(
     };
 
     let backend_name = job.model_settings.backend.as_str();
+    let is_cloud_qwen_mt =
+        backend_name == "cloud" && is_qwen_mt_model(&job.model_settings.cloud.model);
     let (model_identity, model_label) = if backend_name == "cloud" {
-        (
-            serde_json::json!({
-                "backend": "cloud",
-                "base_url": job.model_settings.cloud.base_url,
-                "model": job.model_settings.cloud.model,
-            }),
-            format!("云端 · {}", job.model_settings.cloud.model),
-        )
+        let mut id = serde_json::json!({
+            "backend": "cloud",
+            "base_url": job.model_settings.cloud.base_url,
+            "model": job.model_settings.cloud.model,
+        });
+        if is_cloud_qwen_mt {
+            id["qwen_mt_protocol"] = serde_json::Value::String("translation_options_v1".into());
+        }
+        (id, format!("云端 · {}", job.model_settings.cloud.model))
     } else {
         let mp = job
             .model_settings
@@ -1081,35 +1086,43 @@ fn run_translation_job(
     );
     if job.use_cache && !is_wc && !is_wc_deep {
         if let Ok(Some((cached_rt, cached_segs))) = history.cache_get_full(&ckey) {
-            let record_id = if job.save_history {
-                history
-                    .record(
-                        &source,
-                        &cached_rt,
-                        &effective_target,
-                        &model_label,
-                        job.origin.history_kind(),
-                        &cached_segs,
-                    )
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            bridge.send(AppEvent::TranslateDone {
-                id: job.id,
-                origin: job.origin,
-                source,
-                result: cached_rt,
-                segments: cached_segs,
-                target_code: effective_target,
-                record_id,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                cached: true,
-                tm_hit: false,
-                vision_used: false,
-            });
-            return;
+            let poisoned_cache = polish_mode.is_none()
+                && looks_like_wrong_target_language(
+                    &source.text,
+                    &cached_rt.text,
+                    &effective_target,
+                );
+            if !poisoned_cache {
+                let record_id = if job.save_history {
+                    history
+                        .record(
+                            &source,
+                            &cached_rt,
+                            &effective_target,
+                            &model_label,
+                            job.origin.history_kind(),
+                            &cached_segs,
+                        )
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
+                bridge.send(AppEvent::TranslateDone {
+                    id: job.id,
+                    origin: job.origin,
+                    source,
+                    result: cached_rt,
+                    segments: cached_segs,
+                    target_code: effective_target,
+                    record_id,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    cached: true,
+                    tm_hit: false,
+                    vision_used: false,
+                });
+                return;
+            }
         }
     }
 
@@ -1154,7 +1167,7 @@ fn run_translation_job(
             return;
         }
         let fuzzy: Vec<TmMatch> = matches.into_iter().map(|(_, m)| m).collect();
-        if !fuzzy.is_empty() {
+        if !fuzzy.is_empty() && !is_cloud_qwen_mt {
             let hints = format_tm_prompt_hints(&fuzzy, 3);
             if !hints.is_empty() {
                 effective_prompt_for_regular =
@@ -1362,10 +1375,16 @@ fn run_translation_job(
                 });
                 return;
             }
-            if job.use_cache && !is_wc && !is_wc_deep {
+            let wrong_lang = is_regular
+                && looks_like_wrong_target_language(
+                    &source.text,
+                    &translated.text,
+                    &effective_target,
+                );
+            if job.use_cache && !is_wc && !is_wc_deep && !wrong_lang {
                 let _ = history.cache_put(&ckey, &translated, &segments);
             }
-            if job.tm_enabled && is_regular {
+            if job.tm_enabled && is_regular && !wrong_lang {
                 let _ = history.record_sentence_tm(
                     &source.text,
                     &translated.text,

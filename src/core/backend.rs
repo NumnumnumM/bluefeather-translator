@@ -602,7 +602,7 @@ impl<'a> TranslationBackend<'a> {
     }
 }
 
-fn validated_source(text: &str) -> Result<&str, TranslationError> {
+pub(crate) fn validated_source(text: &str) -> Result<&str, TranslationError> {
     let source = text.trim();
     if source.is_empty() {
         return Err(TranslationError::Other("请先选中要翻译的文字。".into()));

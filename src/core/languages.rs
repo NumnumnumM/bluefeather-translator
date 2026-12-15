@@ -58,6 +58,181 @@ pub fn language_code_by_label(label: &str) -> Option<&'static str> {
         .map(|(c, _)| *c)
 }
 
+/// Official English language name used by Alibaba Qwen-MT (`translation_options.target_lang`).
+pub fn qwen_mt_language_name(code: &str) -> Option<&'static str> {
+    match code {
+        "zh" => Some("Chinese"),
+        "zh-Hant" => Some("Traditional Chinese"),
+        "yue" => Some("Cantonese"),
+        "en" => Some("English"),
+        "ja" => Some("Japanese"),
+        "ko" => Some("Korean"),
+        "fr" => Some("French"),
+        "de" => Some("German"),
+        "es" => Some("Spanish"),
+        "ru" => Some("Russian"),
+        "ar" => Some("Arabic"),
+        "bn" => Some("Bengali"),
+        "bo" => Some("Tibetan"),
+        "cs" => Some("Czech"),
+        "fa" => Some("Persian"),
+        "gu" => Some("Gujarati"),
+        "he" => Some("Hebrew"),
+        "hi" => Some("Hindi"),
+        "id" => Some("Indonesian"),
+        "it" => Some("Italian"),
+        "kk" => Some("Kazakh"),
+        "km" => Some("Khmer"),
+        "mn" => Some("Mongolian"),
+        "mr" => Some("Marathi"),
+        "ms" => Some("Malay"),
+        "my" => Some("Burmese"),
+        "nl" => Some("Dutch"),
+        "pl" => Some("Polish"),
+        "pt" => Some("Portuguese"),
+        "ta" => Some("Tamil"),
+        "te" => Some("Telugu"),
+        "th" => Some("Thai"),
+        "tl" => Some("Tagalog"),
+        "tr" => Some("Turkish"),
+        "ug" => Some("Uyghur"),
+        "uk" => Some("Ukrainian"),
+        "ur" => Some("Urdu"),
+        "vi" => Some("Vietnamese"),
+        _ => None,
+    }
+}
+
+fn is_hangul(c: char) -> bool {
+    let u = c as u32;
+    (0x1100..=0x11FF).contains(&u)
+        || (0x3131..=0x318E).contains(&u)
+        || (0xAC00..=0xD7A3).contains(&u)
+}
+
+/// Strip math segments (`$$...$$`, `$...$`) and literal placeholders (`⟦...⟧`) before
+/// prose language heuristics so LaTeX formulas and protected code never false-trigger.
+fn strip_math_and_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '⟦' {
+            i += 1;
+            while i < n && chars[i] != '⟧' {
+                i += 1;
+            }
+            if i < n {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if chars[i] == '$' && (i == 0 || chars[i - 1] != '\\') {
+            let delim_len = if i + 1 < n && chars[i + 1] == '$' { 2 } else { 1 };
+            let mut j = i + delim_len;
+            let mut closed = false;
+            while j + delim_len <= n {
+                if chars[j] == '$'
+                    && (delim_len == 1 || chars[j + 1] == '$')
+                    && chars[j - 1] != '\\'
+                {
+                    j += delim_len;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                i = j;
+                out.push(' ');
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn count_latin_prose_words(text: &str) -> usize {
+    let mut count = 0usize;
+    let mut word_len = 0usize;
+    for ch in text.chars() {
+        let is_latin = ch.is_ascii_alphabetic()
+            || (('\u{00C0}'..='\u{024F}').contains(&ch) && ch.is_alphabetic());
+        if is_latin {
+            word_len += 1;
+        } else if matches!(ch, '\'' | '\u{2019}' | '-') && word_len > 0 {
+            // Keep contractions / hyphenated words together
+        } else {
+            if word_len >= 2 {
+                count += 1;
+            }
+            word_len = 0;
+        }
+    }
+    if word_len >= 2 {
+        count += 1;
+    }
+    count
+}
+
+fn looks_like_code_or_url(text: &str) -> bool {
+    text.contains("://")
+        || text.contains("```")
+        || text.contains("::")
+        || text.contains("=>")
+        || text.contains("->")
+        || (text.contains('{') && text.contains('}'))
+}
+
+/// Conservative detector for obvious wrong-target-language outputs (e.g. a dedicated MT model
+/// returning English for Spanish prose when `target_code == "zh"`).
+///
+/// Never triggers on short technical tokens, URLs, code snippets, or pure LaTeX formulas.
+pub fn looks_like_wrong_target_language(source: &str, result: &str, target_code: &str) -> bool {
+    let src_clean = strip_math_and_placeholders(source);
+    let res_clean = strip_math_and_placeholders(result);
+    if src_clean.trim().is_empty() || res_clean.trim().is_empty() {
+        return false;
+    }
+    if looks_like_code_or_url(&src_clean) || looks_like_code_or_url(&res_clean) {
+        return false;
+    }
+
+    match target_code {
+        "zh" | "zh-Hant" | "yue" => {
+            if res_clean.chars().any(is_han) {
+                return false;
+            }
+            let src_words = count_latin_prose_words(&src_clean);
+            let res_words = count_latin_prose_words(&res_clean);
+            src_words >= 3 && res_words >= 3
+        }
+        "en" => {
+            let src_han = src_clean.chars().filter(|&c| is_han(c)).count();
+            let res_han = res_clean.chars().filter(|&c| is_han(c)).count();
+            let res_words = count_latin_prose_words(&res_clean);
+            src_han >= 6 && res_han >= 6 && res_words < 3
+        }
+        "ja" => {
+            if res_clean.chars().any(|c| is_kana(c) || is_han(c)) {
+                return false;
+            }
+            count_latin_prose_words(&src_clean) >= 4 && count_latin_prose_words(&res_clean) >= 4
+        }
+        "ko" => {
+            if res_clean.chars().any(is_hangul) {
+                return false;
+            }
+            count_latin_prose_words(&src_clean) >= 4 && count_latin_prose_words(&res_clean) >= 4
+        }
+        _ => false,
+    }
+}
+
 pub fn is_spaceless_language(code: &str) -> bool {
     matches!(
         code,
@@ -311,5 +486,58 @@ mod tests {
         assert_eq!(resolve_target("漢字ー", "auto").unwrap(), "zh");
         assert_eq!(resolve_target("日本語のテスト", "auto").unwrap(), "zh");
         assert_eq!(resolve_target("한국어 테스트 韓國", "auto").unwrap(), "zh");
+    }
+
+    #[test]
+    fn wrong_target_language_detector_catches_english_for_zh_and_ignores_code_math() {
+        // Spanish -> English when target was "zh" MUST be flagged!
+        assert!(looks_like_wrong_target_language(
+            "China destruye mezquitas y considera el islam como una «enfermedad mental».",
+            "China destroys mosques and regards Islam as a \"mental illness.\"",
+            "zh"
+        ));
+        // Valid Chinese translation MUST NOT be flagged
+        assert!(!looks_like_wrong_target_language(
+            "China destruye mezquitas y considera el islam como una «enfermedad mental».",
+            "中国摧毁清真寺，并将伊斯兰教视为“精神疾病”。",
+            "zh"
+        ));
+        // Short tech terms, URLs, code, and pure formulas must never false-trigger
+        assert!(!looks_like_wrong_target_language("test", "test", "zh"));
+        assert!(!looks_like_wrong_target_language(
+            "https://example.com/docs/intro",
+            "https://example.com/docs/intro",
+            "zh"
+        ));
+        assert!(!looks_like_wrong_target_language(
+            "fn main() { println!(\"hello world\"); }",
+            "fn main() { println!(\"hello world\"); }",
+            "zh"
+        ));
+        assert!(!looks_like_wrong_target_language(
+            "$$\\nabla_x \\log p(x) = -x/\\sigma^2$$",
+            "$$\\nabla_x \\log p(x) = -x/\\sigma^2$$",
+            "zh"
+        ));
+        // Chinese -> Chinese when target was "en"
+        assert!(looks_like_wrong_target_language(
+            "请把这段中文完整翻译成地道自然的英文。",
+            "请把这段中文完整翻译成地道自然的英文。",
+            "en"
+        ));
+        assert!(!looks_like_wrong_target_language(
+            "请把这段中文完整翻译成地道自然的英文。",
+            "Please translate this Chinese passage into natural English.",
+            "en"
+        ));
+        // Every non-auto target language maps cleanly for Qwen-MT
+        for &(code, _) in TARGET_LANGUAGES {
+            if code != "auto" {
+                assert!(
+                    qwen_mt_language_name(code).is_some(),
+                    "missing qwen_mt_language_name for {code}"
+                );
+            }
+        }
     }
 }

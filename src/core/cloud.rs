@@ -3,15 +3,17 @@
 //! provider presets, model discovery, and automatic non-streaming fallback on 400/422/501.
 
 use crate::core::backend::{
-    check_cancelled, clean_translation_text, PartialThrottler, TranslationEngine, TranslationError,
-    MAX_RESPONSE_BYTES,
+    check_cancelled, clean_translation_text, validated_source, PartialThrottler, TranslationEngine,
+    TranslationError, MAX_RESPONSE_BYTES,
 };
 use crate::core::config::{
     cloud_completion_url, normalize_base_url, validate_cloud_settings, CloudSettings,
 };
 use crate::core::glossary::{Glossary, MAX_PROMPT_TERMS};
-use crate::core::languages::language_label;
-use crate::core::prompt::TranslationTone;
+use crate::core::languages::{
+    language_label, looks_like_wrong_target_language, qwen_mt_language_name, resolve_target,
+};
+use crate::core::prompt::{build_instruction, TranslationTone};
 use crate::platform::screenshot::{encode_png_data_uri, PNG_SIGNATURE};
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
 use std::collections::HashSet;
@@ -100,9 +102,9 @@ pub fn find_provider_preset(id: &str) -> Option<&'static ProviderPreset> {
         .find(|p| p.id.eq_ignore_ascii_case(key))
 }
 
-/// Returns `true` for Qwen-MT models whose OpenAI-compatible SSE streams resend
-/// full cumulative snapshots in each `delta.content` frame instead of deltas.
-pub fn is_cumulative_stream_model(model: &str) -> bool {
+/// Returns `true` for Alibaba Qwen-MT dedicated machine translation models (`qwen-mt-plus`,
+/// `qwen-mt-turbo`, `qwen-mt-flash`, `qwen-mt-lite`, `qwen-mt-max`, `qwen-mt-pro`).
+pub fn is_qwen_mt_model(model: &str) -> bool {
     let family = model
         .trim()
         .rsplit('/')
@@ -114,6 +116,12 @@ pub fn is_cumulative_stream_model(model: &str) -> bool {
     };
     let tier = rest.split('-').next().unwrap_or("");
     matches!(tier, "plus" | "turbo" | "flash" | "lite" | "max" | "pro")
+}
+
+/// Returns `true` for Qwen-MT models whose OpenAI-compatible SSE streams resend
+/// full cumulative snapshots in each `delta.content` frame instead of deltas.
+pub fn is_cumulative_stream_model(model: &str) -> bool {
+    is_qwen_mt_model(model)
 }
 
 /// Strategy for multimodal Vision-LLM direct screenshot translation.
@@ -654,17 +662,40 @@ impl CloudBackend {
         stream_initially: bool,
         is_vision_request: bool,
         cancel: Option<&AtomicBool>,
+        on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        self.complete_chat_messages_with_options(
+            messages,
+            temperature,
+            stream_initially,
+            is_vision_request,
+            None,
+            cancel,
+            on_partial,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_chat_messages_with_options(
+        &self,
+        messages: serde_json::Value,
+        temperature: f32,
+        stream_initially: bool,
+        is_vision_request: bool,
+        translation_options: Option<serde_json::Value>,
+        cancel: Option<&AtomicBool>,
         mut on_partial: Option<&mut dyn FnMut(&str)>,
     ) -> Result<String, TranslationError> {
         let mut use_stream = stream_initially;
         let mut include_temperature = temperature.is_finite();
+        let mut active_translation_opts = translation_options;
         let rounded_temp = if temperature.is_finite() {
             let clamped = temperature.clamp(0.0, 2.0) as f64;
             (clamped * 100.0).round() / 100.0
         } else {
             0.0
         };
-        let make_payload = |stream: bool, with_temp: bool| {
+        let make_payload = |stream: bool, with_temp: bool, opts: Option<&serde_json::Value>| {
             let mut obj = serde_json::Map::new();
             obj.insert("model".into(), serde_json::Value::String(self.model.clone()));
             obj.insert("messages".into(), messages.clone());
@@ -674,13 +705,22 @@ impl CloudBackend {
                     obj.insert("temperature".into(), serde_json::Value::Number(num));
                 }
             }
+            if let Some(t_opts) = opts {
+                obj.insert("translation_options".into(), t_opts.clone());
+            }
             serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap()
         };
 
         let mut retried_no_temp = false;
         let mut retried_no_stream = false;
+        let mut retried_no_domains = false;
         let response = loop {
-            let payload = make_payload(use_stream, include_temperature);
+            let has_trans_opts = active_translation_opts.is_some();
+            let payload = make_payload(
+                use_stream,
+                include_temperature,
+                active_translation_opts.as_ref(),
+            );
             let partial_arg: Option<&mut dyn FnMut(&str)> = if use_stream {
                 match on_partial {
                     Some(ref mut f) => Some(*f),
@@ -694,6 +734,7 @@ impl CloudBackend {
                 use_stream,
                 include_temperature,
                 is_vision_request,
+                has_trans_opts,
                 cancel,
                 partial_arg,
             ) {
@@ -701,6 +742,26 @@ impl CloudBackend {
                 Err(CloudPostError::TemperatureUnsupported) if !retried_no_temp => {
                     retried_no_temp = true;
                     include_temperature = false;
+                }
+                Err(CloudPostError::TranslationOptionsUnsupported) => {
+                    let stripped_domains = if !retried_no_domains {
+                        if let Some(serde_json::Value::Object(ref mut map)) =
+                            active_translation_opts
+                        {
+                            map.remove("domains").is_some()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if stripped_domains {
+                        retried_no_domains = true;
+                    } else {
+                        return Err(TranslationError::Other(
+                            "__TRANSLATION_OPTIONS_UNSUPPORTED__".into(),
+                        ));
+                    }
                 }
                 Err(CloudPostError::StreamingUnavailable) if !retried_no_stream => {
                     retried_no_stream = true;
@@ -757,6 +818,7 @@ impl CloudBackend {
         stream_requested: bool,
         include_temperature: bool,
         is_vision_request: bool,
+        has_translation_options: bool,
         cancel: Option<&AtomicBool>,
         mut on_partial: Option<&mut dyn FnMut(&str)>,
     ) -> Result<serde_json::Value, CloudPostError> {
@@ -832,6 +894,17 @@ impl CloudBackend {
                     )
                 {
                     return Err(CloudPostError::TemperatureUnsupported);
+                }
+
+                if has_translation_options
+                    && matches!(resp.status, 400 | 422)
+                    && is_translation_options_rejected_error(
+                        err_info.code.as_deref(),
+                        err_info.param.as_deref(),
+                        effective_msg,
+                    )
+                {
+                    return Err(CloudPostError::TranslationOptionsUnsupported);
                 }
 
                 if is_vision_request
@@ -1031,7 +1104,46 @@ fn extract_message_content(message: &serde_json::Map<String, serde_json::Value>)
 enum CloudPostError {
     StreamingUnavailable,
     TemperatureUnsupported,
+    TranslationOptionsUnsupported,
     Translation(TranslationError),
+}
+
+fn is_standard_translation_template(template: Option<&str>) -> bool {
+    match template {
+        None => true,
+        Some(t) => t.contains("将以下文本翻译为{target_language}"),
+    }
+}
+
+fn qwen_mt_domains_hint(template: Option<&str>, hints: &str) -> Option<String> {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if let Some(tpl) = template {
+        if let Some(g) = TranslationTone::Academic.guidance() {
+            if tpl.contains(g) {
+                parts.push("Academic paper style, formal and precise terminology.");
+            }
+        }
+        if let Some(g) = TranslationTone::Technical.guidance() {
+            if tpl.contains(g) {
+                parts.push(
+                    "Technical documentation style; preserve APIs, commands, LaTeX math, and technical terms.",
+                );
+            }
+        }
+        if let Some(g) = TranslationTone::Concise.guidance() {
+            if tpl.contains(g) {
+                parts.push("Natural, concise everyday language.");
+            }
+        }
+    }
+    if !hints.is_empty() {
+        parts.push("Preserve all placeholder tokens like ⟦...⟧ verbatim.");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" "))
+    }
 }
 
 impl TranslationEngine for CloudBackend {
@@ -1052,6 +1164,97 @@ impl TranslationEngine for CloudBackend {
             cancel,
             on_partial,
         )
+    }
+
+    fn translate_plain(
+        &self,
+        text: &str,
+        target: &str,
+        template: Option<&str>,
+        hints: &str,
+        cancel: Option<&AtomicBool>,
+        mut on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        let source = validated_source(text)?;
+        let code = resolve_target(source, target).map_err(TranslationError::Other)?;
+        let target_name = language_label(&code).unwrap_or("简体中文");
+
+        // Alibaba Qwen-MT (`qwen-mt-plus`/`turbo`/`flash`/`lite`) is a dedicated machine
+        // translation model that expects raw source text in `messages[0].content` alongside
+        // `translation_options: { source_lang: "auto", target_lang: "<English name>" }`.
+        // Wrapping source text in Chinese prompt prose without `translation_options` confuses
+        // Qwen-MT's language detector (e.g. translating Spanish prose into English instead of Chinese).
+        if is_qwen_mt_model(&self.model) && is_standard_translation_template(template) {
+            if let Some(qwen_target) = qwen_mt_language_name(&code) {
+                let mut opts = serde_json::Map::new();
+                opts.insert("source_lang".into(), serde_json::Value::String("auto".into()));
+                opts.insert(
+                    "target_lang".into(),
+                    serde_json::Value::String(qwen_target.into()),
+                );
+                if let Some(domains) = qwen_mt_domains_hint(template, hints) {
+                    opts.insert("domains".into(), serde_json::Value::String(domains));
+                }
+                let messages = serde_json::json!([{"role": "user", "content": source}]);
+                let temp = if hints.is_empty() { 0.7 } else { 0.0 };
+                let stream_initially = on_partial.is_some();
+                let first_partial: Option<&mut dyn FnMut(&str)> = match on_partial {
+                    Some(ref mut f) => Some(*f),
+                    None => None,
+                };
+                match self.complete_chat_messages_with_options(
+                    messages,
+                    temp,
+                    stream_initially,
+                    false,
+                    Some(serde_json::Value::Object(opts)),
+                    cancel,
+                    first_partial,
+                ) {
+                    Ok(translated) => {
+                        if !looks_like_wrong_target_language(source, &translated, &code) {
+                            return Ok(translated);
+                        }
+                        // Third-party gateway may have silently stripped `translation_options`:
+                        // retry once with explicit prompt instruction while still attaching minimal
+                        // `translation_options` as belt-and-suspenders.
+                        let fallback_inst =
+                            build_instruction(source, target_name, None, hints, false);
+                        let min_opts = serde_json::json!({
+                            "source_lang": "auto",
+                            "target_lang": qwen_target,
+                        });
+                        if let Ok(retried) = self.complete_chat_messages_with_options(
+                            serde_json::json!([{"role": "user", "content": fallback_inst}]),
+                            0.0,
+                            false,
+                            false,
+                            Some(min_opts),
+                            cancel,
+                            None,
+                        ) {
+                            if !looks_like_wrong_target_language(source, &retried, &code) {
+                                if let Some(ref mut cb) = on_partial {
+                                    cb(&retried);
+                                }
+                                return Ok(retried);
+                            }
+                        }
+                        return Ok(translated);
+                    }
+                    Err(TranslationError::Other(ref msg))
+                        if msg == "__TRANSLATION_OPTIONS_UNSUPPORTED__" =>
+                    {
+                        // Gateway explicitly rejected `translation_options`; fall through to standard prompt.
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+
+        let instruction = build_instruction(source, target_name, template, hints, false);
+        let temp = if hints.is_empty() { 0.7 } else { 0.0 };
+        self.complete_instruction(&instruction, temp, cancel, on_partial)
     }
 
     fn supports_vision(&self, mode: VisionMode) -> bool {
@@ -1528,6 +1731,40 @@ pub fn is_temperature_rejected_error(
         || lm.contains("invalid")
         || lm.contains("cannot be")
         || lm.contains("must be 1")
+}
+
+/// Returns `true` when an HTTP 400/422 error explicitly rejects Qwen-MT's non-standard
+/// `translation_options` or `domains` field (e.g. a strict OpenAI-only proxy).
+pub fn is_translation_options_rejected_error(
+    code: Option<&str>,
+    param: Option<&str>,
+    message: Option<&str>,
+) -> bool {
+    if param.is_some_and(|p| {
+        let lp = p.to_ascii_lowercase();
+        lp.contains("translation_options") || lp.contains("domains")
+    }) {
+        return true;
+    }
+    let Some(msg) = message else {
+        return false;
+    };
+    let lm = msg.to_ascii_lowercase();
+    if !lm.contains("translation_options") && !lm.contains("domains") {
+        return false;
+    }
+    let unsupported_code = code.is_some_and(|c| {
+        let lc = c.to_ascii_lowercase();
+        lc.contains("unsupported") || lc.contains("invalid") || lc.contains("unknown")
+    });
+    unsupported_code
+        || lm.contains("unsupported")
+        || lm.contains("not support")
+        || lm.contains("unknown")
+        || lm.contains("unrecognized")
+        || lm.contains("extra inputs are not permitted")
+        || lm.contains("invalid")
+        || lm.contains("not allowed")
 }
 
 fn format_context_limit_error(detail: Option<&str>) -> String {
@@ -2274,5 +2511,171 @@ mod tests {
             None,
             Some("maximum context length exceeded")
         ));
+    }
+
+    #[test]
+    fn qwen_mt_uses_native_translation_options_and_self_heals_wrong_language_or_rejection() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock qwen-mt server");
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_bg = Arc::clone(&captured);
+
+        let srv = std::thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut conn, _) = match listener.accept() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = conn.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&raw[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if raw.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let body = &raw[header_end.unwrap_or(raw.len())..];
+                let json: serde_json::Value =
+                    serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+                cap_bg.lock().unwrap().push(json.clone());
+
+                let content = json["messages"][0]["content"].as_str().unwrap_or("");
+                let (status, resp_body) = if content.contains("REJECT_OPTS")
+                    && json.get("translation_options").is_some()
+                {
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"Unknown parameter: translation_options","param":"translation_options","code":"invalid_request_error"}}"#,
+                    )
+                } else if content.contains("WRONG_LANG_FIRST") && !content.contains("翻译为简体中文") {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"content":"China destroys mosques and regards Islam as a mental illness."},"finish_reason":"stop"}]}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"choices":[{"message":{"content":"中国摧毁清真寺，并将伊斯兰教视为“精神疾病”。"},"finish_reason":"stop"}]}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+
+        let backend = CloudBackend::new(
+            &format!("http://{addr}/v1"),
+            "qwen-mt-plus",
+            "test-key",
+            10,
+        )
+        .expect("create qwen-mt backend");
+
+        // 1. Standard Spanish -> Chinese uses native `translation_options` + pure source text!
+        let tech_tpl = crate::core::prompt::compose_effective_prompt(None, "technical");
+        let out = backend
+            .translate_plain(
+                "China destruye mezquitas y considera el islam como una «enfermedad mental».",
+                "auto",
+                tech_tpl.as_deref(),
+                "",
+                None,
+                None,
+            )
+            .expect("qwen-mt translation");
+        assert_eq!(out, "中国摧毁清真寺，并将伊斯兰教视为“精神疾病”。");
+
+        // 2. Stripped-options gateway returning English for `zh` auto-retries with explicit prompt!
+        let healed = backend
+            .translate_plain(
+                "WRONG_LANG_FIRST destruye mezquitas y considera el islam.",
+                "zh",
+                None,
+                "",
+                None,
+                None,
+            )
+            .expect("healed translation");
+        assert_eq!(healed, "中国摧毁清真寺，并将伊斯兰教视为“精神疾病”。");
+
+        // 3. Gateway rejecting `translation_options` (HTTP 400) falls back to standard prompt!
+        let fallback = backend
+            .translate_plain(
+                "REJECT_OPTS sample sentence here.",
+                "zh",
+                None,
+                "",
+                None,
+                None,
+            )
+            .expect("fallback prompt translation");
+        assert_eq!(fallback, "中国摧毁清真寺，并将伊斯兰教视为“精神疾病”。");
+
+        // 4. Word Card prompt must stay in instruction mode (no `translation_options`)
+        let _wc = backend
+            .translate_plain(
+                "alignments",
+                "zh",
+                Some(crate::core::prompt::WORD_PROMPT),
+                "",
+                None,
+                None,
+            )
+            .expect("word card prompt");
+
+        let _ = srv.join();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 6, "expected 1 + 2 + 2 + 1 mock HTTP requests");
+        // Request 0: native Qwen-MT with pure source + translation_options + English domains
+        assert_eq!(
+            reqs[0]["messages"][0]["content"],
+            "China destruye mezquitas y considera el islam como una «enfermedad mental»."
+        );
+        assert_eq!(reqs[0]["translation_options"]["source_lang"], "auto");
+        assert_eq!(reqs[0]["translation_options"]["target_lang"], "Chinese");
+        assert!(reqs[0]["translation_options"]["domains"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Technical documentation"));
+        // Request 2 (retry of WRONG_LANG_FIRST): explicit prompt instruction
+        assert!(reqs[2]["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("将以下文本翻译为简体中文"));
+        // Request 4 (fallback after 400 on REJECT_OPTS): no translation_options
+        assert!(reqs[4].get("translation_options").is_none());
+        // Request 5 (Word Card): preserves WORD_PROMPT and omits translation_options
+        assert!(reqs[5].get("translation_options").is_none());
+        assert!(reqs[5]["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("alignments"));
     }
 }

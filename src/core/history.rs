@@ -4,7 +4,7 @@
 use crate::core::config::{app_data_dir, atomic_write_bytes};
 use crate::core::crypto::sha256_hex;
 use crate::core::glossary::Glossary;
-use crate::core::languages::language_label;
+use crate::core::languages::{language_label, looks_like_wrong_target_language};
 use crate::core::rich_text::{ExportRichText, RichText};
 use crate::core::srs::{
     apply_sm2, is_mastered, ReviewGrade, SrsState, MASTERED_INTERVAL_DAYS, SECS_PER_DAY,
@@ -1698,6 +1698,7 @@ impl HistoryStore {
                     || t_t.is_empty()
                     || s_t.chars().count() > MAX_TM_SEGMENT_CHARS
                     || t_t.chars().count() > MAX_TM_SEGMENT_CHARS
+                    || looks_like_wrong_target_language(s_t, t_t, lang)
                 {
                     return None;
                 }
@@ -1790,9 +1791,14 @@ impl HistoryStore {
             stmt.bind_text(2, lang).ok()?;
             stmt.bind_text(3, tone_clean).ok()?;
             if stmt.step().unwrap_or(false) {
+                let source = stmt.col_str(0);
+                let target = stmt.col_str(1);
+                if looks_like_wrong_target_language(&source, &target, lang) {
+                    return None;
+                }
                 Some(TmMatch {
-                    source: stmt.col_str(0),
-                    target: stmt.col_str(1),
+                    source,
+                    target,
                     score: 1.0,
                     exact: true,
                     hit_count: stmt.col_i64(2).max(1) as u32,
@@ -1845,9 +1851,14 @@ impl HistoryStore {
                     && stmt.bind_i64(3, MAX_TM_FUZZY_SCAN).is_ok()
                 {
                     while stmt.step().unwrap_or(false) {
+                        let source = stmt.col_str(0);
+                        let target = stmt.col_str(1);
+                        if looks_like_wrong_target_language(&source, &target, lang) {
+                            continue;
+                        }
                         candidates.push((
-                            stmt.col_str(0),
-                            stmt.col_str(1),
+                            source,
+                            target,
                             stmt.col_i64(2).max(1) as u32,
                         ));
                     }
