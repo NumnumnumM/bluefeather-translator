@@ -37,7 +37,7 @@ fn is_cjk_char(ch: char) -> bool {
 fn is_closing_punct(ch: char) -> bool {
     matches!(
         ch,
-        '"' | '\'' | ')' | ']' | '}' | '”' | '’' | '）' | '】' | '》' | '」' | '』' | '〉'
+        '"' | '\'' | ')' | ']' | '}' | '»' | '›' | '”' | '’' | '）' | '】' | '》' | '」' | '』' | '〉'
     )
 }
 
@@ -54,8 +54,10 @@ fn is_ascii_sentence_end(ch: char) -> bool {
 fn preceding_abbrev_token(line: &str, dot_idx: usize) -> &str {
     let prefix = &line[..dot_idx];
     let start = prefix
-        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
-        .map_or(0, |pos| pos + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '.'))
+        .map_or(0, |(pos, c)| pos + c.len_utf8());
     &prefix[start..]
 }
 
@@ -99,8 +101,10 @@ fn is_abbreviation_before_dot(line: &str, dot_idx: usize) -> bool {
 fn is_url_or_domain_dot(line: &str, dot_idx: usize) -> bool {
     let prefix = &line[..dot_idx];
     let token_start = prefix
-        .rfind(char::is_whitespace)
-        .map_or(0, |pos| pos + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace())
+        .map_or(0, |(pos, c)| pos + c.len_utf8());
     let token_before = &prefix[token_start..];
     let lower = token_before.to_ascii_lowercase();
     if lower.contains("://") || lower.starts_with("www.") || token_before.contains('@') {
@@ -579,5 +583,27 @@ mod tests {
         assert!(!best.exact);
         assert_eq!(best.target, "模型在 GPU 上本地运行。");
         assert!(best.score > 0.85);
+    }
+
+    #[test]
+    fn split_handles_multibyte_chars_and_unicode_whitespace_before_dot() {
+        // Exact user reproducer: 2-byte UTF-8 `»` immediately before `.`
+        let spanish = "China destruye mezquitas y considera el islam como una «enfermedad mental».";
+        assert_eq!(split_sentences(spanish), vec![spanish]);
+
+        // Multi-byte quotes, accented letters, CJK, emoji, and Unicode spaces (`\u{3000}`, `\u{00A0}`)
+        let mixed = "Él dijo «hola». Next “quote”. Café. 日本語. Rocket 🚀. 链接\u{3000}https://example.com/a.html\u{00A0}fin.";
+        let sents = split_sentences(mixed);
+        assert_eq!(
+            sents,
+            vec![
+                "Él dijo «hola».",
+                "Next “quote”.",
+                "Café.",
+                "日本語.",
+                "Rocket 🚀.",
+                "链接\u{3000}https://example.com/a.html\u{00A0}fin.",
+            ]
+        );
     }
 }
