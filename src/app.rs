@@ -2655,6 +2655,9 @@ impl App {
     }
 
     fn begin_screenshot_for_kind(&mut self, from_main_window: bool, kind: OverlayCaptureKind) {
+        if is_overlay_active() {
+            return;
+        }
         self.cancel_popup_job();
         let popup_was_visible = self.popup.is_visible();
         self.popup.dismiss();
@@ -3117,11 +3120,13 @@ impl App {
                 .supports_vision(vision_mode);
 
         if !use_local && !use_cloud_vision {
+            self.cancel_popup_job();
             let base_err = local_ready.err().unwrap_or_default();
-            let hint = if base_err.contains("管理本地模型") {
-                format!("{base_err}\n（或切换到支持视觉的云端模型以直接识别公式。）")
+            let hint = if base_err.is_empty() {
+                "尚未配置公式识别引擎。\n请前往「设置 → 模型与提示词 → 管理本地模型」下载离线公式引擎（PaddleOCR-VL-1.8），或切换到支持视觉的云端模型后再试。"
+                    .to_string()
             } else {
-                base_err
+                format!("{base_err}\n（或切换到支持视觉的云端模型以直接识别公式。）")
             };
             self.popup.start_card(
                 RichText::default(),
@@ -5719,6 +5724,9 @@ impl App {
                     self.sync_preview_dialog_theme();
                     self.sync_main_view();
                 }
+            }
+            MainAction::WindowActivated => {
+                self.refresh_quick_bar_fullscreen();
             }
             MainAction::HideToTray => {
                 self.main_win.hide();

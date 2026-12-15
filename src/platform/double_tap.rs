@@ -410,26 +410,31 @@ impl DoubleTapHook {
     /// - Switching from `None` to an active modifier spawns the hook thread on demand.
     /// - Switching between two active modifiers reuses the existing hook thread and resets state.
     pub fn set_modifier(&self, modifier: DoubleTapModifier) -> Result<(), String> {
-        self.desired_modifier
-            .store(modifier.to_u8(), Ordering::Release);
         let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = DoubleTapModifier::from_u8(self.desired_modifier.load(Ordering::Acquire));
         if modifier == DoubleTapModifier::None {
+            self.desired_modifier
+                .store(DoubleTapModifier::None.to_u8(), Ordering::Release);
             if let Some(mut w) = guard.take() {
                 w.stop();
             }
             return Ok(());
         }
         if guard.is_some() {
+            self.desired_modifier
+                .store(modifier.to_u8(), Ordering::Release);
             return Ok(());
         }
 
+        self.desired_modifier
+            .store(modifier.to_u8(), Ordering::Release);
         let desired_bg = Arc::clone(&self.desired_modifier);
         let callback_bg = Arc::clone(&self.callback);
         let shutting_down = Arc::new(AtomicBool::new(false));
         let shutting_down_bg = Arc::clone(&shutting_down);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
 
-        let handle = thread::Builder::new()
+        let handle = match thread::Builder::new()
             .name("win32-double-tap".into())
             .spawn(move || unsafe {
                 let mut msg = MSG::default();
@@ -472,12 +477,30 @@ impl DoubleTapHook {
                         *g = None;
                     }
                 });
-            })
-            .map_err(|_| "无法启动双击修饰键监听线程。".to_string())?;
+            }) {
+            Ok(h) => h,
+            Err(_) => {
+                self.desired_modifier
+                    .store(prev.to_u8(), Ordering::Release);
+                return Err("无法启动双击修饰键监听线程。".to_string());
+            }
+        };
 
-        let thread_id = ready_rx
-            .recv()
-            .map_err(|_| "双击修饰键监听启动超时。".to_string())??;
+        let thread_id = match ready_rx.recv() {
+            Ok(Ok(tid)) => tid,
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                self.desired_modifier
+                    .store(prev.to_u8(), Ordering::Release);
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = handle.join();
+                self.desired_modifier
+                    .store(prev.to_u8(), Ordering::Release);
+                return Err("双击修饰键监听启动超时。".to_string());
+            }
+        };
         *guard = Some(HookWorker {
             thread_id,
             shutting_down,

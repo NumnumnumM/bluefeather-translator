@@ -2537,6 +2537,9 @@ unsafe extern "system" fn quick_bar_wnd_proc(
                         } else if st.placement.auto_hide && !st.hovered {
                             st.arm_edge_hide_timer();
                         }
+                        if !st.hovered && st.should_be_visible() {
+                            st.start_anim();
+                        }
                         Some(QuickBarEvent::PlacementChanged(st.placement.clone()))
                     }
                     CMD_COLLAPSED => {

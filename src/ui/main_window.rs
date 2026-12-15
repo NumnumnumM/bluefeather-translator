@@ -61,7 +61,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXSMICON, SM_CYICON, SM_CYSIZEFRAME, SM_CYSMICON, SWP_FRAMECHANGED, SWP_HIDEWINDOW,
     SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_TOPALIGN, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CAPTURECHANGED,
+    TPM_TOPALIGN, WA_INACTIVE, WINDOWPLACEMENT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_APP, WM_CAPTURECHANGED,
     WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION,
     WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
@@ -263,6 +264,7 @@ pub enum MainAction {
         maximized: bool,
     },
     ThemeChanged,
+    WindowActivated,
     HideToTray,
     ExitApp,
     SessionEnding,
@@ -4744,6 +4746,13 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_ACTIVATE => {
+            let state = wparam.0 & 0xFFFF;
+            let minimized = ((wparam.0 >> 16) & 0xFFFF) != 0;
+            if state != WA_INACTIVE as usize && !minimized {
+                dispatch_main_action(MainAction::WindowActivated);
+            }
+        }
         WM_NCCALCSIZE => {
             if wparam.0 != 0 {
                 let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
@@ -6454,8 +6463,34 @@ mod tests {
             startup_enabled: false,
         };
 
-        let win = MainWindow::create(st, |_| {}).expect("create main win");
+        let activated = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let activated_cb = std::rc::Rc::clone(&activated);
+        let win = MainWindow::create(st, move |act| {
+            if matches!(act, MainAction::WindowActivated) {
+                activated_cb.set(activated_cb.get() + 1);
+            }
+        })
+        .expect("create main win");
         let hwnd = win.hwnd();
+
+        // 0. WM_ACTIVATE emits WindowActivated on activation and never on WA_INACTIVE
+        unsafe {
+            SendMessageW(hwnd, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
+        }
+        assert_eq!(activated.get(), 0, "WA_INACTIVE must not emit WindowActivated");
+        unsafe {
+            SendMessageW(hwnd, WM_ACTIVATE, WPARAM(1), LPARAM(0));
+        }
+        let after_active = activated.get();
+        assert!(after_active >= 1, "WA_ACTIVE must emit WindowActivated");
+        unsafe {
+            SendMessageW(hwnd, WM_ACTIVATE, WPARAM(WA_INACTIVE as usize), LPARAM(0));
+        }
+        assert_eq!(
+            activated.get(),
+            after_active,
+            "subsequent WA_INACTIVE must not emit WindowActivated"
+        );
 
         // 1. WM_CAPTURECHANGED clears scroll_drag and pressed
         MAIN_INST.with(|c| {

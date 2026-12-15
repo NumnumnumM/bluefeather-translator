@@ -36,14 +36,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetForegroundWindow, PeekMessageW, PostMessageW, TranslateMessage, MSG,
-    PM_REMOVE, WM_KEYDOWN,
+    DispatchMessageW, FindWindowW, GetForegroundWindow, PeekMessageW, PostMessageW, SendMessageW,
+    TranslateMessage, MSG, PM_REMOVE, WM_CLOSE, WM_KEYDOWN,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+static OVERLAY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct TempDir(PathBuf);
 
@@ -293,6 +295,7 @@ fn quick_bar_placement_preferences_roundtrip_and_live_capture_hide_restore() {
 
 #[test]
 fn overlay_formula_and_pin_confirm_cancel_and_live_escape_restores_quick_bar() {
+    let _guard = OVERLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Primary buttons & guide hints
     assert_eq!(
         OverlayCaptureKind::OcrFormula.primary_button(),
@@ -381,6 +384,67 @@ fn overlay_formula_and_pin_confirm_cancel_and_live_escape_restores_quick_bar() {
             "QuickBar must restore cleanly after {kind:?} cancel"
         );
     }
+
+    qb.destroy();
+    pump_ui_messages();
+}
+
+#[test]
+fn overlay_wm_close_alt_f4_invokes_cancel_clears_active_and_restores_quick_bar() {
+    let _guard = OVERLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let qb = QuickBar::create(
+        Palette::for_dark(false),
+        QuickBarPlacement::default(),
+        true,
+        |_| {},
+    )
+    .expect("create QuickBar for WM_CLOSE overlay test");
+    pump_ui_messages();
+    assert!(qb.is_visible());
+
+    let dummy_snaps = Arc::new(Vec::<MonitorSnapshotBgra>::new());
+    let done_slot: Arc<Mutex<Option<Option<OverlayCaptureKind>>>> = Arc::new(Mutex::new(None));
+    let done_bg = Arc::clone(&done_slot);
+
+    qb.set_capture_hidden(true);
+    assert!(!qb.is_visible());
+
+    open_screen_overlay_for_kind(
+        OverlayCaptureKind::OcrFormula,
+        Some(dummy_snaps),
+        move |outcome| {
+            *done_bg.lock().unwrap() = Some(outcome.map(|(k, _, _, _)| k));
+        },
+    )
+    .expect("open overlay for WM_CLOSE test");
+    assert!(is_overlay_active());
+    pump_ui_messages();
+
+    let overlay_hwnd = unsafe { FindWindowW(w!("BluefeatherScreenOverlay"), PCWSTR::null()) }
+        .expect("locate live overlay HWND");
+    assert!(!overlay_hwnd.0.is_null());
+
+    // Simulate Alt+F4 (WM_CLOSE) on the overlay window
+    unsafe {
+        let _ = SendMessageW(overlay_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    pump_ui_messages();
+
+    assert!(
+        !is_overlay_active(),
+        "WM_CLOSE (Alt+F4) must cleanly tear down the overlay session"
+    );
+    assert_eq!(
+        *done_slot.lock().unwrap(),
+        Some(None),
+        "WM_CLOSE must invoke on_done(None) so App restores QuickBar"
+    );
+
+    qb.set_capture_hidden(false);
+    assert!(
+        qb.is_visible(),
+        "QuickBar must restore cleanly after overlay WM_CLOSE"
+    );
 
     qb.destroy();
     pump_ui_messages();
