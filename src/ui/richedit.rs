@@ -482,6 +482,7 @@ pub struct RichEditBox {
     last_spans: Vec<StyleSpan>,
     has_spans: bool,
     fade_cohorts: Vec<FadeCohort>,
+    has_unfinished_fade: bool,
     bg_rgb: u32,
     fg_rgb: u32,
     accent_rgb: u32,
@@ -657,6 +658,7 @@ impl RichEditBox {
             last_spans: Vec::new(),
             has_spans: false,
             fade_cohorts: Vec::new(),
+            has_unfinished_fade: false,
             bg_rgb,
             fg_rgb,
             accent_rgb,
@@ -893,6 +895,7 @@ impl RichEditBox {
             }
         });
         self.fade_cohorts.clear();
+        self.has_unfinished_fade = false;
         self.reapply_style_and_spans();
     }
 
@@ -915,6 +918,7 @@ impl RichEditBox {
         }
         self.compact_spacing = compact;
         self.fade_cohorts.clear();
+        self.has_unfinished_fade = false;
         self.reapply_style_and_spans();
     }
 
@@ -924,6 +928,7 @@ impl RichEditBox {
         }
         self.fg_rgb = fg_rgb;
         self.fade_cohorts.clear();
+        self.has_unfinished_fade = false;
         self.reapply_style_and_spans();
     }
 
@@ -932,12 +937,19 @@ impl RichEditBox {
     }
 
     pub fn clear_fade(&mut self) {
+        if !self.fade_cohorts.is_empty() {
+            self.has_unfinished_fade = true;
+        }
         self.fade_cohorts.clear();
     }
 
     /// Snap any active fade cohorts immediately to their crisp target colors (e.g. when hiding window).
     pub fn finish_fade_immediately(&mut self) {
         if self.fade_cohorts.is_empty() {
+            if self.has_unfinished_fade {
+                self.has_unfinished_fade = false;
+                self.reapply_style_and_spans();
+            }
             return;
         }
         let pending: Vec<(i32, i32, u32)> = self
@@ -945,6 +957,7 @@ impl RichEditBox {
             .drain(..)
             .map(|c| (c.utf16_start, c.utf16_end, c.target_rgb))
             .collect();
+        self.has_unfinished_fade = false;
         unsafe {
             let mut prev_sel = CHARRANGE::default();
             SendMessageW(
@@ -1355,7 +1368,9 @@ impl RichEditBox {
         follow_bottom: bool,
     ) {
         let normalized = normalize_newlines(&content.text);
-        if normalized == self.last_plain && content.spans == self.last_spans {
+        let stale_cleared_fade = self.has_unfinished_fade && self.fade_cohorts.is_empty();
+        if normalized == self.last_plain && content.spans == self.last_spans && !stale_cleared_fade
+        {
             return;
         }
         if normalized.is_empty() {
@@ -1364,7 +1379,11 @@ impl RichEditBox {
         }
 
         let common_chars = common_prefix_chars(&self.last_plain, &normalized);
-        let valid_prefix = valid_span_prefix_chars(common_chars, &self.last_spans, &content.spans);
+        let valid_prefix = if stale_cleared_fade {
+            0
+        } else {
+            valid_span_prefix_chars(common_chars, &self.last_spans, &content.spans)
+        };
 
         let mut utf16_map: Vec<i32> = Vec::with_capacity(normalized.chars().count() + 1);
         let mut u16_pos = 0i32;
@@ -1557,6 +1576,11 @@ impl RichEditBox {
         self.last_plain = normalized;
         self.last_spans = content.spans.clone();
         self.has_spans = !content.spans.is_empty();
+        if !self.fade_cohorts.is_empty() {
+            self.has_unfinished_fade = true;
+        } else if valid_prefix == 0 {
+            self.has_unfinished_fade = false;
+        }
     }
 
     /// Advance active liquid-ink fade-in cohorts by one 60 FPS frame.
@@ -1639,30 +1663,59 @@ impl RichEditBox {
             now < coh.started_at + Duration::from_secs_f32(coh.duration_secs)
                 || coh.last_rgb != coh.target_rgb
         });
+        if self.fade_cohorts.is_empty() {
+            self.has_unfinished_fade = false;
+        }
         !self.fade_cohorts.is_empty()
     }
 
     /// Set full `RichText` immediately (with O(1) incremental append optimization).
     pub fn set_rich_text(&mut self, content: &RichText) {
         let normalized = normalize_newlines(&content.text);
+        let had_unfinished_fade = self.has_unfinished_fade || !self.fade_cohorts.is_empty();
         self.fade_cohorts.clear();
 
-        // O(1) fast path: plain text growing monotonically
-        if content.spans.is_empty()
+        // O(1) fast path: plain text growing monotonically with clean, non-faded styling.
+        // Never take this path if an earlier streaming fade was interrupted, because Win32
+        // `EM_REPLACESEL` inherits the trailing character's dim fade `crTextColor` for the
+        // entire appended suffix.
+        if !had_unfinished_fade
+            && content.spans.is_empty()
             && !self.has_spans
             && !self.last_plain.is_empty()
             && normalized.starts_with(&self.last_plain)
         {
             let suffix = &normalized[self.last_plain.len()..];
             if !suffix.is_empty() {
+                let prev_u16: i32 = self
+                    .last_plain
+                    .chars()
+                    .map(|c| c.len_utf16() as i32)
+                    .sum();
+                let suffix_u16: i32 = suffix.chars().map(|c| c.len_utf16() as i32).sum();
                 unsafe {
                     if self.read_only {
                         SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
                     }
                     let end = CHARRANGE { cpMin: -1, cpMax: -1 };
-                    SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&end as *const CHARRANGE as isize));
+                    SendMessageW(
+                        self.hwnd,
+                        EM_EXSETSEL,
+                        WPARAM(0),
+                        LPARAM(&end as *const CHARRANGE as isize),
+                    );
                     let wide = HSTRING::from(suffix);
-                    SendMessageW(self.hwnd, EM_REPLACESEL, WPARAM(0), LPARAM(wide.as_ptr() as isize));
+                    SendMessageW(
+                        self.hwnd,
+                        EM_REPLACESEL,
+                        WPARAM(0),
+                        LPARAM(wide.as_ptr() as isize),
+                    );
+                    self.apply_base_char_format_range(
+                        prev_u16,
+                        prev_u16 + suffix_u16,
+                        self.fg_rgb,
+                    );
                     if self.read_only {
                         SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
                     }
@@ -1712,6 +1765,7 @@ impl RichEditBox {
         self.last_plain = normalized;
         self.last_spans = content.spans.clone();
         self.has_spans = !content.spans.is_empty();
+        self.has_unfinished_fade = false;
     }
 
     pub fn set_plain(&mut self, text: &str) {
@@ -2174,6 +2228,121 @@ mod tests {
         let res = unsafe { SendMessageW(bx.hwnd, WM_MOUSEWHEEL, wp, LPARAM(0)) };
         assert_eq!(res.0, 42, "unscrollable RichEdit must forward WM_MOUSEWHEEL to parent");
         assert_eq!(PARENT_WHEEL_DELTA.load(Ordering::SeqCst), -120);
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn clear_fade_then_set_plain_prefix_never_inherits_dim_fade_color() {
+        use windows::Win32::UI::Controls::RichEdit::EM_GETCHARFORMAT;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, WS_POPUP};
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                300,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create host parent")
+        };
+
+        let bg = 0x1E2128;
+        let fg = 0xF1F5F9;
+        let mut bx = RichEditBox::create(parent, 996, true, bg, fg, "Microsoft YaHei UI", 11, 4)
+            .expect("create richedit");
+
+        // 1. Simulate streaming the opening plain-text prefix before any LaTeX formula arrives:
+        //    `set_rich_text_animated` paints the newly revealed chars at 10% dim fade ink.
+        let prefix = "使用噪声条件得分网络（NCSN）的连接\n\nSong & Ermon (2019) 提出了基于分数的生成建模方法，其中样本通过使用基于分数匹配估计的数据分";
+        bx.set_rich_text_animated(&RichText::plain(prefix), 0.0, false);
+        assert!(bx.has_active_fade(), "streaming prefix should enqueue fade cohort");
+
+        // 2. Simulate KaTeX WebView2 taking over mid-stream and calling `clear_fade()` before
+        //    the fade cohort finishes settling to `fg`.
+        bx.clear_fade();
+        assert!(!bx.has_active_fade());
+
+        // 3. Simulate user toggling to「源码」mode after translation completes:
+        //    `raw` begins with the exact same `prefix`!
+        let full_raw = format!(
+            "{prefix}布梯度进行$\\underline{{\\text{{朗之万动力学}}}}$生成。每个样本$\\mathbf{{x}}_s$。"
+        );
+        bx.set_text_color(fg);
+        bx.set_plain(&full_raw);
+
+        let hwnd = bx.hwnd;
+        let query_color = |u16_idx: i32| -> u32 {
+            unsafe {
+                let cr = CHARRANGE {
+                    cpMin: u16_idx,
+                    cpMax: u16_idx + 1,
+                };
+                SendMessageW(
+                    hwnd,
+                    EM_EXSETSEL,
+                    WPARAM(0),
+                    LPARAM(&cr as *const CHARRANGE as isize),
+                );
+                let mut cf = CHARFORMAT2W::default();
+                cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+                SendMessageW(
+                    hwnd,
+                    EM_GETCHARFORMAT,
+                    WPARAM(SCF_SELECTION as usize),
+                    LPARAM(&mut cf as *mut CHARFORMAT2W as isize),
+                );
+                cf.Base.crTextColor.0
+            }
+        };
+
+        let expected = rgb_to_colorref(fg);
+        let prefix_u16: i32 = prefix.chars().map(|c| c.len_utf16() as i32).sum();
+        let total_u16: i32 = full_raw.chars().map(|c| c.len_utf16() as i32).sum();
+
+        assert_eq!(
+            query_color(0),
+            expected,
+            "first character in source view must be full crisp ink"
+        );
+        assert_eq!(
+            query_color(prefix_u16 - 1),
+            expected,
+            "last character of previously-fading prefix must be restored to crisp ink"
+        );
+        assert_eq!(
+            query_color(prefix_u16),
+            expected,
+            "first character after prefix boundary must not inherit dim fade color"
+        );
+        assert_eq!(
+            query_color(total_u16 - 1),
+            expected,
+            "trailing character in source view must be full crisp ink"
+        );
+
+        // Also verify `finish_fade_immediately` snaps any dim text left after `clear_fade()`
+        let other = "取消时的残留译文";
+        bx.set_plain("");
+        bx.set_rich_text_animated(&RichText::plain(other), 0.0, false);
+        bx.clear_fade();
+        bx.finish_fade_immediately();
+        assert_eq!(
+            query_color(0),
+            expected,
+            "finish_fade_immediately must restore crisp ink even after clear_fade"
+        );
 
         unsafe {
             let _ = DestroyWindow(parent);

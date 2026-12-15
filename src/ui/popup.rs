@@ -1642,7 +1642,7 @@ impl SelectionPopup {
             }
             if error {
                 p.revealer.reset();
-                p.result_box.clear_fade();
+                p.result_box.finish_fade_immediately();
                 p.anim_spring = None;
                 p.target_bounds = None;
                 p.bounds_gliding = false;
@@ -1767,7 +1767,7 @@ impl SelectionPopup {
             p.stop_anim();
             p.running = false;
             p.revealer.reset();
-            p.result_box.clear_fade();
+            p.result_box.finish_fade_immediately();
             p.anim_spring = None;
             p.last_applied_bounds = None;
             p.target_bounds = None;
@@ -2553,6 +2553,7 @@ impl PopupInner {
             let ink = self.palette.ink;
             self.result_box.set_text_color(ink);
             self.result_box.set_plain(&raw);
+            self.result_box.scroll_to_top();
             self.result_box.set_visible(true);
             self.repaint();
             return true;

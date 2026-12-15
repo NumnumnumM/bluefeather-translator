@@ -1229,7 +1229,8 @@ fn format_math_token_html(token: &MathToken) -> String {
     match token {
         MathToken::Rendered { display, tex } => {
             let disp = if *display { "1" } else { "0" };
-            let attr = escape_html_attr(tex);
+            let sanitized = sanitize_katex_text_commands(tex);
+            let attr = escape_html_attr(&sanitized);
             let fallback = escape_html_text(tex);
             format!(
                 r#"<span class="bf-math" data-display="{disp}" data-tex="{attr}">{fallback}</span>"#
@@ -1241,6 +1242,106 @@ fn format_math_token_html(token: &MathToken) -> String {
             format!(r#"<span class="bf-math-pending" data-display="{disp}">{escaped}</span>"#)
         }
     }
+}
+
+/// Escape unescaped `&`, `%`, `#` strictly inside LaTeX text-mode commands such as
+/// `\text{Song & Ermon (2019)}` so KaTeX renders OCR/LLM text citations cleanly instead
+/// of failing with `ParseError: Expected 'EOF', got '&'`.
+///
+/// Alignment `&` inside math environments (`\begin{aligned}`, `\begin{matrix}`, etc.) and
+/// already-escaped `\&`/`\%`/`\#` are never modified.
+pub fn sanitize_katex_text_commands(tex: &str) -> String {
+    if !tex.contains('\\') || !tex.contains(['&', '%', '#']) {
+        return tex.to_string();
+    }
+    const TEXT_CMDS: &[&str] = &[
+        "text",
+        "textrm",
+        "textbf",
+        "textit",
+        "textsf",
+        "texttt",
+        "textup",
+        "textnormal",
+        "mbox",
+        "hbox",
+    ];
+    let bytes = tex.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 8);
+    let mut i = 0usize;
+
+    while i < n {
+        if bytes[i] == b'\\' && is_unescaped(bytes, i) {
+            let cmd_start = i + 1;
+            let mut cmd_end = cmd_start;
+            while cmd_end < n && bytes[cmd_end].is_ascii_alphabetic() {
+                cmd_end += 1;
+            }
+            let cmd = &tex[cmd_start..cmd_end];
+            if TEXT_CMDS.contains(&cmd) {
+                let mut brace_pos = cmd_end;
+                while brace_pos < n && bytes[brace_pos].is_ascii_whitespace() {
+                    brace_pos += 1;
+                }
+                if brace_pos < n && bytes[brace_pos] == b'{' {
+                    // Copy `\cmd{` (preserving any spaces before `{`)
+                    out.push_str(&tex[i..=brace_pos]);
+                    i = brace_pos + 1;
+                    let mut depth = 1usize;
+                    let mut in_nested_math = false;
+                    while i < n && depth > 0 {
+                        let b = bytes[i];
+                        if b == b'\\' && i + 1 < n {
+                            // Copy escaped pair (`\&`, `\{`, `\}`, `\\`, `\(` etc.) verbatim
+                            let next_ch = tex[i + 1..].chars().next().unwrap();
+                            let pair_end = i + 1 + next_ch.len_utf8();
+                            if next_ch == '(' {
+                                in_nested_math = true;
+                            } else if next_ch == ')' {
+                                in_nested_math = false;
+                            }
+                            out.push_str(&tex[i..pair_end]);
+                            i = pair_end;
+                            continue;
+                        }
+                        if b == b'$' {
+                            in_nested_math = !in_nested_math;
+                            out.push('$');
+                            i += 1;
+                            continue;
+                        }
+                        if b == b'{' {
+                            depth += 1;
+                            out.push('{');
+                            i += 1;
+                            continue;
+                        }
+                        if b == b'}' {
+                            depth -= 1;
+                            out.push('}');
+                            i += 1;
+                            continue;
+                        }
+                        if !in_nested_math && matches!(b, b'&' | b'%' | b'#') {
+                            out.push('\\');
+                            out.push(b as char);
+                            i += 1;
+                            continue;
+                        }
+                        let ch = tex[i..].chars().next().unwrap();
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    }
+                    continue;
+                }
+            }
+        }
+        let ch = tex[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn restore_math_tokens(html: &str, prefix: &str, tokens: &[MathToken]) -> String {
@@ -1860,5 +1961,55 @@ fn push_escaped_html_attr(out: &mut String, s: &str) {
             '\'' => out.push_str("&#39;"),
             _ => out.push(ch),
         }
+    }
+}
+
+#[cfg(test)]
+mod katex_text_sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn escapes_bare_specials_inside_text_commands_only() {
+        assert_eq!(
+            sanitize_katex_text_commands(r"\underline{\text{Song & Ermon (2019)}}"),
+            r"\underline{\text{Song \& Ermon (2019)}}"
+        );
+        assert_eq!(
+            sanitize_katex_text_commands(r"\textbf{R&D 100% #1}"),
+            r"\textbf{R\&D 100\% \#1}"
+        );
+        // Already escaped characters remain untouched
+        assert_eq!(
+            sanitize_katex_text_commands(r"\text{Song \& Ermon 50\% \#2}"),
+            r"\text{Song \& Ermon 50\% \#2}"
+        );
+        // Alignment `&` inside math environments stays intact while `\text{...}` is escaped
+        assert_eq!(
+            sanitize_katex_text_commands(
+                r"\begin{aligned} x &= y + \text{A & B} \\ z &= 1 \end{aligned}"
+            ),
+            r"\begin{aligned} x &= y + \text{A \& B} \\ z &= 1 \end{aligned}"
+        );
+        // Nested braces inside `\text{...}`
+        assert_eq!(
+            sanitize_katex_text_commands(r"\text{outer {A & B} end}"),
+            r"\text{outer {A \& B} end}"
+        );
+    }
+
+    #[test]
+    fn render_markdown_blocks_sanitizes_underline_text_ampersand_for_katex() {
+        let blocks = render_markdown_blocks(
+            r"训练更加稳定。$\underline{\text{Song & Ermon (2019)}}$ 通过扰动改进了方法。",
+            false,
+        );
+        assert_eq!(blocks.len(), 1);
+        assert!(
+            blocks[0]
+                .html
+                .contains(r#"data-tex="\underline{\text{Song \&amp; Ermon (2019)}}""#),
+            "expected escaped ampersand inside data-tex, got: {}",
+            blocks[0].html
+        );
     }
 }
