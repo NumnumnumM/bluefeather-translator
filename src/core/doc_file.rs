@@ -36,10 +36,6 @@ impl DocFileFormat {
             _ => Err("仅支持 .txt、.md 或 .srt 字幕文件。".into()),
         }
     }
-
-    pub fn is_supported(path: &Path) -> bool {
-        Self::from_path(path).is_ok()
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

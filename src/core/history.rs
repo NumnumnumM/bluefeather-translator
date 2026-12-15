@@ -2,17 +2,20 @@
 //! Windows' built-in `winsqlite3.dll` (zero bundled SQLite DLLs, persistent WAL connection).
 
 use crate::core::config::{app_data_dir, atomic_write_bytes};
-use crate::core::crypto::sha256_hex;
+use crate::core::crypto::Sha256Hasher;
 use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, looks_like_wrong_target_language};
 use crate::core::rich_text::{ExportRichText, RichText};
 use crate::core::srs::{
     apply_sm2, is_mastered, ReviewGrade, SrsState, MASTERED_INTERVAL_DAYS, SECS_PER_DAY,
 };
-use crate::core::tm::{find_best_tm_match, normalize_for_tm, split_sentences, TmMatch};
+use crate::core::tm::{
+    normalize_for_tm, split_sentences, TmFuzzyCandidate, TmFuzzyIndex, TmMatch,
+};
 use crate::core::word_card::{format_word_card_anki, parse_word_card};
 use serde::Serialize;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -27,6 +30,7 @@ pub const MAX_TM_ENTRIES: usize = 10_000;
 const MAX_TEXT: usize = 200_000;
 const MAX_TM_FUZZY_SCAN: i64 = 500;
 const MAX_TM_SEGMENT_CHARS: usize = 2000;
+const SCHEMA_VERSION: i64 = 1;
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
@@ -63,6 +67,8 @@ struct SqliteApi {
         *mut *const c_char,
     ) -> c_int,
     step: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
+    reset: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
+    clear_bindings: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
     finalize: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
     bind_text: unsafe extern "C" fn(
         *mut sqlite3_stmt,
@@ -110,6 +116,8 @@ fn api() -> Result<&'static SqliteApi, String> {
                 busy_timeout: load!("sqlite3_busy_timeout"),
                 prepare_v2: load!("sqlite3_prepare_v2"),
                 step: load!("sqlite3_step"),
+                reset: load!("sqlite3_reset"),
+                clear_bindings: load!("sqlite3_clear_bindings"),
                 finalize: load!("sqlite3_finalize"),
                 bind_text: load!("sqlite3_bind_text"),
                 bind_int64: load!("sqlite3_bind_int64"),
@@ -321,6 +329,16 @@ impl Stmt {
         }
     }
 
+    fn reset(&self) -> Result<(), String> {
+        let a = api()?;
+        let rc = unsafe { (a.reset)(self.raw) };
+        let rc2 = unsafe { (a.clear_bindings)(self.raw) };
+        if rc != SQLITE_OK || rc2 != SQLITE_OK {
+            return Err("SQLite reset failed".into());
+        }
+        Ok(())
+    }
+
     fn col_i64(&self, idx: c_int) -> i64 {
         api().map(|a| unsafe { (a.column_int64)(self.raw, idx) }).unwrap_or(0)
     }
@@ -471,32 +489,57 @@ pub fn now_unix_secs() -> i64 {
         .as_secs() as i64
 }
 
-/// Build deterministic JSON with sorted keys and no spaces (matching Python's
+struct Sha256Writer<'a>(&'a mut Sha256Hasher);
+
+impl Write for Sha256Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_json_str(w: &mut Sha256Writer<'_>, s: &str) {
+    let _ = serde_json::to_writer(&mut *w, s);
+}
+
+/// Stream deterministic JSON with sorted keys and no spaces directly into `Sha256Hasher`
+/// (bit-for-bit identical to Python's
 /// `json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))`).
-fn canonical_json(val: &serde_json::Value) -> String {
+fn hash_canonical_value(w: &mut Sha256Writer<'_>, val: &serde_json::Value) {
     match val {
-        serde_json::Value::Null => "null".into(),
-        serde_json::Value::Bool(b) => if *b { "true" } else { "false" }.into(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => serde_json::to_string(s).unwrap(),
+        serde_json::Value::Null => w.0.update(b"null"),
+        serde_json::Value::Bool(b) => w.0.update(if *b { b"true" } else { b"false" }),
+        serde_json::Value::Number(n) => {
+            let _ = serde_json::to_writer(&mut *w, n);
+        }
+        serde_json::Value::String(s) => hash_json_str(w, s),
         serde_json::Value::Array(arr) => {
-            let items: Vec<String> = arr.iter().map(canonical_json).collect();
-            format!("[{}]", items.join(","))
+            w.0.update(b"[");
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    w.0.update(b",");
+                }
+                hash_canonical_value(w, item);
+            }
+            w.0.update(b"]");
         }
         serde_json::Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            let items: Vec<String> = keys
-                .into_iter()
-                .map(|k| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap(),
-                        canonical_json(&map[k])
-                    )
-                })
-                .collect();
-            format!("{{{}}}", items.join(","))
+            w.0.update(b"{");
+            for (i, k) in keys.into_iter().enumerate() {
+                if i > 0 {
+                    w.0.update(b",");
+                }
+                hash_json_str(w, k);
+                w.0.update(b":");
+                hash_canonical_value(w, &map[k]);
+            }
+            w.0.update(b"}");
         }
     }
 }
@@ -508,24 +551,68 @@ pub fn cache_key(
     prompt_template: Option<&str>,
     glossary: Option<&Glossary>,
 ) -> String {
-    let source_val = serde_json::to_value(content.to_export_value()).unwrap();
-    let glossary_val = match glossary {
-        Some(g) => serde_json::to_value(g).unwrap(),
-        None => serde_json::Value::Null,
-    };
-    let prompt_val = match prompt_template {
-        Some(p) => serde_json::Value::String(p.to_string()),
-        None => serde_json::Value::Null,
-    };
-    let payload = serde_json::json!({
-        "version": 2,
-        "source": source_val,
-        "target": target,
-        "model": model_identity,
-        "prompt": prompt_val,
-        "glossary": glossary_val,
-    });
-    sha256_hex(canonical_json(&payload).as_bytes())
+    let mut hasher = Sha256Hasher::new();
+    let mut w = Sha256Writer(&mut hasher);
+
+    // Top-level sorted keys: "glossary", "model", "prompt", "source", "target", "version"
+    w.0.update(b"{\"glossary\":");
+    match glossary {
+        Some(g) => {
+            w.0.update(b"{\"entries\":[");
+            for (i, e) in g.entries.iter().enumerate() {
+                if i > 0 {
+                    w.0.update(b",");
+                }
+                w.0.update(b"{\"source\":");
+                hash_json_str(&mut w, &e.source);
+                w.0.update(b",\"target\":");
+                hash_json_str(&mut w, &e.target);
+                w.0.update(b",\"translation\":");
+                hash_json_str(&mut w, &e.translation);
+                w.0.update(b"}");
+            }
+            w.0.update(b"],\"protect_literals\":");
+            w.0.update(if g.protect_literals { b"true" } else { b"false" });
+            w.0.update(b"}");
+        }
+        None => w.0.update(b"null"),
+    }
+
+    w.0.update(b",\"model\":");
+    hash_canonical_value(&mut w, model_identity);
+
+    w.0.update(b",\"prompt\":");
+    match prompt_template {
+        Some(p) => hash_json_str(&mut w, p),
+        None => w.0.update(b"null"),
+    }
+
+    // ExportRichText sorted keys: "spans", "text"
+    // ExportStyleSpan sorted keys: "end", "start", "styles"
+    w.0.update(b",\"source\":{\"spans\":[");
+    for (i, sp) in content.spans.iter().enumerate() {
+        if i > 0 {
+            w.0.update(b",");
+        }
+        let _ = write!(w, "{{\"end\":{},\"start\":{},\"styles\":[", sp.end, sp.start);
+        for (si, name) in sp.styles.to_names().into_iter().enumerate() {
+            if si > 0 {
+                w.0.update(b",");
+            }
+            w.0.update(b"\"");
+            w.0.update(name.as_bytes());
+            w.0.update(b"\"");
+        }
+        w.0.update(b"]}");
+    }
+    w.0.update(b"],\"text\":");
+    hash_json_str(&mut w, &content.text);
+
+    w.0.update(b"},\"target\":");
+    hash_json_str(&mut w, target);
+
+    w.0.update(b",\"version\":2}");
+    hasher.finalize_hex()
 }
 
 fn segments_to_json(segments: &[(RichText, RichText)]) -> String {
@@ -679,6 +766,14 @@ fn migrate_legacy_vocab_cards(conn: &DbConn) -> Result<(), String> {
         return Ok(());
     }
     conn.in_transaction(|| {
+        let ins = conn.prepare(
+            "INSERT OR IGNORE INTO vocab_cards (
+                term, normalized_term, source_lang, target_lang,
+                phonetic, definition, card_payload, source_translation_id,
+                ease_factor, interval_days, repetitions, lapses,
+                due_at, last_reviewed_at, mastered, created_at, updated_at
+             ) VALUES (?, ?, '', ?, ?, ?, ?, ?, 2.5, ?, ?, 0, ?, ?, ?, ?, ?)",
+        )?;
         for (hist_id, created_iso, source, result, target, mastered) in rows {
             let term = source.trim();
             let norm = normalize_vocab_term(term);
@@ -703,14 +798,6 @@ fn migrate_legacy_vocab_cards(conn: &DbConn) -> Result<(), String> {
             } else {
                 (0i64, 0i64, 0i64, 0i64, 0i64)
             };
-            let ins = conn.prepare(
-                "INSERT OR IGNORE INTO vocab_cards (
-                    term, normalized_term, source_lang, target_lang,
-                    phonetic, definition, card_payload, source_translation_id,
-                    ease_factor, interval_days, repetitions, lapses,
-                    due_at, last_reviewed_at, mastered, created_at, updated_at
-                 ) VALUES (?, ?, '', ?, ?, ?, ?, ?, 2.5, ?, ?, 0, ?, ?, ?, ?, ?)",
-            )?;
             ins.bind_text(1, term)?;
             ins.bind_text(2, &norm)?;
             ins.bind_text(3, target_lang)?;
@@ -726,6 +813,7 @@ fn migrate_legacy_vocab_cards(conn: &DbConn) -> Result<(), String> {
             ins.bind_i64(13, created_ts)?;
             ins.bind_i64(14, now)?;
             ins.step()?;
+            ins.reset()?;
         }
         Ok(())
     })
@@ -862,94 +950,116 @@ impl HistoryStore {
             .map(PathBuf::from)
             .unwrap_or_else(|| app_data_dir().join("translations.sqlite3"));
         let conn = DbConn::open(&path)?;
-        conn.exec("PRAGMA journal_mode=WAL;")?;
         conn.exec("PRAGMA synchronous = NORMAL;")?;
-        conn.exec(
-            "CREATE TABLE IF NOT EXISTS history (
-                id INTEGER PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                source TEXT NOT NULL,
-                source_spans TEXT NOT NULL,
-                result TEXT NOT NULL,
-                result_spans TEXT NOT NULL,
-                target TEXT NOT NULL,
-                model_label TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                favourite INTEGER NOT NULL DEFAULT 0,
-                segments TEXT NOT NULL DEFAULT '[]',
-                mastered INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS cache (
-                key TEXT PRIMARY KEY,
-                result TEXT NOT NULL,
-                result_spans TEXT NOT NULL,
-                accessed INTEGER NOT NULL,
-                segments TEXT NOT NULL DEFAULT '[]'
-            );
-            CREATE INDEX IF NOT EXISTS cache_accessed ON cache(accessed);
-            CREATE TABLE IF NOT EXISTS vocab_cards (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                term TEXT NOT NULL,
-                normalized_term TEXT NOT NULL UNIQUE,
-                source_lang TEXT NOT NULL DEFAULT '',
-                target_lang TEXT NOT NULL DEFAULT 'zh',
-                phonetic TEXT NOT NULL DEFAULT '',
-                definition TEXT NOT NULL DEFAULT '',
-                card_payload TEXT NOT NULL DEFAULT '',
-                source_translation_id INTEGER,
-                ease_factor REAL NOT NULL DEFAULT 2.5,
-                interval_days INTEGER NOT NULL DEFAULT 0,
-                repetitions INTEGER NOT NULL DEFAULT 0,
-                lapses INTEGER NOT NULL DEFAULT 0,
-                due_at INTEGER NOT NULL DEFAULT 0,
-                last_reviewed_at INTEGER NOT NULL DEFAULT 0,
-                mastered INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_vocab_cards_due_at ON vocab_cards(due_at);
-            CREATE INDEX IF NOT EXISTS idx_vocab_cards_source_tx ON vocab_cards(source_translation_id);
-            CREATE TABLE IF NOT EXISTS translation_memory (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                normalized_source TEXT NOT NULL,
-                source_text TEXT NOT NULL,
-                target_lang TEXT NOT NULL,
-                target_text TEXT NOT NULL,
-                tone TEXT NOT NULL DEFAULT 'standard',
-                hit_count INTEGER NOT NULL DEFAULT 1,
-                updated_at INTEGER NOT NULL,
-                UNIQUE(normalized_source, target_lang, tone)
-            );
-            CREATE INDEX IF NOT EXISTS idx_tm_lang_tone_updated
-                ON translation_memory(target_lang, tone, updated_at DESC);",
-        )?;
-        for table in ["history", "cache"] {
-            let mut has_segments = false;
-            let mut has_mastered = false;
-            {
-                let stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-                while stmt.step()? {
-                    match stmt.col_str(1).as_str() {
-                        "segments" => has_segments = true,
-                        "mastered" => has_mastered = true,
-                        _ => {}
+        let journal_mode = {
+            let stmt = conn.prepare("PRAGMA journal_mode;")?;
+            if stmt.step()? {
+                stmt.col_str(0)
+            } else {
+                String::new()
+            }
+        };
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            conn.exec("PRAGMA journal_mode=WAL;")?;
+        }
+        let user_version = {
+            let stmt = conn.prepare("PRAGMA user_version;")?;
+            if stmt.step()? {
+                stmt.col_i64(0)
+            } else {
+                0
+            }
+        };
+        if user_version < SCHEMA_VERSION {
+            conn.exec(
+                "CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    source_spans TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    result_spans TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    model_label TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    favourite INTEGER NOT NULL DEFAULT 0,
+                    segments TEXT NOT NULL DEFAULT '[]',
+                    mastered INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS cache (
+                    key TEXT PRIMARY KEY,
+                    result TEXT NOT NULL,
+                    result_spans TEXT NOT NULL,
+                    accessed INTEGER NOT NULL,
+                    segments TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE INDEX IF NOT EXISTS cache_accessed ON cache(accessed);
+                CREATE TABLE IF NOT EXISTS vocab_cards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    term TEXT NOT NULL,
+                    normalized_term TEXT NOT NULL UNIQUE,
+                    source_lang TEXT NOT NULL DEFAULT '',
+                    target_lang TEXT NOT NULL DEFAULT 'zh',
+                    phonetic TEXT NOT NULL DEFAULT '',
+                    definition TEXT NOT NULL DEFAULT '',
+                    card_payload TEXT NOT NULL DEFAULT '',
+                    source_translation_id INTEGER,
+                    ease_factor REAL NOT NULL DEFAULT 2.5,
+                    interval_days INTEGER NOT NULL DEFAULT 0,
+                    repetitions INTEGER NOT NULL DEFAULT 0,
+                    lapses INTEGER NOT NULL DEFAULT 0,
+                    due_at INTEGER NOT NULL DEFAULT 0,
+                    last_reviewed_at INTEGER NOT NULL DEFAULT 0,
+                    mastered INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_vocab_cards_due_at ON vocab_cards(due_at);
+                CREATE INDEX IF NOT EXISTS idx_vocab_cards_source_tx ON vocab_cards(source_translation_id);
+                CREATE TABLE IF NOT EXISTS translation_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    normalized_source TEXT NOT NULL,
+                    source_text TEXT NOT NULL,
+                    target_lang TEXT NOT NULL,
+                    target_text TEXT NOT NULL,
+                    tone TEXT NOT NULL DEFAULT 'standard',
+                    hit_count INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(normalized_source, target_lang, tone)
+                );
+                CREATE INDEX IF NOT EXISTS idx_tm_lang_tone_updated
+                    ON translation_memory(target_lang, tone, updated_at DESC);",
+            )?;
+            for table in ["history", "cache"] {
+                let mut has_segments = false;
+                let mut has_mastered = false;
+                {
+                    let stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                    while stmt.step()? {
+                        match stmt.col_str(1).as_str() {
+                            "segments" => has_segments = true,
+                            "mastered" => has_mastered = true,
+                            _ => {}
+                        }
                     }
                 }
+                if !has_segments {
+                    conn.exec(&format!(
+                        "ALTER TABLE {table} ADD COLUMN segments TEXT NOT NULL DEFAULT '[]'"
+                    ))?;
+                }
+                if table == "history" && !has_mastered {
+                    conn.exec("ALTER TABLE history ADD COLUMN mastered INTEGER NOT NULL DEFAULT 0")?;
+                }
             }
-            if !has_segments {
-                conn.exec(&format!(
-                    "ALTER TABLE {table} ADD COLUMN segments TEXT NOT NULL DEFAULT '[]'"
-                ))?;
-            }
-            if table == "history" && !has_mastered {
-                conn.exec("ALTER TABLE history ADD COLUMN mastered INTEGER NOT NULL DEFAULT 0")?;
-            }
+            conn.exec(
+                "CREATE INDEX IF NOT EXISTS idx_history_kind_mastered ON history(kind, mastered);
+                 CREATE INDEX IF NOT EXISTS idx_history_kind_target_source ON history(kind, target, LOWER(TRIM(source)));
+                 CREATE INDEX IF NOT EXISTS idx_history_trim ON history(id DESC) WHERE favourite = 0 AND kind NOT IN ('word', 'word_card');",
+            )?;
+            migrate_legacy_vocab_cards(&conn)?;
+            conn.exec(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         }
-        conn.exec(
-            "CREATE INDEX IF NOT EXISTS idx_history_kind_mastered ON history(kind, mastered);
-             CREATE INDEX IF NOT EXISTS idx_history_kind_target_source ON history(kind, target, LOWER(TRIM(source)));",
-        )?;
-        migrate_legacy_vocab_cards(&conn)?;
         Ok(Self {
             path,
             conn: Mutex::new(conn),
@@ -1020,17 +1130,13 @@ impl HistoryStore {
             let id = conn.last_insert_rowid();
 
             // Never evict favourite rows or vocabulary cards (`word` / `word_card`), and
-            // count only non-favourite, non-vocab history rows against `max_history`.
+            // trim non-favourite, non-vocab history rows in a single indexed pass (`idx_history_trim`).
             let trim = conn.prepare(
                 "DELETE FROM history WHERE id IN (
                     SELECT id FROM history
                     WHERE favourite = 0 AND kind NOT IN ('word', 'word_card')
-                    ORDER BY id ASC
-                    LIMIT MAX(
-                        0,
-                        (SELECT COUNT(*) FROM history
-                         WHERE favourite = 0 AND kind NOT IN ('word', 'word_card')) - ?
-                    )
+                    ORDER BY id DESC
+                    LIMIT -1 OFFSET ?
                 )",
             )?;
             trim.bind_i64(1, self.max_history as i64)?;
@@ -1717,18 +1823,18 @@ impl HistoryStore {
         let conn = self.conn.lock().unwrap();
         let stored = valid_pairs.len();
         conn.in_transaction(|| {
+            let ins = conn.prepare(
+                "INSERT INTO translation_memory (
+                    normalized_source, source_text, target_lang, target_text, tone, hit_count, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, 1, ?)
+                 ON CONFLICT(normalized_source, target_lang, tone) DO UPDATE SET
+                    source_text = excluded.source_text,
+                    target_text = excluded.target_text,
+                    hit_count = translation_memory.hit_count + 1,
+                    updated_at = excluded.updated_at",
+            )?;
             for (norm, src_text, tgt_text) in &valid_pairs {
                 let ts = self.next_tm_timestamp();
-                let ins = conn.prepare(
-                    "INSERT INTO translation_memory (
-                        normalized_source, source_text, target_lang, target_text, tone, hit_count, updated_at
-                     ) VALUES (?, ?, ?, ?, ?, 1, ?)
-                     ON CONFLICT(normalized_source, target_lang, tone) DO UPDATE SET
-                        source_text = excluded.source_text,
-                        target_text = excluded.target_text,
-                        hit_count = translation_memory.hit_count + 1,
-                        updated_at = excluded.updated_at",
-                )?;
                 ins.bind_text(1, norm)?;
                 ins.bind_text(2, src_text)?;
                 ins.bind_text(3, lang)?;
@@ -1736,7 +1842,9 @@ impl HistoryStore {
                 ins.bind_text(5, tone_clean)?;
                 ins.bind_i64(6, ts)?;
                 ins.step()?;
+                ins.reset()?;
             }
+            drop(ins);
 
             let trim = conn.prepare(
                 "DELETE FROM translation_memory WHERE id IN (
@@ -1778,38 +1886,44 @@ impl HistoryStore {
 
         let conn = self.conn.lock().unwrap();
 
+        let exact_stmt = conn
+            .prepare(
+                "SELECT source_text, target_text, hit_count
+                 FROM translation_memory
+                 WHERE normalized_source = ? AND target_lang = ? AND tone = ?
+                 LIMIT 1",
+            )
+            .ok();
+
         let query_exact = |norm: &str| -> Option<TmMatch> {
-            let stmt = conn
-                .prepare(
-                    "SELECT source_text, target_text, hit_count
-                     FROM translation_memory
-                     WHERE normalized_source = ? AND target_lang = ? AND tone = ?
-                     LIMIT 1",
-                )
-                .ok()?;
+            let stmt = exact_stmt.as_ref()?;
+            stmt.reset().ok()?;
             stmt.bind_text(1, norm).ok()?;
             stmt.bind_text(2, lang).ok()?;
             stmt.bind_text(3, tone_clean).ok()?;
-            if stmt.step().unwrap_or(false) {
+            let res = if stmt.step().unwrap_or(false) {
                 let source = stmt.col_str(0);
                 let target = stmt.col_str(1);
                 if looks_like_wrong_target_language(&source, &target, lang) {
-                    return None;
+                    None
+                } else {
+                    Some(TmMatch {
+                        source,
+                        target,
+                        score: 1.0,
+                        exact: true,
+                        hit_count: stmt.col_i64(2).max(1) as u32,
+                    })
                 }
-                Some(TmMatch {
-                    source,
-                    target,
-                    score: 1.0,
-                    exact: true,
-                    hit_count: stmt.col_i64(2).max(1) as u32,
-                })
             } else {
                 None
-            }
+            };
+            let _ = stmt.reset();
+            res
         };
 
         // 1. Exact SQL lookup per sentence
-        let mut slots: Vec<(String, Option<TmMatch>)> = Vec::with_capacity(sentences.len());
+        let mut slots: Vec<(String, String, Option<TmMatch>)> = Vec::with_capacity(sentences.len());
         let mut any_miss = false;
         for sent in sentences {
             let norm = normalize_for_tm(&sent);
@@ -1821,7 +1935,7 @@ impl HistoryStore {
             if exact.is_none() {
                 any_miss = true;
             }
-            slots.push((sent, exact));
+            slots.push((sent, norm, exact));
         }
 
         // If a short 2-3 sentence segment wasn't fully covered sentence-by-sentence,
@@ -1834,13 +1948,14 @@ impl HistoryStore {
                 }
             }
         }
+        drop(exact_stmt);
 
         // 2. Bounded recent-candidate fuzzy scan only for sentences that missed exact match
         let threshold = min_fuzzy.clamp(0.0, 1.0);
         if any_miss && threshold < 1.0 {
-            let mut candidates: Vec<(String, String, u32)> = Vec::new();
+            let mut candidates: Vec<TmFuzzyCandidate> = Vec::new();
             if let Ok(stmt) = conn.prepare(
-                "SELECT source_text, target_text, hit_count
+                "SELECT normalized_source, source_text, target_text, hit_count
                  FROM translation_memory
                  WHERE target_lang = ? AND tone = ?
                  ORDER BY updated_at DESC, id DESC
@@ -1851,23 +1966,22 @@ impl HistoryStore {
                     && stmt.bind_i64(3, MAX_TM_FUZZY_SCAN).is_ok()
                 {
                     while stmt.step().unwrap_or(false) {
-                        let source = stmt.col_str(0);
-                        let target = stmt.col_str(1);
-                        if looks_like_wrong_target_language(&source, &target, lang) {
-                            continue;
-                        }
-                        candidates.push((
-                            source,
-                            target,
-                            stmt.col_i64(2).max(1) as u32,
+                        candidates.push(TmFuzzyCandidate::from_normalized(
+                            stmt.col_str(0),
+                            stmt.col_str(1),
+                            stmt.col_str(2),
+                            stmt.col_i64(3).max(1) as u32,
                         ));
                     }
                 }
             }
             if !candidates.is_empty() {
-                for (sent, hit) in &mut slots {
-                    if hit.is_none() {
-                        *hit = find_best_tm_match(sent, &candidates, threshold);
+                let mut index = TmFuzzyIndex::new(candidates);
+                for (_, norm, hit) in &mut slots {
+                    if hit.is_none() && !norm.is_empty() {
+                        *hit = index.find_best_normalized_filtered(norm, threshold, |src, tgt| {
+                            !looks_like_wrong_target_language(src, tgt, lang)
+                        });
                     }
                 }
             }
@@ -1875,7 +1989,7 @@ impl HistoryStore {
 
         slots
             .into_iter()
-            .filter_map(|(sent, m)| m.map(|tm| (sent, tm)))
+            .filter_map(|(sent, _, m)| m.map(|tm| (sent, tm)))
             .collect()
     }
 
@@ -2319,6 +2433,124 @@ mod tests {
             })
             .expect("subsequent transaction must succeed cleanly after failed COMMIT rollback");
         }
+        let _ = fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn streaming_cache_key_matches_canonical_json_reference() {
+        fn ref_canonical(val: &serde_json::Value) -> String {
+            match val {
+                serde_json::Value::Null => "null".into(),
+                serde_json::Value::Bool(b) => if *b { "true" } else { "false" }.into(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::String(s) => serde_json::to_string(s).unwrap(),
+                serde_json::Value::Array(arr) => {
+                    let items: Vec<String> = arr.iter().map(ref_canonical).collect();
+                    format!("[{}]", items.join(","))
+                }
+                serde_json::Value::Object(map) => {
+                    let mut keys: Vec<&String> = map.keys().collect();
+                    keys.sort();
+                    let items: Vec<String> = keys
+                        .into_iter()
+                        .map(|k| format!("{}:{}", serde_json::to_string(k).unwrap(), ref_canonical(&map[k])))
+                        .collect();
+                    format!("{{{}}}", items.join(","))
+                }
+            }
+        }
+        fn ref_cache_key(
+            content: &RichText,
+            target: &str,
+            model_identity: &serde_json::Value,
+            prompt_template: Option<&str>,
+            glossary: Option<&Glossary>,
+        ) -> String {
+            let payload = serde_json::json!({
+                "version": 2,
+                "source": serde_json::to_value(content.to_export_value()).unwrap(),
+                "target": target,
+                "model": model_identity,
+                "prompt": prompt_template.map(str::to_string),
+                "glossary": glossary.map(|g| serde_json::to_value(g).unwrap()),
+            });
+            crate::core::crypto::sha256_hex(ref_canonical(&payload).as_bytes())
+        }
+
+        let styled = RichText::new(
+            "Hello \"world\" \\\n 中文 🚀",
+            vec![
+                StyleSpan::new(0, 5, InlineStyle::BOLD.union(InlineStyle::ITALIC)),
+                StyleSpan::new(6, 13, InlineStyle::CODE),
+            ],
+        );
+        let glossary = Glossary {
+            entries: vec![
+                crate::core::glossary::GlossaryEntry {
+                    source: "GPU \"core\"".into(),
+                    translation: "图形核心\n加速".into(),
+                    target: "zh".into(),
+                },
+                crate::core::glossary::GlossaryEntry {
+                    source: "Rust".into(),
+                    translation: String::new(),
+                    target: String::new(),
+                },
+            ],
+            protect_literals: true,
+        };
+        let model = serde_json::json!({
+            "z_key": [1, true, null, {"b": "val", "a": 3.5}],
+            "a_key": "qwen-mt-turbo",
+            "mode": "cloud"
+        });
+
+        for prompt in [None, Some("Translate {text} -> {target_language} \"strict\"")] {
+            for g in [None, Some(&glossary)] {
+                let actual = cache_key(&styled, "zh", &model, prompt, g);
+                let expected = ref_cache_key(&styled, "zh", &model, prompt, g);
+                assert_eq!(actual, expected, "streaming cache_key diverged for prompt={prompt:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn warm_open_gates_migrations_via_user_version_and_creates_trim_index() {
+        let db_path = unique_temp_db("warm-open.sqlite3");
+        {
+            let store = HistoryStore::open(Some(&db_path)).unwrap();
+            let conn = store.conn.lock().unwrap();
+
+            let ver = conn.prepare("PRAGMA user_version;").unwrap();
+            assert!(ver.step().unwrap());
+            assert_eq!(ver.col_i64(0), SCHEMA_VERSION);
+            drop(ver);
+
+            let idx = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_history_trim'")
+                .unwrap();
+            assert!(idx.step().unwrap(), "partial index idx_history_trim must exist");
+        }
+
+        // Warm reopen must leave `data_version` & `schema_version` completely untouched (0 DB writes)
+        let verifier = DbConn::open(&db_path).unwrap();
+        let dv_before = {
+            let s = verifier.prepare("PRAGMA data_version;").unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0)
+        };
+        let warm = HistoryStore::open(Some(&db_path)).unwrap();
+        let dv_after = {
+            let s = verifier.prepare("PRAGMA data_version;").unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0)
+        };
+        assert_eq!(
+            dv_before, dv_after,
+            "warm HistoryStore::open must execute 0 database writes"
+        );
+        drop(warm);
+        drop(verifier);
         let _ = fs::remove_dir_all(db_path.parent().unwrap());
     }
 }

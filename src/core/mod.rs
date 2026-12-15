@@ -8,6 +8,7 @@ pub mod document;
 pub mod glossary;
 pub mod history;
 pub mod languages;
+pub(crate) mod llama_runtime;
 pub mod local_engine;
 pub mod local_ocr_engine;
 pub mod markdown;

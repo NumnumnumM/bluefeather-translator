@@ -20,7 +20,6 @@ pub const MIN_FONT_SIZE: i32 = 6;
 pub const MAX_FONT_SIZE: i32 = 32;
 pub const MIN_SPACING: i32 = 0;
 pub const MAX_SPACING: i32 = 24;
-pub const DEFAULT_FONT_LABEL: &str = "默认（随应用）";
 pub const MAX_PROFILES: usize = 50;
 pub const MAX_PROFILE_NAME: usize = 40;
 pub const MAX_RECENT_TARGET_LANGUAGES: usize = 5;

@@ -277,15 +277,13 @@ pub fn normalize_for_tm(sentence: &str) -> String {
     out
 }
 
-fn sorted_dice<T: Ord>(a: &mut [T], b: &mut [T]) -> f64 {
+fn sorted_dice_presorted<T: Ord>(a: &[T], b: &[T]) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    a.sort_unstable();
-    b.sort_unstable();
     let mut i = 0usize;
     let mut j = 0usize;
     let mut common = 0usize;
@@ -301,6 +299,18 @@ fn sorted_dice<T: Ord>(a: &mut [T], b: &mut [T]) -> f64 {
         }
     }
     (2.0 * common as f64) / ((a.len() + b.len()) as f64)
+}
+
+fn sorted_dice<T: Ord>(a: &mut [T], b: &mut [T]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    a.sort_unstable();
+    b.sort_unstable();
+    sorted_dice_presorted(a, b)
 }
 
 fn ngram_dice_similarity(a: &[char], b: &[char]) -> f64 {
@@ -330,20 +340,27 @@ fn ngram_dice_similarity(a: &[char], b: &[char]) -> f64 {
     }
 }
 
-fn levenshtein_similarity(a: &[char], b: &[char]) -> f64 {
+fn levenshtein_similarity_with_bufs(
+    a: &[char],
+    b: &[char],
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+    ngram_fallback: f64,
+) -> f64 {
     let max_len = a.len().max(b.len());
     if max_len == 0 {
         return 1.0;
     }
     // Keep worst-case time strictly sub-millisecond even for abnormally long inputs
     if a.len().saturating_mul(b.len()) > 250_000 {
-        return ngram_dice_similarity(a, b);
+        return ngram_fallback;
     }
 
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     let m = short.len();
-    let mut prev: Vec<usize> = (0..=m).collect();
-    let mut curr = vec![0usize; m + 1];
+    prev.clear();
+    prev.extend(0..=m);
+    curr.resize(m + 1, 0);
 
     for &lc in long {
         curr[0] = prev[0] + 1;
@@ -354,7 +371,7 @@ fn levenshtein_similarity(a: &[char], b: &[char]) -> f64 {
             let sub = prev[j] + cost;
             curr[j + 1] = del.min(ins).min(sub);
         }
-        std::mem::swap(&mut prev, &mut curr);
+        std::mem::swap(prev, curr);
     }
     let dist = prev[m];
     (1.0 - (dist as f64) / (max_len as f64)).clamp(0.0, 1.0)
@@ -378,8 +395,265 @@ pub fn similarity_score(a: &str, b: &str) -> f64 {
     let ca: Vec<char> = na.chars().collect();
     let cb: Vec<char> = nb.chars().collect();
     let ngram = ngram_dice_similarity(&ca, &cb);
-    let lev = levenshtein_similarity(&ca, &cb);
+    let mut prev = Vec::new();
+    let mut curr = Vec::new();
+    let lev = levenshtein_similarity_with_bufs(&ca, &cb, &mut prev, &mut curr, ngram);
     (0.5 * ngram + 0.5 * lev).clamp(0.0, 1.0)
+}
+
+fn sorted_unigrams(chars: &[char]) -> Vec<char> {
+    let mut v = chars.to_vec();
+    v.sort_unstable();
+    v
+}
+
+fn sorted_bigrams(chars: &[char]) -> Vec<[char; 2]> {
+    let mut v: Vec<[char; 2]> = chars.windows(2).map(|w| [w[0], w[1]]).collect();
+    v.sort_unstable();
+    v
+}
+
+fn sorted_trigrams(chars: &[char]) -> Vec<[char; 3]> {
+    let mut v: Vec<[char; 3]> = chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
+    v.sort_unstable();
+    v
+}
+
+struct PrecomputedQuery {
+    chars: Vec<char>,
+    unigrams: Option<Vec<char>>,
+    bigrams: Vec<[char; 2]>,
+    trigrams: Vec<[char; 3]>,
+}
+
+impl PrecomputedQuery {
+    fn new(norm: &str) -> Self {
+        let chars: Vec<char> = norm.chars().collect();
+        let unigrams = if chars.len() < 2 {
+            Some(sorted_unigrams(&chars))
+        } else {
+            None
+        };
+        let bigrams = if chars.len() >= 2 {
+            sorted_bigrams(&chars)
+        } else {
+            Vec::new()
+        };
+        let trigrams = if chars.len() >= 3 {
+            sorted_trigrams(&chars)
+        } else {
+            Vec::new()
+        };
+        Self {
+            chars,
+            unigrams,
+            bigrams,
+            trigrams,
+        }
+    }
+
+    fn unigrams(&mut self) -> &[char] {
+        self.unigrams
+            .get_or_insert_with(|| sorted_unigrams(&self.chars))
+    }
+
+    fn ngram_dice_with(&mut self, cand: &mut TmFuzzyCandidate) -> f64 {
+        let q_len = self.chars.len();
+        let c_len = cand.chars.len();
+        if q_len == 0 && c_len == 0 {
+            return 1.0;
+        }
+        if q_len == 0 || c_len == 0 {
+            return 0.0;
+        }
+        if q_len < 2 || c_len < 2 {
+            let qa = self.unigrams();
+            let cb = cand
+                .unigrams
+                .get_or_insert_with(|| sorted_unigrams(&cand.chars));
+            return sorted_dice_presorted(qa, cb);
+        }
+        let cb2 = cand
+            .bigrams
+            .get_or_insert_with(|| sorted_bigrams(&cand.chars));
+        let dice2 = sorted_dice_presorted(&self.bigrams, cb2);
+        if q_len >= 3 && c_len >= 3 {
+            let cb3 = cand
+                .trigrams
+                .get_or_insert_with(|| sorted_trigrams(&cand.chars));
+            let dice3 = sorted_dice_presorted(&self.trigrams, cb3);
+            0.5 * dice2 + 0.5 * dice3
+        } else {
+            dice2
+        }
+    }
+}
+
+/// A precomputed Translation Memory candidate for amortized batch fuzzy matching.
+pub struct TmFuzzyCandidate {
+    norm: String,
+    source: String,
+    target: String,
+    hit_count: u32,
+    chars: Vec<char>,
+    unigrams: Option<Vec<char>>,
+    bigrams: Option<Vec<[char; 2]>>,
+    trigrams: Option<Vec<[char; 3]>>,
+}
+
+impl TmFuzzyCandidate {
+    /// Construct a candidate from an already-normalized source string (e.g. fetched
+    /// directly from SQLite's `normalized_source` column).
+    pub fn from_normalized(
+        normalized_source: String,
+        source: String,
+        target: String,
+        hit_count: u32,
+    ) -> Self {
+        let chars: Vec<char> = normalized_source.chars().collect();
+        Self {
+            norm: normalized_source,
+            source,
+            target,
+            hit_count,
+            chars,
+            unigrams: None,
+            bigrams: None,
+            trigrams: None,
+        }
+    }
+}
+
+/// Amortized fuzzy Translation Memory matcher that precomputes candidate char slices once,
+/// lazily caches sorted n-grams per candidate across multiple missed sentences, prunes
+/// impossible Levenshtein evaluations via mathematical upper bounds, and reuses DP scratch buffers.
+pub struct TmFuzzyIndex {
+    candidates: Vec<TmFuzzyCandidate>,
+    prev: Vec<usize>,
+    curr: Vec<usize>,
+}
+
+impl TmFuzzyIndex {
+    pub fn new(candidates: Vec<TmFuzzyCandidate>) -> Self {
+        Self {
+            candidates,
+            prev: Vec::new(),
+            curr: Vec::new(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.candidates.is_empty()
+    }
+
+    /// Find the best exact or fuzzy match for an already-normalized query `q_norm`,
+    /// running `accept(source, target)` lazily only on candidates that can meet `min_score`.
+    pub fn find_best_normalized_filtered<F>(
+        &mut self,
+        q_norm: &str,
+        min_score: f64,
+        mut accept: F,
+    ) -> Option<TmMatch>
+    where
+        F: FnMut(&str, &str) -> bool,
+    {
+        if q_norm.is_empty() || self.candidates.is_empty() {
+            return None;
+        }
+        let threshold = min_score.clamp(0.0, 1.0);
+
+        // 1. Exact match fast-path (tie-break by highest hit_count)
+        let mut best_exact: Option<usize> = None;
+        for (idx, cand) in self.candidates.iter().enumerate() {
+            if cand.target.trim().is_empty() || cand.norm != q_norm {
+                continue;
+            }
+            if !accept(&cand.source, &cand.target) {
+                continue;
+            }
+            let replace = best_exact
+                .is_none_or(|cur_idx| cand.hit_count > self.candidates[cur_idx].hit_count);
+            if replace {
+                best_exact = Some(idx);
+            }
+        }
+        if let Some(idx) = best_exact {
+            let cand = &self.candidates[idx];
+            return Some(TmMatch {
+                source: cand.source.clone(),
+                target: cand.target.clone(),
+                score: 1.0,
+                exact: true,
+                hit_count: cand.hit_count,
+            });
+        }
+
+        // 2. Fuzzy scan with precomputed query n-grams, lower-bound Levenshtein pruning,
+        //    and reusable DP scratch buffers.
+        let mut query = PrecomputedQuery::new(q_norm);
+        let q_len = query.chars.len();
+        let mut best_fuzzy: Option<(usize, u32, f64)> = None;
+
+        for (idx, cand) in self.candidates.iter_mut().enumerate() {
+            if cand.target.trim().is_empty() || cand.chars.is_empty() {
+                continue;
+            }
+            let c_len = cand.chars.len();
+            let max_len = q_len.max(c_len) as f64;
+            let min_len = q_len.min(c_len) as f64;
+            // Conservative length-ratio prefilter
+            if max_len > 0.0 && (min_len / max_len) < threshold * 0.5 {
+                continue;
+            }
+            let ngram = query.ngram_dice_with(cand);
+            let min_needed = best_fuzzy
+                .map_or(threshold, |(_, _, best_score)| threshold.max(best_score - 1e-9));
+            // Mathematical lower-bound skip: score = 0.5 * ngram + 0.5 * lev with lev <= 1.0,
+            // so reaching `min_needed` requires `ngram >= 2.0 * min_needed - 1.0`.
+            if ngram + 1e-12 < 2.0 * min_needed - 1.0 {
+                continue;
+            }
+            // Tighter exact upper bound when Levenshtein DP runs: dist >= max_len - min_len,
+            // hence lev <= min_len / max_len.
+            if q_len.saturating_mul(c_len) <= 250_000
+                && max_len > 0.0
+                && 0.5 * ngram + 0.5 * (min_len / max_len) + 1e-12 < min_needed
+            {
+                continue;
+            }
+            if !accept(&cand.source, &cand.target) {
+                continue;
+            }
+            let lev = levenshtein_similarity_with_bufs(
+                &query.chars,
+                &cand.chars,
+                &mut self.prev,
+                &mut self.curr,
+                ngram,
+            );
+            let score = (0.5 * ngram + 0.5 * lev).clamp(0.0, 1.0);
+            if score >= threshold {
+                let replace = best_fuzzy.is_none_or(|(_, cur_hits, cur_score)| {
+                    score > cur_score + 1e-9
+                        || ((score - cur_score).abs() <= 1e-9 && cand.hit_count > cur_hits)
+                });
+                if replace {
+                    best_fuzzy = Some((idx, cand.hit_count, score));
+                }
+            }
+        }
+
+        best_fuzzy.map(|(idx, _, score)| {
+            let cand = &self.candidates[idx];
+            TmMatch {
+                source: cand.source.clone(),
+                target: cand.target.clone(),
+                score,
+                exact: false,
+                hit_count: cand.hit_count,
+            }
+        })
+    }
 }
 
 /// Find the best exact or fuzzy Translation Memory match among `candidates`
@@ -398,36 +672,9 @@ pub fn find_best_tm_match(
     }
     let threshold = min_score.clamp(0.0, 1.0);
 
-    // 1. Exact match fast-path (tie-break by highest hit_count)
-    let mut best_exact: Option<TmMatch> = None;
-    for (src, tgt, hits) in candidates {
-        if tgt.trim().is_empty() {
-            continue;
-        }
-        if normalize_for_tm(src) == q_norm {
-            let replace = best_exact
-                .as_ref()
-                .is_none_or(|cur| *hits > cur.hit_count);
-            if replace {
-                best_exact = Some(TmMatch {
-                    source: src.clone(),
-                    target: tgt.clone(),
-                    score: 1.0,
-                    exact: true,
-                    hit_count: *hits,
-                });
-            }
-        }
-    }
-    if best_exact.is_some() {
-        return best_exact;
-    }
-
-    // 2. Fuzzy similarity scan with conservative length-ratio prefilter
-    let q_chars: Vec<char> = q_norm.chars().collect();
-    let q_len = q_chars.len();
-    let mut best_fuzzy: Option<TmMatch> = None;
-
+    // Pre-normalize each candidate once (avoiding 2x normalize_for_tm per candidate)
+    let mut normalized: Vec<(&str, &str, u32, String)> = Vec::with_capacity(candidates.len());
+    let mut best_exact: Option<(&str, &str, u32)> = None;
     for (src, tgt, hits) in candidates {
         if tgt.trim().is_empty() {
             continue;
@@ -436,36 +683,76 @@ pub fn find_best_tm_match(
         if c_norm.is_empty() {
             continue;
         }
-        let c_chars: Vec<char> = c_norm.chars().collect();
-        let c_len = c_chars.len();
+        if c_norm == q_norm {
+            let replace = best_exact.is_none_or(|(_, _, cur_hits)| *hits > cur_hits);
+            if replace {
+                best_exact = Some((src.as_str(), tgt.as_str(), *hits));
+            }
+        } else if best_exact.is_none() {
+            normalized.push((src.as_str(), tgt.as_str(), *hits, c_norm));
+        }
+    }
+    if let Some((src, tgt, hits)) = best_exact {
+        return Some(TmMatch {
+            source: src.to_string(),
+            target: tgt.to_string(),
+            score: 1.0,
+            exact: true,
+            hit_count: hits,
+        });
+    }
+
+    let mut q = PrecomputedQuery::new(&q_norm);
+    let q_len = q.chars.len();
+    let mut prev = Vec::new();
+    let mut curr = Vec::new();
+    let mut best_fuzzy: Option<(&str, &str, u32, f64)> = None;
+
+    for (src, tgt, hits, c_norm) in normalized {
+        let mut cand = TmFuzzyCandidate::from_normalized(
+            c_norm,
+            String::new(),
+            String::new(),
+            hits,
+        );
+        let c_len = cand.chars.len();
         let max_len = q_len.max(c_len) as f64;
         let min_len = q_len.min(c_len) as f64;
-        // Conservative lower-bound prune: both Dice and Levenshtein are bounded above by
-        // something close to 2*min/(min+max) and min/max; using 0.5 * threshold is guaranteed safe.
         if max_len > 0.0 && (min_len / max_len) < threshold * 0.5 {
             continue;
         }
-        let ngram = ngram_dice_similarity(&q_chars, &c_chars);
-        let lev = levenshtein_similarity(&q_chars, &c_chars);
+        let ngram = q.ngram_dice_with(&mut cand);
+        let min_needed =
+            best_fuzzy.map_or(threshold, |(_, _, _, best_score)| threshold.max(best_score - 1e-9));
+        if ngram + 1e-12 < 2.0 * min_needed - 1.0 {
+            continue;
+        }
+        if q_len.saturating_mul(c_len) <= 250_000
+            && max_len > 0.0
+            && 0.5 * ngram + 0.5 * (min_len / max_len) + 1e-12 < min_needed
+        {
+            continue;
+        }
+        let lev = levenshtein_similarity_with_bufs(&q.chars, &cand.chars, &mut prev, &mut curr, ngram);
         let score = (0.5 * ngram + 0.5 * lev).clamp(0.0, 1.0);
         if score >= threshold {
-            let replace = best_fuzzy.as_ref().is_none_or(|cur| {
-                score > cur.score + 1e-9
-                    || ((score - cur.score).abs() <= 1e-9 && *hits > cur.hit_count)
+            let replace = best_fuzzy.is_none_or(|(_, _, cur_hits, cur_score)| {
+                score > cur_score + 1e-9
+                    || ((score - cur_score).abs() <= 1e-9 && hits > cur_hits)
             });
             if replace {
-                best_fuzzy = Some(TmMatch {
-                    source: src.clone(),
-                    target: tgt.clone(),
-                    score,
-                    exact: false,
-                    hit_count: *hits,
-                });
+                best_fuzzy = Some((src, tgt, hits, score));
             }
         }
     }
 
-    best_fuzzy
+    best_fuzzy.map(|(src, tgt, hits, score)| TmMatch {
+        source: src.to_string(),
+        target: tgt.to_string(),
+        score,
+        exact: false,
+        hit_count: hits,
+    })
 }
 
 fn flatten_hint_line(s: &str) -> String {
@@ -605,5 +892,71 @@ mod tests {
                 "链接\u{3000}https://example.com/a.html\u{00A0}fin.",
             ]
         );
+    }
+
+    #[test]
+    fn fuzzy_index_matches_naive_similarity_across_scripts_and_lengths() {
+        let raw_candidates = vec![
+            ("a".to_string(), "甲".to_string(), 1),
+            ("ab".to_string(), "甲乙".to_string(), 2),
+            ("The model runs locally on CPU.".to_string(), "模型在 CPU 上本地运行。".to_string(), 2),
+            ("The model runs locally on GPU.".to_string(), "模型在 GPU 上本地运行。".to_string(), 5),
+            ("蛋白质磷酸化调控激酶活性。".to_string(), "Protein phosphorylation regulates kinase activity.".to_string(), 3),
+            ("Completely unrelated quantum mechanics sentence.".to_string(), "完全无关的量子力学句子。".to_string(), 1),
+        ];
+
+        let indexed: Vec<TmFuzzyCandidate> = raw_candidates
+            .iter()
+            .map(|(s, t, h)| TmFuzzyCandidate::from_normalized(normalize_for_tm(s), s.clone(), t.clone(), *h))
+            .collect();
+        let mut index = TmFuzzyIndex::new(indexed);
+
+        let queries = [
+            "a",
+            "ab",
+            "The model runs locally on GPU!",
+            "蛋白质磷酸化调节激酶活性。",
+            "Something completely different that should miss.",
+        ];
+        for threshold in [0.5, 0.78, 0.9] {
+            for q in queries {
+                let fast = find_best_tm_match(q, &raw_candidates, threshold);
+                let batch = index.find_best_normalized_filtered(&normalize_for_tm(q), threshold, |_, _| true);
+                assert_eq!(fast, batch, "batch vs single mismatch for q={q:?} thr={threshold}");
+
+                // Cross-check against brute-force similarity_score
+                let expected = raw_candidates
+                    .iter()
+                    .filter_map(|(s, t, h)| {
+                        let sc = similarity_score(q, s);
+                        if sc >= threshold {
+                            Some((s, t, *h, sc, normalize_for_tm(q) == normalize_for_tm(s)))
+                        } else {
+                            None
+                        }
+                    })
+                    .max_by(|a, b| {
+                        a.4.cmp(&b.4)
+                            .then_with(|| {
+                                if (a.3 - b.3).abs() <= 1e-9 {
+                                    a.2.cmp(&b.2)
+                                } else {
+                                    a.3.total_cmp(&b.3)
+                                }
+                            })
+                    });
+                match (fast, expected) {
+                    (Some(m), Some((es, et, eh, esc, eex))) => {
+                        assert_eq!(m.source, *es);
+                        assert_eq!(m.target, *et);
+                        assert_eq!(m.hit_count, eh);
+                        assert_eq!(m.exact, eex);
+                        assert!((m.score - esc).abs() < 1e-9);
+                    }
+                    (None, None) => {}
+                    (got, want) => panic!("mismatch for q={q:?} thr={threshold}: got={got:?}, want={want:?}"),
+                }
+            }
+        }
     }
 }

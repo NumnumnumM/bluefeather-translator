@@ -9,21 +9,18 @@ use crate::core::backend::{
     MAX_PROMPT_TOKENS, MAX_RESPONSE_BYTES,
 };
 use crate::core::cloud::read_line_bounded;
-use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl};
-use std::ffi::c_void;
-use std::io::{BufRead, BufReader, Read};
-use std::net::TcpListener;
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
+use crate::core::llama_runtime::{
+    launch_with_fallback, DirectHttpPool, LlamaLaunchSpec, ManagedLlamaProcess,
+};
+use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const MODEL_FILE: &str = "Hy-MT2-1.8B-Q4_K_M.gguf";
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const BEGIN_SENTENCE: u64 = 120000;
 const USER_ROLE: u64 = 120006;
 const ASSISTANT_ROLE: u64 = 120007;
@@ -37,109 +34,6 @@ const TURN_END_MARKERS: &[&str] = &[
 const TEMPLATE_BOUNDARY: &str = "BLUEFEATHER-TRANSLATION-PLACEHOLDER-8f31ca64b902";
 const MAX_SERVER_PROPERTIES_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOCAL_STREAM_WIRE_BYTES: usize = 16 * MAX_RESPONSE_BYTES;
-const VULKAN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_PROBE_STDOUT_BYTES: usize = 256 * 1024;
-
-// ---------------------------------------------------------------------------
-// Win32 Job Object RAII guard (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
-// Ensures spawned llama-server.exe never leaks as an orphan on crash/abort/kill.
-// ---------------------------------------------------------------------------
-
-const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
-const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
-
-#[repr(C)]
-#[derive(Default)]
-struct JobObjectBasicLimitInformation {
-    per_process_user_time_limit: i64,
-    per_job_user_time_limit: i64,
-    limit_flags: u32,
-    minimum_working_set_size: usize,
-    maximum_working_set_size: usize,
-    active_process_limit: u32,
-    affinity: usize,
-    priority_class: u32,
-    scheduling_class: u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct IoCounters {
-    read_operation_count: u64,
-    write_operation_count: u64,
-    other_operation_count: u64,
-    read_transfer_count: u64,
-    write_transfer_count: u64,
-    other_transfer_count: u64,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct JobObjectExtendedLimitInformation {
-    basic_limit_information: JobObjectBasicLimitInformation,
-    io_info: IoCounters,
-    process_memory_limit: usize,
-    job_memory_limit: usize,
-    peak_process_memory_used: usize,
-    peak_job_memory_used: usize,
-}
-
-#[link(name = "kernel32")]
-extern "system" {
-    fn CreateJobObjectW(lp_job_attributes: *const c_void, lp_name: *const u16) -> *mut c_void;
-    fn SetInformationJobObject(
-        h_job: *mut c_void,
-        job_object_information_class: u32,
-        lp_job_object_information: *const c_void,
-        cb_job_object_information_length: u32,
-    ) -> i32;
-    fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
-    fn CloseHandle(h_object: *mut c_void) -> i32;
-}
-
-pub(crate) struct KillOnCloseJob(*mut c_void);
-
-unsafe impl Send for KillOnCloseJob {}
-unsafe impl Sync for KillOnCloseJob {}
-
-impl KillOnCloseJob {
-    pub(crate) fn assign(process: &Child) -> Option<Self> {
-        unsafe {
-            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if job.is_null() {
-                return None;
-            }
-            let guard = Self(job);
-            let mut info = JobObjectExtendedLimitInformation::default();
-            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            let ok = SetInformationJobObject(
-                guard.0,
-                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                &info as *const JobObjectExtendedLimitInformation as *const c_void,
-                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
-            );
-            if ok == 0 {
-                return None;
-            }
-            let proc_handle = process.as_raw_handle();
-            if AssignProcessToJobObject(guard.0, proc_handle) == 0 {
-                return None;
-            }
-            Some(guard)
-        }
-    }
-}
-
-impl Drop for KillOnCloseJob {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = CloseHandle(self.0);
-            }
-            self.0 = std::ptr::null_mut();
-        }
-    }
-}
 
 /// Returns `true` for Hy-MT2 family GGUF filenames (e.g. `Hy-MT2-1.8B-*`, `Hy-MT2-7B-*`)
 /// regardless of which directory they were downloaded into.
@@ -189,7 +83,7 @@ pub fn app_directory() -> PathBuf {
 // ---------------------------------------------------------------------------
 
 pub struct LlamaCppBackend {
-    client: HttpClient,
+    client: Arc<HttpClient>,
     host: String,
     port: u16,
     api_key: Option<String>,
@@ -215,6 +109,27 @@ impl LlamaCppBackend {
         use_hy_mt2_stop_markers: bool,
         timeout_secs: u32,
     ) -> Result<Self, TranslationError> {
+        let client = Arc::new(
+            HttpClient::new_with_proxy(ProxyMode::Direct).map_err(TranslationError::Other)?,
+        );
+        Self::new_with_client(
+            base_url,
+            api_key,
+            use_hy_mt18_tokens,
+            use_hy_mt2_stop_markers,
+            timeout_secs,
+            client,
+        )
+    }
+
+    fn new_with_client(
+        base_url: &str,
+        api_key: Option<String>,
+        use_hy_mt18_tokens: bool,
+        use_hy_mt2_stop_markers: bool,
+        timeout_secs: u32,
+        client: Arc<HttpClient>,
+    ) -> Result<Self, TranslationError> {
         let parsed = ParsedUrl::parse(base_url)
             .map_err(|_| TranslationError::Other("本地模型服务地址无效。".into()))?;
         if parsed.https
@@ -223,7 +138,6 @@ impl LlamaCppBackend {
         {
             return Err(TranslationError::Other("本地模型服务地址无效。".into()));
         }
-        let client = HttpClient::new().map_err(TranslationError::Other)?;
         let initial_tokens = if use_hy_mt18_tokens {
             Some((vec![BEGIN_SENTENCE, USER_ROLE], vec![ASSISTANT_ROLE]))
         } else {
@@ -534,14 +448,9 @@ fn map_local_http_error(err: HttpError) -> TranslationError {
 
 struct ActiveService {
     client: Arc<LlamaCppBackend>,
-    _port: u16,
-    _api_key: String,
     model: PathBuf,
-    backend: String,          // "vulkan" | "cpu"
-    preference: String,       // "auto" | "cpu"
-    fallback_reason: Option<String>,
-    process: Child,
-    _job: Option<KillOnCloseJob>,
+    preference: String, // "auto" | "cpu"
+    managed: ManagedLlamaProcess,
 }
 
 pub struct LocalEngine {
@@ -551,8 +460,7 @@ pub struct LocalEngine {
     config: Mutex<(PathBuf, String)>, // (model_path, preference)
     service: Mutex<Option<ActiveService>>,
     op_lock: Mutex<()>,
-    /// Cached Vulkan probe result: `None` = not probed yet, `Some(Ok(dev))` or `Some(Err(reason))`.
-    vulkan_probe_cache: Mutex<Option<Result<String, String>>>,
+    http_pool: DirectHttpPool,
 }
 
 impl LocalEngine {
@@ -565,7 +473,7 @@ impl LocalEngine {
             config: Mutex::new((bundled, "auto".into())),
             service: Mutex::new(None),
             op_lock: Mutex::new(()),
-            vulkan_probe_cache: Mutex::new(None),
+            http_pool: DirectHttpPool::new(),
         }
     }
 
@@ -582,11 +490,11 @@ impl LocalEngine {
     pub fn active_info(&self) -> (Option<PathBuf>, Option<String>, Option<String>) {
         let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut svc) = *guard {
-            if matches!(svc.process.try_wait(), Ok(None)) {
+            if svc.managed.is_alive() {
                 return (
                     Some(svc.model.clone()),
-                    Some(svc.backend.clone()),
-                    svc.fallback_reason.clone(),
+                    Some(svc.managed.backend.clone()),
+                    svc.managed.fallback_reason.clone(),
                 );
             }
             *guard = None;
@@ -602,105 +510,12 @@ impl LocalEngine {
         let (target_model, target_pref) = self.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut svc) = *guard {
-            if matches!(svc.process.try_wait(), Ok(None)) {
+            if svc.managed.is_alive() {
                 return svc.model != target_model || svc.preference != target_pref;
             }
             *guard = None;
         }
         true
-    }
-
-    fn runtime_exe(&self) -> PathBuf {
-        self.directory.join("runtime").join("llama-server.exe")
-    }
-
-    /// Locate `ggml-vulkan.dll` in either `runtime-vulkan\` (shared deduplicated layout)
-    /// or `runtime\` (flat merged layout).
-    fn vulkan_backend_dll(&self) -> Option<PathBuf> {
-        let dedicated = self
-            .directory
-            .join("runtime-vulkan")
-            .join("ggml-vulkan.dll");
-        if dedicated.is_file() {
-            return Some(dedicated);
-        }
-        let inline = self.directory.join("runtime").join("ggml-vulkan.dll");
-        if inline.is_file() {
-            return Some(inline);
-        }
-        None
-    }
-
-    fn build_command(&self, use_vulkan: bool, api_key: Option<&str>) -> Result<Command, TranslationError> {
-        let exe = self.runtime_exe();
-        if !exe.is_file() {
-            return Err(TranslationError::Other(
-                "缺少推理组件。请确认安装目录中的 runtime 文件夹完整。".into(),
-            ));
-        }
-        let mut cmd = Command::new(&exe);
-        cmd.current_dir(exe.parent().unwrap());
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        // Strip inherited LLAMA_* and GGML_BACKEND_PATH env vars for deterministic loading
-        cmd.env_clear();
-        for (k, v) in std::env::vars_os() {
-            let upper = k.to_string_lossy().to_ascii_uppercase();
-            if !upper.starts_with("LLAMA_") && upper != "GGML_BACKEND_PATH" {
-                cmd.env(k, v);
-            }
-        }
-        if let Some(key) = api_key {
-            cmd.env("LLAMA_API_KEY", key);
-        }
-        if use_vulkan {
-            if let Some(vk_dll) = self.vulkan_backend_dll() {
-                cmd.env("GGML_BACKEND_PATH", vk_dll);
-            }
-        }
-        Ok(cmd)
-    }
-
-    fn probe_vulkan(&self) -> Result<String, String> {
-        if let Some(cached) = self
-            .vulkan_probe_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
-            return cached;
-        }
-        let result = (|| -> Result<String, String> {
-            if self.vulkan_backend_dll().is_none() {
-                return Err("缺少 Vulkan 推理组件。".into());
-            }
-            let mut cmd = self
-                .build_command(true, None)
-                .map_err(|e| e.message().to_string())?;
-            cmd.arg("--list-devices");
-            let (status, stdout_bytes) =
-                run_command_with_timeout(&mut cmd, VULKAN_PROBE_TIMEOUT, Some(&self.closed))?;
-            if !status.success() {
-                return Err("未检测到可用的 Vulkan GPU。".into());
-            }
-            let stdout = String::from_utf8_lossy(&stdout_bytes);
-            for line in stdout.lines() {
-                let trimmed = line.trim_start();
-                if let Some(rest) = trimmed.strip_prefix("Vulkan") {
-                    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-                    if digits_len > 0 && rest[digits_len..].trim_start().starts_with(':') {
-                        return Ok(format!("Vulkan{}", &rest[..digits_len]));
-                    }
-                }
-            }
-            Err("未检测到可用的 Vulkan GPU。".into())
-        })();
-        if !self.closed.load(Ordering::SeqCst) {
-            *self
-                .vulkan_probe_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
-        }
-        result
     }
 
     fn validate_model(model: &Path) -> Result<u64, TranslationError> {
@@ -738,17 +553,6 @@ impl LocalEngine {
         Ok(size)
     }
 
-    fn generate_api_key() -> String {
-        use std::time::SystemTime;
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let pid = std::process::id();
-        let seed = format!("{nanos}-{pid}-{:p}", &nanos);
-        crate::core::crypto::sha256_hex(seed.as_bytes())[..32].to_string()
-    }
-
     fn server_ready(client: &HttpClient, port: u16, api_key: &str, model: &Path) -> bool {
         let url = ParsedUrl {
             https: false,
@@ -778,137 +582,6 @@ impl LocalEngine {
             .is_some_and(|p| paths_match_loose(p, model))
     }
 
-    fn start_server(
-        &self,
-        model: &Path,
-        model_size: u64,
-        preference: &str,
-        backend: &str,
-        device: Option<&str>,
-        fallback_reason: Option<String>,
-    ) -> Result<ActiveService, TranslationError> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .map_err(|_| TranslationError::Other("无法分配本地模型端口，请重试。".into()))?;
-        let port = listener
-            .local_addr()
-            .map_err(|_| TranslationError::Other("无法分配本地模型端口，请重试。".into()))?
-            .port();
-        drop(listener);
-
-        let api_key = Self::generate_api_key();
-        let threads = std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(1, 8))
-            .unwrap_or(4);
-
-        let use_vulkan = device.is_some();
-        let mut cmd = self.build_command(use_vulkan, Some(&api_key))?;
-        cmd.args([
-            "--model",
-            &model.to_string_lossy(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--threads",
-            &threads.to_string(),
-            // Optimized KV cache: max request is 1500 prompt + 2048 predict < 4096!
-            "--ctx-size",
-            "4096",
-            "--parallel",
-            "1",
-            "--no-webui",
-            "--offline",
-        ]);
-        if let Some(dev) = device {
-            cmd.args(["--device", dev, "--gpu-layers", "all", "--log-verbosity", "4"]);
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-        } else {
-            cmd.args(["--gpu-layers", "0", "--log-disable"]);
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        cmd.stdin(Stdio::null());
-
-        let mut process = cmd
-            .spawn()
-            .map_err(|e| TranslationError::Other(format!("无法启动本地推理组件。{e}")))?;
-        let job = KillOnCloseJob::assign(&process);
-
-        let confirmed = Arc::new(AtomicBool::new(!use_vulkan));
-        if use_vulkan {
-            for stream in [
-                process.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
-                process.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let flag = Arc::clone(&confirmed);
-                std::thread::spawn(move || {
-                    drain_vulkan_confirmation(stream, &flag);
-                });
-            }
-        }
-
-        let probe_client = HttpClient::new().map_err(TranslationError::Other)?;
-        let load_timeout_secs = ((model_size as f64) / (128.0 * 1024.0 * 1024.0))
-            .max(if use_vulkan { 20.0 } else { 45.0 });
-        let deadline = Instant::now() + Duration::from_secs_f64(load_timeout_secs);
-        let mut offload_deadline: Option<Instant> = None;
-
-        while !self.closed.load(Ordering::SeqCst) && Instant::now() < deadline {
-            if let Ok(Some(status)) = process.try_wait() {
-                return Err(TranslationError::Other(format!(
-                    "模型启动失败（{}，退出码 {:?}）。请检查模型是否兼容。",
-                    model.file_name().unwrap_or_default().to_string_lossy(),
-                    status.code()
-                )));
-            }
-            if Self::server_ready(&probe_client, port, &api_key, model) {
-                if confirmed.load(Ordering::Relaxed) {
-                    let base_url = format!("http://127.0.0.1:{port}");
-                    let use_hy_mt18_tokens =
-                        model == self.bundled_model || is_hy_mt2_1_8b_model_path(model);
-                    let use_hy_mt2_stop_markers =
-                        use_hy_mt18_tokens || is_hy_mt2_model_path(model);
-                    let client = Arc::new(LlamaCppBackend::new_with_options(
-                        &base_url,
-                        Some(api_key.clone()),
-                        use_hy_mt18_tokens,
-                        use_hy_mt2_stop_markers,
-                        120,
-                    )?);
-                    return Ok(ActiveService {
-                        client,
-                        _port: port,
-                        _api_key: api_key,
-                        model: model.to_path_buf(),
-                        backend: backend.to_string(),
-                        preference: preference.to_string(),
-                        fallback_reason,
-                        process,
-                        _job: job,
-                    });
-                }
-                let od = *offload_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
-                if Instant::now() >= od {
-                    let _ = process.kill();
-                    let _ = process.wait();
-                    return Err(TranslationError::Other("未确认模型已加载到 Vulkan GPU。".into()));
-                }
-            }
-            std::thread::sleep(Duration::from_millis(120));
-        }
-        let _ = process.kill();
-        let _ = process.wait();
-        if self.closed.load(Ordering::SeqCst) {
-            Err(TranslationError::Other("应用正在关闭。".into()))
-        } else {
-            Err(TranslationError::Other(
-                "本地模型启动超时。请重试，并确认模型和推理组件文件完整。".into(),
-            ))
-        }
-    }
-
     pub fn warm_up(&self, force_reload: bool) -> Result<Arc<LlamaCppBackend>, TranslationError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(TranslationError::Other("应用正在关闭。".into()));
@@ -921,10 +594,7 @@ impl LocalEngine {
         if !force_reload {
             let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref mut svc) = *guard {
-                if matches!(svc.process.try_wait(), Ok(None))
-                    && svc.model == model
-                    && svc.preference == preference
-                {
+                if svc.managed.is_alive() && svc.model == model && svc.preference == preference {
                     // Fast path: process alive & config unchanged — no redundant `/props` RTT!
                     return Ok(Arc::clone(&svc.client));
                 }
@@ -932,51 +602,73 @@ impl LocalEngine {
         }
         self.stop_locked();
         let size = Self::validate_model(&model)?;
-        let svc = if preference == "auto" {
-            match self.probe_vulkan() {
-                Ok(dev) => match self.start_server(&model, size, &preference, "vulkan", Some(&dev), None) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        if self.closed.load(Ordering::SeqCst) {
-                            return Err(TranslationError::Other("应用正在关闭。".into()));
-                        }
-                        self.start_server(
-                            &model,
-                            size,
-                            &preference,
-                            "cpu",
-                            None,
-                            Some(e.message().to_string()),
-                        )?
-                    }
-                },
-                Err(reason) => {
-                    if self.closed.load(Ordering::SeqCst) {
-                        return Err(TranslationError::Other("应用正在关闭。".into()));
-                    }
-                    self.start_server(&model, size, &preference, "cpu", None, Some(reason))?
-                }
-            }
-        } else {
-            self.start_server(&model, size, &preference, "cpu", None, None)?
+        let http_client = self.http_pool.get().map_err(TranslationError::Other)?;
+        let exit_prefix = format!(
+            "模型启动失败（{}，",
+            model.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let size_secs = (size as f64) / (128.0 * 1024.0 * 1024.0);
+        let spec = LlamaLaunchSpec {
+            app_dir: &self.directory,
+            model_path: &model,
+            extra_common_args: &[],
+            extra_gpu_args: &[],
+            extra_cpu_args: &[],
+            key_prefix: "tr",
+            gpu_backend_label: "vulkan",
+            gpu_timeout: Duration::from_secs_f64(size_secs.max(20.0)),
+            cpu_timeout: Duration::from_secs_f64(size_secs.max(45.0)),
+            offload_grace: Duration::from_secs(1),
+            missing_runtime_err: "缺少推理组件。请确认安装目录中的 runtime 文件夹完整。",
+            port_err: "无法分配本地模型端口，请重试。",
+            spawn_err_prefix: "无法启动本地推理组件。",
+            exit_err_prefix: &exit_prefix,
+            offload_err: "未确认模型已加载到 Vulkan GPU。",
+            timeout_err: "本地模型启动超时。请重试，并确认模型和推理组件文件完整。",
+            cancel_err: "应用正在关闭。",
         };
+        let managed = launch_with_fallback(
+            &spec,
+            &http_client,
+            preference == "auto",
+            &self.closed,
+            None,
+            |client, port, key| Self::server_ready(client, port, key, &model),
+        )
+        .map_err(TranslationError::Other)?;
+
+        let base_url = format!("http://127.0.0.1:{}", managed.port);
+        let use_hy_mt18_tokens =
+            model == self.bundled_model || is_hy_mt2_1_8b_model_path(&model);
+        let use_hy_mt2_stop_markers = use_hy_mt18_tokens || is_hy_mt2_model_path(&model);
+        let client = Arc::new(LlamaCppBackend::new_with_client(
+            &base_url,
+            Some(managed.api_key.clone()),
+            use_hy_mt18_tokens,
+            use_hy_mt2_stop_markers,
+            120,
+            http_client,
+        )?);
+        let svc = ActiveService {
+            client: Arc::clone(&client),
+            model,
+            preference,
+            managed,
+        };
+
         let mut guard = self.service.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::SeqCst) {
             drop(guard);
-            let mut svc = svc;
-            let _ = svc.process.kill();
-            let _ = svc.process.wait();
+            drop(svc);
             return Err(TranslationError::Other("应用正在关闭。".into()));
         }
-        let client = Arc::clone(&svc.client);
         *guard = Some(svc);
         Ok(client)
     }
 
     fn stop_locked(&self) {
         if let Some(mut svc) = self.service.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = svc.process.kill();
-            let _ = svc.process.wait();
+            svc.managed.terminate();
         }
     }
 
@@ -997,121 +689,6 @@ impl Drop for LocalEngine {
     }
 }
 
-/// Drain `llama-server.exe` stdout/stderr as raw bytes (`read_until(b'\n')` + `from_utf8_lossy`)
-/// so non-UTF-8/GBK Windows paths never abort pipe draining or break Vulkan GPU offload detection.
-pub(crate) fn drain_vulkan_confirmation<R: Read>(stream: R, confirmed: &AtomicBool) {
-    let mut reader = BufReader::new(stream);
-    let mut raw_line = Vec::new();
-    loop {
-        raw_line.clear();
-        match reader.read_until(b'\n', &mut raw_line) {
-            Ok(0) => break,
-            Ok(_) => {
-                if !confirmed.load(Ordering::Relaxed) {
-                    let line = String::from_utf8_lossy(&raw_line);
-                    if line.contains("model buffer size =") && line.contains("Vulkan") {
-                        if let Some((_, rhs)) = line.split_once("model buffer size =") {
-                            let num: String = rhs
-                                .trim_start()
-                                .chars()
-                                .take_while(|c| c.is_ascii_digit() || *c == '.')
-                                .collect();
-                            if num.parse::<f64>().is_ok_and(|v| v > 0.0) {
-                                confirmed.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-}
-
-/// Spawn a short-lived probe command with a strict wall-clock timeout and Job Object cleanup,
-/// draining both stdout (bounded) and stderr so pipes can never deadlock.
-pub(crate) fn run_command_with_timeout(
-    cmd: &mut Command,
-    timeout: Duration,
-    cancel: Option<&AtomicBool>,
-) -> Result<(ExitStatus, Vec<u8>), String> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| "无法读取 Vulkan 设备检测结果。".to_string())?;
-    let _job = KillOnCloseJob::assign(&child);
-
-    let stdout_handle = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
-            let mut collected = Vec::new();
-            let mut buf = [0u8; 4096];
-            loop {
-                match out.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let avail = MAX_PROBE_STDOUT_BYTES.saturating_sub(collected.len());
-                        if avail > 0 {
-                            collected.extend_from_slice(&buf[..n.min(avail)]);
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            collected
-        })
-    });
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut sink = [0u8; 4096];
-            loop {
-                match err.read(&mut sink) {
-                    Ok(0) => break,
-                    Ok(_) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-        })
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("应用正在关闭。".into());
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("Vulkan 设备检测超时。".into());
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("无法读取 Vulkan 设备检测结果。".into());
-            }
-        }
-    };
-
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    if let Some(h) = stderr_handle {
-        let _ = h.join();
-    }
-    Ok((status, stdout_bytes))
-}
-
 fn paths_match_loose(reported: &str, expected: &Path) -> bool {
     let normalize = |s: &str| {
         let t = s.trim();
@@ -1130,7 +707,13 @@ fn paths_match_loose(reported: &str, expected: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::llama_runtime::{
+        drain_vulkan_confirmation, run_command_with_timeout, KillOnCloseJob, CREATE_NO_WINDOW,
+    };
     use std::io::Cursor;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     #[test]
     fn drain_vulkan_confirmation_handles_gbk_non_utf8_paths() {

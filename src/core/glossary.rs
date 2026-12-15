@@ -135,18 +135,23 @@ fn is_token_next_blocked(text: &str, byte_end: usize) -> bool {
     false
 }
 
-/// Find non-overlapping matches of `term` (case-insensitive, ASCII whole-word boundary).
-fn find_term_matches(text: &str, term: &str) -> Vec<(usize, usize)> {
+/// Find non-overlapping matches of `term` (case-insensitive, ASCII whole-word boundary),
+/// reusing a caller-provided pre-lowercased `lower_text` buffer.
+fn find_term_matches(
+    text: &str,
+    lower_text: &str,
+    term: &str,
+    text_ci_cache: &mut Option<Vec<(usize, char)>>,
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     if term.is_empty() {
         return out;
     }
-    let lower_text = text.to_lowercase();
     let lower_term = term.to_lowercase();
     // Safe fallback if case-folding alters byte length (non-ASCII exotic chars): scan char-by-char
     if lower_text.len() != text.len() {
         let t_chars: Vec<char> = term.chars().flat_map(|c| c.to_lowercase()).collect();
-        let text_ci: Vec<(usize, char)> = text.char_indices().collect();
+        let text_ci = text_ci_cache.get_or_insert_with(|| text.char_indices().collect());
         let mut i = 0;
         while i + t_chars.len() <= text_ci.len() {
             let mut matched = true;
@@ -725,6 +730,7 @@ fn reserve_range(
 
 fn select_ranges(
     text: &str,
+    lower_text: &str,
     glossary: Option<&Glossary>,
     target: &str,
     include_translations: bool,
@@ -745,8 +751,9 @@ fn select_ranges(
         }
     }
     if let Some(g) = glossary {
+        let mut text_ci_cache: Option<Vec<(usize, char)>> = None;
         for entry in g.active_entries(target) {
-            for (s, e) in find_term_matches(text, &entry.source) {
+            for (s, e) in find_term_matches(text, lower_text, &entry.source, &mut text_ci_cache) {
                 if include_translations || entry.translation.is_empty() {
                     reserve_range(&mut occupied, &mut ranges, s, e, Some(entry.translation.clone()));
                 } else {
@@ -1020,11 +1027,13 @@ pub fn protect_literals(
     target: &str,
     include_translations: bool,
 ) -> ProtectedText {
-    let ranges = select_ranges(&content.text, glossary, target, include_translations);
-    let mut prefix = String::from("BFTL");
     let lowered = content.text.to_lowercase();
-    while lowered.contains(&prefix.to_lowercase()) {
+    let ranges = select_ranges(&content.text, &lowered, glossary, target, include_translations);
+    let mut prefix = String::from("BFTL");
+    let mut prefix_lower = String::from("bftl");
+    while lowered.contains(&prefix_lower) {
         prefix.push('X');
+        prefix_lower.push('x');
     }
     if ranges.is_empty() {
         return ProtectedText {

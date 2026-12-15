@@ -2,6 +2,7 @@
 
 use crate::core::config::app_data_dir;
 use crate::core::crypto::Sha256Hasher;
+use crate::platform::lifecycle::rename_with_retry;
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -284,48 +285,9 @@ pub fn verify_gguf_magic(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut last_err = None;
-    for attempt in 0..4u32 {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let retryable = matches!(e.raw_os_error(), Some(5 | 32 | 33))
-                    || e.kind() == std::io::ErrorKind::PermissionDenied;
-                last_err = Some(e);
-                if !retryable || attempt == 3 {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(25 * u64::from(attempt + 1)));
-            }
-        }
-    }
-    Err(last_err.unwrap())
-}
-
 /// Download a GGUF file into `dest_dir` with HTTP `Range` resume support on a `.part` file,
 /// streaming progress callbacks `(downloaded, total)`, cancellation, size/GGUF/SHA-256 verification,
-/// and atomic replacement preserving any prior good `.gguf` on failure.
-pub fn download_model_resumable(
-    url_str: &str,
-    file_name: &str,
-    dest_dir: &Path,
-    expected_sha256: Option<&str>,
-    cancel: &AtomicBool,
-    on_progress: &mut dyn FnMut(u64, u64),
-) -> Result<PathBuf, String> {
-    download_model_resumable_with_proxy(
-        url_str,
-        file_name,
-        dest_dir,
-        expected_sha256,
-        ProxyMode::Auto,
-        cancel,
-        on_progress,
-    )
-}
-
-/// Same as [`download_model_resumable`], using an explicit WinHTTP [`ProxyMode`].
+/// atomic replacement preserving any prior good `.gguf` on failure, and an explicit WinHTTP [`ProxyMode`].
 pub fn download_model_resumable_with_proxy(
     url_str: &str,
     file_name: &str,
@@ -787,11 +749,12 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         // 1. HTML error page rejected -> existing .gguf preserved & .part cleaned up
-        let err_html = download_model_resumable(
+        let err_html = download_model_resumable_with_proxy(
             &format!("http://127.0.0.1:{port}/html"),
             "Hy-MT2-1.8B-Q4_K_M.gguf",
             &dir,
             None,
+            ProxyMode::Direct,
             &cancel,
             &mut |_, _| {},
         )
@@ -801,11 +764,12 @@ mod tests {
         assert!(!dir.join("Hy-MT2-1.8B-Q4_K_M.gguf.part").exists());
 
         // 2. Truncated GGUF rejected -> existing .gguf preserved & .part retained for resume
-        let err_trunc = download_model_resumable(
+        let err_trunc = download_model_resumable_with_proxy(
             &format!("http://127.0.0.1:{port}/truncated"),
             "Hy-MT2-1.8B-Q4_K_M.gguf",
             &dir,
             None,
+            ProxyMode::Direct,
             &cancel,
             &mut |_, _| {},
         )
@@ -816,11 +780,12 @@ mod tests {
         let _ = fs::remove_file(dir.join("Hy-MT2-1.8B-Q4_K_M.gguf.part"));
 
         // 3. Complete valid GGUF replaces existing cleanly
-        let ok = download_model_resumable(
+        let ok = download_model_resumable_with_proxy(
             &format!("http://127.0.0.1:{port}/valid"),
             "Hy-MT2-1.8B-Q4_K_M.gguf",
             &dir,
             None,
+            ProxyMode::Direct,
             &cancel,
             &mut |_, _| {},
         )
@@ -895,11 +860,12 @@ mod tests {
         // 1. Stale .part triggers 416 -> single bounded restart succeeds, and 1 MiB download throttles callbacks
         fs::write(dir.join("m.gguf.part"), b"stale-part").unwrap();
         let mut events = Vec::new();
-        let path = download_model_resumable(
+        let path = download_model_resumable_with_proxy(
             &format!("http://127.0.0.1:{port}/recover-416"),
             "m.gguf",
             &dir,
             None,
+            ProxyMode::Direct,
             &cancel,
             &mut |d, t| events.push((d, t)),
         )
@@ -915,11 +881,12 @@ mod tests {
         // 2. Persistent 416 terminates after max 1 retry (2 requests total)
         let before = hits.load(Ordering::Relaxed);
         fs::write(dir.join("fail.gguf.part"), b"stale-part").unwrap();
-        let err = download_model_resumable(
+        let err = download_model_resumable_with_proxy(
             &format!("http://127.0.0.1:{port}/always-416"),
             "fail.gguf",
             &dir,
             None,
+            ProxyMode::Direct,
             &cancel,
             &mut |_, _| {},
         )
@@ -985,11 +952,12 @@ mod tests {
         let dir = tmp_dir("206-range");
         fs::write(dir.join("resume.gguf.part"), b"0123456789").unwrap();
         let cancel = AtomicBool::new(false);
-        let path = download_model_resumable(
+        let path = download_model_resumable_with_proxy(
             &format!("http://127.0.0.1:{port}/resume.gguf"),
             "resume.gguf",
             &dir,
             None,
+            ProxyMode::Direct,
             &cancel,
             &mut |_, _| {},
         )

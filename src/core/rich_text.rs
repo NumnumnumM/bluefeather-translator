@@ -389,10 +389,6 @@ pub fn char_range_to_bytes(text: &str, char_start: usize, char_end: usize) -> (u
     (b_start, b_end)
 }
 
-pub fn byte_to_char_offset(text: &str, byte_idx: usize) -> usize {
-    text[..byte_idx.min(text.len())].chars().count()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

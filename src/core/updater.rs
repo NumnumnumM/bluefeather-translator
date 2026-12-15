@@ -979,24 +979,6 @@ pub fn check_latest_release_pipeline(
         .unwrap_or_else(|| "无法连接到更新服务器，请检查网络或尝试切换加速镜像。".into()))
 }
 
-/// Check GitHub Releases for a newer version of `repo` (defaults to
-/// `NumnumnumM/bluefeather-translator` when `repo` is empty) using [`ProxyMode::Auto`].
-pub fn check_latest_release(
-    repo: &str,
-    current_version: &str,
-) -> Result<Option<ReleaseInfo>, String> {
-    check_latest_release_with_options(repo, current_version, "", ProxyMode::Auto)
-}
-
-/// Check GitHub Releases for a newer version of `repo` using an explicit [`ProxyMode`].
-pub fn check_latest_release_with_proxy(
-    repo: &str,
-    current_version: &str,
-    proxy_mode: ProxyMode,
-) -> Result<Option<ReleaseInfo>, String> {
-    check_latest_release_with_options(repo, current_version, "", proxy_mode)
-}
-
 /// Check GitHub Releases for a newer version of `repo` with full resilience across
 /// system proxy, direct fallback, rate-limit-free GitHub web releases, and optional mirror.
 pub fn check_latest_release_with_options(
@@ -1021,25 +1003,6 @@ pub fn check_latest_release_with_options(
         &primary,
         direct_fallback.as_ref(),
     )
-}
-
-/// Fetch and compare the latest GitHub release JSON from an explicit endpoint URL
-/// using a caller-provided `HttpClient`.
-pub fn check_latest_release_from_url(
-    endpoint_url: &str,
-    current_version: &str,
-    client: &HttpClient,
-) -> Result<Option<ReleaseInfo>, String> {
-    match fetch_api_release(endpoint_url, client) {
-        Ok(info) => {
-            if is_newer_version(current_version, &info.tag) {
-                Ok(Some(info))
-            } else {
-                Ok(None)
-            }
-        }
-        Err(err) => Err(err.to_user_message()),
-    }
 }
 
 /// Stream-download an update binary with real-time progress, cancellation, PE header sanity,

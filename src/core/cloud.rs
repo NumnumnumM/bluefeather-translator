@@ -16,6 +16,9 @@ use crate::core::languages::{
 use crate::core::prompt::{build_instruction, TranslationTone};
 use crate::platform::screenshot::{encode_png_data_uri, PNG_SIGNATURE};
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
+use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,14 +97,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
 ];
 
-/// Look up a built-in provider preset by its identifier (case-insensitive).
-pub fn find_provider_preset(id: &str) -> Option<&'static ProviderPreset> {
-    let key = id.trim();
-    PROVIDER_PRESETS
-        .iter()
-        .find(|p| p.id.eq_ignore_ascii_case(key))
-}
-
 /// Returns `true` for Alibaba Qwen-MT dedicated machine translation models (`qwen-mt-plus`,
 /// `qwen-mt-turbo`, `qwen-mt-flash`, `qwen-mt-lite`, `qwen-mt-max`, `qwen-mt-pro`).
 pub fn is_qwen_mt_model(model: &str) -> bool {
@@ -137,13 +132,6 @@ pub enum VisionMode {
     /// Disable Vision-LLM screenshot upload and always use local OCR + text translation.
     Off,
 }
-
-/// Choice table for settings UI selectors (`(pref_code, display_label)`).
-pub const VISION_MODE_CHOICES: &[(&str, &str)] = &[
-    ("auto", "自动（识别多模态模型）"),
-    ("always", "始终直译（Vision）"),
-    ("off", "关闭（仅本地 OCR）"),
-];
 
 impl VisionMode {
     pub fn from_pref(pref: &str) -> Self {
@@ -695,20 +683,30 @@ impl CloudBackend {
         } else {
             0.0
         };
+        #[derive(Serialize)]
+        struct ChatCompletionRequest<'a> {
+            model: &'a str,
+            messages: &'a serde_json::Value,
+            stream: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            temperature: Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            translation_options: Option<&'a serde_json::Value>,
+        }
+
         let make_payload = |stream: bool, with_temp: bool, opts: Option<&serde_json::Value>| {
-            let mut obj = serde_json::Map::new();
-            obj.insert("model".into(), serde_json::Value::String(self.model.clone()));
-            obj.insert("messages".into(), messages.clone());
-            obj.insert("stream".into(), serde_json::Value::Bool(stream));
-            if with_temp {
-                if let Some(num) = serde_json::Number::from_f64(rounded_temp) {
-                    obj.insert("temperature".into(), serde_json::Value::Number(num));
-                }
-            }
-            if let Some(t_opts) = opts {
-                obj.insert("translation_options".into(), t_opts.clone());
-            }
-            serde_json::to_vec(&serde_json::Value::Object(obj)).unwrap()
+            let req = ChatCompletionRequest {
+                model: &self.model,
+                messages: &messages,
+                stream,
+                temperature: if with_temp && rounded_temp.is_finite() {
+                    Some(rounded_temp)
+                } else {
+                    None
+                },
+                translation_options: opts,
+            };
+            serde_json::to_vec(&req).unwrap()
         };
 
         let mut retried_no_temp = false;
@@ -1011,11 +1009,10 @@ impl CloudBackend {
     }
 }
 
-fn build_vision_messages(
+fn build_image_messages(
     png_bytes: &[u8],
-    target: &str,
-    tone: Option<&str>,
-    glossary: Option<&Glossary>,
+    system_prompt: &str,
+    user_text: &str,
 ) -> Result<serde_json::Value, TranslationError> {
     if png_bytes.len() < PNG_SIGNATURE.len() || !png_bytes.starts_with(&PNG_SIGNATURE) {
         return Err(TranslationError::Other("无效的 PNG 图片数据。".into()));
@@ -1025,7 +1022,6 @@ fn build_vision_messages(
             "截图体积过大（超过 20 MB），请缩小框选区域后重试。".into(),
         ));
     }
-    let (system_prompt, user_text) = build_vision_prompts(target, tone, glossary)?;
     let data_uri = encode_png_data_uri(png_bytes);
     Ok(serde_json::json!([
         {
@@ -1051,38 +1047,22 @@ fn build_vision_messages(
     ]))
 }
 
+fn build_vision_messages(
+    png_bytes: &[u8],
+    target: &str,
+    tone: Option<&str>,
+    glossary: Option<&Glossary>,
+) -> Result<serde_json::Value, TranslationError> {
+    let (system_prompt, user_text) = build_vision_prompts(target, tone, glossary)?;
+    build_image_messages(png_bytes, &system_prompt, &user_text)
+}
+
 fn build_formula_vision_messages(png_bytes: &[u8]) -> Result<serde_json::Value, TranslationError> {
-    if png_bytes.len() < PNG_SIGNATURE.len() || !png_bytes.starts_with(&PNG_SIGNATURE) {
-        return Err(TranslationError::Other("无效的 PNG 图片数据。".into()));
-    }
-    if png_bytes.len() > MAX_VISION_PNG_BYTES {
-        return Err(TranslationError::Limit(
-            "截图体积过大（超过 20 MB），请缩小框选区域后重试。".into(),
-        ));
-    }
-    let data_uri = encode_png_data_uri(png_bytes);
-    Ok(serde_json::json!([
-        {
-            "role": "system",
-            "content": "你是精准的数学公式 OCR 引擎。请将截图中的数学公式、矩阵、化学式或含公式文本精确识别为标准 LaTeX。只输出 LaTeX 内容本身，不要添加解释、寒暄或多余 Markdown 代码块包裹。"
-        },
-        {
-            "role": "user",
-            "content": [
-                {
-                    "type": "text",
-                    "text": "请精确识别截图中的数学公式并直接输出 LaTeX。"
-                },
-                {
-                    "type": "image_url",
-                    "image_url": {
-                        "url": data_uri,
-                        "detail": "auto",
-                    }
-                }
-            ]
-        }
-    ]))
+    build_image_messages(
+        png_bytes,
+        "你是精准的数学公式 OCR 引擎。请将截图中的数学公式、矩阵、化学式或含公式文本精确识别为标准 LaTeX。只输出 LaTeX 内容本身，不要添加解释、寒暄或多余 Markdown 代码块包裹。",
+        "请精确识别截图中的数学公式并直接输出 LaTeX。",
+    )
 }
 
 fn extract_message_content(message: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
@@ -1282,6 +1262,269 @@ enum SseEventOutcome {
     Finished(serde_json::Value),
 }
 
+fn drain_seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<(), A::Error> {
+    while seq.next_element::<IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn drain_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+macro_rules! sse_other_as {
+    ($val:expr; $($kind:ident),+) => {
+        $(sse_other_as!(@arm $val, $kind);)+
+    };
+    (@arm $val:expr, unit) => {
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok($val) }
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> { Ok($val) }
+    };
+    (@arm $val:expr, scalar) => {
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok($val) }
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok($val) }
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok($val) }
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok($val) }
+    };
+    (@arm $val:expr, str) => {
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok($val) }
+    };
+    (@arm $val:expr, seq) => {
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            drain_seq(seq)?;
+            Ok($val)
+        }
+    };
+    (@arm $val:expr, map) => {
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            drain_map(map)?;
+            Ok($val)
+        }
+    };
+}
+
+#[derive(Default)]
+enum SseContentField<'a> {
+    #[default]
+    Null,
+    Text(Cow<'a, str>),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for SseContentField<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = SseContentField<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("string or null")
+            }
+            sse_other_as!(SseContentField::Null; unit);
+            sse_other_as!(SseContentField::Invalid; scalar, seq, map);
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(SseContentField::Text(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(SseContentField::Text(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(SseContentField::Text(Cow::Owned(v)))
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+#[derive(Default)]
+enum SseRefusalField {
+    #[default]
+    None,
+    Refused,
+}
+
+impl<'de> Deserialize<'de> for SseRefusalField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RefusalVisitor;
+        impl<'de> Visitor<'de> for RefusalVisitor {
+            type Value = SseRefusalField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("refusal string or null")
+            }
+            sse_other_as!(SseRefusalField::None; unit);
+            sse_other_as!(SseRefusalField::Refused; scalar, seq, map);
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(if v.is_empty() {
+                    SseRefusalField::None
+                } else {
+                    SseRefusalField::Refused
+                })
+            }
+        }
+        deserializer.deserialize_any(RefusalVisitor)
+    }
+}
+
+#[derive(Default)]
+struct SseDelta<'a> {
+    content: SseContentField<'a>,
+    refusal: SseRefusalField,
+}
+
+#[derive(Default)]
+enum SseDeltaField<'a> {
+    #[default]
+    Null,
+    Obj(SseDelta<'a>),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for SseDeltaField<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DeltaVisitor;
+        impl<'de> Visitor<'de> for DeltaVisitor {
+            type Value = SseDeltaField<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("delta object or null")
+            }
+            sse_other_as!(SseDeltaField::Null; unit);
+            sse_other_as!(SseDeltaField::Invalid; scalar, str, seq);
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut delta = SseDelta::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "content" => delta.content = map.next_value()?,
+                        "refusal" => delta.refusal = map.next_value()?,
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(SseDeltaField::Obj(delta))
+            }
+        }
+        deserializer.deserialize_any(DeltaVisitor)
+    }
+}
+
+struct SseChoice<'a> {
+    delta: SseDeltaField<'a>,
+    finish_reason: Option<serde_json::Value>,
+}
+
+enum SseChoiceItem<'a> {
+    Obj(SseChoice<'a>),
+    NotObject,
+}
+
+impl<'de> Deserialize<'de> for SseChoiceItem<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChoiceVisitor;
+        impl<'de> Visitor<'de> for ChoiceVisitor {
+            type Value = SseChoiceItem<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("choice object")
+            }
+            sse_other_as!(SseChoiceItem::NotObject; unit, scalar, str, seq);
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut delta = SseDeltaField::Null;
+                let mut finish_reason = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "delta" => delta = map.next_value()?,
+                        "finish_reason" => finish_reason = map.next_value()?,
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(SseChoiceItem::Obj(SseChoice {
+                    delta,
+                    finish_reason,
+                }))
+            }
+        }
+        deserializer.deserialize_any(ChoiceVisitor)
+    }
+}
+
+enum SseChoices<'a> {
+    Empty,
+    First(SseChoiceItem<'a>),
+    NotArray,
+}
+
+impl<'de> Deserialize<'de> for SseChoices<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChoicesVisitor;
+        impl<'de> Visitor<'de> for ChoicesVisitor {
+            type Value = SseChoices<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("choices array")
+            }
+            sse_other_as!(SseChoices::NotArray; unit, scalar, str, map);
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let Some(first) = seq.next_element::<SseChoiceItem<'de>>()? else {
+                    return Ok(SseChoices::Empty);
+                };
+                drain_seq(seq)?;
+                Ok(SseChoices::First(first))
+            }
+        }
+        deserializer.deserialize_any(ChoicesVisitor)
+    }
+}
+
+struct SseChunk<'a> {
+    has_error: bool,
+    has_usage: bool,
+    choices: Option<SseChoices<'a>>,
+}
+
+enum SseTopLevel<'a> {
+    Obj(SseChunk<'a>),
+    NotObject,
+}
+
+impl<'de> Deserialize<'de> for SseTopLevel<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ChunkVisitor;
+        impl<'de> Visitor<'de> for ChunkVisitor {
+            type Value = SseTopLevel<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("SSE JSON object")
+            }
+            sse_other_as!(SseTopLevel::NotObject; unit, scalar, str, seq);
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut has_error = false;
+                let mut has_usage = false;
+                let mut choices = None;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "error" => {
+                            let _: IgnoredAny = map.next_value()?;
+                            has_error = true;
+                        }
+                        "usage" => {
+                            let _: IgnoredAny = map.next_value()?;
+                            has_usage = true;
+                        }
+                        "choices" => choices = Some(map.next_value()?),
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(SseTopLevel::Obj(SseChunk {
+                    has_error,
+                    has_usage,
+                    choices,
+                }))
+            }
+        }
+        deserializer.deserialize_any(ChunkVisitor)
+    }
+}
+
 /// Detect whether `next` is a Qwen-MT cumulative snapshot revising the tail of `prev`
 /// (e.g. `"这里显示"` -> `"这里展示内容"`), as opposed to an unrelated incremental delta
 /// (e.g. `"Hello"` -> `" world"`).
@@ -1305,15 +1548,15 @@ fn process_sse_event(
     if payload == b"[DONE]" {
         return Ok(SseEventOutcome::Done);
     }
-    let event: serde_json::Value = serde_json::from_slice(payload).map_err(|_| {
+    let parsed: SseTopLevel<'_> = serde_json::from_slice(payload).map_err(|_| {
         TranslationError::Other("云端 API 返回了无法读取的流式响应。".into())
     })?;
-    let Some(obj) = event.as_object() else {
+    let SseTopLevel::Obj(chunk) = parsed else {
         return Err(TranslationError::Other(
             "云端 API 未完成请求，请稍后重试。".into(),
         ));
     };
-    if obj.contains_key("error") {
+    if chunk.has_error {
         let info = extract_api_error_info(payload);
         if is_context_length_error(info.code.as_deref(), info.message.as_deref()) {
             return Err(TranslationError::Limit(format_context_limit_error(
@@ -1335,67 +1578,74 @@ fn process_sse_event(
         };
         return Err(TranslationError::Other(msg));
     }
-    let Some(choices) = obj.get("choices").and_then(|v| v.as_array()) else {
-        if obj.get("usage").is_some() {
-            return Ok(SseEventOutcome::Continue);
-        }
-        return Err(TranslationError::Other(
-            "云端 API 返回了不兼容的流式响应。".into(),
-        ));
-    };
-    if choices.is_empty() {
-        return Ok(SseEventOutcome::Continue);
-    }
-    let Some(choice) = choices[0].as_object() else {
-        return Err(TranslationError::Other(
-            "云端 API 返回了不兼容的流式响应。".into(),
-        ));
-    };
-
-    let delta_opt = match choice.get("delta") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::Object(d)) => Some(d),
-        Some(_) => {
+    let choice = match chunk.choices {
+        Some(SseChoices::Empty) => return Ok(SseEventOutcome::Continue),
+        Some(SseChoices::First(SseChoiceItem::Obj(c))) => c,
+        Some(SseChoices::First(SseChoiceItem::NotObject)) => {
             return Err(TranslationError::Other(
-                "云端模型未返回可用的译文。".into(),
+                "云端 API 返回了不兼容的流式响应。".into(),
+            ));
+        }
+        None | Some(SseChoices::NotArray) => {
+            if chunk.has_usage {
+                return Ok(SseEventOutcome::Continue);
+            }
+            return Err(TranslationError::Other(
+                "云端 API 返回了不兼容的流式响应。".into(),
             ));
         }
     };
 
-    if let Some(delta) = delta_opt {
-        if delta
-            .get("refusal")
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-        {
+    match choice.delta {
+        SseDeltaField::Null => {}
+        SseDeltaField::Invalid => {
             return Err(TranslationError::Other(
                 "云端模型未返回可用的译文。".into(),
             ));
         }
-        if let Some(tok_val) = delta.get("content") {
-            if !tok_val.is_null() {
-                let Some(token) = tok_val.as_str() else {
+        SseDeltaField::Obj(delta) => {
+            if matches!(delta.refusal, SseRefusalField::Refused) {
+                return Err(TranslationError::Other(
+                    "云端模型未返回可用的译文。".into(),
+                ));
+            }
+            match delta.content {
+                SseContentField::Null => {}
+                SseContentField::Invalid => {
                     return Err(TranslationError::Other(
                         "云端 API 返回了不兼容的流式内容。".into(),
                     ));
-                };
-                if token.len() > MAX_RESPONSE_BYTES {
-                    return Err(TranslationError::Other(
-                        "云端 API 响应过长，请缩短原文后重试。".into(),
-                    ));
                 }
-                if !token.is_empty() {
-                    if *cumulative_active {
-                        if accumulated.is_empty() {
-                            accumulated.push_str(token);
-                        } else if token.starts_with(accumulated.as_str())
-                            || is_cumulative_prefix_revision(accumulated, token)
-                        {
-                            accumulated.clear();
-                            accumulated.push_str(token);
+                SseContentField::Text(token) => {
+                    let token = token.as_ref();
+                    if token.len() > MAX_RESPONSE_BYTES {
+                        return Err(TranslationError::Other(
+                            "云端 API 响应过长，请缩短原文后重试。".into(),
+                        ));
+                    }
+                    if !token.is_empty() {
+                        if *cumulative_active {
+                            if accumulated.is_empty() {
+                                accumulated.push_str(token);
+                            } else if token.starts_with(accumulated.as_str())
+                                || is_cumulative_prefix_revision(accumulated, token)
+                            {
+                                accumulated.clear();
+                                accumulated.push_str(token);
+                            } else {
+                                // Gateway served incremental deltas despite Qwen-MT model name:
+                                // switch to incremental mode without wiping prior text.
+                                *cumulative_active = false;
+                                if accumulated.len().saturating_add(token.len())
+                                    > MAX_RESPONSE_BYTES
+                                {
+                                    return Err(TranslationError::Other(
+                                        "云端 API 响应过长，请缩短原文后重试。".into(),
+                                    ));
+                                }
+                                accumulated.push_str(token);
+                            }
                         } else {
-                            // Gateway served incremental deltas despite Qwen-MT model name:
-                            // switch to incremental mode without wiping prior text.
-                            *cumulative_active = false;
                             if accumulated.len().saturating_add(token.len()) > MAX_RESPONSE_BYTES {
                                 return Err(TranslationError::Other(
                                     "云端 API 响应过长，请缩短原文后重试。".into(),
@@ -1403,21 +1653,14 @@ fn process_sse_event(
                             }
                             accumulated.push_str(token);
                         }
-                    } else {
-                        if accumulated.len().saturating_add(token.len()) > MAX_RESPONSE_BYTES {
-                            return Err(TranslationError::Other(
-                                "云端 API 响应过长，请缩短原文后重试。".into(),
-                            ));
-                        }
-                        accumulated.push_str(token);
+                        throttler.push(accumulated, false);
                     }
-                    throttler.push(accumulated, false);
                 }
             }
         }
     }
 
-    if let Some(finish) = choice.get("finish_reason") {
+    if let Some(finish) = choice.finish_reason {
         if !finish.is_null() {
             throttler.push(accumulated, true);
             return Ok(SseEventOutcome::Finished(serde_json::json!({
@@ -1444,8 +1687,9 @@ pub fn read_chat_stream<R: BufRead>(
     let mut cumulative_active = cumulative;
     let mut throttler = PartialThrottler::new(on_partial);
     let mut remaining = max_stream_bytes;
-    let mut data_lines: Vec<Vec<u8>> = Vec::new();
-    let mut line_buf: Vec<u8> = Vec::new();
+    let mut event_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut has_data = false;
+    let mut line_buf: Vec<u8> = Vec::with_capacity(512);
     let mut saw_done = false;
 
     loop {
@@ -1468,16 +1712,21 @@ pub fn read_chat_stream<R: BufRead>(
                 .iter()
                 .position(|&b| b != b' ')
                 .map_or(&rest[rest.len()..], |i| &rest[i..]);
-            data_lines.push(trimmed.to_vec());
-        } else if line_buf.is_empty() && !data_lines.is_empty() {
-            let payload = data_lines.join(&b'\n');
-            data_lines.clear();
-            match process_sse_event(
-                &payload,
+            if has_data {
+                event_buf.push(b'\n');
+            }
+            event_buf.extend_from_slice(trimmed);
+            has_data = true;
+        } else if line_buf.is_empty() && has_data {
+            has_data = false;
+            let outcome = process_sse_event(
+                &event_buf,
                 &mut accumulated,
                 &mut cumulative_active,
                 &mut throttler,
-            )? {
+            )?;
+            event_buf.clear();
+            match outcome {
                 SseEventOutcome::Continue => {}
                 SseEventOutcome::Done => {
                     saw_done = true;
@@ -1489,12 +1738,10 @@ pub fn read_chat_stream<R: BufRead>(
     }
 
     // Flush any trailing buffered SSE `data:` lines that arrived right before EOF without a blank line.
-    if !data_lines.is_empty() {
+    if has_data {
         check_cancelled(cancel)?;
-        let payload = data_lines.join(&b'\n');
-        data_lines.clear();
         match process_sse_event(
-            &payload,
+            &event_buf,
             &mut accumulated,
             &mut cumulative_active,
             &mut throttler,
@@ -1965,16 +2212,6 @@ fn jitter_millis(max_exclusive: u64) -> u64 {
         % max_exclusive
 }
 
-/// Compute bounded jittered backoff delay for retry attempt `0..MAX_TRANSIENT_RETRIES`,
-/// honoring `Retry-After` when supplied.
-pub fn compute_retry_delay(
-    attempt: u32,
-    retry_after_header: Option<&str>,
-    now_secs: u64,
-) -> Duration {
-    compute_retry_delay_with_fallback(attempt, retry_after_header, None, now_secs)
-}
-
 fn compute_retry_delay_with_fallback(
     attempt: u32,
     retry_after_header: Option<&str>,
@@ -2038,17 +2275,6 @@ pub fn cloud_models_url(base_url: &str) -> Result<String, String> {
     } else {
         Ok(format!("{root}/models"))
     }
-}
-
-/// Query `GET {base_url}/models` (stripping trailing `/chat/completions` if present)
-/// using the shared `CloudClientPool` and return sorted, deduplicated model IDs.
-pub fn fetch_cloud_models(
-    base_url: &str,
-    api_key: &str,
-    timeout_secs: u32,
-) -> Result<Vec<String>, String> {
-    let client = CloudClientPool::shared().client()?;
-    fetch_cloud_models_with_client(base_url, api_key, timeout_secs, &client, None)
 }
 
 /// Query `GET {base_url}/models` with an explicit `HttpClient` and optional cancel flag.

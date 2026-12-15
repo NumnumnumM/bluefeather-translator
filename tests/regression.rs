@@ -23,7 +23,7 @@ use bluefeather_translator::core::glossary::{
 use bluefeather_translator::core::history::{cache_key, export_records, HistoryStore};
 use bluefeather_translator::core::local_engine::LlamaCppBackend;
 use bluefeather_translator::core::model_manager::{
-    download_model_resumable, format_size_human, scan_local_models,
+    download_model_resumable_with_proxy, format_size_human, scan_local_models,
 };
 use bluefeather_translator::core::prompt::{compose_effective_prompt, TranslationTone};
 use bluefeather_translator::core::rich_text::{InlineStyle, RichText, StyleSpan};
@@ -31,6 +31,7 @@ use bluefeather_translator::platform::clipboard::{decode_cf_html, encode_cf_html
 use bluefeather_translator::platform::screenshot::{
     encode_grayscale_bmp, strip_cjk_ocr_spaces, winrt_ocr_available,
 };
+use bluefeather_translator::platform::winhttp::ProxyMode;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
@@ -1459,11 +1460,12 @@ fn streaming_sha256_and_resumable_model_download_with_range_and_verification() {
     fs::write(&part, &payload[..4096]).unwrap();
 
     let mut last_bytes = 0u64;
-    let final_path = download_model_resumable(
+    let final_path = download_model_resumable_with_proxy(
         &url,
         "test-model.gguf",
         &tmp.0,
         Some(&expected_hash),
+        ProxyMode::Direct,
         &cancel,
         &mut |d, _t| {
             assert!(d >= last_bytes);
@@ -1477,11 +1479,12 @@ fn streaming_sha256_and_resumable_model_download_with_range_and_verification() {
 
     // SHA-256 mismatch must fail and remove bad file
     let bad_dir = tmp.0.join("bad");
-    assert!(download_model_resumable(
+    assert!(download_model_resumable_with_proxy(
         &url,
         "test-model.gguf",
         &bad_dir,
         Some("0000000000000000000000000000000000000000000000000000000000000000"),
+        ProxyMode::Direct,
         &cancel,
         &mut |_, _| {},
     )

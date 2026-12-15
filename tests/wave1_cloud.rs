@@ -5,15 +5,15 @@
 
 use bluefeather_translator::core::backend::{IncrementalCallbacks, TranslationEngine};
 use bluefeather_translator::core::cloud::{
-    cloud_models_url, fetch_cloud_models, fetch_cloud_models_with_client, find_provider_preset,
-    is_cumulative_stream_model, CloudBackend, CloudClientPool, PROVIDER_PRESETS,
+    cloud_models_url, fetch_cloud_models_with_client, is_cumulative_stream_model, CloudBackend,
+    CloudClientPool, PROVIDER_PRESETS,
 };
 use bluefeather_translator::core::config::{cloud_completion_url, normalize_base_url};
 use bluefeather_translator::core::prompt::{
     build_polish_instruction, polish_prompt_template, PolishMode, POLISH_CHOICES,
 };
 use bluefeather_translator::core::rich_text::RichText;
-use bluefeather_translator::platform::winhttp::{HttpClient, HttpError, ParsedUrl};
+use bluefeather_translator::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -242,16 +242,12 @@ fn provider_presets_cover_all_six_providers_and_validate_urls() {
                 preset.id
             );
         }
-
-        assert_eq!(find_provider_preset(preset.id), Some(preset));
-        assert_eq!(
-            find_provider_preset(&preset.id.to_ascii_uppercase()),
-            Some(preset)
-        );
     }
 
-    assert!(find_provider_preset("nonexistent-provider").is_none());
-    let dashscope = find_provider_preset("dashscope").unwrap();
+    let dashscope = PROVIDER_PRESETS
+        .iter()
+        .find(|p| p.id == "dashscope")
+        .expect("dashscope preset must exist");
     assert!(is_cumulative_stream_model(dashscope.default_model));
 }
 
@@ -513,10 +509,13 @@ fn fetch_cloud_models_strips_chat_completions_sorts_ids_and_handles_errors() {
     });
 
     // Trailing /chat/completions is stripped -> GET /v1/models with Bearer key & User-Agent
-    let models = fetch_cloud_models(
+    let client = HttpClient::new_with_proxy(ProxyMode::Direct).unwrap();
+    let models = fetch_cloud_models_with_client(
         &format!("{}/v1/chat/completions", server.addr),
         "sk-test-key-123",
         10,
+        &client,
+        None,
     )
     .unwrap();
     assert_eq!(models, vec!["deepseek-chat", "gpt-4o-mini", "qwen-mt-turbo"]);
@@ -537,7 +536,6 @@ fn fetch_cloud_models_strips_chat_completions_sorts_ids_and_handles_errors() {
     }
 
     // Empty API key omits Authorization header and supports alternate `models` array format
-    let client = HttpClient::new().unwrap();
     let alt = fetch_cloud_models_with_client(&format!("{}/alt", server.addr), "", 10, &client, None)
         .unwrap();
     assert_eq!(alt, vec!["llama3.1:8b", "qwen2.5:7b"]);
@@ -550,19 +548,47 @@ fn fetch_cloud_models_strips_chat_completions_sorts_ids_and_handles_errors() {
         .contains_key("authorization"));
 
     // HTTP 401 surfaces clear auth error
-    let err_401 = fetch_cloud_models(&format!("{}/auth-fail", server.addr), "bad", 10).unwrap_err();
+    let err_401 = fetch_cloud_models_with_client(
+        &format!("{}/auth-fail", server.addr),
+        "bad",
+        10,
+        &client,
+        None,
+    )
+    .unwrap_err();
     assert!(err_401.contains("401"), "got: {err_401}");
 
     // HTTP 404 surfaces clear not-found error
-    let err_404 = fetch_cloud_models(&format!("{}/missing", server.addr), "", 10).unwrap_err();
+    let err_404 = fetch_cloud_models_with_client(
+        &format!("{}/missing", server.addr),
+        "",
+        10,
+        &client,
+        None,
+    )
+    .unwrap_err();
     assert!(err_404.contains("404"), "got: {err_404}");
 
     // Malformed JSON rejected cleanly
-    assert!(fetch_cloud_models(&format!("{}/bad-json", server.addr), "", 10).is_err());
+    assert!(fetch_cloud_models_with_client(
+        &format!("{}/bad-json", server.addr),
+        "",
+        10,
+        &client,
+        None,
+    )
+    .is_err());
 
     // Security validations reject non-loopback HTTP and header-injection characters
-    assert!(fetch_cloud_models("http://example.com/v1", "sk-1", 10).is_err());
-    assert!(fetch_cloud_models(&format!("{}/v1", server.addr), "sk-1\r\nX-Injected: 1", 10).is_err());
+    assert!(fetch_cloud_models_with_client("http://example.com/v1", "sk-1", 10, &client, None).is_err());
+    assert!(fetch_cloud_models_with_client(
+        &format!("{}/v1", server.addr),
+        "sk-1\r\nX-Injected: 1",
+        10,
+        &client,
+        None,
+    )
+    .is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -777,21 +803,21 @@ fn updater_semver_parsing_comparison_json_and_mock_http() {
         updater::parse_github_release_json(&serde_json::to_vec(&unsafe_asset).unwrap()).unwrap();
     assert_eq!(safe_only.installer_url, None);
 
-    // Repo slug validation in check_latest_release rejects traversal/invalid slugs before network
-    assert!(updater::check_latest_release("../bad/repo", "2.1.0").is_err());
-    assert!(updater::check_latest_release("missing-slash", "2.1.0").is_err());
+    // Repo slug validation in check_latest_release_with_options rejects traversal/invalid slugs before network
+    assert!(updater::check_latest_release_with_options("../bad/repo", "2.1.0", "", ProxyMode::Direct).is_err());
+    assert!(updater::check_latest_release_with_options("missing-slash", "2.1.0", "", ProxyMode::Direct).is_err());
 
-    // Mock HTTP end-to-end test for check_latest_release_from_url
+    // Mock HTTP end-to-end test for check_latest_release_pipeline
     let seen = Arc::new(Mutex::new(Vec::<RecordedRequest>::new()));
     let seen_bg = Arc::clone(&seen);
     let release_bytes = serde_json::to_vec(&release_json).unwrap();
     let server = MockServer::spawn(move |req, conn| {
         seen_bg.lock().unwrap().push(req.clone());
         match req.path.as_str() {
-            "/repos/latest" => {
+            "/repos/owner/latest/releases/latest" => {
                 write_http_response(conn, "200 OK", "application/json", "", &release_bytes, false);
             }
-            "/repos/ratelimit" => {
+            "/repos/owner/ratelimit/releases/latest" => {
                 write_http_response(
                     conn,
                     "403 Forbidden",
@@ -815,13 +841,20 @@ fn updater_semver_parsing_comparison_json_and_mock_http() {
         false
     });
 
-    let client = HttpClient::new().unwrap();
-    let latest_url = format!("{}/repos/latest", server.addr);
+    let client = HttpClient::new_with_proxy(ProxyMode::Direct).unwrap();
 
     // Running 2.1.0 -> sees v2.2.0 update
-    let update = updater::check_latest_release_from_url(&latest_url, "2.1.0", &client)
-        .unwrap()
-        .expect("expected newer release");
+    let update = updater::check_latest_release_pipeline(
+        "owner/latest",
+        "2.1.0",
+        &server.addr,
+        &server.addr,
+        "",
+        &client,
+        None,
+    )
+    .unwrap()
+    .expect("expected newer release");
     assert_eq!(update.version, "2.2.0");
     assert_eq!(update.tag, "v2.2.0");
 
@@ -839,30 +872,50 @@ fn updater_semver_parsing_comparison_json_and_mock_http() {
     }
 
     // Running 2.2.0 or 2.3.0 -> up to date (None)
-    assert!(
-        updater::check_latest_release_from_url(&latest_url, "2.2.0", &client)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        updater::check_latest_release_from_url(&latest_url, "2.3.0", &client)
-            .unwrap()
-            .is_none()
-    );
-
-    // Rate limit & 404 return clear errors
-    let err_403 = updater::check_latest_release_from_url(
-        &format!("{}/repos/ratelimit", server.addr),
-        "2.1.0",
+    assert!(updater::check_latest_release_pipeline(
+        "owner/latest",
+        "2.2.0",
+        &server.addr,
+        &server.addr,
+        "",
         &client,
+        None,
+    )
+    .unwrap()
+    .is_none());
+    assert!(updater::check_latest_release_pipeline(
+        "owner/latest",
+        "2.3.0",
+        &server.addr,
+        &server.addr,
+        "",
+        &client,
+        None,
+    )
+    .unwrap()
+    .is_none());
+
+    // Rate limit (when web fallback also 404s) & 404 return clear errors
+    let err_403 = updater::check_latest_release_pipeline(
+        "owner/ratelimit",
+        "2.1.0",
+        &server.addr,
+        &server.addr,
+        "",
+        &client,
+        None,
     )
     .unwrap_err();
     assert!(err_403.contains("403"), "got: {err_403}");
 
-    let err_404 = updater::check_latest_release_from_url(
-        &format!("{}/repos/missing", server.addr),
+    let err_404 = updater::check_latest_release_pipeline(
+        "owner/missing",
         "2.1.0",
+        &server.addr,
+        &server.addr,
+        "",
         &client,
+        None,
     )
     .unwrap_err();
     assert!(err_404.contains("404"), "got: {err_404}");

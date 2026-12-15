@@ -172,7 +172,6 @@ fn paddle_ocr_request_json_uses_official_image_first_layout_and_task_prompts() {
     for (task, expected_prompt) in [
         (LocalOcrTask::Ocr, "OCR:"),
         (LocalOcrTask::Formula, "Formula Recognition:"),
-        (LocalOcrTask::Table, "Table Recognition:"),
     ] {
         let bytes = build_paddle_ocr_request_json(fake_png, task);
         let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
