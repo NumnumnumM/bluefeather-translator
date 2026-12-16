@@ -3,7 +3,9 @@
 use crate::core::config::{MAX_FONT_SIZE, MAX_SPACING, MIN_FONT_SIZE, MIN_SPACING};
 use crate::core::local_engine::MODEL_FILE;
 use crate::core::{APP_VERSION, COMPONENTS, CONTACT_EMAIL, PRODUCT_NAME};
-use crate::platform::speech::SPEECH_RATES;
+use crate::platform::speech::{
+    voice_display_label, EDGE_EN_VOICES, EDGE_ZH_VOICES, SPEECH_RATES,
+};
 use crate::ui::d2d::{BtnStyle, HitBox, IconKind};
 use crate::ui::dialogs::short_mirror_label;
 use std::borrow::Cow;
@@ -94,6 +96,14 @@ pub(super) fn compute_data_ocr_engine_layout(
     }
 }
 
+pub(super) fn data_speech_card_height_logical(engine: &str) -> f32 {
+    match engine {
+        "edge" => 236.0,
+        "cloud" => 196.0,
+        _ => 188.0,
+    }
+}
+
 pub(super) fn settings_content_bottom_logical(st: &MainViewState, w_log: f32) -> f32 {
     let cw_log = (w_log - 204.0 - 56.0).clamp(320.0, 740.0);
     match st.section {
@@ -106,7 +116,12 @@ pub(super) fn settings_content_bottom_logical(st: &MainViewState, w_log: f32) ->
         }
         SettingsSection::Display => 606.0,
         SettingsSection::Interaction => INTERACTION_CONTENT_BOTTOM_LOGICAL,
-        SettingsSection::Data => 696.0 + data_ocr_engine_extra_h_logical(cw_log),
+        SettingsSection::Data => {
+            let ocr_extra = data_ocr_engine_extra_h_logical(cw_log);
+            let c2_bot = 608.0 + ocr_extra;
+            let c3_h = data_speech_card_height_logical(&st.preferences.speech_engine);
+            c2_bot + 14.0 + c3_h + 28.0
+        }
         SettingsSection::About => {
             340.0 + (COMPONENTS.len() as f32) * 52.0 + 16.0 + 14.0 + 30.0 + 28.0
         }
@@ -737,7 +752,7 @@ fn paint_settings_data(
     ctx.btn(tmb, "清空记忆", None, BtnStyle::Secondary, MainHit::ClearTmBtn, st.tm_entry_count > 0);
 
     let ocr_extra = data_ocr_engine_extra_h_logical(cw / sc.max(0.5)) * sc;
-    let c2 = D2D_RECT_F { left: cx, top: 358.0 * sc + sy, right: cx + cw, bottom: 668.0 * sc + ocr_extra + sy };
+    let c2 = D2D_RECT_F { left: cx, top: 358.0 * sc + sy, right: cx + cw, bottom: 608.0 * sc + ocr_extra + sy };
     ctx.c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
     let y1 = c2.top + 16.0 * sc;
     ctx.c.draw_text("空闲释放本地模型", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y1, right: c2.right - 160.0 * sc, bottom: y1 + 22.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
@@ -790,18 +805,256 @@ fn paint_settings_data(
         ox += 80.0 * sc;
     }
 
-    let sep4_y = sep3_y + 60.0 * sc;
-    ctx.sep(c2.left + 18.0 * sc, sep4_y, c2.right - 18.0 * sc);
-    let y4 = sep4_y + 14.0 * sc;
-    ctx.c.draw_text("朗读语速", D2D_RECT_F { left: c2.left + 18.0 * sc, top: y4, right: c2.left + 140.0 * sc, bottom: y4 + 30.0 * sc }, 12.5 * sc, 2, 0, pal.ink, false);
-    let mut sx_rate = c2.right - 18.0 * sc - (58.0 * 4.0 + 6.0 * 3.0) * sc;
+    // Card 3: Neural Speech & Voice Phrasing
+    let engine = st.preferences.speech_engine.as_str();
+    let c3_h = data_speech_card_height_logical(engine) * sc;
+    let c3 = D2D_RECT_F {
+        left: cx,
+        top: c2.bottom + 14.0 * sc,
+        right: cx + cw,
+        bottom: c2.bottom + 14.0 * sc + c3_h,
+    };
+    ctx.c.draw_card(c3, card_rad, pal.card, pal.border, pal.dark);
+
+    // Row 1: TTS Engine Switcher
+    let se_y = c3.top + 16.0 * sc;
+    let eng_specs = [
+        (MainHit::SpeechEngineEdge, "edge", "Edge 神经语音", 104.0 * sc),
+        (MainHit::SpeechEngineCloud, "cloud", "自定义云端", 82.0 * sc),
+        (MainHit::SpeechEngineLocal, "local", "系统本地", 72.0 * sc),
+    ];
+    let eng_total_w = eng_specs.iter().map(|s| s.3).sum::<f32>() + 12.0 * sc;
+    let mut eng_x = c3.right - 18.0 * sc - eng_total_w;
+    let eng_desc = match engine {
+        "cloud" => "调用 OpenAI 兼容 /audio/speech 接口，可复用云端翻译密钥。",
+        "local" => "离线使用 Windows OneCore / SAPI5 增强断句与自然停顿。",
+        _ => "免费神经拟真语音 + 智能断句韵律，离线自动回退本地。",
+    };
+    ctx.c.draw_text(
+        "朗读语音引擎",
+        D2D_RECT_F {
+            left: c3.left + 18.0 * sc,
+            top: se_y,
+            right: (eng_x - 10.0 * sc).max(c3.left + 18.0 * sc),
+            bottom: se_y + 22.0 * sc,
+        },
+        12.5 * sc,
+        2,
+        0,
+        pal.ink,
+        false,
+    );
+    ctx.c.draw_text(
+        eng_desc,
+        D2D_RECT_F {
+            left: c3.left + 18.0 * sc,
+            top: se_y + 22.0 * sc,
+            right: (eng_x - 10.0 * sc).max(c3.left + 18.0 * sc),
+            bottom: se_y + 40.0 * sc,
+        },
+        11.0 * sc,
+        0,
+        0,
+        pal.muted,
+        false,
+    );
+    for (hit, key, lbl, bw) in eng_specs {
+        let r = D2D_RECT_F {
+            left: eng_x,
+            top: se_y + 5.0 * sc,
+            right: eng_x + bw,
+            bottom: se_y + 35.0 * sc,
+        };
+        let style = if engine == key { BtnStyle::SoftAccent } else { BtnStyle::Secondary };
+        ctx.btn(r, lbl, None, style, hit, true);
+        eng_x += bw + 6.0 * sc;
+    }
+
+    let se_sep1 = c3.top + 68.0 * sc;
+    ctx.sep(c3.left + 18.0 * sc, se_sep1, c3.right - 18.0 * sc);
+
+    // Row 2: Engine-specific voice / endpoint configuration
+    let rate_sep_y = if engine == "edge" {
+        let vy1 = se_sep1 + 14.0 * sc;
+        let zh_lbl = format!(
+            "{} ▾",
+            voice_display_label(EDGE_ZH_VOICES, &st.preferences.speech_zh_voice)
+        );
+        let picker_w = 216.0 * sc;
+        let zh_r = D2D_RECT_F {
+            left: c3.right - 18.0 * sc - picker_w,
+            top: vy1,
+            right: c3.right - 18.0 * sc,
+            bottom: vy1 + 30.0 * sc,
+        };
+        ctx.c.draw_text(
+            "中文音色",
+            D2D_RECT_F {
+                left: c3.left + 18.0 * sc,
+                top: vy1,
+                right: (zh_r.left - 10.0 * sc).max(c3.left + 18.0 * sc),
+                bottom: vy1 + 30.0 * sc,
+            },
+            12.5 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+        ctx.btn(zh_r, &zh_lbl, None, BtnStyle::Secondary, MainHit::SpeechZhVoicePicker, true);
+
+        let vy2 = vy1 + 42.0 * sc;
+        let en_lbl = format!(
+            "{} ▾",
+            voice_display_label(EDGE_EN_VOICES, &st.preferences.speech_en_voice)
+        );
+        let en_r = D2D_RECT_F {
+            left: c3.right - 18.0 * sc - picker_w,
+            top: vy2,
+            right: c3.right - 18.0 * sc,
+            bottom: vy2 + 30.0 * sc,
+        };
+        ctx.c.draw_text(
+            "英文 / 多语音色",
+            D2D_RECT_F {
+                left: c3.left + 18.0 * sc,
+                top: vy2,
+                right: (en_r.left - 10.0 * sc).max(c3.left + 18.0 * sc),
+                bottom: vy2 + 30.0 * sc,
+            },
+            12.5 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+        ctx.btn(en_r, &en_lbl, None, BtnStyle::Secondary, MainHit::SpeechEnVoicePicker, true);
+        se_sep1 + 104.0 * sc
+    } else if engine == "cloud" {
+        let cy = se_sep1 + 12.0 * sc;
+        let cfg_r = D2D_RECT_F {
+            left: c3.right - 114.0 * sc,
+            top: cy + 5.0 * sc,
+            right: c3.right - 18.0 * sc,
+            bottom: cy + 35.0 * sc,
+        };
+        let src_tag = if st.preferences.speech_cloud_base_url.trim().is_empty() {
+            "复用云端翻译地址"
+        } else {
+            "独立 TTS 地址"
+        };
+        let summary = format!(
+            "{} · 模型 {} · 音色 {}",
+            src_tag, st.preferences.speech_cloud_model, st.preferences.speech_cloud_voice
+        );
+        ctx.c.draw_text(
+            "云端 TTS 接口",
+            D2D_RECT_F {
+                left: c3.left + 18.0 * sc,
+                top: cy,
+                right: (cfg_r.left - 12.0 * sc).max(c3.left + 18.0 * sc),
+                bottom: cy + 22.0 * sc,
+            },
+            12.5 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+        ctx.c.draw_text(
+            &summary,
+            D2D_RECT_F {
+                left: c3.left + 18.0 * sc,
+                top: cy + 22.0 * sc,
+                right: (cfg_r.left - 12.0 * sc).max(c3.left + 18.0 * sc),
+                bottom: cy + 40.0 * sc,
+            },
+            11.0 * sc,
+            0,
+            0,
+            pal.muted,
+            false,
+        );
+        ctx.btn(cfg_r, "配置接口…", None, BtnStyle::Secondary, MainHit::EditSpeechCloudBtn, true);
+        se_sep1 + 64.0 * sc
+    } else {
+        let ly = se_sep1 + 12.0 * sc;
+        ctx.c.draw_text(
+            "离线增强语音引擎",
+            D2D_RECT_F {
+                left: c3.left + 18.0 * sc,
+                top: ly,
+                right: c3.right - 18.0 * sc,
+                bottom: ly + 22.0 * sc,
+            },
+            12.5 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+        ctx.c.draw_text(
+            "已自动优选 Windows OneCore（Yaoyao / Kangkang / Natural）与 SAPI5 增强断句。",
+            D2D_RECT_F {
+                left: c3.left + 18.0 * sc,
+                top: ly + 22.0 * sc,
+                right: c3.right - 18.0 * sc,
+                bottom: ly + 40.0 * sc,
+            },
+            11.0 * sc,
+            0,
+            0,
+            pal.muted,
+            false,
+        );
+        se_sep1 + 56.0 * sc
+    };
+
+    // Row 3: Speech Rate + Test Preview Button
+    ctx.sep(c3.left + 18.0 * sc, rate_sep_y, c3.right - 18.0 * sc);
+    let y4 = rate_sep_y + 14.0 * sc;
+    let test_w = 66.0 * sc;
+    let test_r = D2D_RECT_F {
+        left: c3.right - 18.0 * sc - test_w,
+        top: y4,
+        right: c3.right - 18.0 * sc,
+        bottom: y4 + 30.0 * sc,
+    };
+    let rate_btn_w = 48.0 * sc;
+    let rate_gap = 5.0 * sc;
+    let rates_w = rate_btn_w * 4.0 + rate_gap * 3.0;
+    let mut sx_rate = test_r.left - 8.0 * sc - rates_w;
+    ctx.c.draw_text(
+        "朗读语速",
+        D2D_RECT_F {
+            left: c3.left + 18.0 * sc,
+            top: y4,
+            right: (sx_rate - 8.0 * sc).max(c3.left + 18.0 * sc),
+            bottom: y4 + 30.0 * sc,
+        },
+        12.5 * sc,
+        2,
+        0,
+        pal.ink,
+        false,
+    );
     for (idx, &(code, full_lbl)) in SPEECH_RATES.iter().enumerate() {
         let short_lbl = full_lbl.split_whitespace().next().unwrap_or(code);
-        let r = D2D_RECT_F { left: sx_rate, top: y4, right: sx_rate + 58.0 * sc, bottom: y4 + 30.0 * sc };
-        let style = if st.preferences.speech_rate == code { BtnStyle::SoftAccent } else { BtnStyle::Secondary };
+        let r = D2D_RECT_F {
+            left: sx_rate,
+            top: y4,
+            right: sx_rate + rate_btn_w,
+            bottom: y4 + 30.0 * sc,
+        };
+        let style = if st.preferences.speech_rate == code {
+            BtnStyle::SoftAccent
+        } else {
+            BtnStyle::Secondary
+        };
         ctx.btn(r, short_lbl, None, style, MainHit::SpeechRate(idx), true);
-        sx_rate += 64.0 * sc;
+        sx_rate += rate_btn_w + rate_gap;
     }
+    ctx.btn(test_r, "试听", Some(IconKind::Speaker), BtnStyle::SoftAccent, MainHit::TestSpeechBtn, true);
 }
 
 fn paint_settings_about(

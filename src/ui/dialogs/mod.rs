@@ -14,7 +14,10 @@ mod updater;
 mod vocab;
 
 pub use aligned::open_aligned_reading;
-pub use basic::{open_profile_name_dialog, open_prompt_dialog, open_source_editor};
+pub use basic::{
+    open_profile_name_dialog, open_prompt_dialog, open_source_editor, open_speech_cloud_dialog,
+    SpeechCloudInput,
+};
 pub use compare::{open_compare_dialog_with_preview, CompareUpdate};
 pub use glossary::open_glossary_dialog;
 pub use history::open_history_dialog;

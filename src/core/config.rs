@@ -141,6 +141,28 @@ fn default_speech_rate() -> String {
     "1.0x".into()
 }
 
+fn default_speech_engine() -> String {
+    "edge".into()
+}
+
+fn default_speech_zh_voice() -> String {
+    "zh-CN-XiaoxiaoNeural".into()
+}
+
+fn default_speech_en_voice() -> String {
+    "en-US-AvaMultilingualNeural".into()
+}
+
+fn default_speech_cloud_model() -> String {
+    "gpt-4o-mini-tts".into()
+}
+
+fn default_speech_cloud_voice() -> String {
+    "alloy".into()
+}
+
+const SPEECH_CLOUD_KEY_ENTROPY: &[u8] = b"Bluefeather-Translator/CloudTTS/ApiKey";
+
 fn default_review_profile() -> String {
     String::new()
 }
@@ -208,6 +230,22 @@ pub struct Preferences {
     pub theme_mode: String, // "system" | "light" | "dark"
     #[serde(default = "default_speech_rate")]
     pub speech_rate: String, // "0.8x" | "1.0x" | "1.25x" | "1.5x"
+    #[serde(default = "default_speech_engine")]
+    pub speech_engine: String, // "edge" | "cloud" | "local"
+    #[serde(default = "default_speech_zh_voice")]
+    pub speech_zh_voice: String,
+    #[serde(default = "default_speech_en_voice")]
+    pub speech_en_voice: String,
+    #[serde(default)]
+    pub speech_cloud_base_url: String,
+    #[serde(default = "default_speech_cloud_model")]
+    pub speech_cloud_model: String,
+    #[serde(default = "default_speech_cloud_voice")]
+    pub speech_cloud_voice: String,
+    #[serde(skip_serializing, default)]
+    pub speech_cloud_api_key: String,
+    #[serde(default)]
+    pub speech_cloud_api_key_dpapi: String,
     #[serde(default = "default_review_profile")]
     pub review_profile: String, // "" = auto-pick first other profile
     #[serde(default)]
@@ -278,6 +316,14 @@ impl Default for Preferences {
             tone: "standard".into(),
             theme_mode: default_theme_mode(),
             speech_rate: default_speech_rate(),
+            speech_engine: default_speech_engine(),
+            speech_zh_voice: default_speech_zh_voice(),
+            speech_en_voice: default_speech_en_voice(),
+            speech_cloud_base_url: String::new(),
+            speech_cloud_model: default_speech_cloud_model(),
+            speech_cloud_voice: default_speech_cloud_voice(),
+            speech_cloud_api_key: String::new(),
+            speech_cloud_api_key_dpapi: String::new(),
             review_profile: default_review_profile(),
             recent_target_languages: Vec::new(),
             auto_word_card_on_single_word: false,
@@ -420,6 +466,71 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
     if let Some(s) = obj.get("speech_rate").and_then(|v| v.as_str()) {
         if matches!(s, "0.8x" | "1.0x" | "1.25x" | "1.5x") {
             pref.speech_rate = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("speech_engine").and_then(|v| v.as_str()) {
+        if matches!(s, "edge" | "cloud" | "local") {
+            pref.speech_engine = s.to_string();
+        }
+    }
+    if let Some(s) = obj.get("speech_zh_voice").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 96
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            pref.speech_zh_voice = trimmed.to_string();
+        }
+    }
+    if let Some(s) = obj.get("speech_en_voice").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= 96
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            pref.speech_en_voice = trimmed.to_string();
+        }
+    }
+    if let Some(s) = obj.get("speech_cloud_base_url").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            pref.speech_cloud_base_url.clear();
+        } else if let Ok(norm) = normalize_base_url(trimmed) {
+            pref.speech_cloud_base_url = norm;
+        }
+    }
+    if let Some(s) = obj.get("speech_cloud_model").and_then(|v| v.as_str()) {
+        if let Ok(m) = validate_model_name(s) {
+            if !m.is_empty() {
+                pref.speech_cloud_model = m;
+            }
+        }
+    }
+    if let Some(s) = obj.get("speech_cloud_voice").and_then(|v| v.as_str()) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty()
+            && trimmed.chars().count() <= 128
+            && !trimmed.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+        {
+            pref.speech_cloud_voice = trimmed.to_string();
+        }
+    }
+    if let Some(enc) = obj.get("speech_cloud_api_key_dpapi").and_then(|v| v.as_str()) {
+        if !enc.is_empty() && enc.len() <= MAX_PROTECTED_KEY {
+            if let Ok(raw) = base64_decode(enc) {
+                if let Ok(plain) = unprotect_dpapi(&raw, SPEECH_CLOUD_KEY_ENTROPY) {
+                    if let Ok(s) = String::from_utf8(plain) {
+                        if let Ok(valid_key) = validate_api_key(&s) {
+                            pref.speech_cloud_api_key = valid_key;
+                            pref.speech_cloud_api_key_dpapi = enc.to_string();
+                        }
+                    }
+                }
+            }
         }
     }
     if let Some(s) = obj.get("review_profile").and_then(|v| v.as_str()) {
@@ -583,7 +694,14 @@ pub fn save_preferences(pref: &Preferences, path: Option<&Path>) -> std::io::Res
     let p = path
         .map(PathBuf::from)
         .unwrap_or_else(|| app_data_dir().join("preferences.json"));
-    let mut json = serde_json::to_string_pretty(pref)
+    let mut to_save = pref.clone();
+    let trimmed_key = to_save.speech_cloud_api_key.trim();
+    if trimmed_key.is_empty() {
+        to_save.speech_cloud_api_key_dpapi.clear();
+    } else if let Ok(enc) = protect_dpapi(trimmed_key.as_bytes(), SPEECH_CLOUD_KEY_ENTROPY) {
+        to_save.speech_cloud_api_key_dpapi = base64_encode(&enc);
+    }
+    let mut json = serde_json::to_string_pretty(&to_save)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     json.push('\n');
     atomic_write_bytes(&p, json.as_bytes())

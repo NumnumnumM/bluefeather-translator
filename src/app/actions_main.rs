@@ -28,8 +28,8 @@ use crate::platform::theme::{open_shell_target, sync_app_theme_mode};
 use crate::ui::dialogs::{
     confirm_yes_no, open_aligned_reading, open_glossary_dialog, open_history_dialog,
     open_interaction_dialog_with_spotlight, open_model_manager_dialog, open_profile_name_dialog,
-    open_prompt_dialog, open_source_editor, open_update_mirror_dialog, pick_gguf_file,
-    pick_image_or_doc_file, show_error, show_info,
+    open_prompt_dialog, open_source_editor, open_speech_cloud_dialog, open_update_mirror_dialog,
+    pick_gguf_file, pick_image_or_doc_file, show_error, show_info, SpeechCloudInput,
 };
 use crate::ui::main_window::MainAction;
 use crate::ui::quick_bar::QuickBarPlacement;
@@ -266,9 +266,53 @@ impl App {
                     "0.8x" | "1.0x" | "1.25x" | "1.5x" => rate,
                     _ => "1.0x".into(),
                 };
-                self.preferences.speech_rate = norm.clone();
-                self.speech.set_rate(&norm);
+                self.preferences.speech_rate = norm;
                 self.save_prefs_and_sync();
+            }
+            MainAction::SetSpeechEngine(engine) => {
+                let norm = match engine.as_str() {
+                    "edge" | "cloud" | "local" => engine,
+                    _ => "edge".into(),
+                };
+                self.preferences.speech_engine = norm;
+                self.save_prefs_and_sync();
+            }
+            MainAction::SetSpeechZhVoice(voice) => {
+                if !voice.trim().is_empty() {
+                    self.preferences.speech_zh_voice = voice.trim().to_string();
+                    self.save_prefs_and_sync();
+                }
+            }
+            MainAction::SetSpeechEnVoice(voice) => {
+                if !voice.trim().is_empty() {
+                    self.preferences.speech_en_voice = voice.trim().to_string();
+                    self.save_prefs_and_sync();
+                }
+            }
+            MainAction::EditSpeechCloud => {
+                let initial = SpeechCloudInput {
+                    base_url: self.preferences.speech_cloud_base_url.clone(),
+                    model: self.preferences.speech_cloud_model.clone(),
+                    voice: self.preferences.speech_cloud_voice.clone(),
+                    api_key: self.preferences.speech_cloud_api_key.clone(),
+                };
+                if let Some(next) =
+                    open_speech_cloud_dialog(self.main_win.hwnd(), &initial, self.palette)
+                {
+                    self.preferences.speech_cloud_base_url = next.base_url;
+                    self.preferences.speech_cloud_model = next.model;
+                    self.preferences.speech_cloud_voice = next.voice;
+                    self.preferences.speech_cloud_api_key = next.api_key;
+                    self.save_prefs_and_sync();
+                    self.set_main_status("自定义云端 TTS 配置已加密保存。", false, true);
+                }
+            }
+            MainAction::TestSpeech => {
+                self.sync_speech_config();
+                self.speech.toggle(
+                    "你好，欢迎使用蓝羽翻译。Neural speech with smart phrasing sounds crisp and natural.",
+                );
+                self.set_main_status("正在试听当前语音配置…", false, false);
             }
 
             // Updates & Mirrors

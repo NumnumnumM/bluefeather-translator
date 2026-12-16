@@ -7,7 +7,7 @@ use crate::core::markdown::has_complex_formula_or_table;
 use crate::core::prompt::{TranslationTone, POLISH_CHOICES, TONE_CHOICES};
 use crate::core::updater::UPDATE_MIRROR_PRESETS;
 use crate::core::COMPONENTS;
-use crate::platform::speech::SPEECH_RATES;
+use crate::platform::speech::{EDGE_EN_VOICES, EDGE_ZH_VOICES, SPEECH_RATES};
 use crate::platform::theme::{rgb_to_colorref, scale_px, window_dpi};
 use crate::ui::lang_menu::show_target_lang_menu;
 use crate::ui::webview_preview::{PreviewHostEvent, WEBVIEW2_DOWNLOAD_URL};
@@ -1006,11 +1006,32 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             MainHit::OcrAuto => act = Some(MainAction::SetOcrLayout("auto".into())),
             MainHit::OcrBlock => act = Some(MainAction::SetOcrLayout("block".into())),
             MainHit::OcrSparse => act = Some(MainAction::SetOcrLayout("sparse".into())),
+            MainHit::SpeechEngineEdge => act = Some(MainAction::SetSpeechEngine("edge".into())),
+            MainHit::SpeechEngineCloud => act = Some(MainAction::SetSpeechEngine("cloud".into())),
+            MainHit::SpeechEngineLocal => act = Some(MainAction::SetSpeechEngine("local".into())),
+            MainHit::SpeechZhVoicePicker => {
+                pending_menu = Some((
+                    m.hwnd,
+                    anchor,
+                    MainHit::SpeechZhVoicePicker,
+                    choice_menu_items(EDGE_ZH_VOICES, &m.state.preferences.speech_zh_voice),
+                ));
+            }
+            MainHit::SpeechEnVoicePicker => {
+                pending_menu = Some((
+                    m.hwnd,
+                    anchor,
+                    MainHit::SpeechEnVoicePicker,
+                    choice_menu_items(EDGE_EN_VOICES, &m.state.preferences.speech_en_voice),
+                ));
+            }
+            MainHit::EditSpeechCloudBtn => act = Some(MainAction::EditSpeechCloud),
             MainHit::SpeechRate(idx) => {
                 if let Some(&(code, _)) = SPEECH_RATES.get(idx) {
                     act = Some(MainAction::SetSpeechRate(code.to_string()));
                 }
             }
+            MainHit::TestSpeechBtn => act = Some(MainAction::TestSpeech),
             MainHit::AvailableUpdateBadge => act = Some(MainAction::OpenAvailableUpdate),
             MainHit::CheckUpdateBtn => act = Some(MainAction::CheckUpdate),
             MainHit::CopyEmailBtn => act = Some(MainAction::CopyContactEmail),
@@ -1106,6 +1127,16 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                     MainHit::IdlePicker => {
                         if let Some(&min) = [0, 5, 10, 15, 30, 60].get(idx) {
                             act = Some(MainAction::SetIdleMinutes(min));
+                        }
+                    }
+                    MainHit::SpeechZhVoicePicker => {
+                        if let Some(&(voice, _)) = EDGE_ZH_VOICES.get(idx) {
+                            act = Some(MainAction::SetSpeechZhVoice(voice.to_string()));
+                        }
+                    }
+                    MainHit::SpeechEnVoicePicker => {
+                        if let Some(&(voice, _)) = EDGE_EN_VOICES.get(idx) {
+                            act = Some(MainAction::SetSpeechEnVoice(voice.to_string()));
                         }
                     }
                     MainHit::TrayLeftClickPicker => {

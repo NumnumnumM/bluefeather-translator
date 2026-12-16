@@ -2,10 +2,10 @@
 //! zero-polling `MsgWaitForMultipleObjects` message loop, and clean shutdown.
 
 use crate::app::types::{
-    quick_bar_placement_from_preferences, resolve_dark_mode, side_button_enabled, App, AppEvent,
-    EventBridge, TIMER_AUTO_UPDATE_CHECK, TIMER_GEOM_SAVE, TIMER_IDLE_UNLOAD,
-    TIMER_MAIN_COPY_FEEDBACK, TIMER_POPUP_COPY_FEEDBACK, TIMER_POPUP_SRC_COPY_FEEDBACK,
-    TIMER_SPOTLIGHT_COPY_FEEDBACK,
+    build_speech_config, quick_bar_placement_from_preferences, resolve_dark_mode,
+    side_button_enabled, App, AppEvent, EventBridge, TIMER_AUTO_UPDATE_CHECK, TIMER_GEOM_SAVE,
+    TIMER_IDLE_UNLOAD, TIMER_MAIN_COPY_FEEDBACK, TIMER_POPUP_COPY_FEEDBACK,
+    TIMER_POPUP_SRC_COPY_FEEDBACK, TIMER_SPOTLIGHT_COPY_FEEDBACK,
 };
 use crate::app::workers::{TranslationWorker, UiaWorker, WorkerCmd};
 use crate::core::cloud::CloudClientPool;
@@ -366,7 +366,10 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
             bridge_speech_done.send(AppEvent::SpeechFinished);
         },
     ));
-    speech.set_rate(&preferences.speech_rate);
+    speech.set_config(build_speech_config(
+        &preferences,
+        &active_profile.settings.cloud,
+    ));
 
     let icon_path = app_dir.join("assets").join("translator.ico");
     let icon_opt = if icon_path.is_file() {

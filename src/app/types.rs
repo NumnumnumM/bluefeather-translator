@@ -4,8 +4,8 @@
 use crate::app::workers::{TranslationWorker, UiaWorker, WorkerCmd};
 use crate::core::cloud::CloudClientPool;
 use crate::core::config::{
-    cloud_provider_origin, save_preferences, DisplaySettings, InteractionSettings, ModelProfile,
-    ModelProfilesStore, ModelSettings, Preferences,
+    cloud_provider_origin, save_preferences, CloudSettings, DisplaySettings, InteractionSettings,
+    ModelProfile, ModelProfilesStore, ModelSettings, Preferences,
 };
 use crate::core::diff::render_inline_diff_rich;
 use crate::core::glossary::Glossary;
@@ -26,7 +26,8 @@ use crate::platform::hotkeys::{HotkeyAction, HotkeyManager};
 use crate::platform::lifecycle::StartupRegistration;
 use crate::platform::mouse_hook::{set_popup_dispatch_active, MouseEvent, MouseHook};
 use crate::platform::screenshot::MonitorSnapshotBgra;
-use crate::platform::speech::Speech;
+use crate::platform::speech::{Speech, SpeechConfig};
+use crate::platform::winhttp::ProxyMode;
 use crate::platform::theme::is_system_dark_mode;
 use crate::platform::tray::{TrayEvent, TrayIcon, TrayQuickEvent};
 use crate::ui::dialogs::open_vocab_review_dialog;
@@ -296,6 +297,35 @@ pub fn format_tray_tooltip_with_clicks(
         .strip_prefix(&format!("{PRODUCT_NAME} · "))
         .unwrap_or(&engine_full);
     format!("{click_line}\n{engine_part}")
+}
+
+/// Build a resolved [`SpeechConfig`] from persisted [`Preferences`] and the active
+/// cloud profile (automatically falling back to the active cloud translation URL/key
+/// whenever custom Cloud TTS URL or API key fields are left blank).
+pub fn build_speech_config(pref: &Preferences, active_cloud: &CloudSettings) -> SpeechConfig {
+    let cloud_base_url = if !pref.speech_cloud_base_url.trim().is_empty() {
+        pref.speech_cloud_base_url.trim().to_string()
+    } else {
+        active_cloud.base_url.trim().to_string()
+    };
+    let cloud_api_key = if !pref.speech_cloud_api_key.trim().is_empty() {
+        pref.speech_cloud_api_key.trim().to_string()
+    } else if !active_cloud.credential_unavailable {
+        active_cloud.api_key.trim().to_string()
+    } else {
+        String::new()
+    };
+    SpeechConfig {
+        engine: pref.speech_engine.clone(),
+        rate_code: pref.speech_rate.clone(),
+        zh_voice: pref.speech_zh_voice.clone(),
+        en_voice: pref.speech_en_voice.clone(),
+        cloud_base_url,
+        cloud_api_key,
+        cloud_model: pref.speech_cloud_model.clone(),
+        cloud_voice: pref.speech_cloud_voice.clone(),
+        proxy_mode: ProxyMode::from_pref(&pref.proxy_mode),
+    }
 }
 
 pub(super) enum AppEvent {
@@ -944,7 +974,14 @@ impl App {
         self.refresh_live_counts();
     }
 
+    pub(super) fn sync_speech_config(&self) {
+        let profile = self.profiles.current();
+        self.speech
+            .set_config(build_speech_config(&self.preferences, &profile.settings.cloud));
+    }
+
     pub(super) fn sync_main_view(&self) {
+        self.sync_speech_config();
         let profile = self.profiles.current();
         let (state, pill, detail_name, detail_dev) = self.compute_model_labels();
         let tray_tip = self.compute_tray_tooltip();

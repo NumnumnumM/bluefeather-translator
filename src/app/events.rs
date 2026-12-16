@@ -71,6 +71,9 @@ impl App {
                 self.spotlight_speaking = false;
                 self.spotlight.set_speaking_state(false);
                 self.set_main_status(&msg, true, false);
+                if self.main_win.is_settings_open() {
+                    show_error(self.main_win.hwnd(), "朗读语音", &msg);
+                }
             }
             AppEvent::SpeechFinished => {
                 self.popup_speaking = false;
@@ -78,7 +81,8 @@ impl App {
                 self.spotlight_speaking = false;
                 self.spotlight.set_speaking_state(false);
                 self.main_win.with_state(|s| {
-                    if s.status_text.starts_with("正在朗读") {
+                    if s.status_text.starts_with("正在朗读") || s.status_text.starts_with("正在试听")
+                    {
                         s.status_text.clear();
                         s.status_is_error = false;
                         s.status_is_success = false;

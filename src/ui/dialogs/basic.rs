@@ -780,3 +780,326 @@ pub fn open_source_editor(owner: HWND, initial: &str, palette: Palette) -> Optio
     let val = result.borrow().clone();
     val
 }
+
+// ---------------------------------------------------------------------------
+// 4. Custom Cloud TTS Configuration Dialog
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct SpeechCloudInput {
+    pub base_url: String,
+    pub model: String,
+    pub voice: String,
+    pub api_key: String,
+}
+
+const EM_SETPASSWORDCHAR_DLG: u32 = 0x00CC;
+
+struct SpeechCloudModel {
+    url_edit: HWND,
+    model_edit: HWND,
+    voice_edit: HWND,
+    key_edit: HWND,
+    error: String,
+    out: Rc<RefCell<Option<SpeechCloudInput>>>,
+}
+
+impl SpeechCloudModel {
+    fn layout_children(&self, hwnd: HWND, dpi: u32, font: HFONT) {
+        let px = |v| scale_px(v, dpi);
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+            let cw = rc.right - rc.left;
+            let edit_x = px(112);
+            let edit_w = (cw - px(144)).max(160);
+            for (idx, edit) in [
+                self.url_edit,
+                self.model_edit,
+                self.voice_edit,
+                self.key_edit,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y = px(78 + (idx as i32) * 56);
+                SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+                let _ = MoveWindow(edit, edit_x, y, edit_w, px(20), true);
+            }
+        }
+    }
+
+    fn submit(&mut self) -> bool {
+        let raw_url = get_win_text(self.url_edit);
+        let trimmed_url = raw_url.trim();
+        let base_url = if trimmed_url.is_empty() {
+            String::new()
+        } else {
+            match crate::core::config::normalize_base_url(trimmed_url) {
+                Ok(u) => u,
+                Err(e) => {
+                    self.error = e;
+                    return false;
+                }
+            }
+        };
+
+        let raw_model = get_win_text(self.model_edit);
+        let model = raw_model.trim();
+        if model.chars().count() > 256 || model.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+        {
+            self.error = "模型名称包含无效字符。".into();
+            return false;
+        }
+        let model = if model.is_empty() {
+            crate::platform::speech::DEFAULT_CLOUD_TTS_MODEL.to_string()
+        } else {
+            model.to_string()
+        };
+
+        let raw_voice = get_win_text(self.voice_edit);
+        let voice = raw_voice.trim();
+        if voice.chars().count() > 128 || voice.chars().any(|c| (c as u32) < 32 || (c as u32) == 127)
+        {
+            self.error = "音色名称包含无效字符。".into();
+            return false;
+        }
+        let voice = if voice.is_empty() {
+            crate::platform::speech::DEFAULT_CLOUD_TTS_VOICE.to_string()
+        } else {
+            voice.to_string()
+        };
+
+        let raw_key = get_win_text(self.key_edit);
+        let key = raw_key.trim();
+        if !key.is_empty()
+            && (key.len() > 4096 || !key.bytes().all(|b| (0x21..=0x7E).contains(&b)))
+        {
+            self.error = "API 密钥包含无效字符，请重新检查。".into();
+            return false;
+        }
+
+        *self.out.borrow_mut() = Some(SpeechCloudInput {
+            base_url,
+            model,
+            voice,
+            api_key: key.to_string(),
+        });
+        true
+    }
+}
+
+impl FluentDialogModel for SpeechCloudModel {
+    fn paint(
+        &mut self,
+        c: &mut Canvas<'_>,
+        w: f32,
+        h: f32,
+        sc: f32,
+        dpi: u32,
+        pal: Palette,
+        hover: Option<u32>,
+        pressed: Option<u32>,
+        hits: &mut Vec<HitBox<u32>>,
+    ) {
+        c.draw_text(
+            "自定义云端 TTS 接口",
+            D2D_RECT_F {
+                left: 24.0 * sc,
+                top: 16.0 * sc,
+                right: w - 24.0 * sc,
+                bottom: 40.0 * sc,
+            },
+            15.5 * sc,
+            2,
+            0,
+            pal.ink,
+            false,
+        );
+        c.draw_text(
+            "支持 OpenAI / 硅基流动 / Fish Audio / Kokoro 等 /v1/audio/speech 兼容接口。",
+            D2D_RECT_F {
+                left: 24.0 * sc,
+                top: 40.0 * sc,
+                right: w - 24.0 * sc,
+                bottom: 58.0 * sc,
+            },
+            11.0 * sc,
+            0,
+            0,
+            pal.muted,
+            false,
+        );
+
+        let rows = [
+            ("接口地址", "留空自动复用当前云端翻译接口（支持 HTTPS 或本机回环）"),
+            ("模型名称", "例如 gpt-4o-mini-tts、tts-1、FunAudioLLM/CosyVoice2-0.5B"),
+            ("音色名称", "例如 alloy、nova、shimmer 或服务商指定音色 ID"),
+            ("API 密钥", "留空自动复用当前云端翻译密钥；本机 DPAPI 加密保存"),
+        ];
+        for (idx, (label, hint)) in rows.iter().enumerate() {
+            let y = (70.0 + (idx as f32) * 56.0) * sc;
+            c.draw_text(
+                label,
+                D2D_RECT_F {
+                    left: 24.0 * sc,
+                    top: y,
+                    right: 98.0 * sc,
+                    bottom: y + 34.0 * sc,
+                },
+                12.0 * sc,
+                1,
+                0,
+                pal.ink,
+                false,
+            );
+            let shell = D2D_RECT_F {
+                left: 102.0 * sc,
+                top: y,
+                right: w - 24.0 * sc,
+                bottom: y + 34.0 * sc,
+            };
+            draw_input_shell(c, shell, sc, &pal);
+            c.draw_text(
+                hint,
+                D2D_RECT_F {
+                    left: 104.0 * sc,
+                    top: y + 36.0 * sc,
+                    right: w - 24.0 * sc,
+                    bottom: y + 52.0 * sc,
+                },
+                10.5 * sc,
+                0,
+                0,
+                pal.muted,
+                false,
+            );
+        }
+
+        if !self.error.is_empty() {
+            c.draw_text(
+                &self.error,
+                D2D_RECT_F {
+                    left: 24.0 * sc,
+                    top: h - 76.0 * sc,
+                    right: w - 24.0 * sc,
+                    bottom: h - 56.0 * sc,
+                },
+                11.5 * sc,
+                0,
+                0,
+                pal.error,
+                false,
+            );
+        }
+
+        let by = h - 48.0 * sc;
+        let bh = 34.0 * sc;
+        let ok_r = D2D_RECT_F {
+            left: w - 24.0 * sc - 92.0 * sc,
+            top: by,
+            right: w - 24.0 * sc,
+            bottom: by + bh,
+        };
+        let cancel_r = D2D_RECT_F {
+            left: ok_r.left - 10.0 * sc - 78.0 * sc,
+            top: by,
+            right: ok_r.left - 10.0 * sc,
+            bottom: by + bh,
+        };
+        c.draw_pill_button(
+            cancel_r,
+            "取消",
+            None,
+            BtnStyle::Secondary,
+            hover == Some(2),
+            pressed == Some(2),
+            false,
+            dpi,
+            &pal,
+        );
+        c.draw_pill_button(
+            ok_r,
+            "保存配置",
+            None,
+            BtnStyle::Primary,
+            hover == Some(1),
+            pressed == Some(1),
+            false,
+            dpi,
+            &pal,
+        );
+        hits.push(HitBox {
+            id: 2,
+            rect: cancel_r,
+            enabled: true,
+        });
+        hits.push(HitBox {
+            id: 1,
+            rect: ok_r,
+            enabled: true,
+        });
+    }
+
+    fn on_click(&mut self, _hwnd: HWND, id: u32, _anchor: D2D_RECT_F, _y: f32) -> bool {
+        match id {
+            1 => self.submit(),
+            2 => true,
+            _ => false,
+        }
+    }
+
+    fn on_enter_key(&mut self, _hwnd: HWND) -> bool {
+        self.submit()
+    }
+
+    fn on_dpi_changed(&mut self, hwnd: HWND, dpi: u32, font: HFONT) {
+        self.layout_children(hwnd, dpi, font);
+    }
+}
+
+pub fn open_speech_cloud_dialog(
+    owner: HWND,
+    initial: &SpeechCloudInput,
+    palette: Palette,
+) -> Option<SpeechCloudInput> {
+    let result = Rc::new(RefCell::new(None));
+    let out = Rc::clone(&result);
+    let init = initial.clone();
+
+    run_fluent_dialog(
+        owner,
+        "自定义云端 TTS 接口",
+        500,
+        378,
+        palette,
+        move |hwnd, dpi, font| {
+            let url_edit = create_fluent_edit(hwnd, &init.base_url, 0, 0, 120, 20, 411, font);
+            let model_edit = create_fluent_edit(hwnd, &init.model, 0, 0, 120, 20, 412, font);
+            let voice_edit = create_fluent_edit(hwnd, &init.voice, 0, 0, 120, 20, 413, font);
+            let key_edit = create_fluent_edit(hwnd, &init.api_key, 0, 0, 120, 20, 414, font);
+            unsafe {
+                SendMessageW(
+                    key_edit,
+                    EM_SETPASSWORDCHAR_DLG,
+                    WPARAM('●' as usize),
+                    LPARAM(0),
+                );
+                let _ = SetFocus(url_edit);
+            }
+            let model = SpeechCloudModel {
+                url_edit,
+                model_edit,
+                voice_edit,
+                key_edit,
+                error: String::new(),
+                out,
+            };
+            model.layout_children(hwnd, dpi, font);
+            Box::new(model)
+        },
+    );
+
+    let val = result.borrow().clone();
+    val
+}

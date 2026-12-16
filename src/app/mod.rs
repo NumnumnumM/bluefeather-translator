@@ -13,7 +13,7 @@ mod workers;
 
 pub use runtime::run;
 pub use types::{
-    apply_quick_bar_placement_to_preferences, format_formula_preview_markdown,
+    apply_quick_bar_placement_to_preferences, build_speech_config, format_formula_preview_markdown,
     format_tray_tooltip_with_clicks, parse_quick_action, quick_bar_placement_from_preferences,
     side_button_enabled, QuickAction,
 };
