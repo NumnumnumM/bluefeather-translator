@@ -702,6 +702,8 @@ mod tests {
             source_has_formula_or_table: false,
             webview2_version: None,
             is_favourite: false,
+            speaking_source: false,
+            speaking_translation: false,
             copied_feedback: false,
             source_chars: 5,
             glossary_hits: 0,

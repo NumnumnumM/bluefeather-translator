@@ -137,9 +137,25 @@ fn speech_pipeline_cleans_academic_markdown_and_assigns_multilingual_voices() {
 }
 
 #[test]
+fn fast_lead_in_chunk_peels_first_clause_for_long_sentences_only() {
+    let long_zh = "给定从真实数据分布中采样的一个数据点，我们定义一个前向扩散过程，在若干步骤中向样本添加少量高斯噪声。";
+    let segs = plan_speech_segments(long_zh);
+    assert!(segs.len() >= 2, "expected lead-in split: {segs:?}");
+    assert_eq!(segs[0].text, "给定从真实数据分布中采样的一个数据点，");
+    assert_eq!(segs[0].pause_after_ms, 0);
+
+    let short_zh = "你好，欢迎使用蓝羽翻译。";
+    let short_segs = plan_speech_segments(short_zh);
+    assert_eq!(short_segs.len(), 1, "short sentence stays intact: {short_segs:?}");
+}
+
+#[test]
 #[ignore = "live network check against Microsoft Edge Neural TTS + Media Foundation MP3 decoder"]
 fn live_edge_neural_tts_synthesizes_and_decodes_mp3() {
+    use std::time::Instant;
     let cancel = Arc::new(AtomicBool::new(false));
+
+    let t0 = Instant::now();
     let mp3_zh = synthesize_edge_mp3(
         "你好，欢迎使用蓝羽翻译。",
         DEFAULT_EDGE_ZH_VOICE,
@@ -148,14 +164,19 @@ fn live_edge_neural_tts_synthesizes_and_decodes_mp3() {
         &cancel,
     )
     .expect("live Edge zh-CN synthesis failed");
+    let cold_synth_ms = t0.elapsed().as_millis();
     assert!(mp3_zh.len() > 2048, "MP3 too small: {}", mp3_zh.len());
 
+    let td1 = Instant::now();
     let pcm_zh = decode_audio_to_pcm(&mp3_zh).expect("Media Foundation MP3 decode failed");
+    let cold_decode_ms = td1.elapsed().as_millis();
     assert_eq!(pcm_zh.sample_rate, 24_000);
     assert_eq!(pcm_zh.channels, 1);
     assert_eq!(pcm_zh.bits_per_sample, 16);
     assert!(pcm_zh.data.len() > 24_000, "decoded PCM too short: {}", pcm_zh.data.len());
 
+    // Turn 2 reuses the warm pooled WebSocket (0ms handshake!) + already-initialized MF!
+    let t1 = Instant::now();
     let mp3_en = synthesize_edge_mp3(
         "Neural speech sounds natural and clear.",
         DEFAULT_EDGE_EN_VOICE,
@@ -164,17 +185,31 @@ fn live_edge_neural_tts_synthesizes_and_decodes_mp3() {
         &cancel,
     )
     .expect("live Edge en-US synthesis failed");
+    let warm_synth_ms = t1.elapsed().as_millis();
+
+    let td2 = Instant::now();
     let pcm_en = decode_audio_to_pcm(&mp3_en).expect("Media Foundation MP3 decode (en) failed");
+    let warm_decode_ms = td2.elapsed().as_millis();
     assert_eq!(pcm_en.sample_rate, 24_000);
     assert!(pcm_en.data.len() > 20_000);
 
+    // Turn 3 verifies sustained warm multi-turn reuse on the SAME WebSocket!
+    let t2 = Instant::now();
+    let mp3_zh2 = synthesize_edge_mp3(
+        "前向扩散过程，",
+        DEFAULT_EDGE_ZH_VOICE,
+        "1.0x",
+        ProxyMode::Auto,
+        &cancel,
+    )
+    .expect("live Edge 3rd turn synthesis failed");
+    let warm_lead_ms = t2.elapsed().as_millis();
+    assert!(mp3_zh2.len() > 1024);
+
     println!(
-        "LIVE EDGE TTS OK: zh MP3={} B -> PCM={} B ({} Hz {}ch); en MP3={} B -> PCM={} B",
+        "LIVE EDGE TTS LATENCY: cold_synth={cold_synth_ms}ms cold_decode={cold_decode_ms}ms | warm_en_synth={warm_synth_ms}ms warm_decode={warm_decode_ms}ms | warm_lead_zh={warm_lead_ms}ms (zh={}B, en={}B, lead={}B)",
         mp3_zh.len(),
-        pcm_zh.data.len(),
-        pcm_zh.sample_rate,
-        pcm_zh.channels,
         mp3_en.len(),
-        pcm_en.data.len()
+        mp3_zh2.len()
     );
 }

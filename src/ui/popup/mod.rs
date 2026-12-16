@@ -114,6 +114,7 @@ pub enum PopupAction {
     AlignedReading,
     ToggleFavourite,
     ToggleSpeech,
+    ToggleSpeakSource,
     CompareReview,
     Polish(String),
     OpenExternalUrl(String),
@@ -142,6 +143,7 @@ pub(super) enum PopupHit {
     Aligned,
     Favourite,
     Speech,
+    SpeakSource,
     Compare,
     Polish,
     Preview,
@@ -218,6 +220,7 @@ pub(super) struct PopupInner {
     pub(super) has_segments: bool,
     pub(super) is_favourite: bool,
     pub(super) speaking: bool,
+    pub(super) speaking_source: bool,
     pub(super) has_rich_preview: bool,
     pub(super) is_word_selection: bool,
     pub(super) manual_bounds: Option<RECT>,
@@ -466,6 +469,7 @@ fn create_popup_window(
         has_segments: false,
         is_favourite: false,
         speaking: false,
+        speaking_source: false,
         has_rich_preview: false,
         is_word_selection: false,
         manual_bounds: None,
@@ -1348,7 +1352,23 @@ impl SelectionPopup {
     }
 
     pub fn set_speaking_state(&self, speaking: bool) {
-        self.with_active_mut(|p| { p.speaking = speaking; p.repaint(); });
+        self.with_active_mut(|p| {
+            p.speaking = speaking;
+            if !speaking {
+                p.speaking_source = false;
+            }
+            p.repaint();
+        });
+    }
+
+    pub fn set_speaking_source_state(&self, speaking_source: bool) {
+        self.with_active_mut(|p| {
+            p.speaking_source = speaking_source;
+            if speaking_source {
+                p.speaking = false;
+            }
+            p.repaint();
+        });
     }
 
     pub fn set_theme(&self, palette: Palette) {
@@ -2059,11 +2079,12 @@ mod tests {
         let w = 360.0;
         let max_right = w - 54.0 * sc;
 
-        // 9 eligible chips (all flags enabled + Preview chip)
+        // 10 eligible chips (all flags enabled + SpeakSource + Preview chip)
         let eligible_all =
-            collect_footer_chips(true, true, true, true, false, false, false, true, false);
-        assert_eq!(eligible_all.len(), 9);
+            collect_footer_chips(true, true, true, true, false, false, false, false, true, false);
+        assert_eq!(eligible_all.len(), 10);
         assert_eq!(eligible_all[0].id, PopupHit::Preview);
+        assert!(eligible_all.iter().any(|c| c.id == PopupHit::SpeakSource));
         let layout_all = layout_footer_chips(&eligible_all, 10.0, 100.0, 24.0, max_right, sc);
         assert!(layout_all.more_button.is_some());
         assert!(!layout_all.overflow.is_empty());
@@ -2087,10 +2108,10 @@ mod tests {
             assert!(last_vis.rect.right + 4.0 <= more_r.left + 0.01);
         }
 
-        // 8 eligible chips (is_scr=true, has_sel=true, is_word_sel=true, has_seg=false)
+        // 9 eligible chips (is_scr=true, has_sel=true, is_word_sel=true, has_seg=false)
         let eligible_7 =
-            collect_footer_chips(true, true, true, false, false, true, true, false, false);
-        assert_eq!(eligible_7.len(), 8);
+            collect_footer_chips(true, true, true, false, false, true, true, false, false, false);
+        assert_eq!(eligible_7.len(), 9);
         let layout_7 = layout_footer_chips(&eligible_7, 10.0, 100.0, 24.0, max_right, sc);
         assert!(layout_7.more_button.is_some());
         assert_eq!(
@@ -2098,10 +2119,10 @@ mod tests {
             eligible_7.len()
         );
 
-        // 7 eligible chips (is_scr=true, has_sel=true, is_word_sel=false, has_seg=false)
+        // 8 eligible chips (is_scr=true, has_sel=true, is_word_sel=false, has_seg=false)
         let eligible_6 =
-            collect_footer_chips(true, true, false, false, false, false, false, false, false);
-        assert_eq!(eligible_6.len(), 7);
+            collect_footer_chips(true, true, false, false, false, false, false, false, false, false);
+        assert_eq!(eligible_6.len(), 8);
         let layout_6 = layout_footer_chips(&eligible_6, 10.0, 100.0, 24.0, max_right, sc);
         assert!(layout_6.more_button.is_some());
         assert_eq!(
@@ -2111,7 +2132,7 @@ mod tests {
 
         // Every overflow chip has a label and maps to an action or menu
         for &hit in &layout_all.overflow {
-            assert!(overflow_menu_label(hit, false, false, false, false).is_some());
+            assert!(overflow_menu_label(hit, false, false, false, false, false).is_some());
             assert!(
                 hit == PopupHit::Polish
                     || hit == PopupHit::Preview
@@ -2123,18 +2144,18 @@ mod tests {
     #[test]
     fn footer_chips_fit_cleanly_without_more_button_when_wide() {
         let eligible =
-            collect_footer_chips(false, true, false, false, false, false, false, false, false);
-        assert_eq!(eligible.len(), 5);
+            collect_footer_chips(false, true, false, false, false, false, false, false, false, false);
+        assert_eq!(eligible.len(), 6);
         let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 460.0 - 54.0, 1.0);
         assert!(layout.more_button.is_none());
         assert!(layout.overflow.is_empty());
-        assert_eq!(layout.visible.len(), 5);
+        assert_eq!(layout.visible.len(), 6);
     }
 
     #[test]
     fn footer_chips_extremely_narrow_still_keeps_all_items_in_overflow() {
         let eligible =
-            collect_footer_chips(true, true, true, true, false, false, false, true, false);
+            collect_footer_chips(true, true, true, true, false, false, false, false, true, false);
         let layout = layout_footer_chips(&eligible, 10.0, 100.0, 24.0, 60.0, 1.0);
         assert!(layout.more_button.is_some());
         assert_eq!(layout.visible.len() + layout.overflow.len(), eligible.len());
@@ -2205,13 +2226,15 @@ mod tests {
         assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, true), Some("切回 Markdown / LaTeX 源码"));
         assert_eq!(popup_hit_tooltip(PopupHit::DragHeader, false, false, false, false), None);
 
-        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, false, false, false), Some("收藏"));
-        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, true, false, false), Some("取消收藏"));
-        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, false, false), Some("朗读"));
-        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, true, false), Some("停止朗读"));
-        assert_eq!(overflow_menu_label(PopupHit::CopySource, false, false, false, false), Some("复制原文"));
-        assert_eq!(overflow_menu_label(PopupHit::CopySource, true, false, false, false), Some("已复制原文"));
-        assert_eq!(overflow_menu_label(PopupHit::Preview, false, false, false, true), Some("切回 Markdown / LaTeX 源码"));
+        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, false, false, false, false), Some("收藏"));
+        assert_eq!(overflow_menu_label(PopupHit::Favourite, false, true, false, false, false), Some("取消收藏"));
+        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, false, false, false), Some("朗读"));
+        assert_eq!(overflow_menu_label(PopupHit::Speech, false, false, true, false, false), Some("停止朗读"));
+        assert_eq!(overflow_menu_label(PopupHit::SpeakSource, false, false, false, false, false), Some("朗读原文"));
+        assert_eq!(overflow_menu_label(PopupHit::SpeakSource, false, false, false, true, false), Some("停止朗读原文"));
+        assert_eq!(overflow_menu_label(PopupHit::CopySource, false, false, false, false, false), Some("复制原文"));
+        assert_eq!(overflow_menu_label(PopupHit::CopySource, true, false, false, false, false), Some("已复制原文"));
+        assert_eq!(overflow_menu_label(PopupHit::Preview, false, false, false, false, true), Some("切回 Markdown / LaTeX 源码"));
     }
 
     #[test]

@@ -392,6 +392,8 @@ pub struct MainViewState {
     pub source_has_formula_or_table: bool,
     pub webview2_version: Option<String>,
     pub is_favourite: bool,
+    pub speaking_source: bool,
+    pub speaking_translation: bool,
     pub copied_feedback: bool,
     pub source_chars: usize,
     pub glossary_hits: usize,

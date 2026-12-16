@@ -24,6 +24,7 @@ use audio_player::{decode_audio_to_pcm, play_pcm_cancellable, DecodedPcm};
 use local_sapi::LocalSapiSession;
 use preprocess::{plan_speech_segments, SpeechSegment};
 use crate::platform::winhttp::ProxyMode;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -235,13 +236,75 @@ struct SpeechState {
 
 enum PipelineItem {
     Audio {
-        pcm: DecodedPcm,
+        pcm: Arc<DecodedPcm>,
         pause_after_ms: u32,
     },
     Error {
         seg_idx: usize,
         message: String,
     },
+}
+
+const PCM_CACHE_MAX_ENTRIES: usize = 32;
+const PCM_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PcmCacheKey {
+    engine: String,
+    voice: String,
+    rate_code: String,
+    text: String,
+}
+
+#[derive(Default)]
+struct PcmLruCache {
+    entries: VecDeque<(PcmCacheKey, Arc<DecodedPcm>)>,
+    total_bytes: usize,
+}
+
+impl PcmLruCache {
+    fn get(&mut self, key: &PcmCacheKey) -> Option<Arc<DecodedPcm>> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let pcm = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(pcm)
+    }
+
+    fn insert(&mut self, key: PcmCacheKey, pcm: Arc<DecodedPcm>) {
+        let bytes = pcm.data.len();
+        if bytes > PCM_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key) {
+            if let Some((_, old)) = self.entries.remove(pos) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.data.len());
+            }
+        }
+        while self.entries.len() >= PCM_CACHE_MAX_ENTRIES
+            || self.total_bytes.saturating_add(bytes) > PCM_CACHE_MAX_BYTES
+        {
+            if let Some((_, evicted)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len());
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back((key, pcm));
+    }
+}
+
+static PCM_CACHE: Mutex<Option<PcmLruCache>> = Mutex::new(None);
+
+fn pcm_cache_get(key: &PcmCacheKey) -> Option<Arc<DecodedPcm>> {
+    let mut g = PCM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_mut()?.get(key)
+}
+
+fn pcm_cache_put(key: PcmCacheKey, pcm: Arc<DecodedPcm>) {
+    let mut g = PCM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(PcmLruCache::default).insert(key, pcm);
 }
 
 fn synthesize_and_play_pipelined(
@@ -265,6 +328,36 @@ fn synthesize_and_play_pipelined(
                 if cancel_prod.is_cancelled() {
                     return;
                 }
+                let voice_key = if is_cloud {
+                    format!(
+                        "{}|{}|{}",
+                        cfg_owned.cloud_base_url, cfg_owned.cloud_model, cfg_owned.cloud_voice
+                    )
+                } else {
+                    select_edge_voice_for_lang(seg.lang, &cfg_owned.zh_voice, &cfg_owned.en_voice)
+                        .to_string()
+                };
+                let cache_key = PcmCacheKey {
+                    engine: if is_cloud { "cloud".into() } else { "edge".into() },
+                    voice: voice_key.clone(),
+                    rate_code: cfg_owned.rate_code.clone(),
+                    text: seg.text.clone(),
+                };
+
+                // <5ms instant playback when re-speaking recent text/words!
+                if let Some(cached_pcm) = pcm_cache_get(&cache_key) {
+                    if tx
+                        .send(PipelineItem::Audio {
+                            pcm: cached_pcm,
+                            pause_after_ms: seg.pause_after_ms,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+
                 let raw_audio = if is_cloud {
                     cloud_tts::synthesize_cloud_audio(
                         &cfg_owned.cloud_base_url,
@@ -277,14 +370,9 @@ fn synthesize_and_play_pipelined(
                         &cancel_prod.flag,
                     )
                 } else {
-                    let voice = select_edge_voice_for_lang(
-                        seg.lang,
-                        &cfg_owned.zh_voice,
-                        &cfg_owned.en_voice,
-                    );
                     edge_tts::synthesize_edge_mp3(
                         &seg.text,
-                        voice,
+                        &voice_key,
                         &cfg_owned.rate_code,
                         cfg_owned.proxy_mode,
                         &cancel_prod.flag,
@@ -298,9 +386,11 @@ fn synthesize_and_play_pipelined(
                 let pcm_res = raw_audio.and_then(|bytes| decode_audio_to_pcm(&bytes));
                 match pcm_res {
                     Ok(pcm) => {
+                        let shared = Arc::new(pcm);
+                        pcm_cache_put(cache_key, Arc::clone(&shared));
                         if tx
                             .send(PipelineItem::Audio {
-                                pcm,
+                                pcm: shared,
                                 pause_after_ms: seg.pause_after_ms,
                             })
                             .is_err()
@@ -529,6 +619,22 @@ impl Speech {
             .unwrap_or_else(|e| e.into_inner())
             .config
             .clone()
+    }
+
+    /// Proactively warm up the Edge Neural TTS WebSocket connection in the background
+    /// (e.g. right as a translation finishes) so clicking「朗读」or「朗读原文」plays with
+    /// minimal latency. No-op when using Cloud/Local engine or when already warm.
+    pub fn prewarm(&self) {
+        let (is_edge, proxy_mode) = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.config.engine.eq_ignore_ascii_case("edge"),
+                guard.config.proxy_mode,
+            )
+        };
+        if is_edge {
+            edge_tts::prewarm_edge_connection(proxy_mode);
+        }
     }
 
     pub fn speak(&self, text: &str) {

@@ -3,8 +3,8 @@
 
 use crate::app::types::{
     build_speech_config, quick_bar_placement_from_preferences, resolve_dark_mode,
-    side_button_enabled, App, AppEvent, EventBridge, TIMER_AUTO_UPDATE_CHECK, TIMER_GEOM_SAVE,
-    TIMER_IDLE_UNLOAD, TIMER_MAIN_COPY_FEEDBACK, TIMER_POPUP_COPY_FEEDBACK,
+    side_button_enabled, App, AppEvent, EventBridge, SpeakingRole, TIMER_AUTO_UPDATE_CHECK,
+    TIMER_GEOM_SAVE, TIMER_IDLE_UNLOAD, TIMER_MAIN_COPY_FEEDBACK, TIMER_POPUP_COPY_FEEDBACK,
     TIMER_POPUP_SRC_COPY_FEEDBACK, TIMER_SPOTLIGHT_COPY_FEEDBACK,
 };
 use crate::app::workers::{TranslationWorker, UiaWorker, WorkerCmd};
@@ -256,6 +256,8 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         source_has_formula_or_table: false,
         webview2_version: detect_webview2_version(),
         is_favourite: false,
+        speaking_source: false,
+        speaking_translation: false,
         copied_feedback: false,
         source_chars: 0,
         glossary_hits: 0,
@@ -507,8 +509,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         popup_segments: Vec::new(),
         popup_record_id: None,
         popup_favourite: false,
-        popup_speaking: false,
-        spotlight_speaking: false,
+        speaking_role: SpeakingRole::None,
         popup_last_badge: String::new(),
         popup_word_card_stack: Vec::new(),
         last_context_sentence: None,

@@ -2,6 +2,7 @@
 //! MP3/AAC/FLAC/OGG decoder) and `<10ms`-cancellable double-buffered `waveOut` player.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use windows::core::{Interface, HSTRING};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
@@ -11,8 +12,8 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFSample, MFCreateMFByteStreamOnStream, MFCreateMediaType,
-    MFCreateSourceReaderFromByteStream, MFShutdown, MFStartup, MFAudioFormat_PCM,
-    MFMediaType_Audio, MFSTARTUP_LITE, MF_BYTESTREAM_CONTENT_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MFCreateSourceReaderFromByteStream, MFStartup, MFAudioFormat_PCM, MFMediaType_Audio,
+    MFSTARTUP_LITE, MF_BYTESTREAM_CONTENT_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE,
     MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_VERSION,
@@ -148,24 +149,15 @@ impl Drop for ComGuard {
     }
 }
 
-struct MfGuard;
+static MF_STARTED: OnceLock<Result<(), String>> = OnceLock::new();
 
-impl MfGuard {
-    fn start() -> Result<Self, String> {
-        unsafe {
+fn ensure_mf_started() -> Result<(), String> {
+    MF_STARTED
+        .get_or_init(|| unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_LITE)
-                .map_err(|e| format!("初始化 Windows Media Foundation 失败: {e}"))?;
-        }
-        Ok(Self)
-    }
-}
-
-impl Drop for MfGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = MFShutdown();
-        }
-    }
+                .map_err(|e| format!("初始化 Windows Media Foundation 失败: {e}"))
+        })
+        .clone()
 }
 
 /// Decode in-memory MP3, WAV, AAC, FLAC, or MP4 audio bytes into 16-bit linear PCM
@@ -179,7 +171,7 @@ pub fn decode_audio_to_pcm(audio_bytes: &[u8]) -> Result<DecodedPcm, String> {
     }
 
     let _com = ComGuard::init();
-    let _mf = MfGuard::start()?;
+    ensure_mf_started()?;
 
     unsafe {
         let istream = SHCreateMemStream(Some(audio_bytes))

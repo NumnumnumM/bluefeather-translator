@@ -3,7 +3,7 @@
 use crate::app::image_jobs::ImageInput;
 use crate::app::types::{
     apply_quick_bar_placement_to_preferences, ActiveJob, App, JobOrigin, PendingPopupTrigger,
-    QuickAction, WordCardSnapshot, TIMER_IDLE_UNLOAD, TIMER_POPUP_COPY_FEEDBACK,
+    QuickAction, SpeakingRole, WordCardSnapshot, TIMER_IDLE_UNLOAD, TIMER_POPUP_COPY_FEEDBACK,
     TIMER_POPUP_SRC_COPY_FEEDBACK, TIMER_SPOTLIGHT_COPY_FEEDBACK,
 };
 use crate::app::workers::{spawn_compare_worker, TranslateJob, WorkerCmd};
@@ -89,9 +89,16 @@ impl App {
         self.popup_segments.clear();
         self.popup_record_id = None;
         self.popup_favourite = false;
-        self.popup_speaking = false;
         self.popup_last_badge.clear();
-        self.popup.set_speaking_state(false);
+        if matches!(
+            self.speaking_role,
+            SpeakingRole::PopupTranslation | SpeakingRole::PopupSource
+        ) {
+            self.set_speaking_role(SpeakingRole::None);
+        } else {
+            self.popup.set_speaking_state(false);
+        }
+        self.speech.prewarm();
         self.popup_is_screenshot = origin == JobOrigin::Screenshot;
 
         if !origin.is_word_card() && !origin.is_word_card_deep() {
@@ -329,8 +336,7 @@ impl App {
                 self.cancel_popup_job();
                 self.popup_word_card_stack.clear();
                 self.speech.stop();
-                self.popup_speaking = false;
-                self.popup.set_speaking_state(false);
+                self.set_speaking_role(SpeakingRole::None);
                 self.popup.dismiss();
             }
             PopupAction::Cancel => {
@@ -473,10 +479,8 @@ impl App {
             PopupAction::SpeakText(text) => {
                 let clean = text.trim();
                 if !clean.is_empty() {
-                    self.speech.stop();
                     self.speech.speak(clean);
-                    self.popup_speaking = true;
-                    self.popup.set_speaking_state(true);
+                    self.set_speaking_role(SpeakingRole::PopupTranslation);
                 }
             }
             PopupAction::AlignedReading => {
@@ -499,26 +503,20 @@ impl App {
                 }
             }
             PopupAction::ToggleSpeech => {
-                if self.popup_speaking {
-                    self.speech.stop();
-                    self.popup_speaking = false;
-                    self.popup.set_speaking_state(false);
+                let speak_txt = if self.popup.is_word_card() {
+                    self.popup
+                        .word_card_data()
+                        .map(|d| d.headword)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| self.popup.selection().text)
                 } else {
-                    let speak_txt = if self.popup.is_word_card() {
-                        self.popup
-                            .word_card_data()
-                            .map(|d| d.headword)
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| self.popup.selection().text)
-                    } else {
-                        self.popup.result().text
-                    };
-                    if !speak_txt.trim().is_empty() {
-                        self.speech.speak(speak_txt.trim());
-                        self.popup_speaking = true;
-                        self.popup.set_speaking_state(true);
-                    }
-                }
+                    self.popup.result().text
+                };
+                self.toggle_speech_for(SpeakingRole::PopupTranslation, &speak_txt, None);
+            }
+            PopupAction::ToggleSpeakSource => {
+                let src = self.popup.selection().text;
+                self.toggle_speech_for(SpeakingRole::PopupSource, &src, None);
             }
             PopupAction::CompareReview => {
                 self.open_compare_review(true);
@@ -568,6 +566,7 @@ impl App {
                     return;
                 }
                 self.cancel_spotlight_job();
+                self.speech.prewarm();
                 let (id, cancel) = self.alloc_job();
                 self.spotlight_job = Some(ActiveJob {
                     id,
@@ -637,7 +636,12 @@ impl App {
                 self.popup_segments.clear();
                 self.popup_record_id = None;
                 self.popup_favourite = false;
-                self.popup_speaking = false;
+                if matches!(
+                    self.speaking_role,
+                    SpeakingRole::PopupTranslation | SpeakingRole::PopupSource
+                ) {
+                    self.set_speaking_role(SpeakingRole::None);
+                }
                 self.popup_is_screenshot = false;
                 self.popup_last_badge = "已固定".into();
                 let mut pt = POINT::default();
@@ -725,21 +729,10 @@ impl App {
                 );
             }
             SpotlightEvent::ToggleSpeak { text } => {
-                if self.spotlight_speaking {
-                    self.speech.stop();
-                    self.spotlight_speaking = false;
-                    self.spotlight.set_speaking_state(false);
-                } else {
-                    let clean = text.trim();
-                    if !clean.is_empty() {
-                        self.speech.stop();
-                        self.popup_speaking = false;
-                        self.popup.set_speaking_state(false);
-                        self.speech.speak(clean);
-                        self.spotlight_speaking = true;
-                        self.spotlight.set_speaking_state(true);
-                    }
-                }
+                self.toggle_speech_for(SpeakingRole::SpotlightTranslation, &text, None);
+            }
+            SpotlightEvent::ToggleSpeakSource { text } => {
+                self.toggle_speech_for(SpeakingRole::SpotlightSource, &text, None);
             }
             SpotlightEvent::OpenExternalUrl(url) => {
                 let _ = open_shell_target(&url);
@@ -753,10 +746,12 @@ impl App {
             }
             SpotlightEvent::Hidden => {
                 self.cancel_spotlight_job();
-                if self.spotlight_speaking {
+                if matches!(
+                    self.speaking_role,
+                    SpeakingRole::SpotlightTranslation | SpeakingRole::SpotlightSource
+                ) {
                     self.speech.stop();
-                    self.spotlight_speaking = false;
-                    self.spotlight.set_speaking_state(false);
+                    self.set_speaking_role(SpeakingRole::None);
                 }
             }
         }

@@ -3,7 +3,7 @@
 
 use crate::app::types::{
     apply_quick_bar_placement_to_preferences, parse_quick_action, resolve_dark_mode, ActiveJob,
-    App, AppEvent, JobOrigin, TIMER_GEOM_SAVE, TIMER_MAIN_COPY_FEEDBACK,
+    App, AppEvent, JobOrigin, SpeakingRole, TIMER_GEOM_SAVE, TIMER_MAIN_COPY_FEEDBACK,
 };
 use crate::app::workers::{DocJob, TranslateJob, WorkerCmd};
 use crate::core::backend::VisionMode;
@@ -139,17 +139,12 @@ impl App {
                 }
             }
             MainAction::SpeakTranslation => {
-                if !self.main_result.text.trim().is_empty() {
-                    self.speech.speak(&self.main_result.text);
-                    self.set_main_status("正在朗读译文…", false, false);
-                }
+                let txt = self.main_result.text.clone();
+                self.toggle_speech_for(SpeakingRole::MainTranslation, &txt, Some("正在朗读译文…"));
             }
             MainAction::SpeakSource => {
                 let src = self.main_win.get_source_text();
-                if !src.trim().is_empty() {
-                    self.speech.speak(&src);
-                    self.set_main_status("正在朗读原文…", false, false);
-                }
+                self.toggle_speech_for(SpeakingRole::MainSource, &src, Some("正在朗读原文…"));
             }
             MainAction::StopSpeech => self.handle_stop_speech(),
             MainAction::CopyResult => self.handle_copy_main_result(),
@@ -276,6 +271,7 @@ impl App {
                 };
                 self.preferences.speech_engine = norm;
                 self.save_prefs_and_sync();
+                self.speech.prewarm();
             }
             MainAction::SetSpeechZhVoice(voice) => {
                 if !voice.trim().is_empty() {
@@ -309,10 +305,11 @@ impl App {
             }
             MainAction::TestSpeech => {
                 self.sync_speech_config();
-                self.speech.toggle(
+                self.toggle_speech_for(
+                    SpeakingRole::Other,
                     "你好，欢迎使用蓝羽翻译。Neural speech with smart phrasing sounds crisp and natural.",
+                    Some("正在试听当前语音配置…"),
                 );
-                self.set_main_status("正在试听当前语音配置…", false, false);
             }
 
             // Updates & Mirrors
@@ -491,6 +488,7 @@ impl App {
             .filter(|e| src_lower.contains(&e.source.to_lowercase()))
             .count();
         self.cancel_main_job();
+        self.speech.prewarm();
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
@@ -555,6 +553,7 @@ impl App {
         }
         let source = RichText::plain(plain);
         self.cancel_main_job();
+        self.speech.prewarm();
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
@@ -609,6 +608,7 @@ impl App {
         };
 
         self.cancel_main_job();
+        self.speech.prewarm();
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
@@ -683,6 +683,7 @@ impl App {
         let output_path = default_output_path(&input_path, target_tag, mode);
 
         self.cancel_main_job();
+        self.speech.prewarm();
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
@@ -748,10 +749,7 @@ impl App {
 
     fn handle_stop_speech(&mut self) {
         self.speech.stop();
-        self.popup_speaking = false;
-        self.popup.set_speaking_state(false);
-        self.spotlight_speaking = false;
-        self.spotlight.set_speaking_state(false);
+        self.set_speaking_role(SpeakingRole::None);
         self.set_main_status("已停止朗读。", false, false);
     }
 

@@ -612,6 +612,8 @@ fn main_window_streaming_auto_preview_activates_before_has_result_completes() {
         source_has_formula_or_table: false,
         webview2_version: Some("130.0.0.0".into()),
         is_favourite: false,
+        speaking_source: false,
+        speaking_translation: false,
         copied_feedback: false,
         source_chars: 12,
         glossary_hits: 0,

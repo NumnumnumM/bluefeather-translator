@@ -146,6 +146,7 @@ pub(super) fn popup_hit_tooltip(
         PopupHit::WordCardBack => Some("返回上一个词"),
         PopupHit::WordSpeakHead => Some("仅朗读词条发音"),
         PopupHit::WordSpeakExample => Some("朗读例句"),
+        PopupHit::SpeakSource => Some("朗读原文"),
         PopupHit::BackToTranslation => Some("切回简明译文"),
         PopupHit::WordCardDeep => Some("展开词根记忆与近义辨析"),
         PopupHit::WordCardRefresh => Some("忽略缓存重新生成"),
@@ -346,7 +347,7 @@ impl PopupInner {
             status, status_error, running, anim_start, latency_badge, target_code, copy_feedback,
             source_copied_feedback, is_screenshot, is_word_card, word_card_can_back,
             word_card_deep_loading, word_card_data, word_card_drill_chips, has_segments,
-            is_favourite, speaking, has_rich_preview, is_word_selection, res_scroll_track,
+            is_favourite, speaking, speaking_source, has_rich_preview, is_word_selection, res_scroll_track,
             orig_scroll_track, overflow_chips, hits, hover, pressed, ..
         } = self;
 
@@ -557,11 +558,30 @@ impl PopupInner {
                 );
                 c.fill_round_rect(box_r, 10.0 * sc, pal.subtle, 1.0);
                 c.stroke_round_rect(box_r, 10.0 * sc, pal.border, 1.0, 1.0);
+                let orig_spk_w = if *speaking_source { 50.0 * sc } else { 62.0 * sc };
+                let orig_spk_r = d2d_rect(
+                    box_r.right - 6.0 * sc - orig_spk_w,
+                    box_r.top + 2.0 * sc,
+                    box_r.right - 6.0 * sc,
+                    box_r.top + 20.0 * sc,
+                );
                 c.draw_text(
                     "原文",
-                    d2d_rect(box_r.left + 10.0 * sc, box_r.top + 4.0 * sc, box_r.right - 10.0 * sc, box_r.top + 20.0 * sc),
+                    d2d_rect(box_r.left + 10.0 * sc, box_r.top + 4.0 * sc, (orig_spk_r.left - 6.0 * sc).max(box_r.left + 10.0 * sc), box_r.top + 20.0 * sc),
                     10.5 * sc, 1, 0, pal.muted, false,
                 );
+                c.draw_pill_button(
+                    orig_spk_r,
+                    if *speaking_source { "停止" } else { "读原文" },
+                    Some(IconKind::Speaker),
+                    if *speaking_source { BtnStyle::SoftAccent } else { BtnStyle::Borderless },
+                    hover == Some(PopupHit::SpeakSource),
+                    pressed == Some(PopupHit::SpeakSource),
+                    false,
+                    dpi,
+                    &pal,
+                );
+                push_hit(hits, PopupHit::SpeakSource, orig_spk_r, true);
             }
 
             // Footer area & optional Word Card interactive drill-down chip strip
@@ -629,7 +649,7 @@ impl PopupInner {
                     } else {
                         collect_footer_chips(
                             *is_screenshot, has_sel, *is_word_selection, *has_segments,
-                            *source_copied_feedback, *is_favourite, *speaking, *has_rich_preview, preview_active,
+                            *source_copied_feedback, *is_favourite, *speaking, *speaking_source, *has_rich_preview, preview_active,
                         )
                     };
                     let right_text = if !status.is_empty() {

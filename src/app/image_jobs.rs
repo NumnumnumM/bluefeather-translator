@@ -1,7 +1,7 @@
 //! Unified screenshot capture, Vision-LLM direct image translation,
 //! local PaddleOCR-VL / WinRT / Tesseract OCR, and LaTeX formula recognition pipelines.
 
-use crate::app::types::{ActiveJob, App, AppEvent, JobOrigin};
+use crate::app::types::{ActiveJob, App, AppEvent, JobOrigin, SpeakingRole};
 use crate::core::backend::{TranslationBackend, VisionMode};
 use crate::core::config::ModelSettings;
 use crate::core::local_ocr_engine::{
@@ -429,9 +429,16 @@ impl App {
         self.popup_segments.clear();
         self.popup_record_id = None;
         self.popup_favourite = false;
-        self.popup_speaking = false;
         self.popup_last_badge.clear();
-        self.popup.set_speaking_state(false);
+        if matches!(
+            self.speaking_role,
+            SpeakingRole::PopupTranslation | SpeakingRole::PopupSource
+        ) {
+            self.set_speaking_role(SpeakingRole::None);
+        } else {
+            self.popup.set_speaking_state(false);
+        }
+        self.speech.prewarm();
         self.popup_is_screenshot = true;
         let is_paddle = self.preferences.ocr_engine == "paddle_vl";
         self.popup.start_card(

@@ -402,16 +402,34 @@ pub(super) fn paint_translation_view(
     );
 
     let has_src = st.source_chars > 0;
+    let narrow_card = card_w < 365.0 * sc;
+    let (spk_src_lbl, spk_src_w) = if st.speaking_source {
+        ("停止", 58.0 * sc)
+    } else if narrow_card {
+        ("读原文", 64.0 * sc)
+    } else {
+        ("朗读原文", 78.0 * sc)
+    };
     let spk_src_r = D2D_RECT_F {
-        left: left_card.right - 40.0 * sc,
+        left: left_card.right - 14.0 * sc - spk_src_w,
         top: mb_y,
         right: left_card.right - 14.0 * sc,
         bottom: mb_y + mb_h,
     };
-    ctx.btn(spk_src_r, "", Some(IconKind::Speaker), BtnStyle::Borderless, MainHit::SpeakSourceBtn, has_src);
+    ctx.btn(
+        spk_src_r,
+        spk_src_lbl,
+        Some(IconKind::Speaker),
+        if st.speaking_source {
+            BtnStyle::SoftAccent
+        } else {
+            BtnStyle::Borderless
+        },
+        MainHit::SpeakSourceBtn,
+        has_src || st.speaking_source,
+    );
 
-    let narrow_card = card_w < 335.0 * sc;
-    let edit_w = if narrow_card { 56.0 * sc } else { 80.0 * sc };
+    let edit_w = if narrow_card { 52.0 * sc } else { 76.0 * sc };
     let edit_src_r = D2D_RECT_F {
         left: spk_src_r.left - 3.0 * sc - edit_w,
         top: mb_y,
@@ -769,13 +787,18 @@ pub(super) fn paint_translation_view(
         right_limit = can_r.left - 8.0 * sc;
     }
 
-    for (id, label, icon, enabled, bw_log) in [
-        (MainHit::ScreenshotBtn, "截屏翻译", IconKind::Screenshot, true, 96.0f32),
-        (MainHit::DocTranslateBtn, "文档/图片", IconKind::Type, true, 94.0),
-        (MainHit::AlignedBtn, "段落对照", IconKind::Columns, st.has_segments, 90.0),
-        (MainHit::WordCardBtn, "生词卡", IconKind::Book, has_src, 76.0),
-        (MainHit::CompareBtn, "精翻复核", IconKind::Zap, st.has_result && has_src, 90.0),
-        (MainHit::SpeakBtn, "朗读", IconKind::Speaker, st.has_result, 64.0),
+    let (spk_res_lbl, spk_res_w, spk_res_style) = if st.speaking_translation {
+        ("停止", 62.0f32, BtnStyle::SoftAccent)
+    } else {
+        ("朗读译文", 86.0f32, BtnStyle::Borderless)
+    };
+    for (id, label, icon, style, enabled, bw_log) in [
+        (MainHit::ScreenshotBtn, "截屏翻译", IconKind::Screenshot, BtnStyle::Borderless, true, 96.0f32),
+        (MainHit::DocTranslateBtn, "文档/图片", IconKind::Type, BtnStyle::Borderless, true, 94.0),
+        (MainHit::AlignedBtn, "段落对照", IconKind::Columns, BtnStyle::Borderless, st.has_segments, 90.0),
+        (MainHit::WordCardBtn, "生词卡", IconKind::Book, BtnStyle::Borderless, has_src, 76.0),
+        (MainHit::CompareBtn, "精翻复核", IconKind::Zap, BtnStyle::Borderless, st.has_result && has_src, 90.0),
+        (MainHit::SpeakBtn, spk_res_lbl, IconKind::Speaker, spk_res_style, st.has_result || st.speaking_translation, spk_res_w),
     ] {
         let br = D2D_RECT_F {
             left: lx,
@@ -784,7 +807,7 @@ pub(super) fn paint_translation_view(
             bottom: by + bh,
         };
         if br.right <= right_limit {
-            ctx.btn(br, label, Some(icon), BtnStyle::Borderless, id, enabled);
+            ctx.btn(br, label, Some(icon), style, id, enabled);
             lx = br.right + 4.0 * sc;
         }
     }

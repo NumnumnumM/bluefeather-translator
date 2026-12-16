@@ -328,6 +328,19 @@ pub fn build_speech_config(pref: &Preferences, active_cloud: &CloudSettings) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SpeakingRole {
+    #[default]
+    None,
+    MainSource,
+    MainTranslation,
+    PopupSource,
+    PopupTranslation,
+    SpotlightSource,
+    SpotlightTranslation,
+    Other,
+}
+
 pub(super) enum AppEvent {
     Main(MainAction),
     Popup(PopupAction),
@@ -567,8 +580,7 @@ pub(super) struct App {
     pub(super) popup_segments: Vec<(RichText, RichText)>,
     pub(super) popup_record_id: Option<i64>,
     pub(super) popup_favourite: bool,
-    pub(super) popup_speaking: bool,
-    pub(super) spotlight_speaking: bool,
+    pub(super) speaking_role: SpeakingRole,
     pub(super) popup_last_badge: String,
     pub(super) popup_word_card_stack: Vec<WordCardSnapshot>,
     pub(super) last_context_sentence: Option<String>,
@@ -591,6 +603,7 @@ impl App {
         self.refresh_live_counts_now();
         self.main_win.show(self.preferences.maximized);
         self.refresh_quick_bar_fullscreen();
+        self.speech.prewarm();
     }
 
     pub(super) fn visible_modal_owner(&self) -> HWND {
@@ -978,6 +991,51 @@ impl App {
         let profile = self.profiles.current();
         self.speech
             .set_config(build_speech_config(&self.preferences, &profile.settings.cloud));
+    }
+
+    pub(super) fn set_speaking_role(&mut self, role: SpeakingRole) {
+        self.speaking_role = role;
+        let main_src = role == SpeakingRole::MainSource;
+        let main_tr = role == SpeakingRole::MainTranslation;
+        self.main_win.with_state(|s| {
+            s.speaking_source = main_src;
+            s.speaking_translation = main_tr;
+        });
+        match role {
+            SpeakingRole::PopupTranslation => self.popup.set_speaking_state(true),
+            SpeakingRole::PopupSource => self.popup.set_speaking_source_state(true),
+            _ => self.popup.set_speaking_state(false),
+        }
+        match role {
+            SpeakingRole::SpotlightTranslation => self.spotlight.set_speaking_state(true),
+            SpeakingRole::SpotlightSource => self.spotlight.set_speaking_source_state(true),
+            _ => self.spotlight.set_speaking_state(false),
+        }
+    }
+
+    pub(super) fn toggle_speech_for(
+        &mut self,
+        role: SpeakingRole,
+        text: &str,
+        status_msg: Option<&str>,
+    ) {
+        if self.speaking_role == role {
+            self.speech.stop();
+            self.set_speaking_role(SpeakingRole::None);
+            if status_msg.is_some() {
+                self.set_main_status("已停止朗读。", false, false);
+            }
+            return;
+        }
+        let clean = text.trim();
+        if clean.is_empty() {
+            return;
+        }
+        self.speech.speak(clean);
+        self.set_speaking_role(role);
+        if let Some(msg) = status_msg {
+            self.set_main_status(msg, false, false);
+        }
     }
 
     pub(super) fn sync_main_view(&self) {

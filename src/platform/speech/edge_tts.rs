@@ -10,7 +10,7 @@ use crate::platform::winhttp::ProxyMode;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{GetLastError, NO_ERROR};
 use windows::Win32::Networking::WinHttp::{
@@ -37,9 +37,12 @@ const EDGE_ORIGIN: &str = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold";
 const MAX_EDGE_AUDIO_BYTES: usize = 12 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WIN_EPOCH_SECS: f64 = 11_644_473_600.0;
+const EDGE_POOL_IDLE_TTL: Duration = Duration::from_secs(22);
+const EDGE_PREWARM_FRESH_TTL: Duration = Duration::from_secs(15);
 
 static CLOCK_SKEW_SECS: AtomicI64 = AtomicI64::new(0);
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static EDGE_PREWARMING: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // Microsoft Edge v2 Sec-MS-GEC token generator (`CS64` + salted `SHA-256`)
@@ -592,6 +595,35 @@ impl Drop for OwnedWinHttp {
 static EDGE_SESSION_AUTO: OnceLock<Option<OwnedWinHttp>> = OnceLock::new();
 static EDGE_SESSION_DIRECT: OnceLock<Option<OwnedWinHttp>> = OnceLock::new();
 
+struct PooledEdgeConn {
+    // Field order matters: `ws` drops BEFORE `_conn` so the upgraded WebSocket handle
+    // always closes before its parent WinHTTP connection handle.
+    ws: Arc<ClosableHandle>,
+    _conn: OwnedWinHttp,
+    proxy_mode: ProxyMode,
+    last_used: Instant,
+}
+
+static EDGE_WS_POOL: Mutex<Option<PooledEdgeConn>> = Mutex::new(None);
+
+fn take_pooled_edge_conn(proxy_mode: ProxyMode) -> Option<PooledEdgeConn> {
+    let mut guard = EDGE_WS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let conn = guard.take()?;
+    if conn.proxy_mode == proxy_mode && conn.last_used.elapsed() < EDGE_POOL_IDLE_TTL {
+        Some(conn)
+    } else {
+        // Drop stale or mismatched-proxy connection outside or cleanly here
+        drop(conn);
+        None
+    }
+}
+
+fn return_pooled_edge_conn(mut conn: PooledEdgeConn) {
+    conn.last_used = Instant::now();
+    let mut guard = EDGE_WS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(conn);
+}
+
 struct HandleAbortMonitor {
     done: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
@@ -707,13 +739,10 @@ enum EdgeAttemptError {
     Fatal(String),
 }
 
-fn synthesize_edge_once(
-    text: &str,
-    voice_name: &str,
-    rate_code: &str,
+fn connect_and_configure_edge_ws(
     proxy_mode: ProxyMode,
     cancel: &Arc<AtomicBool>,
-) -> Result<Vec<u8>, EdgeAttemptError> {
+) -> Result<PooledEdgeConn, EdgeAttemptError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(EdgeAttemptError::Cancelled);
     }
@@ -851,7 +880,6 @@ fn synthesize_edge_once(
         )));
     }
     let ws_handle = ClosableHandle::new(ws_raw);
-    let _ws_mon = HandleAbortMonitor::spawn(Arc::clone(&ws_handle), Arc::clone(cancel));
 
     let ts = edge_timestamp_string();
     let config_msg = format!(
@@ -874,24 +902,47 @@ fn synthesize_edge_once(
         )));
     }
 
+    Ok(PooledEdgeConn {
+        ws: ws_handle,
+        _conn: conn,
+        proxy_mode,
+        last_used: Instant::now(),
+    })
+}
+
+/// Run one SSML synthesis turn over an already-upgraded & configured WebSocket.
+/// Returns `(mp3_audio, socket_still_reusable)`.
+fn synthesize_turn_on_ws(
+    conn: &PooledEdgeConn,
+    text: &str,
+    voice_name: &str,
+    rate_code: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(Vec<u8>, bool), EdgeAttemptError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EdgeAttemptError::Cancelled);
+    }
+    let _ws_mon = HandleAbortMonitor::spawn(Arc::clone(&conn.ws), Arc::clone(cancel));
+
+    let ts = edge_timestamp_string();
     let req_id = random_hex32();
     let ssml = build_edge_ssml(text, voice_name, rate_code);
     let ssml_msg = format!(
         "X-RequestId:{req_id}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:{ts}Z\r\nPath:ssml\r\n\r\n{ssml}"
     );
-    let send_err2 = unsafe {
+    let send_err = unsafe {
         WinHttpWebSocketSend(
-            ws_handle.get(),
+            conn.ws.get(),
             WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
             Some(ssml_msg.as_bytes()),
         )
     };
-    if send_err2 != NO_ERROR.0 {
+    if send_err != NO_ERROR.0 {
         if cancel.load(Ordering::Relaxed) {
             return Err(EdgeAttemptError::Cancelled);
         }
         return Err(EdgeAttemptError::Fatal(format!(
-            "发送 Edge SSML 失败 (错误码 {send_err2})"
+            "发送 Edge SSML 失败 (错误码 {send_err})"
         )));
     }
 
@@ -899,12 +950,13 @@ fn synthesize_edge_once(
     let mut recv_chunk = vec![0u8; 32 * 1024];
     let mut bin_msg: Vec<u8> = Vec::new();
     let mut txt_msg: Vec<u8> = Vec::new();
+    let mut reusable = false;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(EdgeAttemptError::Cancelled);
         }
-        let h = ws_handle.get();
+        let h = conn.ws.get();
         if h.is_null() {
             return Err(EdgeAttemptError::Cancelled);
         }
@@ -923,7 +975,6 @@ fn synthesize_edge_once(
             if cancel.load(Ordering::Relaxed) {
                 return Err(EdgeAttemptError::Cancelled);
             }
-            // Some servers close right after turn.end; if we already got valid MP3 audio, accept it
             if !mp3_audio.is_empty() {
                 break;
             }
@@ -948,9 +999,12 @@ fn synthesize_edge_once(
                     if 2 + hdr_len <= bin_msg.len() {
                         let header = &bin_msg[2..2 + hdr_len];
                         let payload = &bin_msg[2 + hdr_len..];
-                        if ascii_contains_ignore_case(header, b"Path:audio") && !payload.is_empty() {
+                        if ascii_contains_ignore_case(header, b"Path:audio") && !payload.is_empty()
+                        {
                             if mp3_audio.len() + payload.len() > MAX_EDGE_AUDIO_BYTES {
-                                return Err(EdgeAttemptError::Fatal("Edge 合成音频体积超限".into()));
+                                return Err(EdgeAttemptError::Fatal(
+                                    "Edge 合成音频体积超限".into(),
+                                ));
                             }
                             mp3_audio.extend_from_slice(payload);
                         }
@@ -968,16 +1022,10 @@ fn synthesize_edge_once(
                 let done = ascii_contains_ignore_case(&txt_msg, b"Path:turn.end");
                 txt_msg.clear();
                 if done {
+                    reusable = true;
                     break;
                 }
             }
-        }
-    }
-
-    let h = ws_handle.get();
-    if !h.is_null() && !cancel.load(Ordering::Relaxed) {
-        unsafe {
-            let _ = WinHttpWebSocketClose(h, 1000, None, 0);
         }
     }
 
@@ -989,11 +1037,64 @@ fn synthesize_edge_once(
             "Edge 语音服务未返回有效音频数据".into(),
         ));
     }
-    Ok(mp3_audio)
+    Ok((mp3_audio, reusable))
+}
+
+/// Proactively establish & configure a warm Edge WebSocket connection in the background
+/// (debounced and non-blocking) so the next click on「朗读」skips TCP/TLS/101 handshake.
+pub fn prewarm_edge_connection(proxy_mode: ProxyMode) {
+    {
+        let guard = EDGE_WS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref conn) = *guard {
+            if conn.proxy_mode == proxy_mode && conn.last_used.elapsed() < EDGE_PREWARM_FRESH_TTL {
+                return;
+            }
+        }
+    }
+    if EDGE_PREWARMING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("edge-tts-prewarm".into())
+        .spawn(move || {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let res = match connect_and_configure_edge_ws(proxy_mode, &cancel) {
+                Ok(c) => Ok(c),
+                Err(EdgeAttemptError::ClockSkewRetry) => {
+                    connect_and_configure_edge_ws(proxy_mode, &cancel)
+                }
+                Err(e) => Err(e),
+            };
+            if let Ok(conn) = res {
+                let mut guard = EDGE_WS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none()
+                    || guard
+                        .as_ref()
+                        .is_some_and(|old| old.proxy_mode != proxy_mode || old.last_used.elapsed() >= EDGE_PREWARM_FRESH_TTL)
+                {
+                    *guard = Some(conn);
+                }
+            }
+            EDGE_PREWARMING.store(false, Ordering::Release);
+        });
+}
+
+fn close_ws_gracefully(conn: PooledEdgeConn) {
+    let h = conn.ws.get();
+    if !h.is_null() {
+        unsafe {
+            let _ = WinHttpWebSocketClose(h, 1000, None, 0);
+        }
+    }
+    drop(conn);
 }
 
 /// Synthesize `text` using Microsoft Edge Neural TTS into MP3 bytes (`24kHz 48kbps mono`).
-/// Automatically retries once if a `403` reveals local system clock skew.
+/// Reuses a warm pre-connected WebSocket when available (0ms handshake) and transparently
+/// reconnects if the pooled socket was closed by the server or local proxy.
 pub fn synthesize_edge_mp3(
     text: &str,
     voice_name: &str,
@@ -1001,20 +1102,66 @@ pub fn synthesize_edge_mp3(
     proxy_mode: ProxyMode,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<u8>, String> {
-    match synthesize_edge_once(text, voice_name, rate_code, proxy_mode, cancel) {
-        Ok(bytes) => Ok(bytes),
-        Err(EdgeAttemptError::Cancelled) => Err("cancelled".into()),
-        Err(EdgeAttemptError::ClockSkewRetry) => {
-            match synthesize_edge_once(text, voice_name, rate_code, proxy_mode, cancel) {
-                Ok(bytes) => Ok(bytes),
-                Err(EdgeAttemptError::Cancelled) => Err("cancelled".into()),
-                Err(EdgeAttemptError::ClockSkewRetry) => {
-                    Err("Edge 语音时钟校准后仍被拒绝 (HTTP 403)".into())
+    // Fast path: reuse an already-upgraded WebSocket from the pool (`0ms` handshake!)
+    if let Some(warm_conn) = take_pooled_edge_conn(proxy_mode) {
+        match synthesize_turn_on_ws(&warm_conn, text, voice_name, rate_code, cancel) {
+            Ok((mp3, reusable)) => {
+                if reusable {
+                    return_pooled_edge_conn(warm_conn);
+                } else {
+                    close_ws_gracefully(warm_conn);
                 }
-                Err(EdgeAttemptError::Fatal(e)) => Err(e),
+                return Ok(mp3);
+            }
+            Err(EdgeAttemptError::Cancelled) => {
+                drop(warm_conn);
+                return Err("cancelled".into());
+            }
+            Err(_) => {
+                // Pooled socket went stale while idle; drop and establish a fresh one below.
+                drop(warm_conn);
             }
         }
-        Err(EdgeAttemptError::Fatal(e)) => Err(e),
+    }
+
+    // Fresh connection with automatic 1-time clock-skew retry on HTTP 403
+    let fresh_conn = match connect_and_configure_edge_ws(proxy_mode, cancel) {
+        Ok(c) => c,
+        Err(EdgeAttemptError::Cancelled) => return Err("cancelled".into()),
+        Err(EdgeAttemptError::ClockSkewRetry) => {
+            match connect_and_configure_edge_ws(proxy_mode, cancel) {
+                Ok(c) => c,
+                Err(EdgeAttemptError::Cancelled) => return Err("cancelled".into()),
+                Err(EdgeAttemptError::ClockSkewRetry) => {
+                    return Err("Edge 语音时钟校准后仍被拒绝 (HTTP 403)".into());
+                }
+                Err(EdgeAttemptError::Fatal(e)) => return Err(e),
+            }
+        }
+        Err(EdgeAttemptError::Fatal(e)) => return Err(e),
+    };
+
+    match synthesize_turn_on_ws(&fresh_conn, text, voice_name, rate_code, cancel) {
+        Ok((mp3, reusable)) => {
+            if reusable {
+                return_pooled_edge_conn(fresh_conn);
+            } else {
+                close_ws_gracefully(fresh_conn);
+            }
+            Ok(mp3)
+        }
+        Err(EdgeAttemptError::Cancelled) => {
+            drop(fresh_conn);
+            Err("cancelled".into())
+        }
+        Err(EdgeAttemptError::ClockSkewRetry) => {
+            drop(fresh_conn);
+            Err("Edge 语音服务拒绝连接 (HTTP 403)".into())
+        }
+        Err(EdgeAttemptError::Fatal(e)) => {
+            drop(fresh_conn);
+            Err(e)
+        }
     }
 }
 

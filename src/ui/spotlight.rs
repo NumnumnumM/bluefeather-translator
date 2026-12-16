@@ -105,8 +105,10 @@ pub enum SpotlightEvent {
     },
     /// User clicked `词卡` (shown when translating a single word).
     OpenWordCard { word: String, target: String },
-    /// User clicked `朗读` / `停止` to toggle TTS playback.
+    /// User clicked `朗读` / `停止` to toggle translation TTS playback.
     ToggleSpeak { text: String },
+    /// User clicked `读原文` / `停止` to toggle source-text TTS playback.
+    ToggleSpeakSource { text: String },
     /// User clicked an external `http(s)/mailto:` link inside the in-place preview pane.
     OpenExternalUrl(String),
     /// User clicked a code-block copy button inside the in-place preview pane.
@@ -224,6 +226,7 @@ enum SpotlightHit {
     OpenMain,
     WordCard,
     Speak,
+    SpeakSource,
     CancelFooter,
     ResultScroll,
 }
@@ -312,6 +315,7 @@ struct SpotlightInner {
     is_single_word: bool,
     copied_feedback: bool,
     speaking: bool,
+    speaking_source: bool,
     menu_open: bool,
     target_code: String,
     recent_targets: Vec<String>,
@@ -456,6 +460,7 @@ impl SpotlightBar {
             is_single_word: false,
             copied_feedback: false,
             speaking: false,
+            speaking_source: false,
             menu_open: false,
             target_code: "auto".into(),
             recent_targets: Vec::new(),
@@ -821,6 +826,20 @@ impl SpotlightBar {
     pub fn set_speaking_state(&mut self, speaking: bool) {
         with_inner_mut(self.hwnd, |s| {
             s.speaking = speaking;
+            if !speaking {
+                s.speaking_source = false;
+            }
+        });
+        invalidate_spotlight(self.hwnd);
+    }
+
+    /// Update active source-TTS chip state (`读原文` / `停止`).
+    pub fn set_speaking_source_state(&mut self, speaking_source: bool) {
+        with_inner_mut(self.hwnd, |s| {
+            s.speaking_source = speaking_source;
+            if speaking_source {
+                s.speaking = false;
+            }
         });
         invalidate_spotlight(self.hwnd);
     }
@@ -1224,6 +1243,7 @@ impl SpotlightInner {
         let is_single_word = self.is_single_word;
         let copied = self.copied_feedback;
         let speaking = self.speaking;
+        let speaking_source = self.speaking_source;
         let has_result = !self.result.text.is_empty();
         let has_rich_preview = self.has_rich_preview;
         let has_input = !self.input_box.get_text().trim().is_empty();
@@ -1574,6 +1594,19 @@ impl SpotlightInner {
                             },
                             true,
                         );
+                        if has_input {
+                            add_chip(
+                                SpotlightHit::SpeakSource,
+                                if speaking_source { "停止" } else { "读原文" },
+                                Some(IconKind::Speaker),
+                                if speaking_source {
+                                    BtnStyle::SoftAccent
+                                } else {
+                                    BtnStyle::Borderless
+                                },
+                                true,
+                            );
+                        }
                     } else if loading {
                         add_chip(
                             SpotlightHit::CancelFooter,
@@ -2481,6 +2514,14 @@ unsafe extern "system" fn spotlight_wnd_proc(
                         ClickOutcome::Event(SpotlightEvent::ToggleSpeak {
                             text: s.result.text.clone(),
                         })
+                    }
+                    SpotlightHit::SpeakSource => {
+                        let src = s.input_box.get_text().trim().to_string();
+                        if src.is_empty() {
+                            ClickOutcome::None
+                        } else {
+                            ClickOutcome::Event(SpotlightEvent::ToggleSpeakSource { text: src })
+                        }
                     }
                     _ => ClickOutcome::None,
                 }

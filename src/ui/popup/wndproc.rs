@@ -802,8 +802,16 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
             };
             let mut action: Option<PopupAction> = None;
             let mut pending_lang_menu: Option<(D2D_RECT_F, String, Vec<String>)> = None;
-            let mut pending_more_menu: Option<(D2D_RECT_F, Vec<PopupHit>, bool, bool, bool, bool)> =
-                None;
+            struct PendingMoreMenu {
+                anchor: D2D_RECT_F,
+                items: Vec<PopupHit>,
+                src_copied: bool,
+                is_fav: bool,
+                speaking: bool,
+                speaking_source: bool,
+                preview_active: bool,
+            }
+            let mut pending_more_menu: Option<PendingMoreMenu> = None;
             let mut pending_polish_menu: Option<D2D_RECT_F> = None;
             let mut place_and_redraw = false;
             let mut relayout_in_place = false;
@@ -952,6 +960,16 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                                     action = Some(PopupAction::ToggleSpeech);
                                 }
                             }
+                            PopupHit::SpeakSource => {
+                                if is_forked {
+                                    let txt = p.selection.text.trim().to_string();
+                                    if !txt.is_empty() {
+                                        action = Some(PopupAction::SpeakText(txt));
+                                    }
+                                } else {
+                                    action = Some(PopupAction::ToggleSpeakSource);
+                                }
+                            }
                             PopupHit::Compare if !is_forked => {
                                 action = Some(PopupAction::CompareReview)
                             }
@@ -975,14 +993,15 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                                 {
                                     p.menu_open = true;
                                     p.hide_tooltip();
-                                    pending_more_menu = Some((
-                                        hb.rect,
-                                        p.overflow_chips.clone(),
-                                        p.source_copied_feedback,
-                                        p.is_favourite,
-                                        p.speaking,
-                                        p.preview.is_active(),
-                                    ));
+                                    pending_more_menu = Some(PendingMoreMenu {
+                                        anchor: hb.rect,
+                                        items: p.overflow_chips.clone(),
+                                        src_copied: p.source_copied_feedback,
+                                        is_fav: p.is_favourite,
+                                        speaking: p.speaking,
+                                        speaking_source: p.speaking_source,
+                                        preview_active: p.preview.is_active(),
+                                    });
                                 }
                             }
                             _ => {}
@@ -1043,18 +1062,18 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                 }
             }
 
-            if let Some((anchor, items, src_copied, is_fav, speaking, preview_active)) =
-                pending_more_menu
-            {
+            if let Some(menu) = pending_more_menu {
                 let picked = show_overflow_menu(
                     hwnd,
-                    anchor,
-                    &items,
-                    src_copied,
-                    is_fav,
-                    speaking,
-                    preview_active,
+                    menu.anchor,
+                    &menu.items,
+                    menu.src_copied,
+                    menu.is_fav,
+                    menu.speaking,
+                    menu.speaking_source,
+                    menu.preview_active,
                 );
+                let anchor = menu.anchor;
                 if picked == Some(PopupHit::Polish) {
                     pending_polish_menu = Some(anchor);
                 } else if picked == Some(PopupHit::Preview) {

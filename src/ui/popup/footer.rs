@@ -105,6 +105,9 @@ pub(super) fn collect_forked_footer_chips(
         ));
     }
     chips.push(chip(PopupHit::Speech, "朗读", IconKind::Speaker, false));
+    if has_sel {
+        chips.push(chip(PopupHit::SpeakSource, "读原文", IconKind::Speaker, false));
+    }
     chips
 }
 
@@ -117,10 +120,11 @@ pub(super) fn collect_footer_chips(
     src_copied: bool,
     fav: bool,
     speaking: bool,
+    speaking_source: bool,
     has_rich_preview: bool,
     preview_active: bool,
 ) -> Vec<FooterChipSpec> {
-    let mut chips = Vec::with_capacity(9);
+    let mut chips = Vec::with_capacity(10);
     if has_rich_preview || preview_active {
         chips.push(chip(
             PopupHit::Preview,
@@ -160,6 +164,12 @@ pub(super) fn collect_footer_chips(
         speaking,
     ));
     if has_sel {
+        chips.push(chip(
+            PopupHit::SpeakSource,
+            if speaking_source { "停止" } else { "读原文" },
+            IconKind::Speaker,
+            speaking_source,
+        ));
         chips.push(chip(PopupHit::Compare, "复核", IconKind::Zap, false));
         chips.push(chip(PopupHit::Polish, "润色", IconKind::Wand, false));
     }
@@ -300,6 +310,7 @@ pub(super) fn overflow_menu_label(
     src_copied: bool,
     is_fav: bool,
     speaking: bool,
+    speaking_source: bool,
     preview_active: bool,
 ) -> Option<&'static str> {
     match hit {
@@ -312,6 +323,7 @@ pub(super) fn overflow_menu_label(
         PopupHit::Aligned => Some("对照阅读"),
         PopupHit::Favourite => Some(if is_fav { "取消收藏" } else { "收藏" }),
         PopupHit::Speech => Some(if speaking { "停止朗读" } else { "朗读" }),
+        PopupHit::SpeakSource => Some(if speaking_source { "停止朗读原文" } else { "朗读原文" }),
         PopupHit::Compare => Some("多引擎复核"),
         PopupHit::Polish => Some("润色…"),
         PopupHit::Preview => Some(if preview_active {
@@ -334,11 +346,13 @@ pub(super) fn overflow_hit_to_action(hit: PopupHit) -> Option<PopupAction> {
         PopupHit::Aligned => Some(PopupAction::AlignedReading),
         PopupHit::Favourite => Some(PopupAction::ToggleFavourite),
         PopupHit::Speech => Some(PopupAction::ToggleSpeech),
+        PopupHit::SpeakSource => Some(PopupAction::ToggleSpeakSource),
         PopupHit::Compare => Some(PopupAction::CompareReview),
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn show_overflow_menu(
     hwnd: HWND,
     anchor: D2D_RECT_F,
@@ -346,13 +360,20 @@ pub(super) fn show_overflow_menu(
     src_copied: bool,
     is_fav: bool,
     speaking: bool,
+    speaking_source: bool,
     preview_active: bool,
 ) -> Option<PopupHit> {
     let mut mapped: Vec<PopupHit> = Vec::with_capacity(items.len());
     let mut entries: Vec<PopupMenuItem<'_>> = Vec::with_capacity(items.len());
     for &hit in items {
-        if let Some(label) = overflow_menu_label(hit, src_copied, is_fav, speaking, preview_active)
-        {
+        if let Some(label) = overflow_menu_label(
+            hit,
+            src_copied,
+            is_fav,
+            speaking,
+            speaking_source,
+            preview_active,
+        ) {
             mapped.push(hit);
             entries.push(PopupMenuItem::Item {
                 id: mapped.len(),

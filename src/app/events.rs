@@ -2,7 +2,8 @@
 //! OCR, document jobs, cloud checks, foreground changes, and auto-updates.
 
 use crate::app::types::{
-    format_formula_preview_markdown, App, AppEvent, JobOrigin, TIMER_POPUP_COPY_FEEDBACK,
+    format_formula_preview_markdown, App, AppEvent, JobOrigin, SpeakingRole,
+    TIMER_POPUP_COPY_FEEDBACK,
 };
 use crate::core::config::save_preferences;
 use crate::core::diff::render_inline_diff_rich;
@@ -66,20 +67,14 @@ impl App {
             }
             AppEvent::ForegroundChanged(fg) => self.handle_foreground_changed(fg),
             AppEvent::SpeechError(msg) => {
-                self.popup_speaking = false;
-                self.popup.set_speaking_state(false);
-                self.spotlight_speaking = false;
-                self.spotlight.set_speaking_state(false);
+                self.set_speaking_role(SpeakingRole::None);
                 self.set_main_status(&msg, true, false);
                 if self.main_win.is_settings_open() {
                     show_error(self.main_win.hwnd(), "朗读语音", &msg);
                 }
             }
             AppEvent::SpeechFinished => {
-                self.popup_speaking = false;
-                self.popup.set_speaking_state(false);
-                self.spotlight_speaking = false;
-                self.spotlight.set_speaking_state(false);
+                self.set_speaking_role(SpeakingRole::None);
                 self.main_win.with_state(|s| {
                     if s.status_text.starts_with("正在朗读") || s.status_text.starts_with("正在试听")
                     {
