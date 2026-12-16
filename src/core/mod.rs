@@ -22,7 +22,7 @@ pub mod updater;
 pub mod word_card;
 
 pub const PRODUCT_NAME: &str = "蓝羽翻译";
-pub const APP_VERSION: &str = "2.5.0";
+pub const APP_VERSION: &str = "2.6.0";
 pub const CONTACT_EMAIL: &str = "shuaishek@gmail.com";
 
 pub const COMPONENTS: &[(&str, &str, &str, &str)] = &[

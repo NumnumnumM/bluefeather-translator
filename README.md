@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.5.0** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.6.0** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -116,6 +116,13 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <sub><b>云端模型选择器</b> · 实时关键词检索、键盘上下导航与 Fluent 胶囊滚动条</sub>
 </p>
 
+## 2.6.0 神经语音朗读全面升级、极速起播与全场景朗读原文
+
+- **三引擎神经语音朗读系统（零外部依赖，开箱即用）**：默认接入 **Microsoft Edge 在线神经语音**（原生 WinHTTP WebSocket + 最新 v2 `Sec-MS-GEC` 鉴权与时钟偏差自动校准），内置 7 种实测可用中文神经音色（晓晓、云希、云扬、晓伊、云健、台湾曉臻、粤语曉曼）与 7 种英文/多语神经音色（Ava、Emma、Andrew、Aria、Guy、Hollie、Oliver），支持 13+ 语种自动匹配母语神经音色；新增 **自定义云端 TTS**（兼容 OpenAI `/v1/audio/speech`、硅基流动、Fish Audio、Kokoro 等，密钥经 Windows DPAPI 加密，留空自动复用当前云端翻译配置）；离线或弱网时自动无感回退至增强版 **Windows OneCore（Yaoyao / Kangkang / Natural）+ SAPI5 SSML** 本地引擎。
+- **智能朗读预处理与自然断句韵律**：朗读前自动清洗 Markdown 符号、URL、代码块与密集 LaTeX 公式（同时保留 `\underline{\text{...}}` 正文），合并 OCR 软换行与英文断词连字符，按句段与自然标点意群自动赋予真实呼吸停顿（分句 / 句末 / 段落），彻底告别机械念符号与生硬断句。
+- **极速起播、双缓冲瞬停与内存缓存**：实现 Edge WebSocket 后台自动预热与长连接复用（消除 `~1s+` 重复代理握手）、首句快启微切分（长段首音无需等整句合成完）、2 槽位流水线预取、进程级 Windows Media Foundation 内存 MP3→PCM 解码（`~3ms`）、双缓冲 `waveOut` 播放（`<10ms` 瞬时停止）与最近 32 段 PCM 内存缓存（重复朗读 `<5ms` 秒播）。
+- **全场景「朗读原文」与独立音色设置页**：在主窗口（原文卡片「朗读原文」/ 底栏「朗读译文」）、划词/截屏浮窗（底栏「读原文」、展开原文框内按钮与溢出菜单）、固定浮窗以及聚光灯栏全面支持一键朗读原文与译文并实时高亮切换/停止；在「设置 → 记录与资源」新增独立「语音朗读与音色」卡片，支持引擎切换、中英音色选择、4 档语速调节、云端接口配置与一键中英双语试听。
+
 ## 2.5.0 离线公式渲染预览、极速快捷入口与全面架构性能升级
 
 - **离线 KaTeX 数学公式与 Markdown 原位预览**：内置全离线 KaTeX 0.16.47（WOFF2 字体 + MSZIP 压缩静态嵌入、零 CDN 请求、严格 CSP 沙箱），在主窗口（原文 / 译文双栏）、划词浮窗、聚光灯栏与精翻复核对照窗全面支持原位一键切换「预览 / 源码」（源码模式保留原始 LaTeX 与 Markdown 文本，切换零窗口尺寸跳动），配合 WebView2 并行预热、增量块缓存与 `\text{}` 自动转义，实现 60 FPS 丝滑公式排版渲染。
@@ -190,7 +197,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 ## 安装
 
-下载 `Bluefeather-Translator-Setup-2.5.0.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
+下载 `Bluefeather-Translator-Setup-2.6.0.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
 
 - 安装时可选下载 Hy-MT2 1.8B Q4_K_M 模型（约 1.13 GB），或选择已有兼容 GGUF 文件。
 - 使用云端 API 时可跳过模型下载，在「设置 → 模型与提示词」填写 Base URL、模型 ID 和 API Key（Windows DPAPI 加密保存）。
