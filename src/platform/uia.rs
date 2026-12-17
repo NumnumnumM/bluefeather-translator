@@ -18,7 +18,10 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation8, IUIAutomation2, IUIAutomationElement, IUIAutomationTextPattern,
     IUIAutomationTextRange, IUIAutomationTreeWalker, TextPatternRangeEndpoint_End,
     TextPatternRangeEndpoint_Start, TextUnit_Format, UIA_FontWeightAttributeId,
-    UIA_IsItalicAttributeId, UIA_TextPatternId, UIA_UnderlineStyleAttributeId,
+    UIA_IsItalicAttributeId, UIA_MenuBarControlTypeId, UIA_ScrollBarControlTypeId,
+    UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextPatternId,
+    UIA_ThumbControlTypeId, UIA_TitleBarControlTypeId, UIA_ToolBarControlTypeId,
+    UIA_UnderlineStyleAttributeId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPhysicalPoint, GA_ROOT,
@@ -32,12 +35,28 @@ const MAX_FORMAT_RUNS: usize = 48;
 const FORMAT_BUDGET: Duration = Duration::from_millis(350);
 const WALK_BUDGET: Duration = Duration::from_millis(650);
 
-/// Result of a UI Automation selection probe, explicitly carrying whether a password field
-/// was encountered so callers MUST suppress any clipboard/OCR fallback on password inputs.
+/// Result of a UI Automation selection probe, explicitly carrying password-field status and
+/// whether the hit element belongs to a non-text interactive chrome control (scrollbar, slider,
+/// thumb, title bar, menu bar, toolbar, tab bar) where drag-OCR badges must be suppressed.
 #[derive(Debug, Clone, Default)]
 pub struct UiaReadOutcome {
     pub text: Option<RichText>,
     pub is_password: bool,
+    pub suppress_drag_ocr: bool,
+}
+
+/// Returns `true` when `control_type_id` is a non-text interactive UI chrome control
+/// (scrollbar, slider, thumb, title bar, menu bar, toolbar, tab/tab-item) where dragging
+/// should never pop up the Drag-OCR translation badge.
+pub fn is_non_text_drag_ocr_control_type(control_type_id: i32) -> bool {
+    control_type_id == UIA_ScrollBarControlTypeId.0
+        || control_type_id == UIA_SliderControlTypeId.0
+        || control_type_id == UIA_ThumbControlTypeId.0
+        || control_type_id == UIA_TitleBarControlTypeId.0
+        || control_type_id == UIA_MenuBarControlTypeId.0
+        || control_type_id == UIA_ToolBarControlTypeId.0
+        || control_type_id == UIA_TabControlTypeId.0
+        || control_type_id == UIA_TabItemControlTypeId.0
 }
 
 /// Returns `true` iff `CoInitializeEx` returned `S_OK` (0) or `S_FALSE` (1),
@@ -219,8 +238,9 @@ impl UiaReader {
         self.read_with_status(target_hwnd, x, y, rich).text
     }
 
-    /// Read foreground selected text along with password-field detection status so fallback
-    /// pipelines (silent clipboard / drag-OCR) never touch password inputs.
+    /// Read foreground selected text along with password-field and non-text UI control status
+    /// so fallback pipelines (silent clipboard / drag-OCR) never touch password inputs or
+    /// misfire on scrollbars, sliders, tabs, toolbars, or title bars.
     pub fn read_with_status(
         &self,
         target_hwnd: isize,
@@ -230,7 +250,11 @@ impl UiaReader {
     ) -> UiaReadOutcome {
         let pt = POINT { x, y };
         if !Self::window_matches(target_hwnd, pt) {
-            return UiaReadOutcome::default();
+            return UiaReadOutcome {
+                text: None,
+                is_password: false,
+                suppress_drag_ocr: true,
+            };
         }
         let deadline = Instant::now() + WALK_BUDGET;
         let elem = unsafe { self.automation.ElementFromPoint(pt).ok() };
@@ -276,16 +300,49 @@ impl UiaReader {
             return UiaReadOutcome {
                 text: None,
                 is_password: true,
+                suppress_drag_ocr: true,
             };
         }
         if text.is_some() && Self::window_matches(target_hwnd, pt) {
             UiaReadOutcome {
                 text,
                 is_password: false,
+                suppress_drag_ocr: false,
             }
         } else {
-            UiaReadOutcome::default()
+            let suppress_drag_ocr = self.element_is_non_text_ui_control(elem.as_ref(), deadline);
+            UiaReadOutcome {
+                text: None,
+                is_password: false,
+                suppress_drag_ocr,
+            }
         }
+    }
+
+    fn element_is_non_text_ui_control(
+        &self,
+        elem: Option<&IUIAutomationElement>,
+        deadline: Instant,
+    ) -> bool {
+        let mut current = elem.cloned();
+        for _ in 0..4 {
+            let Some(el) = current.take() else {
+                break;
+            };
+            if Instant::now() > deadline {
+                break;
+            }
+            if let Ok(ctrl_type) = unsafe { el.CurrentControlType() } {
+                if is_non_text_drag_ocr_control_type(ctrl_type.0) {
+                    return true;
+                }
+                if ctrl_type.0 == UIA_WindowControlTypeId.0 {
+                    break;
+                }
+            }
+            current = unsafe { self.walker.GetParentElement(&el).ok() };
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -747,6 +804,44 @@ mod tests {
             assert!(
                 !pid_matches_or_hosted_in_window(100, host, 250, child, self_pid, false),
                 "unverified cross-process child {child} must stay rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn non_text_drag_ocr_control_types_suppress_chrome_and_allow_document_surfaces() {
+        use windows::Win32::UI::Accessibility::{
+            UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+            UIA_ImageControlTypeId, UIA_PaneControlTypeId, UIA_TextControlTypeId,
+        };
+        for blocked in [
+            UIA_ScrollBarControlTypeId,
+            UIA_SliderControlTypeId,
+            UIA_ThumbControlTypeId,
+            UIA_TitleBarControlTypeId,
+            UIA_MenuBarControlTypeId,
+            UIA_ToolBarControlTypeId,
+            UIA_TabControlTypeId,
+            UIA_TabItemControlTypeId,
+        ] {
+            assert!(
+                is_non_text_drag_ocr_control_type(blocked.0),
+                "expected control type {} to suppress drag OCR",
+                blocked.0
+            );
+        }
+        for allowed in [
+            UIA_DocumentControlTypeId,
+            UIA_TextControlTypeId,
+            UIA_PaneControlTypeId,
+            UIA_ImageControlTypeId,
+            UIA_CustomControlTypeId,
+            UIA_EditControlTypeId,
+        ] {
+            assert!(
+                !is_non_text_drag_ocr_control_type(allowed.0),
+                "expected document/canvas control type {} to allow drag OCR",
+                allowed.0
             );
         }
     }

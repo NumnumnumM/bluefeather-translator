@@ -331,7 +331,7 @@ pub trait TranslationEngine {
         let content = content.strip();
         let target_code =
             resolve_target(&content.text, target).map_err(TranslationError::Other)?;
-        if glossary.is_none() {
+        if glossary.is_none() && !content.text.contains("⟦ASS") {
             return self.translate_rich_chunk(
                 &content,
                 &target_code,

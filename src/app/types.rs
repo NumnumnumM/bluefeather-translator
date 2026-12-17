@@ -518,6 +518,17 @@ pub(super) struct WordCardSnapshot {
     pub(super) badge: String,
 }
 
+pub(super) struct ActiveOfflineDict {
+    pub(super) entry: OfflineDictEntry,
+    pub(super) resolved_target: String,
+}
+
+impl ActiveOfflineDict {
+    pub(super) fn is_zh_cn(&self) -> bool {
+        crate::core::offline_dict::is_zh_cn_target(&self.resolved_target)
+    }
+}
+
 pub(super) struct App {
     pub(super) app_dir: PathBuf,
     pub(super) bridge: EventBridge,
@@ -565,6 +576,7 @@ pub(super) struct App {
     pub(super) next_job_id: u64,
     pub(super) main_job: Option<ActiveJob>,
     pub(super) doc_job: Option<ActiveJob>,
+    pub(super) doc_job_uses_local: bool,
     pub(super) popup_job: Option<ActiveJob>,
     pub(super) spotlight_job: Option<ActiveJob>,
     pub(super) ocr_job: Option<ActiveJob>,
@@ -582,7 +594,7 @@ pub(super) struct App {
     pub(super) main_favourite: bool,
     pub(super) main_is_polish: bool,
     pub(super) main_is_word_card: bool,
-    pub(super) main_offline_dict: Option<OfflineDictEntry>,
+    pub(super) main_offline_dict: Option<ActiveOfflineDict>,
     pub(super) polish_diff_enabled: bool,
 
     pub(super) popup_segments: Vec<(RichText, RichText)>,
@@ -590,7 +602,7 @@ pub(super) struct App {
     pub(super) popup_favourite: bool,
     pub(super) speaking_role: SpeakingRole,
     pub(super) popup_last_badge: String,
-    pub(super) popup_offline_dict: Option<OfflineDictEntry>,
+    pub(super) popup_offline_dict: Option<ActiveOfflineDict>,
     pub(super) popup_word_card_stack: Vec<WordCardSnapshot>,
     pub(super) last_context_sentence: Option<String>,
 
@@ -638,6 +650,7 @@ impl App {
     }
 
     pub(super) fn cancel_doc_job(&mut self) {
+        self.doc_job_uses_local = false;
         if let Some(j) = self.doc_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
             if self.main_job.is_none() && self.popup_job.is_none() && self.spotlight_job.is_none() {

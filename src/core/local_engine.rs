@@ -767,15 +767,38 @@ mod tests {
         assert!(b_other.stop_markers().is_empty());
     }
 
+    const HANG_CHILD_ENV: &str = "BF_TEST_SLEEP_CHILD_SECS";
+
+    /// Build a zero-network, zero-ICMP, zero-shell child process that sleeps in pure Rust
+    /// by re-invoking the current test binary on `sleep_child_helper` with an env trigger.
+    fn pure_rust_hanging_command(secs: u64) -> Command {
+        let exe = std::env::current_exe().expect("resolve current test binary");
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "core::local_engine::tests::sleep_child_helper",
+            "--nocapture",
+        ])
+        .env(HANG_CHILD_ENV, secs.to_string())
+        .creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+
+    #[test]
+    fn sleep_child_helper() {
+        if let Ok(raw) = std::env::var(HANG_CHILD_ENV) {
+            let secs = raw.parse::<u64>().unwrap_or(15).min(60);
+            std::thread::sleep(Duration::from_secs(secs));
+        }
+    }
+
     #[test]
     fn kill_on_close_job_attaches_and_terminates_child_on_drop() {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", "ping -n 15 127.0.0.1 >nul"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
+        let mut cmd = pure_rust_hanging_command(15);
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut child = cmd.spawn().expect("spawn ping helper");
+        let mut child = cmd.spawn().expect("spawn pure-Rust sleeping child");
         let job = KillOnCloseJob::assign(&child);
         if let Some(job_guard) = job {
             drop(job_guard);
@@ -806,9 +829,7 @@ mod tests {
 
     #[test]
     fn run_command_with_timeout_kills_hanging_child() {
-        let mut cmd = Command::new("cmd.exe");
-        cmd.args(["/C", "ping -n 15 127.0.0.1 >nul"])
-            .creation_flags(CREATE_NO_WINDOW);
+        let mut cmd = pure_rust_hanging_command(15);
         let started = Instant::now();
         let err = run_command_with_timeout(&mut cmd, Duration::from_millis(200), None)
             .expect_err("hanging command must time out");

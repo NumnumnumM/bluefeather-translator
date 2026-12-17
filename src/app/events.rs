@@ -2,13 +2,15 @@
 //! OCR, document jobs, cloud checks, foreground changes, and auto-updates.
 
 use crate::app::types::{
-    format_formula_preview_markdown, App, AppEvent, JobOrigin, SpeakingRole,
+    format_formula_preview_markdown, ActiveOfflineDict, App, AppEvent, JobOrigin, SpeakingRole,
     TIMER_POPUP_COPY_FEEDBACK,
 };
 use crate::core::config::save_preferences;
 use crate::core::diff::render_inline_diff_rich;
 use crate::core::languages::{is_single_word, is_word, language_label};
-use crate::core::offline_dict::{merge_offline_and_ai_raw, offline_entry_to_tagged_raw};
+use crate::core::offline_dict::{
+    is_zh_cn_target, merge_offline_and_ai_raw_for_target, offline_entry_to_tagged_raw,
+};
 use crate::core::rich_text::RichText;
 use crate::core::updater::{self, ReleaseInfo, DEFAULT_GITHUB_REPO};
 use crate::core::word_card::format_word_card_rich;
@@ -291,9 +293,13 @@ impl App {
                     if self.main_job.as_ref().is_some_and(|j| j.id == id) {
                         self.main_job = None;
                         if origin.is_word_card() {
-                            if let Some(off) = self.main_offline_dict.take() {
+                            if let Some(off) = self
+                                .main_offline_dict
+                                .take()
+                                .filter(ActiveOfflineDict::is_zh_cn)
+                            {
                                 let off_raw =
-                                    offline_entry_to_tagged_raw(&self.main_source.text, &off);
+                                    offline_entry_to_tagged_raw(&self.main_source.text, &off.entry);
                                 let (_, wc_rt) = format_word_card_rich(
                                     &self.main_source.text,
                                     &off_raw,
@@ -332,9 +338,13 @@ impl App {
                 } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
                     self.popup_job = None;
                     if origin.is_word_card() {
-                        if let Some(off) = self.popup_offline_dict.take() {
+                        if let Some(off) = self
+                            .popup_offline_dict
+                            .take()
+                            .filter(ActiveOfflineDict::is_zh_cn)
+                        {
                             let sel = self.popup.selection();
-                            let off_raw = offline_entry_to_tagged_raw(&sel.text, &off);
+                            let off_raw = offline_entry_to_tagged_raw(&sel.text, &off.entry);
                             self.popup_last_badge = "离线词典".into();
                             self.popup.complete(
                                 &RichText::plain(off_raw),
@@ -570,6 +580,7 @@ impl App {
             return;
         }
         self.doc_job = None;
+        self.doc_job_uses_local = false;
         self.arm_idle_timer();
         let still_translating = self.main_job.is_some();
         if cancelled {
@@ -627,7 +638,12 @@ impl App {
             if self.main_job.as_ref().is_some_and(|j| j.id == id) {
                 if origin.is_word_card() {
                     let effective_raw = if let Some(ref off) = self.main_offline_dict {
-                        merge_offline_and_ai_raw(&self.main_source.text, off, &partial.text)
+                        merge_offline_and_ai_raw_for_target(
+                            &self.main_source.text,
+                            &off.entry,
+                            &partial.text,
+                            &off.resolved_target,
+                        )
                     } else {
                         partial.text.clone()
                     };
@@ -662,11 +678,19 @@ impl App {
             } else if origin.is_word_card() {
                 if let Some(ref off) = self.popup_offline_dict {
                     let sel = self.popup.selection();
-                    let merged = merge_offline_and_ai_raw(&sel.text, off, &partial.text);
-                    self.popup.update_progress(
-                        &RichText::plain(merged),
-                        "离线词典 · AI 正在补全语境释义与例句…",
+                    let merged = merge_offline_and_ai_raw_for_target(
+                        &sel.text,
+                        &off.entry,
+                        &partial.text,
+                        &off.resolved_target,
                     );
+                    let progress_status = if off.is_zh_cn() {
+                        "离线词典 · AI 正在补全语境释义与例句…"
+                    } else {
+                        status.as_str()
+                    };
+                    self.popup
+                        .update_progress(&RichText::plain(merged), progress_status);
                 } else {
                     self.popup.update_progress(&partial, &status);
                 }
@@ -760,11 +784,27 @@ impl App {
                 self.main_offline_dict = None;
                 None
             };
-            let used_dual_track = main_offline_hit.is_some();
+            let used_dual_track = main_offline_hit.as_ref().is_some_and(|off| {
+                let eff = if target_code.eq_ignore_ascii_case("auto") {
+                    off.resolved_target.as_str()
+                } else {
+                    target_code.as_str()
+                };
+                is_zh_cn_target(eff)
+            });
             let (stored_result, display_result, polish_summary) = if origin.is_word_card() {
                 let effective_raw = if let Some(ref off) = main_offline_hit {
-                    let merged =
-                        merge_offline_and_ai_raw(&self.main_source.text, off, &result.text);
+                    let eff = if target_code.eq_ignore_ascii_case("auto") {
+                        off.resolved_target.as_str()
+                    } else {
+                        target_code.as_str()
+                    };
+                    let merged = merge_offline_and_ai_raw_for_target(
+                        &self.main_source.text,
+                        &off.entry,
+                        &result.text,
+                        eff,
+                    );
                     if let Some(rid) = record_id {
                         let _ = self
                             .history
@@ -946,8 +986,26 @@ impl App {
             };
             self.popup.set_favourite_state(self.popup_favourite);
             if is_wc {
+                let popup_used_zh_offline = popup_offline_hit.as_ref().is_some_and(|off| {
+                    let eff = if target_code.eq_ignore_ascii_case("auto") {
+                        off.resolved_target.as_str()
+                    } else {
+                        target_code.as_str()
+                    };
+                    is_zh_cn_target(eff)
+                });
                 let final_wc = if let Some(ref off) = popup_offline_hit {
-                    let merged = merge_offline_and_ai_raw(&source.text, off, &result.text);
+                    let eff = if target_code.eq_ignore_ascii_case("auto") {
+                        off.resolved_target.as_str()
+                    } else {
+                        target_code.as_str()
+                    };
+                    let merged = merge_offline_and_ai_raw_for_target(
+                        &source.text,
+                        &off.entry,
+                        &result.text,
+                        eff,
+                    );
                     let merged_rt = RichText::plain(merged);
                     if let Some(rid) = record_id {
                         let _ = self.history.update_record_result(rid, &merged_rt);
@@ -956,7 +1014,7 @@ impl App {
                 } else {
                     result
                 };
-                let wc_badge = if popup_offline_hit.is_some() {
+                let wc_badge = if popup_used_zh_offline {
                     format!("离线+AI · {popup_badge}")
                 } else {
                     popup_badge

@@ -20,7 +20,9 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use windows::core::w;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -29,6 +31,7 @@ const CORE_DICT_BLOB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/offline_core_en_zh.tsv.bin"));
 
 const MAX_USER_TSV_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_CACHED_TSV_FILES: usize = 16;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
@@ -670,13 +673,79 @@ fn lookup_sqlite_file(db_path: &Path, candidates: &[String]) -> Option<OfflineDi
     found
 }
 
-fn lookup_tsv_file(path: &Path, candidates: &[String]) -> Option<OfflineDictEntry> {
-    let meta = fs::metadata(path).ok()?;
+struct CachedTsvDict {
+    modified: Option<SystemTime>,
+    file_len: u64,
+    last_used_seq: u64,
+    map: Arc<HashMap<String, OfflineDictEntry>>,
+}
+
+static TSV_DICT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTsvDict>>> = OnceLock::new();
+static TSV_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static TSV_PARSE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn tsv_dict_cache() -> &'static Mutex<HashMap<PathBuf, CachedTsvDict>> {
+    TSV_DICT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_tsv_dict_cached(path: &Path) -> Option<Arc<HashMap<String, OfflineDictEntry>>> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            if let Ok(mut guard) = tsv_dict_cache().lock() {
+                guard.remove(path);
+            }
+            return None;
+        }
+    };
     if !meta.is_file() || meta.len() > MAX_USER_TSV_BYTES {
         return None;
     }
+    let file_len = meta.len();
+    let modified = meta.modified().ok();
+
+    if let Ok(mut guard) = tsv_dict_cache().lock() {
+        if let Some(cached) = guard.get_mut(path) {
+            if cached.modified == modified && cached.file_len == file_len {
+                cached.last_used_seq = TSV_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+                return Some(Arc::clone(&cached.map));
+            }
+        }
+    }
+
     let text = fs::read_to_string(path).ok()?;
-    let map = parse_tsv_dictionary(&text, true);
+    let map = Arc::new(parse_tsv_dictionary(&text, true));
+    #[cfg(test)]
+    TSV_PARSE_COUNT.fetch_add(1, Ordering::Relaxed);
+
+    if let Ok(mut guard) = tsv_dict_cache().lock() {
+        if guard.len() >= MAX_CACHED_TSV_FILES && !guard.contains_key(path) {
+            if let Some(evict_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_seq)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&evict_key);
+            }
+        }
+        let seq = TSV_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+        guard.insert(
+            path.to_path_buf(),
+            CachedTsvDict {
+                modified,
+                file_len,
+                last_used_seq: seq,
+                map: Arc::clone(&map),
+            },
+        );
+    }
+
+    Some(map)
+}
+
+fn lookup_tsv_file(path: &Path, candidates: &[String]) -> Option<OfflineDictEntry> {
+    let map = load_tsv_dict_cached(path)?;
     for (idx, cand) in candidates.iter().enumerate() {
         if let Some(mut entry) = map.get(cand).cloned() {
             if idx > 0 {
@@ -919,32 +988,52 @@ fn meaning_key(s: &WordSense) -> String {
     format!("{}|{}", s.pos.to_ascii_lowercase(), m.to_lowercase())
 }
 
+/// Returns `true` iff `resolved_target` is Simplified Chinese (`"zh"`), the sole target
+/// language for which the built-in English-Chinese offline lexicon's Chinese definitions and
+/// Chinese exam tags (`中考`/`高考`/`考研`) should be rendered or merged.
+pub fn is_zh_cn_target(resolved_target: &str) -> bool {
+    resolved_target.trim().eq_ignore_ascii_case("zh")
+}
+
 /// Seamlessly merge an authoritative 0ms offline dictionary entry with a streaming or completed
 /// AI Word Card response into ONE unified [`WordCardData`] and canonical tagged string.
 ///
 /// Design invariants:
-/// - Authoritative offline IPA phonetic, exam level tags (`CET4`/`CET6`/`考研`/`IELTS`/`GRE`),
-///   and lemma are ALWAYS preserved without flickering during streaming.
-/// - AI contextual meanings, bilingual examples, collocations, synonyms, antonyms, etymology,
-///   and nuance layer smoothly onto the same card.
-/// - If AI is still early in streaming (no senses parsed yet) or returned unparseable fallback text,
-///   offline senses stay cleanly visible on screen!
-pub fn merge_offline_and_ai_raw(
+/// - When `resolved_target` is Simplified Chinese (`"zh"`): authoritative offline IPA phonetic,
+///   exam level tags (`CET4`/`CET6`/`考研`/`IELTS`/`GRE`), lemma, and core Chinese senses are
+///   merged smoothly with AI contextual senses, examples, collocations, and nuance (and offline
+///   senses stay visible during early partial tokens).
+/// - When `resolved_target` is NOT `"zh"` (e.g. `"ja"`, `"fr"`, `"en"`, `"zh-Hant"`): Simplified
+///   Chinese offline definitions and Chinese-specific exam tags are NEVER injected or flashed;
+///   only language-neutral authoritative IPA (`phonetic`) and English `lemma` are safely enriched
+///   once AI produces structured card lines.
+pub fn merge_offline_and_ai_raw_for_target(
     query: &str,
     offline: &OfflineDictEntry,
     ai_raw: &str,
+    resolved_target: &str,
 ) -> String {
     let base = offline_entry_to_word_card(query, offline);
+    let zh_cn = is_zh_cn_target(resolved_target);
     let ai_trimmed = ai_raw.trim();
     if ai_trimmed.is_empty() {
-        return serialize_word_card_tagged(&base);
+        return if zh_cn {
+            serialize_word_card_tagged(&base)
+        } else {
+            String::new()
+        };
     }
 
     let ai = parse_word_card(query, ai_trimmed);
     if ai.raw_fallback {
-        // Early partial token or non-structured AI reply: keep authoritative offline header/senses
-        // intact while waiting for structured lines.
-        return serialize_word_card_tagged(&base);
+        // Early partial token or non-structured AI reply:
+        // - For Simplified Chinese (`"zh"`), keep authoritative offline card visible with zero flicker.
+        // - For any other target language, pass raw AI text through so no Simplified Chinese leaks.
+        return if zh_cn {
+            serialize_word_card_tagged(&base)
+        } else {
+            ai_raw.to_string()
+        };
     }
 
     let mut merged = WordCardData {
@@ -958,13 +1047,17 @@ pub fn merge_offline_and_ai_raw(
         } else {
             ai.lemma
         },
-        // Prefer authoritative offline IPA when present
+        // Prefer authoritative language-neutral offline IPA when present
         phonetic: if !base.phonetic.is_empty() {
             base.phonetic
         } else {
             ai.phonetic
         },
-        level: merge_level_tags(&base.level, &ai.level),
+        level: if zh_cn {
+            merge_level_tags(&base.level, &ai.level)
+        } else {
+            ai.level
+        },
         forms: ai.forms,
         senses: Vec::new(),
         collocations: ai.collocations,
@@ -976,8 +1069,8 @@ pub fn merge_offline_and_ai_raw(
         raw_fallback: false,
     };
 
-    // Place AI context-specific senses first (when available), followed by non-duplicate
-    // authoritative offline core senses so both contextual nuance and core dictionary meanings stay visible.
+    // Place AI context-specific senses first. Only merge offline Simplified Chinese core senses
+    // when the resolved target language is Simplified Chinese (`"zh"`).
     let mut seen_keys: Vec<String> = Vec::new();
     for s in ai.senses {
         let key = meaning_key(&s);
@@ -986,15 +1079,26 @@ pub fn merge_offline_and_ai_raw(
             merged.senses.push(s);
         }
     }
-    for s in base.senses {
-        let key = meaning_key(&s);
-        if !seen_keys.contains(&key) && merged.senses.len() < 6 {
-            seen_keys.push(key);
-            merged.senses.push(s);
+    if zh_cn {
+        for s in base.senses {
+            let key = meaning_key(&s);
+            if !seen_keys.contains(&key) && merged.senses.len() < 6 {
+                seen_keys.push(key);
+                merged.senses.push(s);
+            }
         }
     }
 
     serialize_word_card_tagged(&merged)
+}
+
+/// Convenience wrapper for Simplified Chinese (`"zh"`) dual-track merging.
+pub fn merge_offline_and_ai_raw(
+    query: &str,
+    offline: &OfflineDictEntry,
+    ai_raw: &str,
+) -> String {
+    merge_offline_and_ai_raw_for_target(query, offline, ai_raw, "zh")
 }
 
 #[cfg(test)]
@@ -1164,5 +1268,122 @@ mod tests {
         assert_eq!(final_card.examples.len(), 1);
         assert_eq!(final_card.synonyms, vec!["cede", "relinquish"]);
         assert!(final_rt.text.contains("后台线程主动礼让"));
+    }
+
+    #[test]
+    fn dual_track_merge_keeps_non_zh_targets_pure_while_preserving_ipa_and_lemma() {
+        let offline = lookup_in_dir("algorithms", None).expect("algorithms -> algorithm");
+        assert!(is_zh_cn_target("zh"));
+        assert!(!is_zh_cn_target("ja"));
+        assert!(!is_zh_cn_target("fr"));
+        assert!(!is_zh_cn_target("zh-Hant"));
+        assert!(!is_zh_cn_target("en"));
+
+        // Early streaming / empty AI under non-zh must NOT flash Simplified Chinese senses
+        assert_eq!(
+            merge_offline_and_ai_raw_for_target("algorithms", &offline, "", "ja"),
+            ""
+        );
+        let early_ja = merge_offline_and_ai_raw_for_target("algorithms", &offline, "[词头", "ja");
+        assert!(!early_ja.contains("算法"), "must not leak zh-CN sense: {early_ja}");
+
+        // Japanese target word card: keeps Japanese senses + enriches IPA & lemma, zero zh-CN leak
+        let ai_ja = "\
+[词头] algorithms\n\
+[释义] n. | 情報工学 | アルゴリズム；計算手順\n\
+[例句] Efficient algorithms save time. | 効率的なアルゴリズムは時間を節約する。\n";
+        let merged_ja =
+            merge_offline_and_ai_raw_for_target("algorithms", &offline, ai_ja, "ja");
+        let card_ja = parse_word_card("algorithms", &merged_ja);
+        assert_eq!(card_ja.phonetic, offline.phonetic, "authoritative IPA preserved");
+        assert_eq!(card_ja.lemma, "algorithm", "language-neutral lemma preserved");
+        assert!(card_ja.level.is_empty(), "Chinese exam tags must not leak into ja card: {:?}", card_ja.level);
+        assert_eq!(card_ja.senses.len(), 1);
+        assert!(card_ja.senses[0].meaning.contains("アルゴリズム"));
+        assert!(!merged_ja.contains("算法"), "zh-CN sense leaked into ja card:\n{merged_ja}");
+
+        // French target word card
+        let ai_fr = "\
+[词头] algorithms\n\
+[释义] n. | Informatique | algorithme ; suite d'opérations\n";
+        let merged_fr =
+            merge_offline_and_ai_raw_for_target("algorithms", &offline, ai_fr, "fr");
+        let card_fr = parse_word_card("algorithms", &merged_fr);
+        assert_eq!(card_fr.phonetic, offline.phonetic);
+        assert_eq!(card_fr.lemma, "algorithm");
+        assert!(card_fr.level.is_empty());
+        assert_eq!(card_fr.senses.len(), 1);
+        assert!(card_fr.senses[0].meaning.contains("algorithme"));
+        assert!(!merged_fr.contains("算法"));
+
+        // Traditional Chinese (zh-Hant) target word card must NOT mix Simplified Chinese senses/tags
+        let ai_hant = "\
+[词头] algorithms\n\
+[标签] 資訊科學\n\
+[释义] n. | 電腦科學 | 演算法；計算規則\n";
+        let merged_hant =
+            merge_offline_and_ai_raw_for_target("algorithms", &offline, ai_hant, "zh-Hant");
+        let card_hant = parse_word_card("algorithms", &merged_hant);
+        assert_eq!(card_hant.phonetic, offline.phonetic);
+        assert_eq!(card_hant.lemma, "algorithm");
+        assert_eq!(card_hant.level, "資訊科學");
+        assert_eq!(card_hant.senses.len(), 1);
+        assert!(card_hant.senses[0].meaning.contains("演算法"));
+        assert!(
+            !merged_hant.contains("算法\n") && !merged_hant.contains("考研"),
+            "zh-CN senses/tags leaked into zh-Hant card:\n{merged_hant}"
+        );
+    }
+
+    #[test]
+    fn user_tsv_extension_dict_caches_in_memory_and_hot_reloads_on_change() {
+        let dir = temp_dict_dir("tsv-cache");
+        let tsv_path = dir.join("cached.tsv");
+        fs::write(
+            &tsv_path,
+            "nebula\t/ˈnebjələ/\tGRE\tn. 星云\n",
+        )
+        .unwrap();
+
+        let parses_before = TSV_PARSE_COUNT.load(Ordering::Relaxed);
+        let hit1 = lookup_in_dir("nebula", Some(&dir)).expect("initial TSV lookup");
+        assert_eq!(hit1.senses, vec!["n. 星云"]);
+        let parses_after_1 = TSV_PARSE_COUNT.load(Ordering::Relaxed);
+        assert!(parses_after_1 > parses_before, "first lookup must parse file");
+
+        // Second lookup on unchanged file must serve directly from memory cache (0 re-parses)
+        let hit2 = lookup_in_dir("nebula", Some(&dir)).expect("cached TSV lookup");
+        assert_eq!(hit2.senses, vec!["n. 星云"]);
+        let parses_after_2 = TSV_PARSE_COUNT.load(Ordering::Relaxed);
+        assert_eq!(
+            parses_after_2, parses_after_1,
+            "unchanged TSV file must hit in-memory cache without re-parsing"
+        );
+
+        // Modify TSV file (new length + updated mtime) -> must hot-reload automatically
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(
+            &tsv_path,
+            "nebula\t/ˈnebjələ/\tGRE · 天文\tn. 星云；星云状物\n",
+        )
+        .unwrap();
+        let hit3 = lookup_in_dir("nebula", Some(&dir)).expect("reloaded TSV lookup");
+        assert_eq!(hit3.senses, vec!["n. 星云；星云状物"]);
+        assert_eq!(hit3.tags, "GRE · 天文");
+        let parses_after_3 = TSV_PARSE_COUNT.load(Ordering::Relaxed);
+        assert!(
+            parses_after_3 > parses_after_2,
+            "modified TSV file must invalidate cache and hot-reload"
+        );
+
+        // Deleting the TSV file must evict it cleanly instead of returning stale entries
+        fs::remove_file(&tsv_path).unwrap();
+        let after_delete = lookup_in_dir("nebula", Some(&dir));
+        assert!(
+            after_delete.is_none() || !after_delete.unwrap().from_user_dict,
+            "deleted TSV file must not return stale cached user entry"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

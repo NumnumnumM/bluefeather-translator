@@ -12,11 +12,14 @@ use crate::core::backend::{
 };
 use crate::core::config::atomic_write_bytes;
 use crate::core::document::translation_ranges;
-use crate::core::glossary::{protect_literals, Glossary, ProtectedText};
+use crate::core::glossary::{
+    protect_literals_with_prefix, Glossary, ProtectedText, MAX_PROMPT_TERMS,
+};
 use crate::core::languages::{
     is_spaceless_language, language_label, qwen_mt_language_name, resolve_document_target,
     resolve_target,
 };
+use crate::core::prompt::DEFAULT_PROMPT_TEMPLATE;
 use crate::core::rich_text::RichText;
 use crate::core::zip_lite::{
     resolve_zip_rel_path, validate_zip_entry_name, ZipArchive, MAX_ZIP_ARCHIVE_BYTES,
@@ -454,10 +457,59 @@ fn protect_ass_dialogue_text(raw: &str) -> ProtectedAssDialogue {
     }
 }
 
+fn strip_stray_ass_markers(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while let Some(rel) = s[i..].find("⟦ASS") {
+        let start = i + rel;
+        out.push_str(&s[i..start]);
+        let after = &s[start + "⟦ASS".len()..];
+        if let Some(close_rel) = after.find('⟧') {
+            let digits = &after[..close_rel];
+            if !digits.is_empty()
+                && digits.len() <= 3
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                i = start + "⟦ASS".len() + close_rel + '⟧'.len_utf8();
+                continue;
+            }
+        }
+        out.push_str("⟦ASS");
+        i = start + "⟦ASS".len();
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
 fn restore_ass_dialogue_text(prot: &ProtectedAssDialogue, translated: &str) -> String {
     let mut out = translated.replace('\n', "\\N");
+    let mut missing_tags: Vec<&str> = Vec::new();
     for (marker, original_tag) in &prot.inline_tokens {
-        out = out.replace(marker, original_tag);
+        if out.contains(marker.as_str()) {
+            out = out.replace(marker, original_tag);
+        } else {
+            missing_tags.push(original_tag.as_str());
+        }
+    }
+    // Strip any malformed/stray `⟦ASSk⟧` tokens so internal markers never leak into output ASS
+    if out.contains("⟦ASS") {
+        out = strip_stray_ass_markers(&out);
+    }
+    // If an inline style reset (e.g. `{\i0}`, `{\b0}`, `{\r}`) was somehow dropped while other
+    // override tags survived, re-append the closing reset so styling cannot bleed into later text.
+    if !missing_tags.is_empty() {
+        for tag in missing_tags {
+            if tag.starts_with('{')
+                && tag.ends_with('}')
+                && (tag.contains("0}") || tag == "{\\r}")
+                && !out.ends_with(tag)
+            {
+                out.push_str(tag);
+            }
+        }
+    }
+    if out.trim().is_empty() && !prot.body_original.trim().is_empty() {
+        return prot.body_original.clone();
     }
     out
 }
@@ -621,13 +673,123 @@ fn find_leaf_xml_elements(xml: &str, tag_name: &str, case_insensitive: bool) -> 
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+struct DocxPreservedBlock {
+    start: usize,
+    end: usize,
+    wrap_in_run: bool,
+    child_paragraphs: Vec<DocxParagraphSpan>,
+}
+
+#[derive(Debug, Clone)]
 struct DocxParagraphSpan {
     elem_start: usize,
     elem_end: usize,
     ppr_xml: String,
     first_rpr_xml: String,
-    preserved_non_text_xml: String,
-    plain_text: String,
+    preserved_blocks: Vec<DocxPreservedBlock>,
+    plain_text: Option<String>,
+}
+
+/// Find top-level balanced `<tag_name ...>...</tag_name>` spans in `xml` (non-overlapping).
+/// Returns `(elem_start, open_tag_end_excl, close_tag_start, elem_end_excl)`.
+fn find_top_level_xml_elements(xml: &str, tag_name: &str) -> Vec<(usize, usize, usize, usize)> {
+    let bytes = xml.as_bytes();
+    let tag_b = tag_name.as_bytes();
+    let mut out: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut outer_start = 0usize;
+    let mut outer_open_end = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if xml[i..].starts_with("<!--") {
+            i = xml[i + 4..].find("-->").map_or(bytes.len(), |r| i + 4 + r + 3);
+            continue;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            i = xml[i + 9..].find("]]>").map_or(bytes.len(), |r| i + 9 + r + 3);
+            continue;
+        }
+        let Some(gt) = find_tag_end(xml, i + 1) else {
+            break;
+        };
+        let is_close = bytes.get(i + 1) == Some(&b'/');
+        let name_start = if is_close { i + 2 } else { i + 1 };
+        let name_end = name_start + tag_b.len();
+        if name_end <= gt
+            && &bytes[name_start..name_end] == tag_b
+            && is_xml_tag_boundary(bytes.get(name_end).copied())
+        {
+            if is_close {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0 {
+                        out.push((outer_start, outer_open_end, i, gt + 1));
+                    }
+                }
+            } else {
+                let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
+                if !self_closing {
+                    if depth == 0 {
+                        outer_start = i;
+                        outer_open_end = gt + 1;
+                    }
+                    depth += 1;
+                }
+            }
+        }
+        i = gt + 1;
+    }
+    out
+}
+
+/// Find the byte end (exclusive) of a balanced element whose opening tag ends at `open_gt`
+/// (with tag name `tag_name`).
+fn find_balanced_element_end(xml: &str, open_gt: usize, tag_name: &str) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let tag_b = tag_name.as_bytes();
+    let mut depth = 1usize;
+    let mut i = open_gt + 1;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if xml[i..].starts_with("<!--") {
+            i = xml[i + 4..].find("-->").map_or(bytes.len(), |r| i + 4 + r + 3);
+            continue;
+        }
+        if xml[i..].starts_with("<![CDATA[") {
+            i = xml[i + 9..].find("]]>").map_or(bytes.len(), |r| i + 9 + r + 3);
+            continue;
+        }
+        let gt = find_tag_end(xml, i + 1)?;
+        let is_close = bytes.get(i + 1) == Some(&b'/');
+        let name_start = if is_close { i + 2 } else { i + 1 };
+        let name_end = name_start + tag_b.len();
+        if name_end <= gt
+            && &bytes[name_start..name_end] == tag_b
+            && is_xml_tag_boundary(bytes.get(name_end).copied())
+        {
+            if is_close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(gt + 1);
+                }
+            } else {
+                let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
+                if !self_closing {
+                    depth += 1;
+                }
+            }
+        }
+        i = gt + 1;
+    }
+    None
 }
 
 fn find_first_xml_block(xml: &str, tag_name: &str) -> Option<String> {
@@ -668,16 +830,94 @@ fn extract_docx_paragraph_text(inner_xml: &str) -> String {
     out
 }
 
-fn extract_preserved_docx_non_text(inner_xml: &str) -> String {
-    let mut preserved = String::new();
-    for tag in ["w:drawing", "w:pict"] {
-        for (s, _, _, e) in find_leaf_xml_elements(inner_xml, tag, false) {
-            preserved.push_str("<w:r>");
-            preserved.push_str(&inner_xml[s..e]);
-            preserved.push_str("</w:r>");
+/// Extract top-level non-text OOXML blocks inside `xml[range_start..range_end]` in document order:
+/// - `<mc:AlternateContent>`, `<w:drawing>`, `<w:pict>` (run-wrapped; may contain nested
+///   `<w:txbxContent><w:p>...</w:p></w:txbxContent>` paragraphs, recursively extracted!)
+/// - `<w:txbxContent>` (direct container if not already wrapped in drawing/pict)
+/// - `<m:oMathPara>` and standalone `<m:oMath>` (Word native OMML math equations, kept as direct
+///   `<w:p>` children without double-extracting `<m:oMath>` inside `<m:oMathPara>`).
+fn extract_preserved_docx_blocks(
+    xml: &str,
+    range_start: usize,
+    range_end: usize,
+) -> Vec<DocxPreservedBlock> {
+    const SPECS: &[(&str, bool, bool)] = &[
+        // (tag_name, wrap_in_run, may_contain_nested_paragraphs)
+        ("mc:AlternateContent", true, true),
+        ("w:drawing", true, true),
+        ("w:pict", true, true),
+        ("w:txbxContent", false, true),
+        ("m:oMathPara", false, false),
+        ("m:oMath", false, false),
+    ];
+
+    let bytes = xml.as_bytes();
+    let mut blocks = Vec::new();
+    let mut i = range_start;
+    while i < range_end {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
         }
+        if xml[i..range_end].starts_with("<!--") {
+            i = xml[i + 4..range_end]
+                .find("-->")
+                .map_or(range_end, |r| i + 4 + r + 3);
+            continue;
+        }
+        if xml[i..range_end].starts_with("<![CDATA[") {
+            i = xml[i + 9..range_end]
+                .find("]]>")
+                .map_or(range_end, |r| i + 9 + r + 3);
+            continue;
+        }
+        let Some(gt) = find_tag_end(xml, i + 1) else {
+            break;
+        };
+        if gt >= range_end {
+            break;
+        }
+        let is_close = bytes.get(i + 1) == Some(&b'/');
+        if !is_close {
+            let mut matched: Option<(&str, bool, bool)> = None;
+            for &(tag_name, wrap_in_run, recurse_p) in SPECS {
+                let name_start = i + 1;
+                let name_end = name_start + tag_name.len();
+                if name_end <= gt
+                    && &bytes[name_start..name_end] == tag_name.as_bytes()
+                    && is_xml_tag_boundary(bytes.get(name_end).copied())
+                {
+                    matched = Some((tag_name, wrap_in_run, recurse_p));
+                    break;
+                }
+            }
+            if let Some((tag_name, wrap_in_run, recurse_p)) = matched {
+                let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
+                let elem_end = if self_closing {
+                    Some(gt + 1)
+                } else {
+                    find_balanced_element_end(&xml[..range_end], gt, tag_name)
+                };
+                if let Some(end) = elem_end {
+                    let child_paragraphs = if recurse_p && !self_closing {
+                        extract_docx_paragraphs(&xml[i..end])
+                    } else {
+                        Vec::new()
+                    };
+                    blocks.push(DocxPreservedBlock {
+                        start: i,
+                        end,
+                        wrap_in_run,
+                        child_paragraphs,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i = gt + 1;
     }
-    preserved
+    blocks
 }
 
 fn build_docx_run_xml(rpr_xml: &str, text: &str) -> String {
@@ -698,24 +938,137 @@ fn build_docx_run_xml(rpr_xml: &str, text: &str) -> String {
 
 fn extract_docx_paragraphs(xml: &str) -> Vec<DocxParagraphSpan> {
     let mut out = Vec::new();
-    for (elem_start, open_end, close_start, elem_end) in find_leaf_xml_elements(xml, "w:p", false) {
-        let inner = &xml[open_end..close_start];
-        let plain_text = extract_docx_paragraph_text(inner);
-        if plain_text.trim().is_empty() {
+    for (elem_start, open_end, close_start, elem_end) in find_top_level_xml_elements(xml, "w:p") {
+        let preserved_blocks = extract_preserved_docx_blocks(xml, open_end, close_start);
+        // Build outer paragraph inner XML with preserved subtrees (drawings/textboxes/equations)
+        // excluded so outer prose and run properties never mix with embedded textbox or OMML text.
+        let mut direct_inner = String::with_capacity(close_start - open_end);
+        let mut cur = open_end;
+        for pb in &preserved_blocks {
+            if pb.start > cur {
+                direct_inner.push_str(&xml[cur..pb.start]);
+            }
+            cur = pb.end;
+        }
+        if cur < close_start {
+            direct_inner.push_str(&xml[cur..close_start]);
+        }
+
+        let plain_raw = extract_docx_paragraph_text(&direct_inner);
+        let plain_text = (!plain_raw.trim().is_empty()).then_some(plain_raw);
+        let has_nested_translatable = preserved_blocks
+            .iter()
+            .any(|pb| !pb.child_paragraphs.is_empty());
+        if plain_text.is_none() && !has_nested_translatable {
             continue;
         }
-        let ppr_xml = find_first_xml_block(inner, "w:pPr").unwrap_or_default();
-        let first_rpr_xml = find_first_xml_block(inner, "w:rPr").unwrap_or_default();
-        let preserved_non_text_xml = extract_preserved_docx_non_text(inner);
+        let ppr_xml = find_first_xml_block(&direct_inner, "w:pPr").unwrap_or_default();
+        let first_rpr_xml = find_first_xml_block(&direct_inner, "w:rPr").unwrap_or_default();
         out.push(DocxParagraphSpan {
             elem_start,
             elem_end,
             ppr_xml,
             first_rpr_xml,
-            preserved_non_text_xml,
+            preserved_blocks,
             plain_text,
         });
     }
+    out
+}
+
+fn collect_docx_texts(spans: &[DocxParagraphSpan], out: &mut Vec<String>) {
+    for sp in spans {
+        if let Some(ref text) = sp.plain_text {
+            out.push(text.clone());
+        }
+        for pb in &sp.preserved_blocks {
+            collect_docx_texts(&pb.child_paragraphs, out);
+        }
+    }
+}
+
+fn rewrite_docx_xml_cursor(
+    xml: &str,
+    spans: &[DocxParagraphSpan],
+    translations: &[String],
+    idx: &mut usize,
+    mode: DocOutputMode,
+) -> String {
+    let mut out = String::with_capacity(xml.len() + xml.len() / 2);
+    let mut cursor = 0usize;
+    for span in spans {
+        out.push_str(&xml[cursor..span.elem_start]);
+        let outer_translated = span.plain_text.as_ref().map(|_| {
+            let t = translations[*idx].as_str();
+            *idx += 1;
+            t
+        });
+        let rewritten_blocks: Vec<String> = span
+            .preserved_blocks
+            .iter()
+            .map(|pb| {
+                let block_xml = &xml[pb.start..pb.end];
+                if pb.child_paragraphs.is_empty() {
+                    block_xml.to_string()
+                } else {
+                    rewrite_docx_xml_cursor(
+                        block_xml,
+                        &pb.child_paragraphs,
+                        translations,
+                        idx,
+                        mode,
+                    )
+                }
+            })
+            .collect();
+
+        let splice_original = || -> String {
+            let mut s = String::with_capacity(span.elem_end - span.elem_start + 64);
+            let mut pcur = span.elem_start;
+            for (pb, rb) in span.preserved_blocks.iter().zip(rewritten_blocks.iter()) {
+                s.push_str(&xml[pcur..pb.start]);
+                s.push_str(rb);
+                pcur = pb.end;
+            }
+            s.push_str(&xml[pcur..span.elem_end]);
+            s
+        };
+
+        match outer_translated {
+            None => {
+                // Container-only `<w:p>` (e.g. hosts a floating textbox with inner `<w:p>`s)
+                out.push_str(&splice_original());
+            }
+            Some(translated) => match mode {
+                DocOutputMode::TranslatedOnly => {
+                    out.push_str("<w:p>");
+                    out.push_str(&span.ppr_xml);
+                    for (pb, rb) in span.preserved_blocks.iter().zip(rewritten_blocks.iter()) {
+                        if pb.wrap_in_run {
+                            out.push_str("<w:r>");
+                            out.push_str(rb);
+                            out.push_str("</w:r>");
+                        } else {
+                            out.push_str(rb);
+                        }
+                    }
+                    out.push_str(&build_docx_run_xml(&span.first_rpr_xml, translated));
+                    out.push_str("</w:p>");
+                }
+                DocOutputMode::Bilingual => {
+                    out.push_str(&splice_original());
+                    if !translated.trim().is_empty() {
+                        out.push_str("<w:p>");
+                        out.push_str(&span.ppr_xml);
+                        out.push_str(&build_docx_run_xml(&span.first_rpr_xml, translated));
+                        out.push_str("</w:p>");
+                    }
+                }
+            },
+        }
+        cursor = span.elem_end;
+    }
+    out.push_str(&xml[cursor..]);
     out
 }
 
@@ -725,35 +1078,8 @@ fn rewrite_docx_xml(
     translations: &[String],
     mode: DocOutputMode,
 ) -> String {
-    let mut out = String::with_capacity(xml.len() + xml.len() / 2);
-    let mut cursor = 0usize;
-    for (span, translated) in spans.iter().zip(translations.iter()) {
-        out.push_str(&xml[cursor..span.elem_start]);
-        let trans_p = format!(
-            "<w:p>{}{}{}</w:p>",
-            span.ppr_xml,
-            if mode == DocOutputMode::TranslatedOnly {
-                span.preserved_non_text_xml.as_str()
-            } else {
-                ""
-            },
-            build_docx_run_xml(&span.first_rpr_xml, translated)
-        );
-        match mode {
-            DocOutputMode::TranslatedOnly => {
-                out.push_str(&trans_p);
-            }
-            DocOutputMode::Bilingual => {
-                out.push_str(&xml[span.elem_start..span.elem_end]);
-                if !translated.trim().is_empty() {
-                    out.push_str(&trans_p);
-                }
-            }
-        }
-        cursor = span.elem_end;
-    }
-    out.push_str(&xml[cursor..]);
-    out
+    let mut idx = 0usize;
+    rewrite_docx_xml_cursor(xml, spans, translations, &mut idx, mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,6 +1378,96 @@ fn rewrite_epub_xhtml(
     out
 }
 
+/// Extract tone preset guidance and/or custom user instructions from an effective prompt
+/// template by removing the default single-text skeleton and `{text}` / `{target_language}`
+/// placeholders. Returns `None` when the template is absent or equivalent to the default.
+pub fn extract_batch_style_guidance(
+    prompt_template: Option<&str>,
+    target_code: &str,
+) -> Option<String> {
+    let raw = prompt_template?.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let default_header = DEFAULT_PROMPT_TEMPLATE
+        .split("\n\n")
+        .next()
+        .unwrap_or(DEFAULT_PROMPT_TEMPLATE)
+        .trim();
+    let mut cleaned = trimmed
+        .replace(DEFAULT_PROMPT_TEMPLATE, "")
+        .replace(default_header, "");
+    let target_name = language_label(target_code)
+        .or_else(|| qwen_mt_language_name(target_code))
+        .unwrap_or(target_code);
+    cleaned = cleaned
+        .replace("{{", "\u{E000}")
+        .replace("}}", "\u{E001}")
+        .replace("{target_language}", target_name)
+        .replace("{text}", "")
+        .replace('\u{E000}', "{")
+        .replace('\u{E001}', "}");
+    let lines: Vec<String> = cleaned
+        .lines()
+        .map(|l| l.trim().trim_end_matches([':', '：']).trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    let bounded: String = joined.chars().take(800).collect();
+    let final_str = bounded.trim().to_string();
+    if final_str.is_empty() {
+        None
+    } else {
+        Some(final_str)
+    }
+}
+
+fn format_batch_extra_hints(
+    style_guidance: Option<&str>,
+    protected_cues: &[ProtectedText],
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    if let Some(style) = style_guidance.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!(
+            "Additional style / translation instructions (still strictly obey the numbered `[1]`..`[N]` output format):\n{style}"
+        ));
+    }
+    if let Some(example) = protected_cues
+        .iter()
+        .find_map(|p| p.literals.first().map(|l| l.marker.as_str()))
+    {
+        let mut hint = format!(
+            "正文中形如 {example} 的占位符分别代表词语。每个占位符必须原样输出一次，可随词序移动。"
+        );
+        let mut seen_meanings = std::collections::HashSet::new();
+        let mut meanings: Vec<String> = Vec::new();
+        let max_batch_terms = MAX_PROMPT_TERMS * 2;
+        for p in protected_cues {
+            for line in p.meaning_hints() {
+                if meanings.len() >= max_batch_terms {
+                    break;
+                }
+                if seen_meanings.insert(line.clone()) {
+                    meanings.push(line);
+                }
+            }
+            if meanings.len() >= max_batch_terms {
+                break;
+            }
+        }
+        if !meanings.is_empty() {
+            hint.push_str("\n参考占位符含义，仅用于理解正文。\n");
+            hint.push_str(&meanings.join("\n"));
+        }
+        sections.push(hint);
+    }
+    sections.join("\n")
+}
+
 /// Build a numbered sliding-window subtitle batch prompt with up to [`SUBTITLE_CONTEXT_WINDOW`]
 /// read-only preceding context entries (original + translated) to maintain cross-cue sentence
 /// continuity, tone, and terminology while forbidding index merging or omission.
@@ -1197,6 +1613,7 @@ pub fn translate_subtitle_items(
     let mut outputs = vec![String::new(); total];
     let mut done = 0usize;
     let mut context_history: Vec<(String, String)> = Vec::new();
+    let style_guidance = extract_batch_style_guidance(prompt_template, resolved_target);
 
     let mut cursor = 0usize;
     while cursor < total {
@@ -1229,11 +1646,30 @@ pub fn translate_subtitle_items(
         }
         let batch_end = scan;
 
-        // Protect glossary/literals for every cue in the batch so markers stay intact.
+        // Protect glossary/literals for every cue in the batch using a distinct per-cue
+        // placeholder prefix (`⟦BFTL1_1⟧`, `⟦BFTL2_1⟧`, ...) so markers and glossary hints
+        // never collide across lines inside the same batch prompt.
+        let mut batch_base = String::from("BFTL");
+        let mut batch_base_lower = String::from("bftl");
+        while batch_slots
+            .iter()
+            .any(|&slot| items[slot].to_lowercase().contains(&batch_base_lower))
+        {
+            batch_base.push('X');
+            batch_base_lower.push('x');
+        }
         let protected_cues: Vec<ProtectedText> = batch_slots
             .iter()
-            .map(|&slot| {
-                protect_literals(&RichText::plain(&items[slot]), glossary, resolved_target, true)
+            .enumerate()
+            .map(|(bi, &slot)| {
+                let cue_prefix = format!("{batch_base}{}_", bi + 1);
+                protect_literals_with_prefix(
+                    &RichText::plain(&items[slot]),
+                    glossary,
+                    resolved_target,
+                    true,
+                    &cue_prefix,
+                )
             })
             .collect();
 
@@ -1244,12 +1680,8 @@ pub fn translate_subtitle_items(
                 .iter()
                 .map(|p| p.content.text.clone())
                 .collect();
-            let extra_hints = protected_cues
-                .iter()
-                .map(|p| p.hint())
-                .filter(|h| !h.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join("\n");
+            let extra_hints =
+                format_batch_extra_hints(style_guidance.as_deref(), &protected_cues);
             let instruction = build_subtitle_batch_prompt(
                 &prompt_inputs,
                 &context_history,
@@ -1528,17 +1960,17 @@ pub fn translate_document_file(
             extra_parts.sort();
             xml_parts.extend(extra_parts);
 
-            let mut part_docs: Vec<(String, String, Vec<DocxParagraphSpan>)> = Vec::new();
+            let mut part_docs: Vec<(String, String, Vec<DocxParagraphSpan>, usize)> = Vec::new();
             let mut all_texts: Vec<String> = Vec::new();
             for part_name in xml_parts {
                 let xml = archive
                     .read_entry_utf8(&part_name)
                     .map_err(TranslationError::Other)?;
                 let spans = extract_docx_paragraphs(&xml);
-                for sp in &spans {
-                    all_texts.push(sp.plain_text.clone());
-                }
-                part_docs.push((part_name, xml, spans));
+                let before_len = all_texts.len();
+                collect_docx_texts(&spans, &mut all_texts);
+                let added = all_texts.len() - before_len;
+                part_docs.push((part_name, xml, spans, added));
             }
             if all_texts.is_empty() {
                 return Err(TranslationError::Other("DOCX 文档中未找到可翻译的正文段落。".into()));
@@ -1557,8 +1989,7 @@ pub fn translate_document_file(
             )?;
 
             let mut offset = 0usize;
-            for (part_name, xml, spans) in part_docs {
-                let n = spans.len();
+            for (part_name, xml, spans, n) in part_docs {
                 if n > 0 {
                     let slice = &translated_all[offset..offset + n];
                     let rewritten = rewrite_docx_xml(&xml, &spans, slice, mode);
@@ -2095,6 +2526,367 @@ End paragraph.
         )
         .expect_err("cancelled SRT translation must return Cancelled");
         assert!(cancel_err.is_cancelled());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subtitle_batch_uses_unique_cross_line_placeholders_and_injects_tone_and_custom_prompt() {
+        use crate::core::glossary::{Glossary, GlossaryEntry};
+        use crate::core::prompt::{compose_effective_prompt, TranslationTone};
+        use std::sync::{Arc, Mutex};
+
+        struct CaptureBatchEngine {
+            prompts: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl TranslationEngine for CaptureBatchEngine {
+            fn complete_instruction(
+                &self,
+                instruction: &str,
+                _temperature: f32,
+                cancel: Option<&AtomicBool>,
+                _on_partial: Option<&mut dyn FnMut(&str)>,
+            ) -> Result<String, TranslationError> {
+                check_cancelled(cancel)?;
+                self.prompts.lock().unwrap().push(instruction.to_string());
+                let body = instruction
+                    .split_once(SUBTITLE_PROMPT_SENTINEL)
+                    .map(|(_, b)| b)
+                    .unwrap_or("");
+                let mut out = String::new();
+                for line in body.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix('[') {
+                        if let Some((num_s, text)) = rest.split_once(']') {
+                            if let Ok(k) = num_s.parse::<usize>() {
+                                out.push_str(&format!("[{k}] 译:{}\n", text.trim()));
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        let glossary = Glossary {
+            entries: vec![
+                GlossaryEntry {
+                    source: "Bluefeather".into(),
+                    translation: "蓝羽".into(),
+                    target: "zh".into(),
+                },
+                GlossaryEntry {
+                    source: "TensorCore".into(),
+                    translation: "张量核心".into(),
+                    target: "zh".into(),
+                },
+            ],
+            protect_literals: true,
+        };
+        let custom = "请保持科幻电影台词节奏，面向{target_language}观众：\n{text}";
+        let effective = compose_effective_prompt(Some(custom), "academic");
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let engine = CaptureBatchEngine {
+            prompts: Arc::clone(&prompts),
+        };
+        let items = vec![
+            "Open Bluefeather and run `cargo test`.".to_string(),
+            "Enable TensorCore on https://example.com/docs.".to_string(),
+        ];
+
+        let out = translate_subtitle_items(
+            &items,
+            &engine,
+            "zh",
+            Some(&glossary),
+            effective.as_deref(),
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        assert_eq!(out.len(), 2);
+        assert!(out[0].contains("蓝羽") && out[0].contains("`cargo test`"), "{out:?}");
+        assert!(
+            out[1].contains("张量核心") && out[1].contains("https://example.com/docs"),
+            "{out:?}"
+        );
+
+        let seen = prompts.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let p = &seen[0];
+        // Distinct per-line placeholder prefixes prevent cross-line ⟦BFTL1⟧ collision
+        assert!(p.contains("⟦BFTL1_1⟧"), "missing line-1 placeholder:\n{p}");
+        assert!(p.contains("⟦BFTL2_1⟧"), "missing line-2 placeholder:\n{p}");
+        assert!(!p.contains("⟦BFTL1⟧"), "must not emit ambiguous shared ⟦BFTL1⟧:\n{p}");
+        assert!(
+            p.contains("⟦BFTL1_1⟧ 表示 \"Bluefeather\"")
+                && p.contains("⟦BFTL2_1⟧ 表示 \"TensorCore\""),
+            "batch hints must unambiguously map each cue's marker:\n{p}"
+        );
+        // Header rule should only be emitted once per batch
+        assert_eq!(
+            p.matches("每个占位符必须原样输出一次").count(),
+            1,
+            "placeholder rule header must not repeat per cue:\n{p}"
+        );
+        // Both academic tone guidance and custom prompt instructions must be injected
+        assert!(
+            p.contains(TranslationTone::Academic.guidance().unwrap()),
+            "academic tone guidance missing from batch prompt:\n{p}"
+        );
+        assert!(
+            p.contains("请保持科幻电影台词节奏，面向简体中文观众"),
+            "custom prompt instructions missing from batch prompt:\n{p}"
+        );
+        assert!(!p.contains("{text}"), "raw {{text}} placeholder leaked:\n{p}");
+        assert!(
+            !p.contains("{target_language}"),
+            "raw {{target_language}} placeholder leaked:\n{p}"
+        );
+
+        // Default prompt template without tone should produce no redundant style guidance
+        assert_eq!(
+            extract_batch_style_guidance(Some(DEFAULT_PROMPT_TEMPLATE), "zh"),
+            None
+        );
+    }
+
+    #[test]
+    fn docx_preserves_native_omml_math_and_translates_outer_plus_nested_textbox_paragraphs() {
+        let dir = std::env::temp_dir().join(format!(
+            "bf-docx-math-txbx-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let docx_in = dir.join("paper.docx");
+        let docx_pure = dir.join("paper.zh.docx");
+        let docx_bi = dir.join("paper.zh.bilingual.docx");
+
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <w:p><w:pPr><w:pStyle w:val="Normal"/></w:pPr><w:r><w:t>Inline formula </w:t></w:r><m:oMath><m:r><m:t>x+y=z</m:t></m:r></m:oMath><w:r><w:t> holds.</w:t></w:r></w:p>
+    <w:p><m:oMathPara><m:oMath><m:r><m:t>E=mc^2</m:t></m:r></m:oMath></m:oMathPara><w:r><w:t>Display equation caption.</w:t></w:r></w:p>
+    <w:p><w:pPr><w:pStyle w:val="Body"/></w:pPr><w:r><w:rPr><w:b/></w:rPr><w:t>Outer paragraph with box.</w:t></w:r><w:r><w:drawing><wp:anchor><wps:txbx><w:txbxContent><w:p><w:r><w:t>Textbox line one</w:t></w:r></w:p><w:p><w:r><w:t>Textbox line two</w:t></w:r></w:p></w:txbxContent></wps:txbx></wp:anchor></w:drawing></w:r></w:p>
+    <w:p><w:r><w:drawing><wp:anchor><wps:txbx><w:txbxContent><w:p><w:r><w:t>Box only paragraph</w:t></w:r></w:p></w:txbxContent></wps:txbx></wp:anchor></w:drawing></w:r></w:p>
+  </w:body>
+</w:document>"#;
+
+        let mut zip = ZipArchive::new();
+        zip.set_entry_stored("[Content_Types].xml", b"<Types/>".to_vec())
+            .unwrap();
+        zip.set_entry_stored("word/document.xml", doc_xml.as_bytes().to_vec())
+            .unwrap();
+        fs::write(&docx_in, zip.to_zip_bytes(false).unwrap()).unwrap();
+
+        struct PrefixEngine;
+        impl TranslationEngine for PrefixEngine {
+            fn complete_instruction(
+                &self,
+                instruction: &str,
+                _temperature: f32,
+                cancel: Option<&AtomicBool>,
+                _on_partial: Option<&mut dyn FnMut(&str)>,
+            ) -> Result<String, TranslationError> {
+                check_cancelled(cancel)?;
+                let body = instruction
+                    .split_once(SUBTITLE_PROMPT_SENTINEL)
+                    .map(|(_, b)| b)
+                    .unwrap_or("");
+                let mut out = String::new();
+                for line in body.lines() {
+                    if let Some(rest) = line.trim().strip_prefix('[') {
+                        if let Some((k, txt)) = rest.split_once(']') {
+                            out.push_str(&format!("[{k}] 译:{}\n", txt.trim()));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn translate_plain(
+                &self,
+                text: &str,
+                _target: &str,
+                _template: Option<&str>,
+                _hints: &str,
+                cancel: Option<&AtomicBool>,
+                _on_partial: Option<&mut dyn FnMut(&str)>,
+            ) -> Result<String, TranslationError> {
+                check_cancelled(cancel)?;
+                Ok(format!("译:{}", text.trim()))
+            }
+        }
+
+        // 1. TranslatedOnly mode
+        let count = translate_document_file(
+            &docx_in,
+            &docx_pure,
+            DocOutputMode::TranslatedOnly,
+            &PrefixEngine,
+            "zh",
+            None,
+            None,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        // 6 translatable paragraphs: inline-math p, display-math p, outer p, 2 inner box p's, 1 box-only inner p
+        assert_eq!(count, 6);
+
+        let pure_zip = ZipArchive::from_bytes(&fs::read(&docx_pure).unwrap()).unwrap();
+        let pure_xml = pure_zip.read_entry_utf8("word/document.xml").unwrap();
+        // Native OMML math preserved intact, never wrapped in <w:r>, and never duplicated
+        assert!(
+            pure_xml.contains("<m:oMath><m:r><m:t>x+y=z</m:t></m:r></m:oMath>"),
+            "inline m:oMath lost:\n{pure_xml}"
+        );
+        assert!(
+            !pure_xml.contains("<w:r><m:oMath"),
+            "m:oMath must stay direct child of w:p, not inside w:r:\n{pure_xml}"
+        );
+        assert_eq!(
+            pure_xml.matches("<m:oMathPara>").count(),
+            1,
+            "m:oMathPara missing or duplicated:\n{pure_xml}"
+        );
+        assert_eq!(
+            pure_xml.matches("E=mc^2").count(),
+            1,
+            "m:oMath inside m:oMathPara must not be duplicated:\n{pure_xml}"
+        );
+        // BOTH outer paragraph AND inner textbox paragraphs translated!
+        assert!(pure_xml.contains("译:Outer paragraph with box."), "{pure_xml}");
+        assert!(pure_xml.contains("译:Textbox line one"), "{pure_xml}");
+        assert!(pure_xml.contains("译:Textbox line two"), "{pure_xml}");
+        assert!(pure_xml.contains("译:Box only paragraph"), "{pure_xml}");
+        assert!(pure_xml.contains("<w:rPr><w:b/></w:rPr>"), "{pure_xml}");
+
+        // 2. Bilingual mode keeps original + translation for outer AND inner textbox without duplicating drawing
+        translate_document_file(
+            &docx_in,
+            &docx_bi,
+            DocOutputMode::Bilingual,
+            &PrefixEngine,
+            "zh",
+            None,
+            None,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let bi_zip = ZipArchive::from_bytes(&fs::read(&docx_bi).unwrap()).unwrap();
+        let bi_xml = bi_zip.read_entry_utf8("word/document.xml").unwrap();
+        assert_eq!(bi_xml.matches("<w:drawing>").count(), 2, "drawings must not duplicate:\n{bi_xml}");
+        assert!(bi_xml.contains("<w:t>Outer paragraph with box.</w:t>"), "{bi_xml}");
+        assert!(bi_xml.contains("译:Outer paragraph with box."), "{bi_xml}");
+        assert!(bi_xml.contains("<w:t>Textbox line one</w:t>"), "{bi_xml}");
+        assert!(bi_xml.contains("译:Textbox line one"), "{bi_xml}");
+        assert!(bi_xml.contains("<m:oMath><m:r><m:t>x+y=z</m:t></m:r></m:oMath>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ass_single_cue_fallback_and_glossary_protect_inline_override_tags_even_when_model_drops_markers() {
+        // Mock engine that ALWAYS drops `⟦...⟧` markers in batch and single-cue attempts,
+        // forcing `translate_rich` -> `ProtectedText::translate_fallback` (with `glossary: None`)!
+        struct MarkerDroppingEngine;
+        impl TranslationEngine for MarkerDroppingEngine {
+            fn complete_instruction(
+                &self,
+                instruction: &str,
+                _temperature: f32,
+                cancel: Option<&AtomicBool>,
+                _on_partial: Option<&mut dyn FnMut(&str)>,
+            ) -> Result<String, TranslationError> {
+                check_cancelled(cancel)?;
+                if let Some((_, body)) = instruction.split_once(SUBTITLE_PROMPT_SENTINEL) {
+                    // Simulate LLM accidentally deleting placeholders in batch output
+                    let mut out = String::new();
+                    for line in body.lines() {
+                        if let Some(rest) = line.trim().strip_prefix('[') {
+                            if let Some((k, txt)) = rest.split_once(']') {
+                                let dropped = txt.replace(['⟦', '⟧'], "");
+                                out.push_str(&format!("[{k}] 丢标记:{}\n", dropped.trim()));
+                            }
+                        }
+                    }
+                    return Ok(out);
+                }
+                // Single-cue call: if prompt contains a protected marker, drop it to trigger
+                // `ProtectedText::translate_fallback`; on plain prose chunks, translate cleanly.
+                let text = instruction.rsplit("\n\n").next().unwrap_or(instruction).trim();
+                if text.contains("⟦") {
+                    Ok("丢标记整句".to_string())
+                } else {
+                    Ok(format!("译[{text}]"))
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "bf-ass-fallback-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ass_in = dir.join("ep.ass");
+        let ass_out = dir.join("ep.zh.ass");
+
+        let sample = "\
+[Script Info]
+Title: Test
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\an8}Hello {\\i1}brave{\\i0} world
+Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Line one\\NLine two
+";
+        fs::write(&ass_in, sample).unwrap();
+
+        translate_document_file(
+            &ass_in,
+            &ass_out,
+            DocOutputMode::TranslatedOnly,
+            &MarkerDroppingEngine,
+            "zh",
+            None, // Even with NO glossary, `⟦ASSk⟧` must still be protected!
+            None,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        let rendered = fs::read_to_string(&ass_out).unwrap();
+        let parsed = parse_ass(&rendered).unwrap();
+        assert_eq!(parsed.dialogues.len(), 2);
+        assert!(
+            parsed.dialogues[0].text.starts_with("{\\an8}")
+                && parsed.dialogues[0].text.contains("{\\i1}")
+                && parsed.dialogues[0].text.contains("{\\i0}")
+                && parsed.dialogues[0].text.contains("译[brave]"),
+            "ASS inline override tags lost on fallback: {:?}",
+            parsed.dialogues[0].text
+        );
+        assert!(
+            parsed.dialogues[1].text.contains("\\N")
+                && parsed.dialogues[1].text.contains("译[Line one]")
+                && parsed.dialogues[1].text.contains("译[Line two]"),
+            "ASS \\N newline lost on fallback: {:?}",
+            parsed.dialogues[1].text
+        );
+        assert!(!rendered.contains("⟦ASS"), "raw ASS marker leaked:\n{rendered}");
+        assert!(!rendered.contains("⟦BFTL"), "raw BFTL marker leaked:\n{rendered}");
 
         let _ = fs::remove_dir_all(&dir);
     }

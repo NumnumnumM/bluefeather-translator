@@ -24,6 +24,7 @@ const ZIP_METHOD_DEFLATE: u16 = 8;
 const SIG_LOCAL_HEADER: u32 = 0x0403_4B50;
 const SIG_CENTRAL_DIR: u32 = 0x0201_4B50;
 const SIG_EOCD: u32 = 0x0605_4B50;
+const FLAG_DATA_DESCRIPTOR: u16 = 0x0008;
 const FLAG_UTF8: u16 = 0x0800;
 
 // ---------------------------------------------------------------------------
@@ -413,7 +414,7 @@ fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
 pub fn validate_zip_entry_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 1024
-        || name.contains('\0')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7F)
         || name.starts_with('/')
         || name.starts_with('\\')
         || name.contains('\\')
@@ -426,6 +427,28 @@ pub fn validate_zip_entry_name(name: &str) -> Result<(), String> {
     for part in name.split('/') {
         if part == ".." {
             return Err(format!("ZIP 条目路径存在目录穿越风险：{name:?}"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate raw central-directory filename bytes (including legacy non-UTF-8 OEM/GBK paths)
+/// against NUL/control bytes, leading path separators, drive letters, and `..` traversal segments.
+fn validate_zip_entry_raw_bytes(raw: &[u8]) -> Result<(), String> {
+    if raw.is_empty()
+        || raw.len() > 1024
+        || raw.iter().any(|&b| b < 0x20 || b == 0x7F)
+        || raw[0] == b'/'
+        || raw[0] == b'\\'
+    {
+        return Err("ZIP 包含不安全的原始条目路径字节。".into());
+    }
+    if raw.get(1) == Some(&b':') {
+        return Err("ZIP 原始条目路径不得包含驱动器盘符。".into());
+    }
+    for seg in raw.split(|&b| b == b'/' || b == b'\\') {
+        if seg == b".." {
+            return Err("ZIP 原始条目路径存在目录穿越风险。".into());
         }
     }
     Ok(())
@@ -495,6 +518,9 @@ fn hex_nibble(b: u8) -> Option<u8> {
 #[derive(Debug, Clone)]
 pub struct ZipEntry {
     pub name: String,
+    /// Original central-directory filename bytes preserved verbatim for lossless repacking
+    /// (including legacy non-UTF-8 / GBK attachment filenames).
+    pub raw_name: Vec<u8>,
     pub method: u16,
     pub flags: u16,
     pub crc32: u32,
@@ -562,6 +588,7 @@ impl ZipArchive {
 
         let mut entries = Vec::with_capacity(total_entries);
         let mut index = HashMap::with_capacity(total_entries);
+        let mut seen_raw_names = std::collections::HashSet::with_capacity(total_entries);
         let mut total_uncompressed: usize = 0;
         let mut cursor = cd_offset;
 
@@ -590,9 +617,38 @@ impl ZipArchive {
                 .checked_add(name_len)
                 .filter(|&e| e <= cd_end)
                 .ok_or_else(|| "ZIP 条目文件名长度越界。".to_string())?;
-            let name = String::from_utf8(data[name_start..name_end].to_vec())
-                .map_err(|_| "ZIP 条目文件名不是有效的 UTF-8 编码。".to_string())?;
-            validate_zip_entry_name(&name)?;
+            let raw_name = data[name_start..name_end].to_vec();
+            validate_zip_entry_raw_bytes(&raw_name)?;
+            let mut name = match String::from_utf8(raw_name.clone()) {
+                Ok(utf8) => {
+                    validate_zip_entry_name(&utf8)?;
+                    utf8
+                }
+                Err(_) if (flags & FLAG_UTF8) == 0 => {
+                    let lossy = String::from_utf8_lossy(&raw_name).into_owned();
+                    // Allow legacy non-UTF-8 (e.g. GBK) attachment filenames after raw & logical checks
+                    if lossy.is_empty()
+                        || lossy.starts_with('/')
+                        || lossy.starts_with('\\')
+                        || lossy.as_bytes().get(1) == Some(&b':')
+                        || lossy.split('/').any(|p| p == "..")
+                    {
+                        return Err(format!("ZIP 包含不安全的条目路径：{lossy:?}"));
+                    }
+                    lossy
+                }
+                Err(_) => {
+                    return Err("ZIP 条目文件名不是有效的 UTF-8 编码。".to_string());
+                }
+            };
+            if !seen_raw_names.insert(raw_name.clone()) {
+                return Err(format!("ZIP 容器包含重复条目路径：{name}"));
+            }
+            if index.contains_key(&name) {
+                // Two distinct legacy non-UTF-8 filenames mapped to the same U+FFFD lossy string:
+                // disambiguate the logical map key while preserving exact `raw_name` bytes on write.
+                name = format!("{name}#raw{:08x}", crc32(&raw_name));
+            }
 
             cursor = name_end
                 .checked_add(extra_len)
@@ -637,8 +693,9 @@ impl ZipArchive {
             }
             entries.push(ZipEntry {
                 name,
+                raw_name,
                 method,
-                flags: flags & FLAG_UTF8,
+                flags: flags & !FLAG_DATA_DESCRIPTOR,
                 crc32: entry_crc,
                 uncompressed_size: uncomp_size as u32,
                 compressed_data: data[data_start..data_end].to_vec(),
@@ -650,6 +707,10 @@ impl ZipArchive {
 
     pub fn entry_names(&self) -> Vec<&str> {
         self.entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    pub fn entry_raw_names(&self) -> Vec<&[u8]> {
+        self.entries.iter().map(|e| e.raw_name.as_slice()).collect()
     }
 
     pub fn contains(&self, name: &str) -> bool {
@@ -713,6 +774,7 @@ impl ZipArchive {
         }
         let entry = ZipEntry {
             name: name.to_string(),
+            raw_name: name.as_bytes().to_vec(),
             method: ZIP_METHOD_STORE,
             flags: if name.is_ascii() { 0 } else { FLAG_UTF8 },
             crc32: crc32(&data),
@@ -757,7 +819,11 @@ impl ZipArchive {
                 (e.method, e.flags, e.compressed_data.clone())
             };
 
-            let name_bytes = e.name.as_bytes();
+            let name_bytes = if e.raw_name.is_empty() {
+                e.name.as_bytes()
+            } else {
+                e.raw_name.as_slice()
+            };
             let local_offset = out.len() as u32;
             let comp_len = payload.len() as u32;
             let uncomp_len = e.uncompressed_size;
@@ -871,6 +937,7 @@ mod tests {
         let mut zip = ZipArchive::new();
         zip.entries.push(ZipEntry {
             name: "word/document.xml".into(),
+            raw_name: b"word/document.xml".to_vec(),
             method: ZIP_METHOD_DEFLATE,
             flags: 0,
             crc32: crc32(expected_xml.as_bytes()),
@@ -943,5 +1010,80 @@ mod tests {
             reopened.read_entry_utf8("mimetype").unwrap(),
             "application/epub+zip"
         );
+    }
+
+    #[test]
+    fn legacy_non_utf8_gbk_entry_names_roundtrip_losslessly_and_reject_traversal() {
+        // GBK bytes for "word/media/文件1.png" (CE C4 BC FE) and "word/media/测试1.png" (B2 E2 CA D4)
+        // — both are invalid UTF-8 and collide to the exact same lossy replacement string if unguarded.
+        let gbk_img_1: Vec<u8> = b"word/media/\xCE\xC4\xBC\xFE1.png".to_vec();
+        let gbk_img_2: Vec<u8> = b"word/media/\xB2\xE2\xCA\xD41.png".to_vec();
+        assert!(std::str::from_utf8(&gbk_img_1).is_err());
+        assert!(std::str::from_utf8(&gbk_img_2).is_err());
+
+        let mut zip = ZipArchive::new();
+        zip.set_entry_stored("word/document.xml", b"<w:document/>".to_vec())
+            .unwrap();
+        let img1_data = b"\x89PNG_GBK_IMG_1".to_vec();
+        let img2_data = b"\x89PNG_GBK_IMG_2".to_vec();
+        zip.entries.push(ZipEntry {
+            name: String::from_utf8_lossy(&gbk_img_1).into_owned(),
+            raw_name: gbk_img_1.clone(),
+            method: ZIP_METHOD_STORE,
+            flags: 0, // Legacy non-UTF-8 (FLAG_UTF8 = 0)
+            crc32: crc32(&img1_data),
+            uncompressed_size: img1_data.len() as u32,
+            compressed_data: img1_data.clone(),
+        });
+        zip.entries.push(ZipEntry {
+            name: format!("{}#2", String::from_utf8_lossy(&gbk_img_2)),
+            raw_name: gbk_img_2.clone(),
+            method: ZIP_METHOD_STORE,
+            flags: 0,
+            crc32: crc32(&img2_data),
+            uncompressed_size: img2_data.len() as u32,
+            compressed_data: img2_data.clone(),
+        });
+
+        let raw_zip = zip.to_zip_bytes(false).unwrap();
+        let mut reopened = ZipArchive::from_bytes(&raw_zip).expect("must accept legacy GBK ZIP");
+        assert_eq!(reopened.entry_raw_names().len(), 3);
+        assert!(reopened.entry_raw_names().contains(&gbk_img_1.as_slice()));
+        assert!(reopened.entry_raw_names().contains(&gbk_img_2.as_slice()));
+
+        // Modify XML and repack -> both GBK attachment filenames and payloads stay bit-for-bit intact
+        reopened
+            .set_entry_stored("word/document.xml", b"<w:document>updated</w:document>".to_vec())
+            .unwrap();
+        let repacked = reopened.to_zip_bytes(false).unwrap();
+        let final_zip = ZipArchive::from_bytes(&repacked).expect("repacked GBK ZIP opens cleanly");
+        assert_eq!(
+            final_zip.read_entry_utf8("word/document.xml").unwrap(),
+            "<w:document>updated</w:document>"
+        );
+        let raw_names = final_zip.entry_raw_names();
+        assert!(raw_names.contains(&gbk_img_1.as_slice()));
+        assert!(raw_names.contains(&gbk_img_2.as_slice()));
+        // Verify preserved non-UTF-8 flag (bit 11 still 0) and exact payload bytes
+        let e1 = final_zip
+            .entries
+            .iter()
+            .find(|e| e.raw_name == gbk_img_1)
+            .unwrap();
+        assert_eq!(e1.flags & FLAG_UTF8, 0);
+        assert_eq!(final_zip.read_entry(&e1.name).unwrap(), img1_data);
+        let e2 = final_zip
+            .entries
+            .iter()
+            .find(|e| e.raw_name == gbk_img_2)
+            .unwrap();
+        assert_eq!(e2.flags & FLAG_UTF8, 0);
+        assert_eq!(final_zip.read_entry(&e2.name).unwrap(), img2_data);
+
+        // Security: non-UTF-8 entries with `..` traversal or control chars MUST still be rejected
+        assert!(validate_zip_entry_raw_bytes(b"word/../../\xCD\xBC.png").is_err());
+        assert!(validate_zip_entry_raw_bytes(b"word/\x07\xCD\xBC.png").is_err());
+        assert!(validate_zip_entry_raw_bytes(b"/\xCD\xBC.png").is_err());
+        assert!(validate_zip_entry_name("bad\x01name.txt").is_err());
     }
 }

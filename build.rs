@@ -265,11 +265,11 @@ fn build_version_info() -> Vec<u8> {
     let pairs = [
         ("CompanyName", "Bluefeather Translator"),
         ("FileDescription", "蓝羽翻译"),
-        ("FileVersion", "2.7.0.0"),
+        ("FileVersion", "2.7.1.0"),
         ("InternalName", "Bluefeather-Translator"),
         ("OriginalFilename", "Bluefeather-Translator.exe"),
         ("ProductName", "蓝羽翻译"),
-        ("ProductVersion", "2.7.0"),
+        ("ProductVersion", "2.7.1"),
     ];
     let strings: Vec<Vec<u8>> = pairs
         .iter()

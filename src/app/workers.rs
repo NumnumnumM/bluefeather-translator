@@ -130,6 +130,7 @@ impl UiaWorker {
                             }
                             let mut found: Option<RichText> = None;
                             let mut is_password = false;
+                            let mut suppress_drag_ocr = false;
                             let mut from_clipboard = false;
 
                             // Brief settle window so target app finishes updating UIA selection range
@@ -141,6 +142,7 @@ impl UiaWorker {
                                 let out = reader.read_with_status(hwnd, x, y, false);
                                 found = out.text;
                                 is_password = out.is_password;
+                                suppress_drag_ocr |= out.suppress_drag_ocr;
                                 if found.is_none() && !is_password {
                                     thread::sleep(Duration::from_millis(55));
                                     if *serial_bg.lock().unwrap_or_else(|e| e.into_inner())
@@ -151,6 +153,7 @@ impl UiaWorker {
                                     let out2 = reader.read_with_status(hwnd, x, y, false);
                                     found = out2.text;
                                     is_password = out2.is_password;
+                                    suppress_drag_ocr |= out2.suppress_drag_ocr;
                                 }
                             }
                             if *serial_bg.lock().unwrap_or_else(|e| e.into_inner()) != serial {
@@ -179,8 +182,13 @@ impl UiaWorker {
                             }
 
                             // Drag-rect OCR fallback badge when both UIA & clipboard returned empty
-                            // on a significant stationary drag area (e.g., scanned PDF / image text).
-                            let ocr_rect = if found.is_none() && !is_password && drag_ocr_allowed {
+                            // on a significant stationary drag area (e.g., scanned PDF / image text),
+                            // while suppressing non-text UI chrome (scrollbars, sliders, tabs, etc.).
+                            let ocr_rect = if found.is_none()
+                                && !is_password
+                                && !suppress_drag_ocr
+                                && drag_ocr_allowed
+                            {
                                 drag_rect.and_then(|raw_rect| {
                                     let cx = (raw_rect.left + raw_rect.right) / 2;
                                     let cy = (raw_rect.top + raw_rect.bottom) / 2;

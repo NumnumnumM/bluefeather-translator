@@ -728,6 +728,36 @@ fn reserve_range(
     }
 }
 
+/// Scan internal pre-masked ASS/SSA override placeholders (`⟦ASS1⟧`..`⟦ASS999⟧`) so both
+/// batched subtitle translation and single-cue `translate_rich` fallback keep inline `{\...}`
+/// tags and `\N` escapes 100% protected even when no user glossary is configured.
+fn scan_premasked_ass_tokens(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let open = "⟦ASS";
+    let close = '⟧';
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find(open) {
+        let start = search + rel;
+        let digits_start = start + open.len();
+        let rest = &text[digits_start..];
+        if let Some(close_rel) = rest.find(close) {
+            let digits = &rest[..close_rel];
+            if !digits.is_empty()
+                && digits.len() <= 3
+                && !digits.starts_with('0')
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                let end = digits_start + close_rel + close.len_utf8();
+                out.push((start, end));
+                search = end;
+                continue;
+            }
+        }
+        search = start + open.len();
+    }
+    out
+}
+
 fn select_ranges(
     text: &str,
     lower_text: &str,
@@ -737,6 +767,10 @@ fn select_ranges(
 ) -> Vec<(usize, usize, String)> {
     let mut ranges: Vec<(usize, usize, String)> = Vec::new();
     let mut occupied = vec![false; text.len()];
+
+    for (s, e) in scan_premasked_ass_tokens(text) {
+        reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+    }
 
     let protect = glossary.is_some_and(|g| g.protect_literals);
     if protect {
@@ -888,16 +922,8 @@ impl ProtectedText {
             .any(|c| c.is_alphabetic())
     }
 
-    pub fn hint(&self) -> String {
-        if self.literals.is_empty() {
-            return String::new();
-        }
-        let example = &self.literals[0].marker;
-        let mut hint = format!(
-            "正文中形如 {example} 的占位符分别代表词语。每个占位符必须原样输出一次，可随词序移动。\n"
-        );
-        let meanings: Vec<String> = self
-            .literals
+    pub fn meaning_hints(&self) -> Vec<String> {
+        self.literals
             .iter()
             .filter(|l| !l.translation.is_empty())
             .take(MAX_PROMPT_TERMS)
@@ -906,7 +932,18 @@ impl ProtectedText {
                     .unwrap_or_default();
                 format!("{} 表示 {}", l.marker, quoted)
             })
-            .collect();
+            .collect()
+    }
+
+    pub fn hint(&self) -> String {
+        if self.literals.is_empty() {
+            return String::new();
+        }
+        let example = &self.literals[0].marker;
+        let mut hint = format!(
+            "正文中形如 {example} 的占位符分别代表词语。每个占位符必须原样输出一次，可随词序移动。\n"
+        );
+        let meanings = self.meaning_hints();
         if !meanings.is_empty() {
             hint.push_str("参考占位符含义，仅用于理解正文。\n");
             hint.push_str(&meanings.join("\n"));
@@ -1111,13 +1148,42 @@ pub fn protect_literals(
     target: &str,
     include_translations: bool,
 ) -> ProtectedText {
+    protect_literals_with_prefix(content, glossary, target, include_translations, "BFTL")
+}
+
+/// Protect glossary terms and technical literals using a caller-supplied placeholder prefix
+/// seed (e.g. `"BFTL1_"` -> `⟦BFTL1_1⟧`, `⟦BFTL1_2⟧`). Guarantees non-collision with the
+/// source text and keeps numbered batch prompts unambiguous across multiple lines.
+pub fn protect_literals_with_prefix(
+    content: &RichText,
+    glossary: Option<&Glossary>,
+    target: &str,
+    include_translations: bool,
+    base_prefix: &str,
+) -> ProtectedText {
     let lowered = content.text.to_lowercase();
     let ranges = select_ranges(&content.text, &lowered, glossary, target, include_translations);
-    let mut prefix = String::from("BFTL");
-    let mut prefix_lower = String::from("bftl");
+    let mut prefix = if !base_prefix.is_empty()
+        && base_prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        let mut p = base_prefix.to_string();
+        if p.as_bytes().last().is_some_and(u8::is_ascii_digit) {
+            p.push('_');
+        }
+        p
+    } else {
+        String::from("BFTL")
+    };
+    let mut prefix_lower = prefix.to_lowercase();
     while lowered.contains(&prefix_lower) {
-        prefix.push('X');
-        prefix_lower.push('x');
+        if prefix.ends_with('_') {
+            prefix.insert(prefix.len() - 1, 'X');
+        } else {
+            prefix.push('X');
+        }
+        prefix_lower = prefix.to_lowercase();
     }
     if ranges.is_empty() {
         return ProtectedText {

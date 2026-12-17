@@ -17,8 +17,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowRect,
-    GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    CallNextHookEx, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetParent,
+    GetWindowRect, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
     UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
     SM_CXDOUBLECLK, SM_CXDRAG, SM_CYDOUBLECLK, SM_CYDRAG, WH_MOUSE_LL, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
@@ -105,6 +105,81 @@ pub fn normalize_drag_rect(start_x: i32, start_y: i32, end_x: i32, end_y: i32) -
 pub const DRAG_OCR_MIN_WIDTH_LOGICAL: i32 = 24;
 /// Minimum logical height (at 96 DPI) for a drag selection to qualify for Drag-Rect OCR badge.
 pub const DRAG_OCR_MIN_HEIGHT_LOGICAL: i32 = 12;
+
+/// Returns `true` when the target window or hit child window class belongs to the Windows
+/// desktop, taskbar shell, or Explorer file-selection view where lasso drags should never
+/// trigger the Drag-OCR translation badge.
+pub fn is_drag_ocr_excluded_window_class(
+    target_class: &str,
+    hit_class: &str,
+    process_name: &str,
+) -> bool {
+    const ALWAYS_EXCLUDED: &[&str] = &[
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "NotifyIconOverflowWindow",
+        "CabinetWClass",
+        "ExploreWClass",
+        "SHELLDLL_DefView",
+    ];
+    const EXPLORER_VIEW_CLASSES: &[&str] = &[
+        "SysListView32",
+        "DirectUIHWND",
+        "UIItemsView",
+        "SysTreeView32",
+        "DesktopWindowXamlSource",
+        "Windows.UI.Composition.DesktopWindowContentBridge",
+    ];
+    let is_in = |cls: &str, list: &[&str]| {
+        !cls.is_empty() && list.iter().any(|&c| cls.eq_ignore_ascii_case(c))
+    };
+    if is_in(target_class, ALWAYS_EXCLUDED) || is_in(hit_class, ALWAYS_EXCLUDED) {
+        return true;
+    }
+    if process_name.eq_ignore_ascii_case("explorer.exe")
+        && (is_in(target_class, EXPLORER_VIEW_CLASSES) || is_in(hit_class, EXPLORER_VIEW_CLASSES))
+    {
+        return true;
+    }
+    false
+}
+
+fn hwnd_class_name(hwnd: HWND) -> String {
+    if hwnd.0.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        String::new()
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+}
+
+/// Inspect both the target top-level window and the child window (plus its immediate parent)
+/// under `pt` to suppress Drag-OCR badges on Desktop, Taskbar, and Explorer file views.
+pub fn is_drag_ocr_excluded_target(target_hwnd: HWND, pt: POINT, process_name: &str) -> bool {
+    let target_cls = hwnd_class_name(target_hwnd);
+    let hit_hwnd = unsafe { WindowFromPoint(pt) };
+    let hit_cls = hwnd_class_name(hit_hwnd);
+    if is_drag_ocr_excluded_window_class(&target_cls, &hit_cls, process_name) {
+        return true;
+    }
+    if !hit_hwnd.0.is_null() {
+        if let Ok(parent) = unsafe { GetParent(hit_hwnd) } {
+            if !parent.0.is_null() {
+                let parent_cls = hwnd_class_name(parent);
+                if is_drag_ocr_excluded_window_class(&target_cls, &parent_cls, process_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
 /// Validate whether a raw screen drag rectangle meets text-line dimensions for one-click
 /// in-memory OCR translation (rejecting tiny accidental slips and huge full-desktop lassos),
@@ -949,5 +1024,25 @@ mod tests {
         .expect("edge drag should clamp instead of failing");
         assert_eq!(edge.left, 0);
         assert_eq!(edge.top, 0);
+    }
+
+    #[test]
+    fn drag_ocr_window_class_filter_blocks_desktop_taskbar_and_explorer_views_but_allows_readers() {
+        // Desktop & taskbar shell lassos must be excluded
+        assert!(is_drag_ocr_excluded_window_class("Progman", "SysListView32", "explorer.exe"));
+        assert!(is_drag_ocr_excluded_window_class("WorkerW", "SHELLDLL_DefView", "explorer.exe"));
+        assert!(is_drag_ocr_excluded_window_class("Shell_TrayWnd", "MSTaskListWClass", "explorer.exe"));
+        assert!(is_drag_ocr_excluded_window_class("Shell_SecondaryTrayWnd", "", "explorer.exe"));
+
+        // File Explorer windows and file views must be excluded
+        assert!(is_drag_ocr_excluded_window_class("CabinetWClass", "DirectUIHWND", "explorer.exe"));
+        assert!(is_drag_ocr_excluded_window_class("ExploreWClass", "SysListView32", "explorer.exe"));
+        assert!(is_drag_ocr_excluded_window_class("#32770", "SHELLDLL_DefView", "notepad.exe"));
+        assert!(is_drag_ocr_excluded_window_class("ApplicationFrameWindow", "SysListView32", "explorer.exe"));
+
+        // Scanned PDF viewers, image viewers, and browsers must remain allowed
+        assert!(!is_drag_ocr_excluded_window_class("SUMATRA_PDF_FRAME", "SUMATRA_PDF_CANVAS", "sumatrapdf.exe"));
+        assert!(!is_drag_ocr_excluded_window_class("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "msedge.exe"));
+        assert!(!is_drag_ocr_excluded_window_class("Qt5QWindowIcon", "Qt5QWindowIcon", "cajviewer.exe"));
     }
 }

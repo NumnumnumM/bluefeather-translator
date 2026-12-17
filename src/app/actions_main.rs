@@ -3,7 +3,8 @@
 
 use crate::app::types::{
     apply_quick_bar_placement_to_preferences, parse_quick_action, resolve_dark_mode, ActiveJob,
-    App, AppEvent, JobOrigin, SpeakingRole, TIMER_GEOM_SAVE, TIMER_MAIN_COPY_FEEDBACK,
+    ActiveOfflineDict, App, AppEvent, JobOrigin, SpeakingRole, TIMER_GEOM_SAVE,
+    TIMER_MAIN_COPY_FEEDBACK,
 };
 use crate::app::workers::{DocJob, TranslateJob, WorkerCmd};
 use crate::core::backend::VisionMode;
@@ -15,7 +16,7 @@ use crate::core::config::{
 use crate::core::doc_file::{default_output_path, DocFileFormat, DocOutputMode};
 use crate::core::glossary::Glossary;
 use crate::core::history::HistoryRecord;
-use crate::core::languages::{is_word, language_label, resolve_document_target};
+use crate::core::languages::{is_word, language_label, resolve_document_target, resolve_target};
 use crate::core::markdown::has_complex_formula_or_table;
 use crate::core::offline_dict::{self, offline_entry_to_tagged_raw};
 use crate::core::word_card::format_word_card_rich;
@@ -184,7 +185,9 @@ impl App {
             // Model, Profile, Cloud, Prompt & Glossary
             MainAction::ModelLoadOrReload => {
                 let p = self.profiles.current();
-                if p.settings.backend == "local" {
+                if p.settings.backend == "local"
+                    && self.ensure_local_doc_job_idle("重新加载本地模型")
+                {
                     self.worker.send(WorkerCmd::LoadLocal {
                         model_path: p.settings.model_path,
                         inference_device: p.inference_device,
@@ -192,7 +195,11 @@ impl App {
                     });
                 }
             }
-            MainAction::ModelUnload => self.worker.send(WorkerCmd::UnloadLocal),
+            MainAction::ModelUnload => {
+                if self.ensure_local_doc_job_idle("卸载释放本地模型") {
+                    self.worker.send(WorkerCmd::UnloadLocal);
+                }
+            }
             MainAction::SelectProfile(name) => self.handle_select_profile(&name),
             MainAction::SaveAsProfile => self.handle_save_as_profile(),
             MainAction::RenameProfile => self.handle_rename_profile(),
@@ -203,6 +210,12 @@ impl App {
             MainAction::SelectInferenceDevice(dev) => {
                 let cur = self.profiles.current();
                 if cur.inference_device != dev {
+                    if cur.settings.backend == "local"
+                        && !self.ensure_local_doc_job_idle("切换本地推理设备")
+                    {
+                        self.sync_main_view();
+                        return;
+                    }
                     self.commit_profile_and_apply(cur.settings, &dev, None, true, true);
                 }
             }
@@ -523,17 +536,24 @@ impl App {
         });
         self.main_source = source.clone();
         self.main_result = RichText::default();
+        let resolved_target = resolve_target(&source.text, &self.target_code)
+            .unwrap_or_else(|_| self.target_code.clone());
         self.main_offline_dict = if word_card {
-            offline_dict::lookup(&source.text)
+            offline_dict::lookup(&source.text).map(|entry| ActiveOfflineDict {
+                entry,
+                resolved_target,
+            })
         } else {
             None
         };
+        let show_instant_offline =
+            word_card && self.main_offline_dict.as_ref().is_some_and(ActiveOfflineDict::is_zh_cn);
         self.reset_main_result_fields(false, word_card);
         let likely_formula = !word_card && has_complex_formula_or_table(&source.text);
         self.prepare_main_result_preview_for_job(likely_formula);
 
         let profile = self.profiles.current();
-        let initial_status = if word_card && self.main_offline_dict.is_some() {
+        let initial_status = if show_instant_offline {
             "离线权威词典 · AI 正在补全语境释义与例句…".into()
         } else if word_card {
             "正在生成词卡…".into()
@@ -548,15 +568,17 @@ impl App {
             initial_status,
             false,
         );
-        if let Some(ref off) = self.main_offline_dict {
-            let off_raw = offline_entry_to_tagged_raw(&source.text, off);
-            let (_, wc_rt) = format_word_card_rich(&source.text, &off_raw, true, false);
-            self.main_result = wc_rt.clone();
-            self.main_win.stream_result_rich(&wc_rt);
-            self.main_win.with_state(|s| {
-                s.has_result = true;
-                s.result_badge = "词卡 · 离线词典".into();
-            });
+        if show_instant_offline {
+            if let Some(ref off) = self.main_offline_dict {
+                let off_raw = offline_entry_to_tagged_raw(&source.text, &off.entry);
+                let (_, wc_rt) = format_word_card_rich(&source.text, &off_raw, true, false);
+                self.main_result = wc_rt.clone();
+                self.main_win.stream_result_rich(&wc_rt);
+                self.main_win.with_state(|s| {
+                    s.has_result = true;
+                    s.result_badge = "词卡 · 离线词典".into();
+                });
+            }
         }
         if !word_card {
             self.remember_context(&source.text);
@@ -729,11 +751,12 @@ impl App {
 
         self.cancel_doc_job();
         let (id, cancel) = self.alloc_job();
+        let profile = self.profiles.current();
         self.doc_job = Some(ActiveJob {
             id,
             cancel: Arc::clone(&cancel),
         });
-        let profile = self.profiles.current();
+        self.doc_job_uses_local = profile.settings.backend != "cloud";
         let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
         self.main_win.with_state(|s| {
             s.translating = true;
@@ -926,15 +949,56 @@ impl App {
     // Model, Profile & Cloud Domain Helpers
     // -----------------------------------------------------------------------
 
+    /// Guard local model unload/reload/switch operations while a background document
+    /// translation job is actively using the shared local GGUF engine.
+    fn ensure_local_doc_job_idle(&mut self, action_label: &str) -> bool {
+        if !(self.doc_job.is_some() && self.doc_job_uses_local) {
+            return true;
+        }
+        let confirmed = confirm_yes_no(
+            self.main_win.hwnd(),
+            "后台文档翻译进行中",
+            &format!(
+                "后台正在使用本地模型翻译文档，{action_label}会中断当前文档任务。\n\n是否取消当前文档翻译并继续？"
+            ),
+        );
+        if !confirmed {
+            self.set_main_status(
+                "后台正在使用本地模型翻译文档，已取消本次模型变更操作。",
+                false,
+                false,
+            );
+            return false;
+        }
+        self.cancel_doc_job();
+        self.main_win.with_state(|s| {
+            s.translating = self.main_job.is_some();
+            s.status_text = "已取消后台文档翻译，正在更新本地模型…".into();
+            s.status_is_error = false;
+            s.status_is_success = false;
+        });
+        true
+    }
+
     fn handle_select_profile(&mut self, name: &str) {
         match self.profiles.get(name) {
-            Ok(p) => self.commit_profile_and_apply(
-                p.settings,
-                &p.inference_device,
-                Some(&p.name),
-                true,
-                true,
-            ),
+            Ok(p) => {
+                let cur = self.profiles.current();
+                let mutates_local = p.settings.backend == "cloud"
+                    || p.settings.model_path != cur.settings.model_path
+                    || p.inference_device != cur.inference_device;
+                if mutates_local && !self.ensure_local_doc_job_idle("切换模型配置") {
+                    self.sync_main_view();
+                    return;
+                }
+                self.commit_profile_and_apply(
+                    p.settings,
+                    &p.inference_device,
+                    Some(&p.name),
+                    true,
+                    true,
+                );
+            }
             Err(e) => show_error(self.main_win.hwnd(), PRODUCT_NAME, &e),
         }
     }
@@ -981,6 +1045,9 @@ impl App {
             "删除配置",
             &format!("确定要删除配置“{cur_name}”吗？"),
         ) {
+            if !self.ensure_local_doc_job_idle("删除当前模型配置") {
+                return;
+            }
             if let Err(e) = self.profiles.delete(&cur_name) {
                 show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
             } else {
@@ -1000,6 +1067,9 @@ impl App {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| self.app_dir.join("model"));
         if let Some(chosen) = pick_gguf_file(self.main_win.hwnd(), Some(&init_dir)) {
+            if !self.ensure_local_doc_job_idle("切换本地模型文件") {
+                return;
+            }
             let mut next = cur.settings;
             next.model_path = Some(chosen);
             next.backend = "local".into();
@@ -1016,6 +1086,10 @@ impl App {
             Some(&active_path),
             self.palette,
         ) {
+            if !self.ensure_local_doc_job_idle("切换本地模型") {
+                self.sync_main_view();
+                return;
+            }
             let mut next = cur.settings;
             next.model_path = Some(chosen);
             next.backend = "local".into();
@@ -1034,6 +1108,10 @@ impl App {
     fn handle_select_backend(&mut self, backend: String) {
         let mut cur = self.profiles.current();
         if cur.settings.backend == backend {
+            return;
+        }
+        if backend == "cloud" && !self.ensure_local_doc_job_idle("切换至云端引擎") {
+            self.sync_main_view();
             return;
         }
         cur.settings.backend = backend.clone();
@@ -1062,6 +1140,9 @@ impl App {
         api_key: String,
         suppress_thinking: bool,
     ) {
+        if !self.ensure_local_doc_job_idle("切换至云端模型") {
+            return;
+        }
         let mut cur = self.profiles.current();
         cur.settings.backend = "cloud".into();
         cur.settings.cloud.base_url = base_url;

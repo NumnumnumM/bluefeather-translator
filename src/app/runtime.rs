@@ -510,6 +510,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         next_job_id: 0,
         main_job: None,
         doc_job: None,
+        doc_job_uses_local: false,
         popup_job: None,
         spotlight_job: None,
         ocr_job: None,

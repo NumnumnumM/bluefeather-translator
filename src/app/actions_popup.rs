@@ -2,14 +2,14 @@
 
 use crate::app::image_jobs::ImageInput;
 use crate::app::types::{
-    apply_quick_bar_placement_to_preferences, ActiveJob, App, JobOrigin, PendingPopupTrigger,
-    QuickAction, SpeakingRole, WordCardSnapshot, TIMER_IDLE_UNLOAD, TIMER_POPUP_COPY_FEEDBACK,
-    TIMER_POPUP_SRC_COPY_FEEDBACK, TIMER_SPOTLIGHT_COPY_FEEDBACK,
+    apply_quick_bar_placement_to_preferences, ActiveJob, ActiveOfflineDict, App, JobOrigin,
+    PendingPopupTrigger, QuickAction, SpeakingRole, WordCardSnapshot, TIMER_IDLE_UNLOAD,
+    TIMER_POPUP_COPY_FEEDBACK, TIMER_POPUP_SRC_COPY_FEEDBACK, TIMER_SPOTLIGHT_COPY_FEEDBACK,
 };
 use crate::app::workers::{spawn_compare_worker, TranslateJob, WorkerCmd};
 use crate::core::config::{save_preferences, ModelProfile};
 use crate::core::glossary::Glossary;
-use crate::core::languages::{is_single_word, is_word, language_label};
+use crate::core::languages::{is_single_word, is_word, language_label, resolve_target};
 use crate::core::offline_dict::{self, offline_entry_to_tagged_raw};
 use crate::core::prompt::{
     build_word_card_prompt_template, build_word_deep_prompt_template, PolishMode,
@@ -20,7 +20,7 @@ use crate::platform::clipboard::{
 };
 use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::hotkeys::HotkeyAction;
-use crate::platform::mouse_hook::MouseEvent;
+use crate::platform::mouse_hook::{is_drag_ocr_excluded_target, MouseEvent};
 use crate::platform::screenshot::{capture_region_bgra, effective_dpi_for_rect};
 use crate::platform::theme::{application_name, monitor_at, open_shell_target};
 use crate::platform::tray::{TrayEvent, TrayQuickEvent};
@@ -96,8 +96,14 @@ impl App {
         self.popup_record_id = None;
         self.popup_favourite = false;
         self.popup_last_badge.clear();
+        let effective_target = target_override.unwrap_or_else(|| self.target_code.clone());
+        let resolved_target = resolve_target(&source.text, &effective_target)
+            .unwrap_or_else(|_| effective_target.clone());
         self.popup_offline_dict = if origin.is_word_card() {
-            offline_dict::lookup(&source.text)
+            offline_dict::lookup(&source.text).map(|entry| ActiveOfflineDict {
+                entry,
+                resolved_target: resolved_target.clone(),
+            })
         } else {
             None
         };
@@ -115,8 +121,6 @@ impl App {
         if !origin.is_word_card() && !origin.is_word_card_deep() {
             self.remember_context(&source.text);
         }
-
-        let effective_target = target_override.unwrap_or_else(|| self.target_code.clone());
 
         let heading_owned: String;
         let heading: &str = match origin {
@@ -157,11 +161,13 @@ impl App {
             self.popup
                 .set_word_card_mode(true, !self.popup_word_card_stack.is_empty());
             if let Some(ref off) = self.popup_offline_dict {
-                let off_raw = offline_entry_to_tagged_raw(&source.text, off);
-                self.popup.update_progress(
-                    &RichText::plain(off_raw),
-                    "离线权威词典 · AI 正在补全语境释义与例句…",
-                );
+                if off.is_zh_cn() {
+                    let off_raw = offline_entry_to_tagged_raw(&source.text, &off.entry);
+                    self.popup.update_progress(
+                        &RichText::plain(off_raw),
+                        "离线权威词典 · AI 正在补全语境释义与例句…",
+                    );
+                }
             }
         }
         if origin == JobOrigin::Replace {
@@ -985,7 +991,9 @@ impl App {
                     false,
                     any_modifier_key_down(),
                 );
-                let drag_ocr_allowed = self.preferences.drag_ocr_badge_enabled && !is_fullscreen;
+                let drag_ocr_allowed = self.preferences.drag_ocr_badge_enabled
+                    && !is_fullscreen
+                    && !is_drag_ocr_excluded_target(HWND(hwnd as _), POINT { x, y }, &app_name);
                 self.uia.probe_hover(
                     serial,
                     hwnd,
