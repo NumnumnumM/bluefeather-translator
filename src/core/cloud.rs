@@ -3,8 +3,8 @@
 //! provider presets, model discovery, and automatic non-streaming fallback on 400/422/501.
 
 use crate::core::backend::{
-    check_cancelled, clean_translation_text, validated_source, PartialThrottler, TranslationEngine,
-    TranslationError, MAX_RESPONSE_BYTES,
+    check_cancelled, clean_translation_text, is_inside_think_block, validated_source,
+    visible_partial, PartialThrottler, TranslationEngine, TranslationError, MAX_RESPONSE_BYTES,
 };
 use crate::core::config::{
     cloud_completion_url, normalize_base_url, validate_cloud_settings, CloudSettings,
@@ -82,6 +82,34 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         requires_key: true,
     },
     ProviderPreset {
+        id: "siliconflow",
+        name: "硅基流动 (SiliconFlow)",
+        base_url: "https://api.siliconflow.cn/v1",
+        default_model: "Qwen/Qwen2.5-7B-Instruct",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "openrouter",
+        name: "OpenRouter",
+        base_url: "https://openrouter.ai/api/v1",
+        default_model: "google/gemini-2.0-flash-001",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "volcengine",
+        name: "火山方舟 (Doubao)",
+        base_url: "https://ark.cn-beijing.volces.com/api/v3",
+        default_model: "doubao-1-5-lite-32k-250115",
+        requires_key: true,
+    },
+    ProviderPreset {
+        id: "gemini",
+        name: "Google Gemini (OpenAI 兼容)",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        default_model: "gemini-2.5-flash",
+        requires_key: true,
+    },
+    ProviderPreset {
         id: "ollama",
         name: "Ollama (本地)",
         base_url: "http://127.0.0.1:11434/v1",
@@ -96,6 +124,80 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         requires_key: false,
     },
 ];
+
+/// Provider-specific request field used to suppress chain-of-thought reasoning on hybrid
+/// reasoning models when「极速翻译（抑制思考链）」is enabled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThinkingSuppressionParam {
+    EnableThinkingFalse,
+    ThinkingDisabled,
+    ReasoningEffort(&'static str),
+}
+
+/// Determine whether a `(base_url, model)` pair corresponds to a hybrid reasoning model that
+/// supports disabling/minimizing reasoning tokens for low-latency translation.
+pub fn thinking_suppression_param(base_url: &str, model: &str) -> Option<ThinkingSuppressionParam> {
+    if is_qwen_mt_model(model) {
+        return None;
+    }
+    let u = base_url.trim().to_ascii_lowercase();
+    let full = model.trim().to_ascii_lowercase();
+    let leaf = full.rsplit('/').next().unwrap_or(full.as_str());
+
+    // Volcengine Doubao hybrid thinking models (`doubao-seed-*`, `doubao-1-5-thinking-*`, `doubao-1-6*`)
+    if (u.contains("volces.com") && (leaf.contains("doubao") || leaf.contains("seed") || leaf.contains("thinking")))
+        || leaf.starts_with("doubao-seed")
+        || (leaf.starts_with("doubao-") && (leaf.contains("thinking") || leaf.contains("1-6") || leaf.contains("1.6") || leaf.contains("2-0")))
+    {
+        return Some(ThinkingSuppressionParam::ThinkingDisabled);
+    }
+
+    // Zhipu GLM-4.5 / GLM-4.6 / GLM-4.7 / GLM-5 / GLM-Z1 hybrid thinking models
+    if leaf.starts_with("glm-4.5")
+        || leaf.starts_with("glm-4.6")
+        || leaf.starts_with("glm-4.7")
+        || leaf.starts_with("glm-5")
+        || leaf.contains("glm-z1")
+        || (u.contains("bigmodel.cn") && leaf.contains("thinking"))
+    {
+        return Some(ThinkingSuppressionParam::ThinkingDisabled);
+    }
+
+    // Google Gemini 2.5+ / 3.x (OpenAI compat endpoint or OpenRouter)
+    if leaf.contains("gemini-2.5") || leaf.contains("gemini-3") {
+        return Some(ThinkingSuppressionParam::ReasoningEffort("none"));
+    }
+
+    // OpenAI reasoning series (`o1`, `o3`, `o4-mini`, `gpt-5`)
+    if leaf == "o1"
+        || leaf.starts_with("o1-")
+        || leaf == "o3"
+        || leaf.starts_with("o3-")
+        || leaf.starts_with("o4-")
+        || leaf == "gpt-5"
+        || leaf.starts_with("gpt-5-")
+    {
+        return Some(ThinkingSuppressionParam::ReasoningEffort("low"));
+    }
+
+    // Qwen3 / QwQ / DeepSeek-R1 / DeepSeek-Reasoner / DeepSeek-V3.1+ / Hunyuan-T1 / generic thinking models
+    if leaf.contains("qwen3")
+        || leaf.contains("qwen-3")
+        || leaf.contains("qwq")
+        || leaf.contains("deepseek-r1")
+        || leaf.contains("deepseek-reasoner")
+        || leaf.contains("deepseek-v3.1")
+        || leaf.contains("deepseek-v3.2")
+        || leaf.contains("hunyuan-t1")
+        || leaf.contains("hunyuan-a13b")
+        || leaf.contains("thinking")
+        || leaf.contains("reasoner")
+    {
+        return Some(ThinkingSuppressionParam::EnableThinkingFalse);
+    }
+
+    None
+}
 
 /// Returns `true` for Alibaba Qwen-MT dedicated machine translation models (`qwen-mt-plus`,
 /// `qwen-mt-turbo`, `qwen-mt-flash`, `qwen-mt-lite`, `qwen-mt-max`, `qwen-mt-pro`).
@@ -497,14 +599,28 @@ impl CloudClientPool {
         let client = self.client().map_err(TranslationError::Other)?;
         CloudBackend::new_with_client(base_url, model, api_key, timeout_secs, client)
     }
+
+    /// Construct a `CloudBackend` from validated [`CloudSettings`], inheriting options such as
+    /// `suppress_thinking`.
+    pub fn backend_with_settings(
+        &self,
+        settings: &CloudSettings,
+        timeout_secs: u32,
+    ) -> Result<CloudBackend, TranslationError> {
+        self.backend(&settings.base_url, &settings.model, &settings.api_key, timeout_secs)
+            .map(|b| b.with_suppress_thinking(settings.suppress_thinking))
+    }
 }
 
 pub struct CloudBackend {
     client: Arc<HttpClient>,
+    base_url: String,
     url: ParsedUrl,
     model: String,
     api_key: String,
     cumulative_stream: bool,
+    suppress_thinking: bool,
+    on_thinking: Option<Arc<dyn Fn() + Send + Sync>>,
     timeout_ms: u32,
 }
 
@@ -552,12 +668,29 @@ impl CloudBackend {
         let cumulative_stream = is_cumulative_stream_model(&settings.model);
         Ok(Self {
             client,
+            base_url: settings.base_url,
             url,
             model: settings.model,
             api_key: settings.api_key,
             cumulative_stream,
+            suppress_thinking: false,
+            on_thinking: None,
             timeout_ms: timeout_secs.saturating_mul(1000).max(5000),
         })
+    }
+
+    /// Configure whether to inject thinking-suppression parameters for compatible hybrid
+    /// reasoning models (automatically stripped and retried on HTTP 400/422 if unsupported).
+    pub fn with_suppress_thinking(mut self, suppress: bool) -> Self {
+        self.suppress_thinking = suppress;
+        self
+    }
+
+    /// Attach a throttled callback fired when a reasoning model streams `reasoning_content`
+    /// or `<think>` tokens before visible translation output begins.
+    pub fn with_thinking_callback(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_thinking = Some(cb);
+        self
     }
 
     pub fn http_client(&self) -> &Arc<HttpClient> {
@@ -677,12 +810,22 @@ impl CloudBackend {
         let mut use_stream = stream_initially;
         let mut include_temperature = temperature.is_finite();
         let mut active_translation_opts = translation_options;
+        let mut active_thinking_param = if self.suppress_thinking && active_translation_opts.is_none() {
+            thinking_suppression_param(&self.base_url, &self.model)
+        } else {
+            None
+        };
         let rounded_temp = if temperature.is_finite() {
             let clamped = temperature.clamp(0.0, 2.0) as f64;
             (clamped * 100.0).round() / 100.0
         } else {
             0.0
         };
+        #[derive(Serialize)]
+        struct ThinkingDisableObj<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+        }
         #[derive(Serialize)]
         struct ChatCompletionRequest<'a> {
             model: &'a str,
@@ -692,9 +835,28 @@ impl CloudBackend {
             temperature: Option<f64>,
             #[serde(skip_serializing_if = "Option::is_none")]
             translation_options: Option<&'a serde_json::Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            enable_thinking: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            thinking: Option<ThinkingDisableObj<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reasoning_effort: Option<&'a str>,
         }
 
-        let make_payload = |stream: bool, with_temp: bool, opts: Option<&serde_json::Value>| {
+        let make_payload = |stream: bool,
+                            with_temp: bool,
+                            opts: Option<&serde_json::Value>,
+                            think_param: Option<&ThinkingSuppressionParam>| {
+            let (enable_thinking, thinking, reasoning_effort) = match think_param {
+                Some(ThinkingSuppressionParam::EnableThinkingFalse) => (Some(false), None, None),
+                Some(ThinkingSuppressionParam::ThinkingDisabled) => {
+                    (None, Some(ThinkingDisableObj { kind: "disabled" }), None)
+                }
+                Some(ThinkingSuppressionParam::ReasoningEffort(effort)) => {
+                    (None, None, Some(*effort))
+                }
+                None => (None, None, None),
+            };
             let req = ChatCompletionRequest {
                 model: &self.model,
                 messages: &messages,
@@ -705,6 +867,9 @@ impl CloudBackend {
                     None
                 },
                 translation_options: opts,
+                enable_thinking,
+                thinking,
+                reasoning_effort,
             };
             serde_json::to_vec(&req).unwrap()
         };
@@ -712,12 +877,15 @@ impl CloudBackend {
         let mut retried_no_temp = false;
         let mut retried_no_stream = false;
         let mut retried_no_domains = false;
+        let mut retried_no_thinking = false;
         let response = loop {
             let has_trans_opts = active_translation_opts.is_some();
+            let has_thinking_param = active_thinking_param.is_some();
             let payload = make_payload(
                 use_stream,
                 include_temperature,
                 active_translation_opts.as_ref(),
+                active_thinking_param.as_ref(),
             );
             let partial_arg: Option<&mut dyn FnMut(&str)> = if use_stream {
                 match on_partial {
@@ -733,10 +901,15 @@ impl CloudBackend {
                 include_temperature,
                 is_vision_request,
                 has_trans_opts,
+                has_thinking_param,
                 cancel,
                 partial_arg,
             ) {
                 Ok(v) => break v,
+                Err(CloudPostError::ThinkingParamUnsupported) if !retried_no_thinking => {
+                    retried_no_thinking = true;
+                    active_thinking_param = None;
+                }
                 Err(CloudPostError::TemperatureUnsupported) if !retried_no_temp => {
                     retried_no_temp = true;
                     include_temperature = false;
@@ -803,10 +976,21 @@ impl CloudBackend {
         {
             return Err(TranslationError::Other("云端模型未返回可用的译文。".into()));
         }
-        let content = extract_message_content(message)
-            .ok_or_else(|| TranslationError::Content("云端模型未返回可用的译文。".into()))?;
-        clean_translation_text(&content)
-            .map_err(|_| TranslationError::Content("云端模型未返回可用的译文。".into()))
+        let has_reasoning = message_has_reasoning(message);
+        let content = extract_message_content(message).ok_or_else(|| {
+            if has_reasoning {
+                TranslationError::Content(REASONING_ONLY_EMPTY_ERROR.into())
+            } else {
+                TranslationError::Content("云端模型未返回可用的译文。".into())
+            }
+        })?;
+        clean_translation_text(&content).map_err(|_| {
+            if has_reasoning {
+                TranslationError::Content(REASONING_ONLY_EMPTY_ERROR.into())
+            } else {
+                TranslationError::Content("云端模型未返回可用的译文。".into())
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -817,6 +1001,7 @@ impl CloudBackend {
         include_temperature: bool,
         is_vision_request: bool,
         has_translation_options: bool,
+        has_thinking_param: bool,
         cancel: Option<&AtomicBool>,
         mut on_partial: Option<&mut dyn FnMut(&str)>,
     ) -> Result<serde_json::Value, CloudPostError> {
@@ -883,6 +1068,17 @@ impl CloudBackend {
                     )));
                 }
 
+                if has_thinking_param
+                    && matches!(resp.status, 400 | 422)
+                    && is_thinking_param_rejected_error(
+                        err_info.code.as_deref(),
+                        err_info.param.as_deref(),
+                        effective_msg,
+                    )
+                {
+                    return Err(CloudPostError::ThinkingParamUnsupported);
+                }
+
                 if include_temperature
                     && matches!(resp.status, 400 | 422)
                     && is_temperature_rejected_error(
@@ -920,6 +1116,13 @@ impl CloudBackend {
                     ));
                 }
 
+                // Conservative safety net: if an optional thinking-suppression field was injected
+                // and a strict third-party gateway returned 400/422 with a generic body, strip it
+                // and retry before assuming streaming failed or surfacing an error.
+                if has_thinking_param && matches!(resp.status, 400 | 422) {
+                    return Err(CloudPostError::ThinkingParamUnsupported);
+                }
+
                 if stream_requested && matches!(resp.status, 400 | 422 | 501) {
                     return Err(CloudPostError::StreamingUnavailable);
                 }
@@ -946,12 +1149,15 @@ impl CloudBackend {
                 } else {
                     MAX_SSE_WIRE_BYTES
                 };
+                let thinking_cb: Option<&dyn Fn()> =
+                    self.on_thinking.as_ref().map(|cb| cb.as_ref() as &dyn Fn());
                 let content = resp
                     .with_cancel_watcher(cancel, |stream| {
-                        read_chat_stream(
+                        read_chat_stream_with_thinking(
                             stream,
                             cancel,
                             partial_arg,
+                            thinking_cb,
                             self.cumulative_stream,
                             max_bytes,
                         )
@@ -1065,9 +1271,25 @@ fn build_formula_vision_messages(png_bytes: &[u8]) -> Result<serde_json::Value, 
     )
 }
 
+const REASONING_ONLY_EMPTY_ERROR: &str =
+    "思考模型在推理阶段耗尽输出，未生成译文；请开启「极速翻译（抑制思考链）」或缩短原文后重试。";
+
+fn message_has_reasoning(message: &serde_json::Map<String, serde_json::Value>) -> bool {
+    for key in ["reasoning_content", "reasoning"] {
+        if message
+            .get(key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_message_content(message: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     match message.get("content") {
-        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::String(s)) => (!s.is_empty()).then(|| s.clone()),
         Some(serde_json::Value::Array(parts)) => {
             let mut out = String::new();
             for part in parts {
@@ -1085,6 +1307,7 @@ enum CloudPostError {
     StreamingUnavailable,
     TemperatureUnsupported,
     TranslationOptionsUnsupported,
+    ThinkingParamUnsupported,
     Translation(TranslationError),
 }
 
@@ -1367,6 +1590,7 @@ impl<'de> Deserialize<'de> for SseRefusalField {
 #[derive(Default)]
 struct SseDelta<'a> {
     content: SseContentField<'a>,
+    reasoning_content: SseContentField<'a>,
     refusal: SseRefusalField,
 }
 
@@ -1393,6 +1617,12 @@ impl<'de> Deserialize<'de> for SseDeltaField<'de> {
                 while let Some(key) = map.next_key::<Cow<'de, str>>()? {
                     match key.as_ref() {
                         "content" => delta.content = map.next_value()?,
+                        "reasoning_content" | "reasoning" => {
+                            let val: SseContentField<'de> = map.next_value()?;
+                            if matches!(val, SseContentField::Text(ref t) if !t.is_empty()) {
+                                delta.reasoning_content = val;
+                            }
+                        }
                         "refusal" => delta.refusal = map.next_value()?,
                         _ => {
                             let _: IgnoredAny = map.next_value()?;
@@ -1539,11 +1769,46 @@ fn is_cumulative_prefix_revision(prev: &str, next: &str) -> bool {
     common >= 2 && common.saturating_mul(2) >= prev_chars && next_chars >= prev_chars
 }
 
+struct ThinkingNotifier<'a> {
+    callback: Option<&'a dyn Fn()>,
+    last_notified: Option<Instant>,
+    saw_reasoning: bool,
+}
+
+impl<'a> ThinkingNotifier<'a> {
+    fn new(callback: Option<&'a dyn Fn()>) -> Self {
+        Self {
+            callback,
+            last_notified: None,
+            saw_reasoning: false,
+        }
+    }
+
+    fn note_thinking(&mut self, accumulated: &str) {
+        self.saw_reasoning = true;
+        if !visible_partial(accumulated).is_empty() {
+            return;
+        }
+        let Some(cb) = self.callback else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .last_notified
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(600))
+        {
+            cb();
+            self.last_notified = Some(now);
+        }
+    }
+}
+
 fn process_sse_event(
     payload: &[u8],
     accumulated: &mut String,
     cumulative_active: &mut bool,
     throttler: &mut PartialThrottler<'_>,
+    thinking: &mut ThinkingNotifier<'_>,
 ) -> Result<SseEventOutcome, TranslationError> {
     if payload == b"[DONE]" {
         return Ok(SseEventOutcome::Done);
@@ -1609,6 +1874,11 @@ fn process_sse_event(
                     "云端模型未返回可用的译文。".into(),
                 ));
             }
+            if let SseContentField::Text(ref r) = delta.reasoning_content {
+                if !r.is_empty() {
+                    thinking.note_thinking(accumulated);
+                }
+            }
             match delta.content {
                 SseContentField::Null => {}
                 SseContentField::Invalid => {
@@ -1653,6 +1923,9 @@ fn process_sse_event(
                             }
                             accumulated.push_str(token);
                         }
+                        if is_inside_think_block(accumulated) && visible_partial(accumulated).is_empty() {
+                            thinking.note_thinking(accumulated);
+                        }
                         throttler.push(accumulated, false);
                     }
                 }
@@ -1663,6 +1936,9 @@ fn process_sse_event(
     if let Some(finish) = choice.finish_reason {
         if !finish.is_null() {
             throttler.push(accumulated, true);
+            if accumulated.is_empty() && thinking.saw_reasoning {
+                return Err(TranslationError::Content(REASONING_ONLY_EMPTY_ERROR.into()));
+            }
             return Ok(SseEventOutcome::Finished(serde_json::json!({
                 "choices": [{
                     "message": { "content": accumulated.as_str() },
@@ -1674,8 +1950,8 @@ fn process_sse_event(
     Ok(SseEventOutcome::Continue)
 }
 
-/// Parse an OpenAI Chat Completions SSE stream, supporting both standard incremental
-/// deltas and Qwen-MT cumulative snapshots.
+/// Parse an OpenAI Chat Completions SSE stream, supporting standard incremental deltas,
+/// reasoning-model `reasoning_content` frames, and Qwen-MT cumulative snapshots.
 pub fn read_chat_stream<R: BufRead>(
     reader: &mut R,
     cancel: Option<&AtomicBool>,
@@ -1683,9 +1959,23 @@ pub fn read_chat_stream<R: BufRead>(
     cumulative: bool,
     max_stream_bytes: usize,
 ) -> Result<serde_json::Value, TranslationError> {
+    read_chat_stream_with_thinking(reader, cancel, on_partial, None, cumulative, max_stream_bytes)
+}
+
+/// Parse an OpenAI Chat Completions SSE stream with an optional thinking-stage callback
+/// invoked whenever `reasoning_content` (or `<think>`) tokens arrive before visible output.
+pub fn read_chat_stream_with_thinking<R: BufRead>(
+    reader: &mut R,
+    cancel: Option<&AtomicBool>,
+    on_partial: Option<&mut dyn FnMut(&str)>,
+    on_thinking: Option<&dyn Fn()>,
+    cumulative: bool,
+    max_stream_bytes: usize,
+) -> Result<serde_json::Value, TranslationError> {
     let mut accumulated = String::new();
     let mut cumulative_active = cumulative;
     let mut throttler = PartialThrottler::new(on_partial);
+    let mut thinking = ThinkingNotifier::new(on_thinking);
     let mut remaining = max_stream_bytes;
     let mut event_buf: Vec<u8> = Vec::with_capacity(512);
     let mut has_data = false;
@@ -1724,6 +2014,7 @@ pub fn read_chat_stream<R: BufRead>(
                 &mut accumulated,
                 &mut cumulative_active,
                 &mut throttler,
+                &mut thinking,
             )?;
             event_buf.clear();
             match outcome {
@@ -1745,6 +2036,7 @@ pub fn read_chat_stream<R: BufRead>(
             &mut accumulated,
             &mut cumulative_active,
             &mut throttler,
+            &mut thinking,
         )? {
             SseEventOutcome::Continue => {}
             SseEventOutcome::Done => saw_done = true,
@@ -1761,6 +2053,9 @@ pub fn read_chat_stream<R: BufRead>(
                 "finish_reason": "stop",
             }]
         }));
+    }
+    if saw_done && thinking.saw_reasoning {
+        return Err(TranslationError::Content(REASONING_ONLY_EMPTY_ERROR.into()));
     }
     Err(TranslationError::Other("云端 API 未完整返回译文，请重试。".into()))
 }
@@ -1978,6 +2273,44 @@ pub fn is_temperature_rejected_error(
         || lm.contains("invalid")
         || lm.contains("cannot be")
         || lm.contains("must be 1")
+}
+
+/// Returns `true` when an HTTP 400/422 error explicitly rejects an optional thinking-suppression
+/// parameter (`enable_thinking`, `thinking`, `reasoning_effort`) so the client can strip and retry.
+pub fn is_thinking_param_rejected_error(
+    code: Option<&str>,
+    param: Option<&str>,
+    message: Option<&str>,
+) -> bool {
+    if param.is_some_and(|p| {
+        let lp = p.to_ascii_lowercase();
+        lp.contains("enable_thinking") || lp == "thinking" || lp.contains("reasoning_effort")
+    }) {
+        return true;
+    }
+    let Some(msg) = message else {
+        return false;
+    };
+    let lm = msg.to_ascii_lowercase();
+    let mentions_param = lm.contains("enable_thinking")
+        || lm.contains("reasoning_effort")
+        || lm.contains("thinking");
+    if !mentions_param {
+        return false;
+    }
+    let unsupported_code = code.is_some_and(|c| {
+        let lc = c.to_ascii_lowercase();
+        lc.contains("unsupported") || lc.contains("invalid") || lc.contains("unknown")
+    });
+    unsupported_code
+        || lm.contains("unsupported")
+        || lm.contains("not support")
+        || lm.contains("unknown")
+        || lm.contains("unrecognized")
+        || lm.contains("extra inputs are not permitted")
+        || lm.contains("extra_forbidden")
+        || lm.contains("invalid")
+        || lm.contains("not allowed")
 }
 
 /// Returns `true` when an HTTP 400/422 error explicitly rejects Qwen-MT's non-standard
@@ -2903,5 +3236,166 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("alignments"));
+    }
+
+    #[test]
+    fn reasoning_sse_fires_thinking_callback_without_leaking_reasoning_into_content() {
+        let stream_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me analyze...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"Step 2...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"，世界\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut cursor = BufReader::new(Cursor::new(stream_body.as_bytes()));
+        let thinking_hits = AtomicUsize::new(0);
+        let on_thinking = || {
+            thinking_hits.fetch_add(1, Ordering::Relaxed);
+        };
+        let mut partials = Vec::new();
+        let mut on_partial = |s: &str| partials.push(s.to_string());
+
+        let val = read_chat_stream_with_thinking(
+            &mut cursor,
+            None,
+            Some(&mut on_partial),
+            Some(&on_thinking),
+            false,
+            MAX_SSE_WIRE_BYTES,
+        )
+        .expect("reasoning SSE must succeed");
+
+        assert!(
+            thinking_hits.load(Ordering::Relaxed) >= 1,
+            "expected thinking callback during reasoning_content phase"
+        );
+        let content = val["choices"][0]["message"]["content"].as_str().unwrap();
+        assert_eq!(content, "你好，世界");
+        assert!(!content.contains("analyze") && !content.contains("Step 2"));
+        assert!(partials.iter().all(|p| !p.contains("analyze") && !p.contains("Step 2")));
+
+        // Reasoning-only stream with zero content yields helpful hint error
+        let empty_content_stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Still thinking...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        );
+        let mut cursor2 = BufReader::new(Cursor::new(empty_content_stream.as_bytes()));
+        let err = read_chat_stream_with_thinking(
+            &mut cursor2,
+            None,
+            None,
+            None,
+            false,
+            MAX_SSE_WIRE_BYTES,
+        )
+        .unwrap_err();
+        assert!(err.message().contains("极速翻译"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn thinking_suppression_injects_param_and_strips_silently_on_http_400() {
+        assert_eq!(
+            thinking_suppression_param("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen3-8b"),
+            Some(ThinkingSuppressionParam::EnableThinkingFalse)
+        );
+        assert_eq!(
+            thinking_suppression_param("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-1-6-250615"),
+            Some(ThinkingSuppressionParam::ThinkingDisabled)
+        );
+        assert_eq!(
+            thinking_suppression_param("https://open.bigmodel.cn/api/paas/v4", "glm-4.5-air"),
+            Some(ThinkingSuppressionParam::ThinkingDisabled)
+        );
+        assert_eq!(
+            thinking_suppression_param("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+            Some(ThinkingSuppressionParam::ReasoningEffort("none"))
+        );
+        assert_eq!(
+            thinking_suppression_param("https://api.openai.com/v1", "gpt-4o-mini"),
+            None
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+
+        let srv = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                reader.read_exact(&mut body).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                cap_srv.lock().unwrap().push(json);
+
+                let (status, resp_body) = if idx == 0 {
+                    (
+                        "400 Bad Request",
+                        serde_json::json!({
+                            "error": {
+                                "code": "invalid_request_error",
+                                "param": "enable_thinking",
+                                "message": "Unrecognized request argument supplied: enable_thinking"
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "choices": [{
+                                "message": {
+                                    "reasoning_content": "internal thought",
+                                    "content": "极速译文"
+                                },
+                                "finish_reason": "stop"
+                            }]
+                        })
+                        .to_string(),
+                    )
+                };
+                let hdr = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                conn.write_all(hdr.as_bytes()).unwrap();
+                conn.write_all(resp_body.as_bytes()).unwrap();
+                conn.flush().unwrap();
+            }
+        });
+
+        let backend = CloudBackend::new(
+            &format!("http://127.0.0.1:{port}/v1"),
+            "qwen3-8b",
+            "",
+            15,
+        )
+        .unwrap()
+        .with_suppress_thinking(true);
+
+        let translated = backend
+            .complete_instruction("Translate: hi", 0.2, None, None)
+            .expect("must strip unsupported enable_thinking and succeed");
+        assert_eq!(translated, "极速译文");
+        let _ = srv.join();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].get("enable_thinking"), Some(&serde_json::json!(false)));
+        assert!(reqs[1].get("enable_thinking").is_none());
     }
 }

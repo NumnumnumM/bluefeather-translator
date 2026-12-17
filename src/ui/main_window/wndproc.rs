@@ -841,11 +841,13 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                     let _ = InvalidateRect(m.cloud_key_edit, None, true);
                 }
             }
+            MainHit::ToggleSuppressThinking => act = Some(MainAction::ToggleSuppressThinking),
             MainHit::CloudTestBtn => {
                 act = Some(MainAction::TestCloud {
                     base_url: get_edit_text(m.cloud_url_edit),
                     model: get_edit_text(m.cloud_model_edit),
                     api_key: get_edit_text(m.cloud_key_edit),
+                    suppress_thinking: m.state.model_settings.cloud.suppress_thinking,
                 });
             }
             MainHit::CloudSaveBtn => {
@@ -853,6 +855,7 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
                     base_url: get_edit_text(m.cloud_url_edit),
                     model: get_edit_text(m.cloud_model_edit),
                     api_key: get_edit_text(m.cloud_key_edit),
+                    suppress_thinking: m.state.model_settings.cloud.suppress_thinking,
                 });
             }
             MainHit::EditPromptBtn => act = Some(MainAction::EditPrompt),
@@ -975,6 +978,10 @@ fn handle_main_click(x: f32, y: f32) -> Option<MainAction> {
             }
             MainHit::TogglePopup => act = Some(MainAction::TogglePopupEnabled),
             MainHit::ToggleAutoWordCard => act = Some(MainAction::ToggleAutoWordCard),
+            MainHit::ToggleUiaClipboardFallback => {
+                act = Some(MainAction::ToggleUiaClipboardFallback);
+            }
+            MainHit::ToggleDragOcrBadge => act = Some(MainAction::ToggleDragOcrBadge),
             MainHit::ToggleStartup => act = Some(MainAction::ToggleStartup),
             MainHit::ToggleHistory => act = Some(MainAction::ToggleHistoryEnabled),
             MainHit::ToggleCache => act = Some(MainAction::ToggleCacheEnabled),

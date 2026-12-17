@@ -7,7 +7,9 @@ use crate::app::types::{
     TIMER_GEOM_SAVE, TIMER_IDLE_UNLOAD, TIMER_MAIN_COPY_FEEDBACK, TIMER_POPUP_COPY_FEEDBACK,
     TIMER_POPUP_SRC_COPY_FEEDBACK, TIMER_SPOTLIGHT_COPY_FEEDBACK,
 };
-use crate::app::workers::{TranslationWorker, UiaWorker, WorkerCmd};
+use crate::app::workers::{
+    DocTranslationWorker, InteractivePriorityGate, TranslationWorker, UiaWorker, WorkerCmd,
+};
 use crate::core::cloud::CloudClientPool;
 use crate::core::config::{
     app_data_dir, load_display_settings, load_glossary, load_interaction_settings,
@@ -96,6 +98,7 @@ impl App {
         match id {
             TIMER_IDLE_UNLOAD => {
                 if self.main_job.is_none()
+                    && self.doc_job.is_none()
                     && self.popup_job.is_none()
                     && self.spotlight_job.is_none()
                     && !self.compare_review_open
@@ -130,6 +133,7 @@ impl App {
         self.exiting = true;
         close_screen_overlay();
         self.cancel_main_job();
+        self.cancel_doc_job();
         self.cancel_popup_job();
         self.cancel_spotlight_job();
         self.cloud_pool.abort_active_requests();
@@ -165,6 +169,7 @@ impl App {
         self.uia.stop();
         self.engine.close();
         self.ocr_vl_engine.close();
+        self.doc_worker.stop();
         self.worker.stop();
         unsafe {
             PostQuitMessage(0);
@@ -360,12 +365,16 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
 
     let bridge_speech_err = bridge.clone();
     let bridge_speech_done = bridge.clone();
-    let speech = Rc::new(Speech::new_with_callbacks(
+    let bridge_speech_notice = bridge.clone();
+    let speech = Rc::new(Speech::new_with_all_callbacks(
         move |msg| {
             bridge_speech_err.send(AppEvent::SpeechError(msg));
         },
         move || {
             bridge_speech_done.send(AppEvent::SpeechFinished);
+        },
+        move |notice| {
+            bridge_speech_notice.send(AppEvent::SpeechNotice(notice));
         },
     ));
     speech.set_config(build_speech_config(
@@ -428,12 +437,20 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     // Lazy UIA worker: defers OS thread spawn and `UIAutomationCore.dll` loading
     // until the first selection hover or rich-text upgrade request.
     let uia = UiaWorker::new_lazy(bridge.clone());
+    let priority_gate = InteractivePriorityGate::new();
     let worker = TranslationWorker::start(
         Arc::clone(&engine),
         Arc::clone(&ocr_vl_engine),
         Arc::clone(&cloud_pool),
         Arc::clone(&history),
         bridge.clone(),
+        priority_gate.clone(),
+    );
+    let doc_worker = DocTranslationWorker::start(
+        Arc::clone(&engine),
+        Arc::clone(&cloud_pool),
+        bridge.clone(),
+        priority_gate,
     );
 
     FG_BRIDGE.with(|c| *c.borrow_mut() = Some(bridge.clone()));
@@ -470,6 +487,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         mouse_hook,
         uia,
         worker,
+        doc_worker,
         engine,
         ocr_vl_engine,
         cloud_pool,
@@ -491,12 +509,14 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         pending_update: None,
         next_job_id: 0,
         main_job: None,
+        doc_job: None,
         popup_job: None,
         spotlight_job: None,
         ocr_job: None,
         pending_rich_trigger: None,
         pending_replace: None,
         popup_is_screenshot: false,
+        popup_badge_from_clipboard: false,
         main_source: RichText::default(),
         main_result: RichText::default(),
         main_last_target: String::new(),
@@ -505,12 +525,14 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         main_favourite: false,
         main_is_polish: false,
         main_is_word_card: false,
+        main_offline_dict: None,
         polish_diff_enabled: true,
         popup_segments: Vec::new(),
         popup_record_id: None,
         popup_favourite: false,
         speaking_role: SpeakingRole::None,
         popup_last_badge: String::new(),
+        popup_offline_dict: None,
         popup_word_card_stack: Vec::new(),
         last_context_sentence: None,
         latest_mouse_serial: 0,

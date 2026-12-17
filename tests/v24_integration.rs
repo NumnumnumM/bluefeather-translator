@@ -292,8 +292,7 @@ fn vision_mode_fallback_and_bgra_png_clipboard_roundtrip() {
             base_url: "https://api.deepseek.com/v1".into(),
             model: "deepseek-chat".into(),
             api_key: "sk-test".into(),
-            credential_unavailable: false,
-            protected_key: String::new(),
+            ..Default::default()
         },
     };
     let text_backend = TranslationBackend::new(&text_cloud, &pool);
@@ -310,8 +309,7 @@ fn vision_mode_fallback_and_bgra_png_clipboard_roundtrip() {
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4o-mini".into(),
             api_key: "sk-test".into(),
-            credential_unavailable: false,
-            protected_key: String::new(),
+            ..Default::default()
         },
     };
     let vision_backend = TranslationBackend::new(&vision_cloud, &pool);

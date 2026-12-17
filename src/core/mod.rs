@@ -13,6 +13,7 @@ pub mod local_engine;
 pub mod local_ocr_engine;
 pub mod markdown;
 pub mod model_manager;
+pub mod offline_dict;
 pub mod preview_html;
 pub mod prompt;
 pub mod rich_text;
@@ -20,9 +21,10 @@ pub mod srs;
 pub mod tm;
 pub mod updater;
 pub mod word_card;
+pub mod zip_lite;
 
 pub const PRODUCT_NAME: &str = "蓝羽翻译";
-pub const APP_VERSION: &str = "2.6.0";
+pub const APP_VERSION: &str = "2.7.0";
 pub const CONTACT_EMAIL: &str = "shuaishek@gmail.com";
 
 pub const COMPONENTS: &[(&str, &str, &str, &str)] = &[

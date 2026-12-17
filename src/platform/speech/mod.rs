@@ -74,6 +74,7 @@ pub const DEFAULT_EDGE_ZH_VOICE: &str = "zh-CN-XiaoxiaoNeural";
 pub const DEFAULT_EDGE_EN_VOICE: &str = "en-US-AvaMultilingualNeural";
 pub const DEFAULT_CLOUD_TTS_MODEL: &str = "gpt-4o-mini-tts";
 pub const DEFAULT_CLOUD_TTS_VOICE: &str = "alloy";
+pub const EDGE_FALLBACK_LOCAL_NOTICE: &str = "在线神经语音暂不可用，已自动使用本地语音朗读";
 
 /// Runtime speech engine & voice configuration pushed from `Preferences`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +222,7 @@ enum SpeechCmd {
 
 type ErrorCallback = Box<dyn Fn(String) + Send + 'static>;
 type FinishedCallback = Box<dyn Fn() + Send + 'static>;
+type NoticeCallback = Box<dyn Fn(String) + Send + 'static>;
 
 struct SpeechWorker {
     tx: mpsc::Sender<SpeechCmd>,
@@ -229,7 +231,7 @@ struct SpeechWorker {
 
 struct SpeechState {
     worker: Option<SpeechWorker>,
-    callbacks: Option<(ErrorCallback, FinishedCallback)>,
+    callbacks: Option<(ErrorCallback, FinishedCallback, NoticeCallback)>,
     config: SpeechConfig,
     active_cancel: Option<Arc<CancelSignal>>,
 }
@@ -312,6 +314,7 @@ fn synthesize_and_play_pipelined(
     config: &SpeechConfig,
     cancel: &Arc<CancelSignal>,
     local_sapi: &mut LocalSapiSession,
+    on_notice: &NoticeCallback,
 ) -> Result<(), String> {
     let is_cloud = config.engine.eq_ignore_ascii_case("cloud");
     let seg_owned: Vec<SpeechSegment> = segments.to_vec();
@@ -412,6 +415,7 @@ fn synthesize_and_play_pipelined(
         Ok(h) => h,
         Err(_) => {
             if !is_cloud {
+                on_notice(EDGE_FALLBACK_LOCAL_NOTICE.to_string());
                 return local_sapi.speak_segments(
                     segments,
                     rate_code_to_sapi(&config.rate_code),
@@ -465,6 +469,7 @@ fn synthesize_and_play_pipelined(
     }
     if let Some(start_idx) = fallback_from {
         if start_idx < segments.len() {
+            on_notice(EDGE_FALLBACK_LOCAL_NOTICE.to_string());
             return local_sapi.speak_segments(
                 &segments[start_idx..],
                 rate_code_to_sapi(&config.rate_code),
@@ -481,6 +486,7 @@ fn spawn_speech_worker(
     current_gen: Arc<AtomicU64>,
     on_error: ErrorCallback,
     on_finished: FinishedCallback,
+    on_notice: NoticeCallback,
 ) -> Option<SpeechWorker> {
     let (tx, rx) = mpsc::channel::<SpeechCmd>();
     let handle = thread::Builder::new()
@@ -533,6 +539,7 @@ fn spawn_speech_worker(
                                 &config,
                                 &cancel,
                                 &mut local_sapi,
+                                &on_notice,
                             )
                         };
 
@@ -588,12 +595,23 @@ impl Speech {
         F: Fn(String) + Send + 'static,
         G: Fn() + Send + 'static,
     {
+        Self::new_with_all_callbacks(on_error, on_finished, |_| {})
+    }
+
+    /// Create a lazily-initialized multi-engine speech controller with an additional non-blocking
+    /// notice callback (e.g. when Edge online neural TTS gracefully falls back to local voice).
+    pub fn new_with_all_callbacks<F, G, N>(on_error: F, on_finished: G, on_notice: N) -> Self
+    where
+        F: Fn(String) + Send + 'static,
+        G: Fn() + Send + 'static,
+        N: Fn(String) + Send + 'static,
+    {
         Self {
             speaking: Arc::new(AtomicBool::new(false)),
             generation: Arc::new(AtomicU64::new(0)),
             state: Mutex::new(SpeechState {
                 worker: None,
-                callbacks: Some((Box::new(on_error), Box::new(on_finished))),
+                callbacks: Some((Box::new(on_error), Box::new(on_finished), Box::new(on_notice))),
                 config: SpeechConfig::default(),
                 active_cancel: None,
             }),
@@ -643,7 +661,7 @@ impl Speech {
         }
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.worker.is_none() {
-            let Some((on_error, on_finished)) = guard.callbacks.take() else {
+            let Some((on_error, on_finished, on_notice)) = guard.callbacks.take() else {
                 return;
             };
             let Some(worker) = spawn_speech_worker(
@@ -651,6 +669,7 @@ impl Speech {
                 Arc::clone(&self.generation),
                 on_error,
                 on_finished,
+                on_notice,
             ) else {
                 return;
             };

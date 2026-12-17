@@ -8,7 +8,7 @@
 use crate::platform::speech::preprocess::build_edge_ssml;
 use crate::platform::winhttp::ProxyMode;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{HSTRING, PCWSTR};
@@ -30,9 +30,30 @@ use windows::Win32::Networking::WinHttp::{
 const EDGE_HOST: &str = "speech.platform.bing.com";
 const EDGE_WS_PATH: &str = "/consumer/speech/synthesize/readaloud/edge/v1";
 const TRUSTED_CLIENT_TOKEN: &str = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
-const SEC_MS_GEC_VERSION: &str = "2-143.0.3650.75";
-const EDGE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0";
 const EDGE_ORIGIN: &str = "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold";
+
+/// Ordered compatible `(Sec-MS-GEC-Version, User-Agent)` profiles used for automatic
+/// protocol resilience when Microsoft rotates Edge WebSocket version checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeClientProfile {
+    pub gec_version: &'static str,
+    pub user_agent: &'static str,
+}
+
+pub const EDGE_CLIENT_PROFILES: &[EdgeClientProfile] = &[
+    EdgeClientProfile {
+        gec_version: "2-143.0.3650.75",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0",
+    },
+    EdgeClientProfile {
+        gec_version: "2-145.0.3800.58",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36 Edg/145.0.0.0",
+    },
+    EdgeClientProfile {
+        gec_version: "2-140.0.3485.54",
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0",
+    },
+];
 
 const MAX_EDGE_AUDIO_BYTES: usize = 12 * 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -43,6 +64,35 @@ const EDGE_PREWARM_FRESH_TTL: Duration = Duration::from_secs(15);
 static CLOCK_SKEW_SECS: AtomicI64 = AtomicI64::new(0);
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static EDGE_PREWARMING: AtomicBool = AtomicBool::new(false);
+static PREFERRED_PROFILE_IDX: AtomicUsize = AtomicUsize::new(0);
+
+/// Build the ordered `(profile_index, ProxyMode)` handshake retry plan:
+/// 1. Try the last known working `Sec-MS-GEC-Version` profile first on `requested_proxy`.
+/// 2. If rejected (e.g. HTTP 403 / version rotation), rotate through remaining compatible profiles.
+/// 3. When `requested_proxy == ProxyMode::Auto`, also fall back to `ProxyMode::Direct` so a broken
+///    system proxy or PAC script never blocks Edge Neural TTS unnecessarily.
+pub fn build_edge_attempt_plan(
+    requested_proxy: ProxyMode,
+    preferred_profile_idx: usize,
+) -> Vec<(usize, ProxyMode)> {
+    let n = EDGE_CLIENT_PROFILES.len();
+    let start = if n == 0 { 0 } else { preferred_profile_idx % n };
+    let mut profile_order = Vec::with_capacity(n);
+    for offset in 0..n {
+        profile_order.push((start + offset) % n);
+    }
+
+    let mut plan = Vec::with_capacity(n * 2);
+    for &idx in &profile_order {
+        plan.push((idx, requested_proxy));
+    }
+    if requested_proxy == ProxyMode::Auto {
+        for &idx in &profile_order {
+            plan.push((idx, ProxyMode::Direct));
+        }
+    }
+    plan
+}
 
 // ---------------------------------------------------------------------------
 // Microsoft Edge v2 Sec-MS-GEC token generator (`CS64` + salted `SHA-256`)
@@ -664,7 +714,7 @@ fn shared_edge_session(proxy_mode: ProxyMode) -> Result<*mut c_void, String> {
         ProxyMode::Direct => &EDGE_SESSION_DIRECT,
     };
     let opt = slot.get_or_init(|| {
-        let ua = HSTRING::from(EDGE_USER_AGENT);
+        let ua = HSTRING::from(EDGE_CLIENT_PROFILES[0].user_agent);
         let try_open = |access: WINHTTP_ACCESS_TYPE| -> Option<OwnedWinHttp> {
             let h = unsafe { WinHttpOpen(&ua, access, PCWSTR::null(), PCWSTR::null(), 0) };
             if h.is_null() {
@@ -740,14 +790,16 @@ enum EdgeAttemptError {
 }
 
 fn connect_and_configure_edge_ws(
-    proxy_mode: ProxyMode,
+    requested_proxy: ProxyMode,
+    effective_proxy: ProxyMode,
+    profile: EdgeClientProfile,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PooledEdgeConn, EdgeAttemptError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(EdgeAttemptError::Cancelled);
     }
 
-    let session = shared_edge_session(proxy_mode).map_err(EdgeAttemptError::Fatal)?;
+    let session = shared_edge_session(effective_proxy).map_err(EdgeAttemptError::Fatal)?;
     let host_w = HSTRING::from(EDGE_HOST);
     let conn_raw = unsafe { WinHttpConnect(session, &host_w, 443, 0) };
     if conn_raw.is_null() {
@@ -761,7 +813,8 @@ fn connect_and_configure_edge_ws(
     let conn_id = random_hex32();
     let gec = generate_sec_ms_gec_v2(current_adjusted_unix_secs());
     let path = format!(
-        "{EDGE_WS_PATH}?TrustedClientToken={TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC={gec}&Sec-MS-GEC-Version={SEC_MS_GEC_VERSION}&ConnectionId={conn_id}"
+        "{EDGE_WS_PATH}?TrustedClientToken={TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC={gec}&Sec-MS-GEC-Version={}&ConnectionId={conn_id}",
+        profile.gec_version
     );
     let verb_w = HSTRING::from("GET");
     let path_w = HSTRING::from(path.as_str());
@@ -805,7 +858,7 @@ fn connect_and_configure_edge_ws(
             "Pragma: no-cache\r\n".to_string(),
             "Cache-Control: no-cache\r\n".to_string(),
             "Accept-Language: en-US,en;q=0.9\r\n".to_string(),
-            format!("User-Agent: {EDGE_USER_AGENT}\r\n"),
+            format!("User-Agent: {}\r\n", profile.user_agent),
             format!("Cookie: muid={muid};\r\n"),
         ];
         for hline in &headers {
@@ -905,9 +958,58 @@ fn connect_and_configure_edge_ws(
     Ok(PooledEdgeConn {
         ws: ws_handle,
         _conn: conn,
-        proxy_mode,
+        proxy_mode: requested_proxy,
         last_used: Instant::now(),
     })
+}
+
+/// Establish a configured Edge WebSocket using resilient fallback across compatible
+/// `Sec-MS-GEC-Version` profiles, clock-skew recalibration, and `Auto -> Direct` proxy mode.
+fn connect_edge_ws_with_resilience(
+    requested_proxy: ProxyMode,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PooledEdgeConn, EdgeAttemptError> {
+    let preferred = PREFERRED_PROFILE_IDX.load(Ordering::Relaxed);
+    let plan = build_edge_attempt_plan(requested_proxy, preferred);
+    let mut last_err: Option<String> = None;
+
+    for (profile_idx, effective_proxy) in plan {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EdgeAttemptError::Cancelled);
+        }
+        let profile = EDGE_CLIENT_PROFILES[profile_idx];
+        let attempt = match connect_and_configure_edge_ws(
+            requested_proxy,
+            effective_proxy,
+            profile,
+            cancel,
+        ) {
+            Err(EdgeAttemptError::ClockSkewRetry) => connect_and_configure_edge_ws(
+                requested_proxy,
+                effective_proxy,
+                profile,
+                cancel,
+            ),
+            other => other,
+        };
+        match attempt {
+            Ok(conn) => {
+                PREFERRED_PROFILE_IDX.store(profile_idx, Ordering::Relaxed);
+                return Ok(conn);
+            }
+            Err(EdgeAttemptError::Cancelled) => return Err(EdgeAttemptError::Cancelled),
+            Err(EdgeAttemptError::ClockSkewRetry) => {
+                last_err = Some("Edge 语音时钟校准后仍被拒绝 (HTTP 403)".into());
+            }
+            Err(EdgeAttemptError::Fatal(msg)) => {
+                last_err = Some(msg);
+            }
+        }
+    }
+
+    Err(EdgeAttemptError::Fatal(
+        last_err.unwrap_or_else(|| "连接 Edge 语音服务失败".into()),
+    ))
 }
 
 /// Run one SSML synthesis turn over an already-upgraded & configured WebSocket.
@@ -1061,13 +1163,7 @@ pub fn prewarm_edge_connection(proxy_mode: ProxyMode) {
         .name("edge-tts-prewarm".into())
         .spawn(move || {
             let cancel = Arc::new(AtomicBool::new(false));
-            let res = match connect_and_configure_edge_ws(proxy_mode, &cancel) {
-                Ok(c) => Ok(c),
-                Err(EdgeAttemptError::ClockSkewRetry) => {
-                    connect_and_configure_edge_ws(proxy_mode, &cancel)
-                }
-                Err(e) => Err(e),
-            };
+            let res = connect_edge_ws_with_resilience(proxy_mode, &cancel);
             if let Ok(conn) = res {
                 let mut guard = EDGE_WS_POOL.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.is_none()
@@ -1124,19 +1220,12 @@ pub fn synthesize_edge_mp3(
         }
     }
 
-    // Fresh connection with automatic 1-time clock-skew retry on HTTP 403
-    let fresh_conn = match connect_and_configure_edge_ws(proxy_mode, cancel) {
+    // Fresh connection with automatic clock-skew, version-profile, and Auto->Direct resilience
+    let fresh_conn = match connect_edge_ws_with_resilience(proxy_mode, cancel) {
         Ok(c) => c,
         Err(EdgeAttemptError::Cancelled) => return Err("cancelled".into()),
         Err(EdgeAttemptError::ClockSkewRetry) => {
-            match connect_and_configure_edge_ws(proxy_mode, cancel) {
-                Ok(c) => c,
-                Err(EdgeAttemptError::Cancelled) => return Err("cancelled".into()),
-                Err(EdgeAttemptError::ClockSkewRetry) => {
-                    return Err("Edge 语音时钟校准后仍被拒绝 (HTTP 403)".into());
-                }
-                Err(EdgeAttemptError::Fatal(e)) => return Err(e),
-            }
+            return Err("Edge 语音时钟校准后仍被拒绝 (HTTP 403)".into());
         }
         Err(EdgeAttemptError::Fatal(e)) => return Err(e),
     };
@@ -1189,5 +1278,26 @@ mod tests {
             Some(1_700_000_000)
         );
         assert_eq!(parse_http_date_unix_secs("not-a-date"), None);
+    }
+
+    #[test]
+    fn edge_attempt_plan_rotates_profiles_and_falls_back_from_auto_to_direct() {
+        let auto_plan = build_edge_attempt_plan(ProxyMode::Auto, 1);
+        assert_eq!(auto_plan.len(), EDGE_CLIENT_PROFILES.len() * 2);
+        // Starts with preferred profile on Auto, rotates through all profiles, then repeats on Direct
+        assert_eq!(auto_plan[0], (1, ProxyMode::Auto));
+        assert_eq!(auto_plan[1], (2, ProxyMode::Auto));
+        assert_eq!(auto_plan[2], (0, ProxyMode::Auto));
+        assert_eq!(auto_plan[3], (1, ProxyMode::Direct));
+        assert_eq!(auto_plan[4], (2, ProxyMode::Direct));
+        assert_eq!(auto_plan[5], (0, ProxyMode::Direct));
+
+        // Explicit Direct mode only tries Direct (no redundant Auto attempts)
+        let direct_plan = build_edge_attempt_plan(ProxyMode::Direct, 0);
+        assert_eq!(direct_plan.len(), EDGE_CLIENT_PROFILES.len());
+        assert!(direct_plan.iter().all(|&(_, m)| m == ProxyMode::Direct));
+        assert!(EDGE_CLIENT_PROFILES
+            .iter()
+            .all(|p| p.gec_version.starts_with("2-") && p.user_agent.contains("Edg/")));
     }
 }

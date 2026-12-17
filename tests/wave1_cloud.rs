@@ -194,8 +194,8 @@ fn build_sse_stream(values: &[&str], finish_content: Option<&str>) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn provider_presets_cover_all_six_providers_and_validate_urls() {
-    assert_eq!(PROVIDER_PRESETS.len(), 6);
+fn provider_presets_cover_all_ten_providers_and_validate_urls() {
+    assert_eq!(PROVIDER_PRESETS.len(), 10);
 
     let names: Vec<&str> = PROVIDER_PRESETS.iter().map(|p| p.name).collect();
     for expected in [
@@ -203,6 +203,10 @@ fn provider_presets_cover_all_six_providers_and_validate_urls() {
         "DeepSeek",
         "OpenAI",
         "智谱 GLM",
+        "硅基流动",
+        "OpenRouter",
+        "火山方舟",
+        "Google Gemini",
         "Ollama",
         "LM Studio",
     ] {

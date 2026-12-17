@@ -188,9 +188,10 @@ pub fn pick_anki_export_file(owner: HWND) -> Option<PathBuf> {
 pub fn pick_image_or_doc_file(owner: HWND) -> Option<PathBuf> {
     let mut buf = vec![0u16; 32768];
     let filter: Vec<u16> = concat!(
-        "文档与图片 (*.txt;*.md;*.srt;*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0",
-        "*.txt;*.md;*.srt;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0",
-        "文档与字幕 (*.txt;*.md;*.srt)\0*.txt;*.md;*.srt\0",
+        "文档、字幕与图片 (*.txt;*.md;*.srt;*.vtt;*.ass;*.ssa;*.docx;*.epub;*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0",
+        "*.txt;*.md;*.srt;*.vtt;*.ass;*.ssa;*.docx;*.epub;*.png;*.jpg;*.jpeg;*.bmp;*.webp\0",
+        "文档与电子书 (*.txt;*.md;*.docx;*.epub)\0*.txt;*.md;*.docx;*.epub\0",
+        "字幕文件 (*.srt;*.vtt;*.ass;*.ssa)\0*.srt;*.vtt;*.ass;*.ssa\0",
         "图片文件 (*.png;*.jpg;*.jpeg;*.bmp;*.webp)\0*.png;*.jpg;*.jpeg;*.bmp;*.webp\0\0"
     )
     .encode_utf16()

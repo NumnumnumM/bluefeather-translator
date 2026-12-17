@@ -98,6 +98,7 @@ pub const POPUP_CARD_MIN_W: i32 = 340;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
     TriggerTranslate,
+    TriggerDragOcr(RECT),
     ChangeTarget(String),
     Copy,
     CopySource,
@@ -188,6 +189,7 @@ pub(super) struct PopupInner {
     pub(super) monitor: MonitorMetrics,
     pub(super) mode: PopupMode,
     pub(super) anchor: POINT,
+    pub(super) ocr_badge_rect: Option<RECT>,
     pub source_hwnd: isize,
     pub dismiss_on_focus_loss: bool,
     pub pinned: bool,
@@ -437,6 +439,7 @@ fn create_popup_window(
         monitor: mon,
         mode: PopupMode::Hidden,
         anchor: POINT { x: 0, y: 0 },
+        ocr_badge_rect: None,
         source_hwnd: 0,
         dismiss_on_focus_loss: true,
         pinned: false,
@@ -993,6 +996,7 @@ impl SelectionPopup {
             let _ = p.stop_fade_in();
             p.is_word_selection = is_word(&text.text);
             p.selection = text;
+            p.ocr_badge_rect = None;
             p.source_hwnd = source_hwnd;
             p.anchor = POINT { x, y };
             p.monitor = monitor_at(x, y);
@@ -1007,6 +1011,45 @@ impl SelectionPopup {
             place_popup_window(&rc);
             sync_redraw_popup(self.active_hwnd.get());
         }
+    }
+
+    /// Show a lightweight one-click "识图翻译" (Drag-Rect OCR) badge near `(x, y)` for a
+    /// screen drag rectangle where UIA / clipboard text selection returned empty (e.g., scanned
+    /// PDFs, image text, or custom-painted non-UIA surfaces).
+    pub fn offer_ocr_badge(&self, drag_rect: RECT, source_hwnd: isize, x: i32, y: i32) {
+        let _ = self.fork_pinned_if_needed();
+        let Some(rc) = self.active_rc() else {
+            return;
+        };
+        let ok = {
+            let Ok(mut p) = rc.try_borrow_mut() else {
+                return;
+            };
+            p.reset_state();
+            let _ = p.stop_fade_in();
+            p.is_word_selection = false;
+            p.selection = RichText::default();
+            p.ocr_badge_rect = Some(drag_rect);
+            p.source_hwnd = source_hwnd;
+            p.anchor = POINT { x, y };
+            p.monitor = monitor_at(x, y);
+            p.dpi = p.monitor.dpi;
+            p.mode = PopupMode::Badge;
+            p.result_box.set_visible(false);
+            p.orig_box.set_visible(false);
+            p.start_badge_hide_timer(BADGE_IDLE_INITIAL_MS);
+            true
+        };
+        if ok {
+            place_popup_window(&rc);
+            sync_redraw_popup(self.active_hwnd.get());
+        }
+    }
+
+    /// Returns `true` when the popup is currently showing a Drag-Rect OCR fallback badge.
+    pub fn is_ocr_badge(&self) -> bool {
+        self.with_active(|p| p.mode == PopupMode::Badge && p.ocr_badge_rect.is_some())
+            .unwrap_or(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1667,6 +1710,7 @@ impl PopupInner {
         self.result_is_error = false;
         self.latency_badge.clear();
         self.is_screenshot = false;
+        self.ocr_badge_rect = None;
         self.is_word_card = false;
         self.word_card_deep_loading = false;
         self.word_card_raw.clear();
@@ -2212,19 +2256,20 @@ mod tests {
 
     #[test]
     fn popup_tooltips_and_overflow_labels_reflect_active_state() {
-        assert_eq!(popup_hit_tooltip(PopupHit::Pin, false, false, false, false), Some("置顶浮窗"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Pin, true, false, false, false), Some("取消置顶"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, false, false, false), Some("查看原文"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, true, false, false), Some("隐藏原文"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, false, false), Some("复制译文"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, true, false), Some("已复制"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Close, false, false, false, false), Some("关闭 (Esc)"));
-        assert_eq!(popup_hit_tooltip(PopupHit::MoreMenu, false, false, false, false), Some("更多操作"));
-        assert_eq!(popup_hit_tooltip(PopupHit::TargetLang, false, false, false, false), Some("切换目标语言"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Badge, false, false, false, false), Some("点击翻译选中文本"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, false), Some("在当前窗口渲染公式与 Markdown"));
-        assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, true), Some("切回 Markdown / LaTeX 源码"));
-        assert_eq!(popup_hit_tooltip(PopupHit::DragHeader, false, false, false, false), None);
+        assert_eq!(popup_hit_tooltip(PopupHit::Pin, false, false, false, false, false), Some("置顶浮窗"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Pin, true, false, false, false, false), Some("取消置顶"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, false, false, false, false), Some("查看原文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Original, false, true, false, false, false), Some("隐藏原文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, false, false, false), Some("复制译文"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Copy, false, false, true, false, false), Some("已复制"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Close, false, false, false, false, false), Some("关闭 (Esc)"));
+        assert_eq!(popup_hit_tooltip(PopupHit::MoreMenu, false, false, false, false, false), Some("更多操作"));
+        assert_eq!(popup_hit_tooltip(PopupHit::TargetLang, false, false, false, false, false), Some("切换目标语言"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Badge, false, false, false, false, false), Some("点击翻译选中文本"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Badge, false, false, false, false, true), Some("识图翻译拖选区域"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, false, false), Some("在当前窗口渲染公式与 Markdown"));
+        assert_eq!(popup_hit_tooltip(PopupHit::Preview, false, false, false, true, false), Some("切回 Markdown / LaTeX 源码"));
+        assert_eq!(popup_hit_tooltip(PopupHit::DragHeader, false, false, false, false, false), None);
 
         assert_eq!(overflow_menu_label(PopupHit::Favourite, false, false, false, false, false), Some("收藏"));
         assert_eq!(overflow_menu_label(PopupHit::Favourite, false, true, false, false, false), Some("取消收藏"));
@@ -2983,5 +3028,55 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         pump_messages();
+    }
+
+    #[test]
+    fn offer_ocr_badge_sets_drag_rect_and_click_dispatches_trigger_drag_ocr() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, WM_LBUTTONDOWN, WM_LBUTTONUP};
+
+        let actions: Rc<RefCell<Vec<PopupAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let actions_cb = Rc::clone(&actions);
+        let popup = SelectionPopup::create(
+            Palette::for_dark(false),
+            DisplaySettings::default(),
+            move |act| {
+                actions_cb.borrow_mut().push(act);
+            },
+        )
+        .expect("create popup");
+        let hwnd = popup.hwnd();
+        let drag_rc = RECT {
+            left: 120,
+            top: 240,
+            right: 420,
+            bottom: 300,
+        };
+        popup.offer_ocr_badge(drag_rc, 0, 420, 300);
+        pump_messages();
+        assert!(popup.is_visible());
+        assert!(popup.is_ocr_badge());
+
+        // Simulate clicking the center of the badge -> must emit PopupAction::TriggerDragOcr(drag_rc)
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut client);
+        }
+        let cx = ((client.right - client.left) / 2).max(1) as u16;
+        let cy = ((client.bottom - client.top) / 2).max(1) as u16;
+        let lp = LPARAM(((cy as usize) << 16 | (cx as usize)) as isize);
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), lp);
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), lp);
+        }
+        pump_messages();
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[PopupAction::TriggerDragOcr(drag_rc)]
+        );
+
+        // Switching to normal text badge clears OCR badge mode
+        popup.offer_badge(RichText::plain("hello"), 0, 420, 300);
+        assert!(!popup.is_ocr_badge());
+        cleanup_popup(&popup);
     }
 }

@@ -980,6 +980,90 @@ impl ProtectedText {
         Some(RichText::join(&parts))
     }
 
+    /// Incrementally restore closed `⟦{prefix}N⟧` placeholders in a streaming partial
+    /// translation while hiding any incomplete trailing `⟦...` prefix so raw markers
+    /// never flicker on screen during token-by-token streaming.
+    pub fn restore_streaming_partial(&self, partial: &RichText) -> RichText {
+        if self.literals.is_empty() || partial.text.is_empty() {
+            return partial.clone();
+        }
+        let by_marker: HashMap<&str, &Literal> = self
+            .literals
+            .iter()
+            .map(|l| (l.marker.as_str(), l))
+            .collect();
+        let open_prefix = format!("⟦{}", self.prefix);
+        let text = &partial.text;
+
+        let mut parts: Vec<RichText> = Vec::new();
+        let mut end = 0usize;
+        let mut search = 0usize;
+        let mut previous: Option<&Literal> = None;
+
+        while let Some(rel) = text[search..].find(&open_prefix) {
+            let m_start = search + rel;
+            let num_start = m_start + open_prefix.len();
+            let rest = &text[num_start..];
+            let Some(close_rel) = rest.find('⟧') else {
+                // Unclosed `⟦{prefix}...` near the end of stream -> stop scanning and hide below
+                break;
+            };
+            let digits = &rest[..close_rel];
+            let m_end = num_start + close_rel + '⟧'.len_utf8();
+            let token = &text[m_start..m_end];
+            if !digits.is_empty()
+                && digits.len() <= 5
+                && !digits.starts_with('0')
+                && digits.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Some(&lit) = by_marker.get(token) {
+                    let before = partial.slice_bytes(end, m_start);
+                    parts.push(compact_term_spaces(&before, previous, Some(lit)));
+                    let styles = uniform_styles(&partial.slice_bytes(m_start, m_end));
+                    let mut output = lit.output.clone();
+                    if !styles.is_empty() {
+                        let len = output.char_len();
+                        let mut sp = output.spans;
+                        sp.push(StyleSpan::new(0, len, styles));
+                        output = RichText::new(output.text, sp);
+                    }
+                    parts.push(output);
+                    end = m_end;
+                    search = m_end;
+                    previous = Some(lit);
+                    continue;
+                }
+            }
+            // Non-matching marker syntax: advance past the opening `⟦` to avoid infinite loop
+            search = m_start + '⟦'.len_utf8();
+        }
+
+        // Hide an incomplete trailing placeholder (`⟦`, `⟦BF`, `⟦BFTL`, `⟦BFTL12`) at the end
+        let mut tail_end = text.len();
+        if let Some(rel_open) = text[end..].rfind('⟦') {
+            let open_pos = end + rel_open;
+            let after_open = &text[open_pos + '⟦'.len_utf8()..];
+            if !after_open.contains('⟧') {
+                let is_partial_marker = if after_open.len() <= self.prefix.len() {
+                    self.prefix.starts_with(after_open)
+                } else if let Some(digits) = after_open.strip_prefix(&self.prefix) {
+                    digits.len() <= 5
+                        && !digits.starts_with('0')
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                } else {
+                    false
+                };
+                if is_partial_marker {
+                    tail_end = open_pos;
+                }
+            }
+        }
+
+        let tail = partial.slice_bytes(end, tail_end);
+        parts.push(compact_term_spaces(&tail, previous, None));
+        RichText::join(&parts)
+    }
+
     pub fn translate_fallback<F>(&self, mut translate: F) -> Result<RichText, String>
     where
         F: FnMut(RichText) -> Result<RichText, String>,

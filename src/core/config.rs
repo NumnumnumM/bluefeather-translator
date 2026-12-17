@@ -296,6 +296,10 @@ pub struct Preferences {
     pub quick_bar_ratio_x: f32,
     #[serde(default = "default_quick_bar_ratio_y")]
     pub quick_bar_ratio_y: f32,
+    #[serde(default)]
+    pub uia_clipboard_fallback: bool,
+    #[serde(default = "default_true")]
+    pub drag_ocr_badge_enabled: bool,
 }
 
 impl Default for Preferences {
@@ -349,6 +353,8 @@ impl Default for Preferences {
             quick_bar_monitor_id: String::new(),
             quick_bar_ratio_x: default_quick_bar_ratio_x(),
             quick_bar_ratio_y: default_quick_bar_ratio_y(),
+            uia_clipboard_fallback: false,
+            drag_ocr_badge_enabled: true,
         }
     }
 }
@@ -686,6 +692,12 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
         if n.is_finite() && (0.0..=1.0).contains(&n) {
             pref.quick_bar_ratio_y = n as f32;
         }
+    }
+    if let Some(b) = obj.get("uia_clipboard_fallback").and_then(|v| v.as_bool()) {
+        pref.uia_clipboard_fallback = b;
+    }
+    if let Some(b) = obj.get("drag_ocr_badge_enabled").and_then(|v| v.as_bool()) {
+        pref.drag_ocr_badge_enabled = b;
     }
     pref
 }
@@ -1168,13 +1180,30 @@ pub fn save_interaction_settings(
 // CloudSettings, ModelSettings & ModelProfilesStore (`model-profiles.json`)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CloudSettings {
     pub base_url: String,
     pub model: String,
     pub api_key: String,
     pub credential_unavailable: bool,
     pub protected_key: String,
+    /// When `true` (default), inject provider-appropriate thinking-suppression parameters
+    /// on compatible hybrid reasoning models (Qwen3, Doubao, GLM-4.5+, Gemini 2.5+, etc.)
+    /// for lower translation latency; automatically stripped and retried if unsupported.
+    pub suppress_thinking: bool,
+}
+
+impl Default for CloudSettings {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            credential_unavailable: false,
+            protected_key: String::new(),
+            suppress_thinking: true,
+        }
+    }
 }
 
 impl PartialEq for CloudSettings {
@@ -1183,6 +1212,7 @@ impl PartialEq for CloudSettings {
             && self.model == other.model
             && self.api_key == other.api_key
             && self.credential_unavailable == other.credential_unavailable
+            && self.suppress_thinking == other.suppress_thinking
     }
 }
 impl Eq for CloudSettings {}
@@ -1398,6 +1428,7 @@ pub fn validate_cloud_settings(cloud: &CloudSettings) -> Result<CloudSettings, S
         api_key,
         credential_unavailable: false,
         protected_key: String::new(),
+        suppress_thinking: cloud.suppress_thinking,
     })
 }
 
@@ -1425,10 +1456,15 @@ fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
         .and_then(|v| v.as_str())
         .and_then(|s| validate_model_name(s).ok())
         .unwrap_or_default();
+    let suppress_thinking = obj
+        .get("suppress_thinking")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     let Some(enc_val) = obj.get("api_key_dpapi") else {
         return CloudSettings {
             base_url,
             model,
+            suppress_thinking,
             ..Default::default()
         };
     };
@@ -1436,6 +1472,7 @@ fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
         return CloudSettings {
             base_url,
             model,
+            suppress_thinking,
             ..Default::default()
         };
     }
@@ -1444,6 +1481,7 @@ fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
             base_url,
             model,
             credential_unavailable: true,
+            suppress_thinking,
             ..Default::default()
         };
     };
@@ -1451,6 +1489,7 @@ fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
         return CloudSettings {
             base_url,
             model,
+            suppress_thinking,
             ..Default::default()
         };
     }
@@ -1460,6 +1499,7 @@ fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
             model,
             credential_unavailable: true,
             protected_key: encrypted.to_string(),
+            suppress_thinking,
             ..Default::default()
         };
     }
@@ -1486,6 +1526,7 @@ fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
             api_key,
             credential_unavailable: false,
             protected_key: String::new(),
+            suppress_thinking,
         },
         Err(()) => CloudSettings {
             base_url,
@@ -1493,6 +1534,7 @@ fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
             api_key: String::new(),
             credential_unavailable: true,
             protected_key: encrypted.to_string(),
+            suppress_thinking,
         },
     }
 }
@@ -1515,6 +1557,10 @@ fn serialize_cloud_json(cloud: &CloudSettings, active: bool) -> Result<serde_jso
     let mut map = serde_json::Map::new();
     map.insert("base_url".into(), serde_json::Value::String(base_url.clone()));
     map.insert("model".into(), serde_json::Value::String(model));
+    map.insert(
+        "suppress_thinking".into(),
+        serde_json::Value::Bool(c.suppress_thinking),
+    );
     if !api_key.is_empty() {
         if base_url.is_empty() {
             return Err("请填写 API 地址后再保存密钥。".into());
@@ -2093,6 +2139,7 @@ mod tests {
                 api_key: "sk-preserve-me-123".into(),
                 credential_unavailable: false,
                 protected_key: String::new(),
+                suppress_thinking: true,
             },
         };
         store.commit(cloud_settings, "auto", Some("云端主力")).unwrap();
@@ -2123,5 +2170,50 @@ mod tests {
         assert!(!prof.settings.cloud.credential_unavailable);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preferences_uia_clipboard_and_drag_ocr_flags_default_safely_and_roundtrip() {
+        let legacy: Preferences = serde_json::from_str(
+            r#"{"target":"auto","popup_enabled":true,"window_width":920,"window_height":540,"window_x":null,"window_y":null,"maximized":false,"history_enabled":true,"cache_enabled":true,"idle_minutes":10,"ocr_layout":"auto","ocr_engine":"auto","tone":"standard"}"#,
+        )
+        .unwrap();
+        assert!(!legacy.uia_clipboard_fallback);
+        assert!(legacy.drag_ocr_badge_enabled);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bf-pref-uia-ocr-{}.json",
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let pref = Preferences {
+            uia_clipboard_fallback: true,
+            drag_ocr_badge_enabled: false,
+            ..Default::default()
+        };
+        save_preferences(&pref, Some(&tmp)).unwrap();
+        let loaded = load_preferences(Some(&tmp));
+        assert!(loaded.uia_clipboard_fallback);
+        assert!(!loaded.drag_ocr_badge_enabled);
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cloud_settings_suppress_thinking_defaults_true_for_legacy_json_and_roundtrips() {
+        let legacy_val = serde_json::json!({
+            "base_url": "https://api.openai.com/v1",
+            "model": "qwen3-8b"
+        });
+        let legacy = read_cloud_json(Some(&legacy_val));
+        assert!(legacy.suppress_thinking);
+
+        let custom = CloudSettings {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "qwen3-8b".into(),
+            suppress_thinking: false,
+            ..Default::default()
+        };
+        let ser = serialize_cloud_json(&custom, true).unwrap();
+        let reloaded = read_cloud_json(Some(&ser));
+        assert!(!reloaded.suppress_thinking);
     }
 }

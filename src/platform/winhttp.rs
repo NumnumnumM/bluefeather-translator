@@ -19,8 +19,8 @@ use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
     WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
     WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE,
-    WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION,
-    WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
+    WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
 };
 
 /// Proxy policy for an [`HttpClient`] session.
@@ -302,6 +302,31 @@ unsafe fn query_header_string(req: *mut c_void, query_flag: u32) -> Option<Strin
         req,
         query_flag,
         PCWSTR::null(),
+        Some(buf.as_mut_ptr() as *mut c_void),
+        &mut bytes,
+        std::ptr::null_mut(),
+    )
+    .is_ok()
+        && bytes > 0
+    {
+        let s = String::from_utf16_lossy(&buf[..(bytes as usize / 2)])
+            .trim()
+            .to_string();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    None
+}
+
+unsafe fn query_custom_header(req: *mut c_void, name: &str) -> Option<String> {
+    let name_w = HSTRING::from(name);
+    let mut buf = [0u16; 2048];
+    let mut bytes = (buf.len() * 2) as u32;
+    if WinHttpQueryHeaders(
+        req,
+        WINHTTP_QUERY_CUSTOM,
+        PCWSTR(name_w.as_ptr()),
         Some(buf.as_mut_ptr() as *mut c_void),
         &mut bytes,
         std::ptr::null_mut(),
@@ -782,6 +807,14 @@ impl HttpClient {
         } else {
             None
         };
+        let (etag, linked_etag) = if allow_redirects && matches!(status_u16, 200 | 206) {
+            (
+                unsafe { query_header_string(h, WINHTTP_QUERY_ETAG) },
+                unsafe { query_custom_header(h, "X-Linked-Etag") },
+            )
+        } else {
+            (None, None)
+        };
 
         Ok(HttpResponseStream {
             req,
@@ -792,6 +825,8 @@ impl HttpClient {
             retry_after,
             content_range,
             location,
+            etag,
+            linked_etag,
             cancel,
             buf: [0u8; 4096],
             pos: 0,
@@ -810,6 +845,8 @@ pub struct HttpResponseStream<'c> {
     pub retry_after: Option<String>,
     pub content_range: Option<String>,
     pub location: Option<String>,
+    pub etag: Option<String>,
+    pub linked_etag: Option<String>,
     cancel: Option<&'c AtomicBool>,
     buf: [u8; 4096],
     pos: usize,

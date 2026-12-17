@@ -135,6 +135,7 @@ pub(super) fn popup_hit_tooltip(
     show_original: bool,
     copied: bool,
     preview_active: bool,
+    is_ocr_badge: bool,
 ) -> Option<&'static str> {
     match hit {
         PopupHit::Pin => Some(if pinned { "取消置顶" } else { "置顶浮窗" }),
@@ -156,7 +157,11 @@ pub(super) fn popup_hit_tooltip(
         } else {
             "在当前窗口渲染公式与 Markdown"
         }),
-        PopupHit::Badge => Some("点击翻译选中文本"),
+        PopupHit::Badge => Some(if is_ocr_badge {
+            "识图翻译拖选区域"
+        } else {
+            "点击翻译选中文本"
+        }),
         _ => None,
     }
 }
@@ -196,7 +201,10 @@ pub(super) fn show_tooltip_for_hover_rc(inst: &Rc<RefCell<PopupInner>>) {
         let Ok(mut p) = inst.try_borrow_mut() else {
             return;
         };
-        if p.mode != PopupMode::Card || p.drag_kind.is_some() || p.menu_open {
+        if !matches!(p.mode, PopupMode::Card | PopupMode::Badge)
+            || p.drag_kind.is_some()
+            || p.menu_open
+        {
             p.hide_tooltip();
             return;
         }
@@ -210,6 +218,7 @@ pub(super) fn show_tooltip_for_hover_rc(inst: &Rc<RefCell<PopupInner>>) {
             p.show_original,
             p.copy_feedback,
             p.preview.is_active(),
+            p.ocr_badge_rect.is_some(),
         ) else {
             p.hide_tooltip();
             return;
@@ -343,7 +352,7 @@ impl PopupInner {
         // Split-borrow fields so 60 FPS painting borrows strings/word-card data directly
         // and reuses `self.hits` / `self.overflow_chips` buffers with zero heap churn.
         let PopupInner {
-            surface, palette, dpi, mode, pinned, is_forked, show_original, result, heading,
+            surface, palette, dpi, mode, ocr_badge_rect, pinned, is_forked, show_original, result, heading,
             status, status_error, running, anim_start, latency_badge, target_code, copy_feedback,
             source_copied_feedback, is_screenshot, is_word_card, word_card_can_back,
             word_card_deep_loading, word_card_data, word_card_drill_chips, has_segments,
@@ -352,6 +361,7 @@ impl PopupInner {
         } = self;
 
         let (pal, dpi, mode, hover, pressed) = (*palette, *dpi, *mode, *hover, *pressed);
+        let is_ocr_badge = ocr_badge_rect.is_some();
         let sc = dpi as f32 / 96.0;
         let elapsed_s = anim_start.elapsed().as_secs_f32();
         let has_result = !result.text.is_empty();
@@ -365,14 +375,28 @@ impl PopupInner {
         surface.paint_hdc(hdc, |c: &mut Canvas<'_>| {
             if mode == PopupMode::Badge {
                 let full = d2d_rect(0.0, 0.0, w, h);
-                let bg = if pressed == Some(PopupHit::Badge) {
-                    0x1A47B0
-                } else if hover == Some(PopupHit::Badge) {
-                    0x2563EB
+                if is_ocr_badge {
+                    let bg = if pressed == Some(PopupHit::Badge) {
+                        0x0B5E58
+                    } else if hover == Some(PopupHit::Badge) {
+                        0x0D9488
+                    } else {
+                        0x0F766E
+                    };
+                    c.fill_rect(full, bg, 1.0);
+                    let inset = (w.min(h) * 0.22).max(4.0);
+                    let icon_rect = d2d_rect(inset, inset, (w - inset).max(inset + 1.0), (h - inset).max(inset + 1.0));
+                    c.draw_icon(IconKind::Screenshot, icon_rect, 0xFFFFFF);
                 } else {
-                    0x2157CF
-                };
-                c.draw_brand_badge_full(full, bg);
+                    let bg = if pressed == Some(PopupHit::Badge) {
+                        0x1A47B0
+                    } else if hover == Some(PopupHit::Badge) {
+                        0x2563EB
+                    } else {
+                        0x2157CF
+                    };
+                    c.draw_brand_badge_full(full, bg);
+                }
                 push_hit(hits, PopupHit::Badge, full, true);
                 return;
             }

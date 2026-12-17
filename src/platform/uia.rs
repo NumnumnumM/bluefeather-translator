@@ -25,10 +25,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const MAX_ANCESTORS: usize = 24;
+const MAX_CHILD_PROBES: usize = 12;
+const MAX_CHILD_DEPTH: usize = 2;
 const MAX_RANGES: i32 = 32;
 const MAX_FORMAT_RUNS: usize = 48;
 const FORMAT_BUDGET: Duration = Duration::from_millis(350);
 const WALK_BUDGET: Duration = Duration::from_millis(650);
+
+/// Result of a UI Automation selection probe, explicitly carrying whether a password field
+/// was encountered so callers MUST suppress any clipboard/OCR fallback on password inputs.
+#[derive(Debug, Clone, Default)]
+pub struct UiaReadOutcome {
+    pub text: Option<RichText>,
+    pub is_password: bool,
+}
 
 /// Returns `true` iff `CoInitializeEx` returned `S_OK` (0) or `S_FALSE` (1),
 /// meaning this thread's COM initialization count was incremented and must be balanced
@@ -91,19 +101,28 @@ fn process_name_for_pid(pid: u32) -> String {
 }
 
 /// Decide whether a UIA element owned by `elem_pid` (`elem_exe`) belongs to the target foreground
-/// window `target_pid` (`target_exe`), allowing cross-process UWP hosts (`ApplicationFrameHost.exe`)
-/// and embedded WebView2 content (`msedgewebview2.exe`) while always rejecting our own process.
-fn pid_matches_or_hosted(
+/// window `target_pid` (`target_exe`), allowing:
+/// - same-PID elements,
+/// - cross-process child renderers whose root HWND (`GetAncestor(..., GA_ROOT)`) is verified to be
+///   `target_hwnd` (e.g. CEF / Electron / Firefox / sandboxed PDF child views),
+/// - UWP hosts (`ApplicationFrameHost.exe`) and embedded WebView2 (`msedgewebview2.exe`).
+///
+/// Always rejects our own process (`self_pid`).
+pub fn pid_matches_or_hosted_in_window(
     target_pid: u32,
     target_exe: &str,
     elem_pid: u32,
     elem_exe: &str,
     self_pid: u32,
+    root_hwnd_matches_target: bool,
 ) -> bool {
     if elem_pid != 0 && elem_pid == self_pid {
         return false;
     }
     if target_pid == 0 || elem_pid == target_pid {
+        return true;
+    }
+    if root_hwnd_matches_target {
         return true;
     }
     if target_exe.eq_ignore_ascii_case("applicationframehost.exe") {
@@ -113,6 +132,36 @@ fn pid_matches_or_hosted(
         return true;
     }
     false
+}
+
+/// Backward-compatible PID/host check when root-window containment is not independently verified.
+#[cfg(test)]
+fn pid_matches_or_hosted(
+    target_pid: u32,
+    target_exe: &str,
+    elem_pid: u32,
+    elem_exe: &str,
+    self_pid: u32,
+) -> bool {
+    pid_matches_or_hosted_in_window(target_pid, target_exe, elem_pid, elem_exe, self_pid, false)
+}
+
+fn element_root_matches_target(
+    el: &IUIAutomationElement,
+    target_hwnd: isize,
+    point_root_verified: bool,
+) -> bool {
+    if target_hwnd == 0 {
+        return false;
+    }
+    if let Ok(native_hwnd) = unsafe { el.CurrentNativeWindowHandle() } {
+        if !native_hwnd.0.is_null() {
+            let root = unsafe { GetAncestor(native_hwnd, GA_ROOT) };
+            let effective = if root.0.is_null() { native_hwnd } else { root };
+            return effective.0 as isize == target_hwnd;
+        }
+    }
+    point_root_verified
 }
 
 pub struct UiaReader {
@@ -167,25 +216,120 @@ impl UiaReader {
     /// Read foreground selected text. Pass `rich = false` for ultra-fast hover icon trigger,
     /// or `rich = true` to extract bold/italic/underline spans.
     pub fn read(&self, target_hwnd: isize, x: i32, y: i32, rich: bool) -> Option<RichText> {
+        self.read_with_status(target_hwnd, x, y, rich).text
+    }
+
+    /// Read foreground selected text along with password-field detection status so fallback
+    /// pipelines (silent clipboard / drag-OCR) never touch password inputs.
+    pub fn read_with_status(
+        &self,
+        target_hwnd: isize,
+        x: i32,
+        y: i32,
+        rich: bool,
+    ) -> UiaReadOutcome {
         let pt = POINT { x, y };
         if !Self::window_matches(target_hwnd, pt) {
-            return None;
+            return UiaReadOutcome::default();
         }
+        let deadline = Instant::now() + WALK_BUDGET;
         let elem = unsafe { self.automation.ElementFromPoint(pt).ok() };
-        let (mut text, is_password) = self.from_element(elem, target_hwnd, rich);
-        if text.is_none() && !is_password && Self::window_matches(target_hwnd, pt) {
+        let (mut text, mut is_password) =
+            self.from_element(elem.clone(), target_hwnd, rich, true, deadline);
+
+        // When the hit container itself has no TextPattern, probe a bounded number of shallow
+        // children (prioritizing keyboard-focused descendants) within the same walk budget.
+        if text.is_none()
+            && !is_password
+            && Instant::now() < deadline
+            && Self::window_matches(target_hwnd, pt)
+        {
+            if let Some(ref root_el) = elem {
+                let (ct, cp) =
+                    self.probe_children_bounded(root_el, target_hwnd, rich, true, deadline);
+                if cp {
+                    is_password = true;
+                } else {
+                    text = ct;
+                }
+            }
+        }
+
+        if text.is_none()
+            && !is_password
+            && Instant::now() < deadline
+            && Self::window_matches(target_hwnd, pt)
+        {
             if let Ok(focused) = unsafe { self.automation.GetFocusedElement() } {
-                let (ft, fp) = self.from_element(Some(focused), target_hwnd, rich);
-                if !fp {
+                let focused_root_ok = element_root_matches_target(&focused, target_hwnd, false);
+                let (ft, fp) =
+                    self.from_element(Some(focused), target_hwnd, rich, focused_root_ok, deadline);
+                if fp {
+                    is_password = true;
+                } else {
                     text = ft;
                 }
             }
         }
-        if text.is_some() && Self::window_matches(target_hwnd, pt) {
-            text
-        } else {
-            None
+
+        if is_password {
+            return UiaReadOutcome {
+                text: None,
+                is_password: true,
+            };
         }
+        if text.is_some() && Self::window_matches(target_hwnd, pt) {
+            UiaReadOutcome {
+                text,
+                is_password: false,
+            }
+        } else {
+            UiaReadOutcome::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn element_pid_allowed(
+        el: &IUIAutomationElement,
+        target_hwnd: isize,
+        target_pid: u32,
+        target_exe: &str,
+        self_pid: u32,
+        point_root_verified: bool,
+        cached_elem_pid: &mut u32,
+        cached_elem_exe: &mut String,
+    ) -> bool {
+        if target_pid == 0 {
+            return true;
+        }
+        let Ok(pid) = (unsafe { el.CurrentProcessId() }) else {
+            return true;
+        };
+        let elem_pid = pid as u32;
+        if elem_pid != 0 && elem_pid == self_pid {
+            return false;
+        }
+        let root_ok = element_root_matches_target(el, target_hwnd, point_root_verified);
+        let elem_exe = if elem_pid == target_pid
+            || root_ok
+            || target_exe.eq_ignore_ascii_case("applicationframehost.exe")
+        {
+            ""
+        } else {
+            if elem_pid != *cached_elem_pid {
+                *cached_elem_pid = elem_pid;
+                *cached_elem_exe = process_name_for_pid(elem_pid);
+            }
+            cached_elem_exe.as_str()
+        };
+        pid_matches_or_hosted_in_window(
+            target_pid,
+            target_exe,
+            elem_pid,
+            elem_exe,
+            self_pid,
+            root_ok,
+        )
     }
 
     #[allow(clippy::wrong_self_convention)]
@@ -194,8 +338,9 @@ impl UiaReader {
         mut current: Option<IUIAutomationElement>,
         target_hwnd: isize,
         rich: bool,
+        point_root_verified: bool,
+        deadline: Instant,
     ) -> (Option<RichText>, bool) {
-        let deadline = Instant::now() + WALK_BUDGET;
         let self_pid = std::process::id();
         let mut target_pid = 0u32;
         unsafe {
@@ -213,25 +358,17 @@ impl UiaReader {
             {
                 break;
             }
-            if target_pid != 0 {
-                if let Ok(pid) = unsafe { el.CurrentProcessId() } {
-                    let elem_pid = pid as u32;
-                    let elem_exe = if elem_pid == target_pid
-                        || target_exe.eq_ignore_ascii_case("applicationframehost.exe")
-                    {
-                        ""
-                    } else {
-                        if elem_pid != cached_elem_pid {
-                            cached_elem_pid = elem_pid;
-                            cached_elem_exe = process_name_for_pid(elem_pid);
-                        }
-                        cached_elem_exe.as_str()
-                    };
-                    if !pid_matches_or_hosted(target_pid, &target_exe, elem_pid, elem_exe, self_pid)
-                    {
-                        break;
-                    }
-                }
+            if !Self::element_pid_allowed(
+                &el,
+                target_hwnd,
+                target_pid,
+                &target_exe,
+                self_pid,
+                point_root_verified,
+                &mut cached_elem_pid,
+                &mut cached_elem_exe,
+            ) {
+                break;
             }
             if unsafe { el.CurrentIsPassword() }.is_ok_and(|b| b.as_bool()) {
                 return (None, true);
@@ -242,6 +379,84 @@ impl UiaReader {
             current = unsafe { self.walker.GetParentElement(&el).ok() };
         }
         (None, false)
+    }
+
+    /// Bounded breadth-first child probe for containers (e.g. Electron/CEF/Qt document wrappers)
+    /// that don't expose `UIA_TextPatternId` on the outer hit node themselves.
+    fn probe_children_bounded(
+        &self,
+        root: &IUIAutomationElement,
+        target_hwnd: isize,
+        rich: bool,
+        point_root_verified: bool,
+        deadline: Instant,
+    ) -> (Option<RichText>, bool) {
+        let self_pid = std::process::id();
+        let mut target_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(HWND(target_hwnd as _), Some(&mut target_pid));
+        }
+        let target_exe = process_name_for_pid(target_pid);
+        let mut cached_elem_pid: u32 = 0;
+        let mut cached_elem_exe = String::new();
+
+        let mut queue: std::collections::VecDeque<(IUIAutomationElement, usize)> =
+            std::collections::VecDeque::new();
+        queue.push_back((root.clone(), 0));
+        let mut visited = 0usize;
+        let mut fallback_hit: Option<RichText> = None;
+
+        while let Some((node, depth)) = queue.pop_front() {
+            if depth >= MAX_CHILD_DEPTH
+                || visited >= MAX_CHILD_PROBES
+                || Instant::now() > deadline
+                || unsafe { GetForegroundWindow().0 as isize } != target_hwnd
+            {
+                break;
+            }
+            let mut child = unsafe { self.walker.GetFirstChildElement(&node).ok() };
+            while let Some(el) = child {
+                visited += 1;
+                if visited > MAX_CHILD_PROBES
+                    || Instant::now() > deadline
+                    || unsafe { GetForegroundWindow().0 as isize } != target_hwnd
+                {
+                    return (fallback_hit, false);
+                }
+                if Self::element_pid_allowed(
+                    &el,
+                    target_hwnd,
+                    target_pid,
+                    &target_exe,
+                    self_pid,
+                    point_root_verified,
+                    &mut cached_elem_pid,
+                    &mut cached_elem_exe,
+                ) {
+                    if unsafe { el.CurrentIsPassword() }.is_ok_and(|b| b.as_bool()) {
+                        return (None, true);
+                    }
+                    let has_focus =
+                        unsafe { el.CurrentHasKeyboardFocus() }.is_ok_and(|b| b.as_bool());
+                    if let Some(rt) = self.extract_text_pattern(&el, rich) {
+                        if has_focus {
+                            return (Some(rt), false);
+                        }
+                        if fallback_hit.is_none() {
+                            fallback_hit = Some(rt);
+                        }
+                    } else if depth + 1 < MAX_CHILD_DEPTH {
+                        if has_focus {
+                            queue.push_front((el.clone(), depth + 1));
+                        } else {
+                            queue.push_back((el.clone(), depth + 1));
+                        }
+                    }
+                }
+                child = unsafe { self.walker.GetNextSiblingElement(&el).ok() };
+            }
+        }
+        (fallback_hit, false)
     }
 
     fn extract_text_pattern(
@@ -496,7 +711,7 @@ mod tests {
             "msedgewebview2.exe",
             self_pid
         ));
-        // Own process PID is always rejected even under ApplicationFrameHost
+        // Own process PID is always rejected even under ApplicationFrameHost or matching root HWND
         assert!(!pid_matches_or_hosted(
             100,
             "applicationframehost.exe",
@@ -504,5 +719,35 @@ mod tests {
             "bluefeather-translator.exe",
             self_pid
         ));
+        assert!(!pid_matches_or_hosted_in_window(
+            100,
+            "electron.exe",
+            self_pid,
+            "bluefeather-translator.exe",
+            self_pid,
+            true
+        ));
+    }
+
+    #[test]
+    fn pid_matches_or_hosted_in_window_allows_sandboxed_cef_electron_firefox_pdf_renderers() {
+        let self_pid = 9999;
+        // Sandboxed Electron / CEF / Firefox / PDF child renderers inside target root HWND
+        for (host, child) in [
+            ("code.exe", "code.exe"),
+            ("firefox.exe", "firefox.exe"),
+            ("wechat.exe", "wechatappex.exe"),
+            ("wps.exe", "wpspdf.exe"),
+            ("notion.exe", "cef_renderer.exe"),
+        ] {
+            assert!(
+                pid_matches_or_hosted_in_window(100, host, 250, child, self_pid, true),
+                "expected cross-process child {child} inside verified root {host} to be allowed"
+            );
+            assert!(
+                !pid_matches_or_hosted_in_window(100, host, 250, child, self_pid, false),
+                "unverified cross-process child {child} must stay rejected"
+            );
+        }
     }
 }

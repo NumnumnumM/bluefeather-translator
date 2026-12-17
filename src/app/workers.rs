@@ -3,7 +3,7 @@
 
 use crate::app::types::{AppEvent, EventBridge, JobOrigin};
 use crate::core::backend::{
-    IncrementalCallbacks, TranslationEngine, TranslationError, MAX_SOURCE_CHARS,
+    check_cancelled, IncrementalCallbacks, TranslationEngine, TranslationError, MAX_SOURCE_CHARS,
 };
 use crate::core::cloud::{is_qwen_mt_model, CloudBackend, CloudClientPool};
 use crate::core::config::{validate_cloud_settings, ModelProfile, ModelSettings};
@@ -22,6 +22,9 @@ use crate::core::prompt::{
 use crate::core::rich_text::RichText;
 use crate::core::tm::{format_tm_prompt_hints, is_exact_tm_hit, split_sentences, TmMatch};
 use crate::core::word_card::merge_deep_analysis;
+use crate::platform::clipboard::{any_modifier_key_down, capture_foreground_selection_silent};
+use crate::platform::mouse_hook::qualify_drag_ocr_rect;
+use crate::platform::theme::monitor_at;
 use crate::platform::uia::UiaReader;
 use crate::ui::dialogs::CompareUpdate;
 use std::path::PathBuf;
@@ -29,6 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, RECT};
 
 // ---------------------------------------------------------------------------
 // Lazy Latest-Only UIA Background Worker
@@ -40,6 +44,9 @@ pub(super) enum UiaTask {
         hwnd: isize,
         x: i32,
         y: i32,
+        drag_rect: Option<RECT>,
+        clipboard_fallback_allowed: bool,
+        drag_ocr_allowed: bool,
     },
     Rich {
         job_id: u64,
@@ -108,43 +115,90 @@ impl UiaWorker {
                     };
                     match task {
                         UiaTask::Shutdown => break,
-                        UiaTask::Hover { serial, hwnd, x, y } => {
+                        UiaTask::Hover {
+                            serial,
+                            hwnd,
+                            x,
+                            y,
+                            drag_rect,
+                            clipboard_fallback_allowed,
+                            drag_ocr_allowed,
+                        } => {
                             if !uia_init_attempted {
                                 uia_init_attempted = true;
                                 uia_reader = UiaReader::new().ok();
                             }
-                            let Some(ref reader) = uia_reader else {
-                                bridge_bg.send(AppEvent::UiaHoverResult {
-                                    serial,
-                                    hwnd,
-                                    x,
-                                    y,
-                                    text: None,
-                                });
-                                continue;
-                            };
+                            let mut found: Option<RichText> = None;
+                            let mut is_password = false;
+                            let mut from_clipboard = false;
+
                             // Brief settle window so target app finishes updating UIA selection range
                             thread::sleep(Duration::from_millis(25));
                             if *serial_bg.lock().unwrap_or_else(|e| e.into_inner()) != serial {
                                 continue;
                             }
-                            let mut found = reader.read(hwnd, x, y, false);
-                            if found.is_none() {
-                                thread::sleep(Duration::from_millis(55));
-                                if *serial_bg.lock().unwrap_or_else(|e| e.into_inner()) != serial {
-                                    continue;
+                            if let Some(ref reader) = uia_reader {
+                                let out = reader.read_with_status(hwnd, x, y, false);
+                                found = out.text;
+                                is_password = out.is_password;
+                                if found.is_none() && !is_password {
+                                    thread::sleep(Duration::from_millis(55));
+                                    if *serial_bg.lock().unwrap_or_else(|e| e.into_inner())
+                                        != serial
+                                    {
+                                        continue;
+                                    }
+                                    let out2 = reader.read_with_status(hwnd, x, y, false);
+                                    found = out2.text;
+                                    is_password = out2.is_password;
                                 }
-                                found = reader.read(hwnd, x, y, false);
                             }
                             if *serial_bg.lock().unwrap_or_else(|e| e.into_inner()) != serial {
                                 continue;
                             }
+
+                            // Optional safe silent clipboard fallback when UIA yields nothing
+                            // (strictly skips password inputs, terminals, shortcut_only, fullscreen, held modifiers).
+                            if found.is_none()
+                                && !is_password
+                                && clipboard_fallback_allowed
+                                && !any_modifier_key_down()
+                            {
+                                if let Some(rt) = capture_foreground_selection_silent(
+                                    HWND::default(),
+                                    HWND(hwnd as _),
+                                ) {
+                                    if !rt.text.trim().is_empty() {
+                                        found = Some(rt);
+                                        from_clipboard = true;
+                                    }
+                                }
+                            }
+                            if *serial_bg.lock().unwrap_or_else(|e| e.into_inner()) != serial {
+                                continue;
+                            }
+
+                            // Drag-rect OCR fallback badge when both UIA & clipboard returned empty
+                            // on a significant stationary drag area (e.g., scanned PDF / image text).
+                            let ocr_rect = if found.is_none() && !is_password && drag_ocr_allowed {
+                                drag_rect.and_then(|raw_rect| {
+                                    let cx = (raw_rect.left + raw_rect.right) / 2;
+                                    let cy = (raw_rect.top + raw_rect.bottom) / 2;
+                                    let mon = monitor_at(cx, cy);
+                                    qualify_drag_ocr_rect(raw_rect, mon.work, mon.dpi)
+                                })
+                            } else {
+                                None
+                            };
+
                             bridge_bg.send(AppEvent::UiaHoverResult {
                                 serial,
                                 hwnd,
                                 x,
                                 y,
                                 text: found,
+                                ocr_rect,
+                                from_clipboard,
                             });
                         }
                         UiaTask::Rich {
@@ -180,7 +234,17 @@ impl UiaWorker {
         *self.latest_serial.lock().unwrap_or_else(|e| e.into_inner()) = serial;
     }
 
-    pub(super) fn probe_hover(&mut self, serial: u64, hwnd: isize, x: i32, y: i32) {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn probe_hover(
+        &mut self,
+        serial: u64,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        drag_rect: Option<RECT>,
+        clipboard_fallback_allowed: bool,
+        drag_ocr_allowed: bool,
+    ) {
         *self.latest_serial.lock().unwrap_or_else(|e| e.into_inner()) = serial;
         self.ensure_started();
         if self.handle.is_none() {
@@ -190,6 +254,8 @@ impl UiaWorker {
                 x,
                 y,
                 text: None,
+                ocr_rect: None,
+                from_clipboard: false,
             });
             return;
         }
@@ -199,6 +265,9 @@ impl UiaWorker {
             hwnd,
             x,
             y,
+            drag_rect,
+            clipboard_fallback_allowed,
+            drag_ocr_allowed,
         });
         cv.notify_one();
     }
@@ -269,10 +338,20 @@ pub(super) fn acquire_active_engine(
 ) -> Result<ActiveEngine, String> {
     if model_settings.backend == "cloud" {
         let validated = validate_cloud_settings(&model_settings.cloud)?;
-        cloud_pool
-            .backend(&validated.base_url, &validated.model, &validated.api_key, 120)
-            .map(ActiveEngine::Cloud)
-            .map_err(|e| e.message().to_string())
+        let mut backend = cloud_pool
+            .backend_with_settings(&validated, 120)
+            .map_err(|e| e.message().to_string())?;
+        if let (Some(b), Some((id, origin))) = (bridge, waiting_ctx) {
+            let b_think = b.clone();
+            backend = backend.with_thinking_callback(Arc::new(move || {
+                b_think.send(AppEvent::TranslateWaiting {
+                    id,
+                    origin,
+                    status: "模型正在思考…".into(),
+                });
+            }));
+        }
+        Ok(ActiveEngine::Cloud(backend))
     } else {
         engine.set_model(model_settings.model_path.clone());
         engine.set_preference(inference_device);
@@ -321,6 +400,108 @@ pub(super) fn acquire_active_engine(
 }
 
 // ---------------------------------------------------------------------------
+// Interactive Priority Gate (Yields Local Document Batches to Interactive UI)
+// ---------------------------------------------------------------------------
+
+/// Lightweight counter + condition variable allowing a background [`DocTranslationWorker`]
+/// sharing the same local `LocalEngine` to yield cleanly between document segments/batches
+/// whenever an interactive translation (Main / Popup / Spotlight) is queued or running.
+///
+/// Cloud document jobs bypass this gate completely and run 100% concurrently.
+#[derive(Clone, Default)]
+pub(super) struct InteractivePriorityGate {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl InteractivePriorityGate {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn enter_interactive(&self) -> InteractivePriorityGuard {
+        let (lock, _) = &*self.state;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+        InteractivePriorityGuard {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    /// Block the calling background document thread while at least one interactive translation
+    /// is pending/active, waking promptly every 40ms to observe cancellation.
+    pub(super) fn wait_while_interactive_pending(&self, cancel: Option<&AtomicBool>) {
+        let (lock, cv) = &*self.state;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return;
+            }
+            let (guard, _) = cv
+                .wait_timeout(count, Duration::from_millis(40))
+                .unwrap_or_else(|e| e.into_inner());
+            count = guard;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pending_count(&self) -> usize {
+        *self.state.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+pub(super) struct InteractivePriorityGuard {
+    state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl Drop for InteractivePriorityGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cv.notify_all();
+        }
+    }
+}
+
+/// Wrapper around a local `TranslationEngine` used by [`DocTranslationWorker`] so every
+/// document chunk or subtitle batch politely yields to pending interactive translations first.
+struct PriorityYieldingEngine<'a> {
+    inner: &'a dyn TranslationEngine,
+    gate: &'a InteractivePriorityGate,
+}
+
+impl TranslationEngine for PriorityYieldingEngine<'_> {
+    fn complete_instruction(
+        &self,
+        instruction: &str,
+        temperature: f32,
+        cancel: Option<&AtomicBool>,
+        on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        self.gate.wait_while_interactive_pending(cancel);
+        check_cancelled(cancel)?;
+        self.inner
+            .complete_instruction(instruction, temperature, cancel, on_partial)
+    }
+
+    fn translate_plain(
+        &self,
+        text: &str,
+        target: &str,
+        template: Option<&str>,
+        hints: &str,
+        cancel: Option<&AtomicBool>,
+        on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<String, TranslationError> {
+        self.gate.wait_while_interactive_pending(cancel);
+        check_cancelled(cancel)?;
+        self.inner
+            .translate_plain(text, target, template, hints, cancel, on_partial)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Translation & Local Engine Background Worker
 // ---------------------------------------------------------------------------
 
@@ -354,6 +535,7 @@ pub(super) struct DocJob {
     pub(super) cancel: Arc<AtomicBool>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum WorkerCmd {
     LoadLocal {
         model_path: Option<PathBuf>,
@@ -363,12 +545,17 @@ pub(super) enum WorkerCmd {
     UnloadLocal,
     IdleUnload,
     Translate(TranslateJob),
-    TranslateDoc(DocJob),
     Shutdown,
 }
 
+enum QueuedWorkerCmd {
+    Cmd(Box<WorkerCmd>),
+    Interactive(Box<TranslateJob>, InteractivePriorityGuard),
+}
+
 pub(super) struct TranslationWorker {
-    tx: mpsc::Sender<WorkerCmd>,
+    tx: mpsc::Sender<QueuedWorkerCmd>,
+    priority_gate: InteractivePriorityGate,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -379,99 +566,168 @@ impl TranslationWorker {
         cloud_pool: Arc<CloudClientPool>,
         history: Arc<HistoryStore>,
         bridge: EventBridge,
+        priority_gate: InteractivePriorityGate,
     ) -> Self {
-        let (tx, rx) = mpsc::channel::<WorkerCmd>();
+        let (tx, rx) = mpsc::channel::<QueuedWorkerCmd>();
         let handle = thread::Builder::new()
             .name("translation-worker".into())
             .spawn(move || {
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        WorkerCmd::Shutdown => {
-                            engine.close();
-                            ocr_vl_engine.close();
-                            break;
+                while let Ok(item) = rx.recv() {
+                    match item {
+                        QueuedWorkerCmd::Interactive(job, _priority_guard) => {
+                            run_translation_job(&engine, &cloud_pool, &history, &bridge, *job);
                         }
-                        WorkerCmd::UnloadLocal => {
-                            engine.unload();
-                            ocr_vl_engine.unload();
-                            bridge.send(AppEvent::ModelStatus {
-                                state: "idle".into(),
-                                message: Some("已卸载本地模型并释放内存。".into()),
-                                is_error: false,
-                            });
-                        }
-                        WorkerCmd::IdleUnload => {
-                            ocr_vl_engine.unload();
-                            if engine.is_ready() {
+                        QueuedWorkerCmd::Cmd(cmd) => match *cmd {
+                            WorkerCmd::Shutdown => {
+                                engine.close();
+                                ocr_vl_engine.close();
+                                break;
+                            }
+                            WorkerCmd::UnloadLocal => {
                                 engine.unload();
+                                ocr_vl_engine.unload();
                                 bridge.send(AppEvent::ModelStatus {
                                     state: "idle".into(),
-                                    message: Some(
-                                        "本地模型空闲已自动释放，下次翻译按需重新加载。".into(),
-                                    ),
+                                    message: Some("已卸载本地模型并释放内存。".into()),
                                     is_error: false,
                                 });
                             }
-                        }
-                        WorkerCmd::LoadLocal {
-                            model_path,
-                            inference_device,
-                            force_reload,
-                        } => {
-                            engine.set_model(model_path);
-                            engine.set_preference(&inference_device);
-                            bridge.send(AppEvent::ModelStatus {
-                                state: "loading".into(),
-                                message: Some("正在加载本地模型…".into()),
-                                is_error: false,
-                            });
-                            match engine.warm_up(force_reload) {
-                                Ok(_) => {
-                                    let (_, backend, fallback) = engine.active_info();
-                                    let msg = match (backend.as_deref(), fallback) {
-                                        (Some("vulkan"), _) => {
-                                            "本地模型已就绪（Vulkan GPU 加速）。".into()
-                                        }
-                                        (_, Some(reason)) => {
-                                            format!("本地模型已就绪（CPU 回退：{reason}）。")
-                                        }
-                                        _ => "本地模型已就绪（CPU 推理）。".into(),
-                                    };
+                            WorkerCmd::IdleUnload => {
+                                ocr_vl_engine.unload();
+                                if engine.is_ready() {
+                                    engine.unload();
                                     bridge.send(AppEvent::ModelStatus {
-                                        state: "ready".into(),
-                                        message: Some(msg),
+                                        state: "idle".into(),
+                                        message: Some(
+                                            "本地模型空闲已自动释放，下次翻译按需重新加载。".into(),
+                                        ),
                                         is_error: false,
                                     });
                                 }
-                                Err(e) => {
-                                    bridge.send(AppEvent::ModelStatus {
-                                        state: "failed".into(),
-                                        message: Some(e.message().to_string()),
-                                        is_error: true,
-                                    });
+                            }
+                            WorkerCmd::LoadLocal {
+                                model_path,
+                                inference_device,
+                                force_reload,
+                            } => {
+                                engine.set_model(model_path);
+                                engine.set_preference(&inference_device);
+                                bridge.send(AppEvent::ModelStatus {
+                                    state: "loading".into(),
+                                    message: Some("正在加载本地模型…".into()),
+                                    is_error: false,
+                                });
+                                match engine.warm_up(force_reload) {
+                                    Ok(_) => {
+                                        let (_, backend, fallback) = engine.active_info();
+                                        let msg = match (backend.as_deref(), fallback) {
+                                            (Some("vulkan"), _) => {
+                                                "本地模型已就绪（Vulkan GPU 加速）。".into()
+                                            }
+                                            (_, Some(reason)) => {
+                                                format!("本地模型已就绪（CPU 回退：{reason}）。")
+                                            }
+                                            _ => "本地模型已就绪（CPU 推理）。".into(),
+                                        };
+                                        bridge.send(AppEvent::ModelStatus {
+                                            state: "ready".into(),
+                                            message: Some(msg),
+                                            is_error: false,
+                                        });
+                                    }
+                                    Err(e) => {
+                                        bridge.send(AppEvent::ModelStatus {
+                                            state: "failed".into(),
+                                            message: Some(e.message().to_string()),
+                                            is_error: true,
+                                        });
+                                    }
                                 }
                             }
-                        }
-                        WorkerCmd::Translate(job) => {
-                            run_translation_job(&engine, &cloud_pool, &history, &bridge, job);
-                        }
-                        WorkerCmd::TranslateDoc(job) => {
-                            run_doc_job(&engine, &cloud_pool, &bridge, job);
-                        }
+                            WorkerCmd::Translate(job) => {
+                                run_translation_job(&engine, &cloud_pool, &history, &bridge, job);
+                            }
+                        },
                     }
                 }
             })
             .ok();
 
-        Self { tx, handle }
+        Self {
+            tx,
+            priority_gate,
+            handle,
+        }
     }
 
     pub(super) fn send(&self, cmd: WorkerCmd) {
-        let _ = self.tx.send(cmd);
+        match cmd {
+            WorkerCmd::Translate(job) => {
+                // Acquire interactive priority guard BEFORE queuing so any local DocTranslationWorker
+                // yields immediately at its next segment/batch boundary.
+                let guard = self.priority_gate.enter_interactive();
+                let _ = self.tx.send(QueuedWorkerCmd::Interactive(Box::new(job), guard));
+            }
+            other => {
+                let _ = self.tx.send(QueuedWorkerCmd::Cmd(Box::new(other)));
+            }
+        }
     }
 
     pub(super) fn stop(&mut self) {
-        let _ = self.tx.send(WorkerCmd::Shutdown);
+        let _ = self.tx.send(QueuedWorkerCmd::Cmd(Box::new(WorkerCmd::Shutdown)));
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated Background Document Translation Worker
+// ---------------------------------------------------------------------------
+
+enum DocWorkerCmd {
+    TranslateDoc(Box<DocJob>),
+    Shutdown,
+}
+
+/// Independent background OS thread for file/subtitle translation so MainWindow,
+/// SelectionPopup, and Spotlight translations never block behind long document jobs.
+pub(super) struct DocTranslationWorker {
+    tx: mpsc::Sender<DocWorkerCmd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DocTranslationWorker {
+    pub(super) fn start(
+        engine: Arc<LocalEngine>,
+        cloud_pool: Arc<CloudClientPool>,
+        bridge: EventBridge,
+        priority_gate: InteractivePriorityGate,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<DocWorkerCmd>();
+        let handle = thread::Builder::new()
+            .name("doc-translation-worker".into())
+            .spawn(move || {
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        DocWorkerCmd::Shutdown => break,
+                        DocWorkerCmd::TranslateDoc(job) => {
+                            run_doc_job(&engine, &cloud_pool, &bridge, &priority_gate, *job);
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self { tx, handle }
+    }
+
+    pub(super) fn send(&self, job: DocJob) {
+        let _ = self.tx.send(DocWorkerCmd::TranslateDoc(Box::new(job)));
+    }
+
+    pub(super) fn stop(&mut self) {
+        let _ = self.tx.send(DocWorkerCmd::Shutdown);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -987,6 +1243,7 @@ fn run_doc_job(
     engine: &LocalEngine,
     cloud_pool: &CloudClientPool,
     bridge: &EventBridge,
+    priority_gate: &InteractivePriorityGate,
     job: DocJob,
 ) {
     if job.cancel.load(Ordering::Relaxed) {
@@ -997,6 +1254,19 @@ fn run_doc_job(
             cancelled: true,
         });
         return;
+    }
+
+    if job.model_settings.backend != "cloud" {
+        priority_gate.wait_while_interactive_pending(Some(&job.cancel));
+        if job.cancel.load(Ordering::Relaxed) {
+            bridge.send(AppEvent::DocFinished {
+                id: job.id,
+                output_path: job.output_path,
+                result: Ok(0),
+                cancelled: true,
+            });
+            return;
+        }
     }
 
     let active_engine = match acquire_active_engine(
@@ -1033,17 +1303,38 @@ fn run_doc_job(
         });
     };
 
-    match translate_document_file(
-        &job.input_path,
-        &job.output_path,
-        job.mode,
-        active_engine.as_engine(),
-        &job.target_code,
-        glossary_opt,
-        job.prompt_template.as_deref(),
-        Some(&job.cancel),
-        &mut on_progress,
-    ) {
+    let result = match active_engine {
+        ActiveEngine::Cloud(ref cb) => translate_document_file(
+            &job.input_path,
+            &job.output_path,
+            job.mode,
+            cb,
+            &job.target_code,
+            glossary_opt,
+            job.prompt_template.as_deref(),
+            Some(&job.cancel),
+            &mut on_progress,
+        ),
+        ActiveEngine::Local(ref lb) => {
+            let yielding = PriorityYieldingEngine {
+                inner: lb.as_ref(),
+                gate: priority_gate,
+            };
+            translate_document_file(
+                &job.input_path,
+                &job.output_path,
+                job.mode,
+                &yielding,
+                &job.target_code,
+                glossary_opt,
+                job.prompt_template.as_deref(),
+                Some(&job.cancel),
+                &mut on_progress,
+            )
+        }
+    };
+
+    match result {
         Ok(count) => bridge.send(AppEvent::DocFinished {
             id: job.id,
             output_path: job.output_path,

@@ -113,45 +113,141 @@ impl<'a> PartialThrottler<'a> {
     }
 }
 
-/// Strip `<think>...</think>` and `<answer>...</answer>` without exposing partial tags.
-pub fn visible_partial(raw: &str) -> String {
-    let mut text = raw.trim_start();
-    if "<think>".starts_with(text) {
-        return String::new();
+/// Find an ASCII case-insensitive literal tag inside `haystack`, returning its byte offset.
+fn find_ascii_tag_icase(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
     }
-    if let Some(after) = text.strip_prefix("<think>") {
-        let Some((_, rest)) = after.split_once("</think>") else {
-            return String::new();
-        };
-        text = rest.trim_start();
+    for i in 0..=(h.len() - n.len()) {
+        if h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return Some(i);
+        }
     }
-    if "<answer>".starts_with(text) {
-        return String::new();
-    }
-    if let Some(mut body) = text.strip_prefix("<answer>") {
-        let closing = "</answer>";
-        for len in (1..=closing.len()).rev() {
-            if body.ends_with(&closing[..len]) {
-                body = &body[..body.len() - len];
+    None
+}
+
+/// Strip a trailing incomplete ASCII tag prefix (case-insensitive) from `s`, e.g. `"你好<th"`
+/// while streaming `<think>` or `</answer>` across arbitrary token boundaries.
+fn strip_trailing_partial_tag<'a>(s: &'a str, tags_lower: &[&str]) -> &'a str {
+    let bytes = s.as_bytes();
+    let mut best_cut = s.len();
+    for tag in tags_lower {
+        let max_len = tag.len().min(bytes.len());
+        for len in (1..=max_len).rev() {
+            let start = bytes.len() - len;
+            if s.is_char_boundary(start) && bytes[start..].eq_ignore_ascii_case(&tag.as_bytes()[..len]) {
+                if start < best_cut {
+                    best_cut = start;
+                }
                 break;
             }
         }
+    }
+    &s[..best_cut]
+}
+
+/// Remove all `<think>...</think>` blocks (case-insensitive, including orphan leading `</think>`
+/// from prompt-prefilled reasoning templates and unclosed trailing `<think>` blocks).
+fn strip_think_blocks(raw: &str, streaming: bool) -> String {
+    let mut rest = raw;
+
+    // Handle prompt-prefilled `<think>` templates where assistant output starts with reasoning
+    // text and emits an orphan `</think>` before any `<think>`.
+    if let Some(close_idx) = find_ascii_tag_icase(rest, "</think>") {
+        let open_before = find_ascii_tag_icase(&rest[..close_idx], "<think>");
+        if open_before.is_none() {
+            rest = &rest[close_idx + "</think>".len()..];
+        }
+    }
+
+    let mut out = String::with_capacity(rest.len());
+    let mut cursor = 0usize;
+    while cursor < rest.len() {
+        let slice = &rest[cursor..];
+        let Some(open_rel) = find_ascii_tag_icase(slice, "<think>") else {
+            out.push_str(slice);
+            break;
+        };
+        out.push_str(&slice[..open_rel]);
+        let after_open = cursor + open_rel + "<think>".len();
+        if let Some(close_rel) = find_ascii_tag_icase(&rest[after_open..], "</think>") {
+            cursor = after_open + close_rel + "</think>".len();
+        } else {
+            // Unclosed `<think>...` extends to the end of the current buffer: hide completely.
+            break;
+        }
+    }
+
+    if streaming {
+        let trimmed = strip_trailing_partial_tag(&out, &["<think>", "</think>"]);
+        return trimmed.to_string();
+    }
+    out
+}
+
+/// Returns `true` when `raw` currently has an unclosed `<think>` block (or partial `<think`
+/// opening prefix before any visible output), useful for surfacing "模型正在思考…" in the UI.
+pub fn is_inside_think_block(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.len() < "<think>".len()
+        && "<think>".as_bytes()[..trimmed.len()].eq_ignore_ascii_case(trimmed.as_bytes())
+    {
+        return true;
+    }
+    let mut cursor = 0usize;
+    while cursor < raw.len() {
+        let slice = &raw[cursor..];
+        let Some(open_rel) = find_ascii_tag_icase(slice, "<think>") else {
+            return false;
+        };
+        let after_open = cursor + open_rel + "<think>".len();
+        if let Some(close_rel) = find_ascii_tag_icase(&raw[after_open..], "</think>") {
+            cursor = after_open + close_rel + "</think>".len();
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip `<think>...</think>` and `<answer>...</answer>` without exposing partial tags.
+pub fn visible_partial(raw: &str) -> String {
+    let no_think = strip_think_blocks(raw, true);
+    let text = no_think.trim_start();
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.len() < "<answer>".len()
+        && "<answer>".as_bytes()[..text.len()].eq_ignore_ascii_case(text.as_bytes())
+    {
+        return String::new();
+    }
+    if text.len() >= "<answer>".len() && text.as_bytes()[.."<answer>".len()].eq_ignore_ascii_case(b"<answer>") {
+        let after_open = &text["<answer>".len()..];
+        let body = if let Some(close_idx) = find_ascii_tag_icase(after_open, "</answer>") {
+            &after_open[..close_idx]
+        } else {
+            strip_trailing_partial_tag(after_open, &["</answer>"])
+        };
         return body.to_string();
     }
-    text.to_string()
+    strip_trailing_partial_tag(text, &["<answer>", "</answer>"]).to_string()
 }
 
 pub fn clean_translation_text(content: &str) -> Result<String, TranslationError> {
-    let mut translation = content.trim();
-    if let Some(after) = translation.strip_prefix("<think>") {
-        translation = match after.split_once("</think>") {
-            Some((_, rest)) => rest.trim(),
-            None => "",
-        };
-    }
-    if let Some(after_open) = translation.strip_prefix("<answer>") {
-        translation = match after_open.split_once("</answer>") {
-            Some((inner, _)) => inner.trim(),
+    let no_think = strip_think_blocks(content, false);
+    let mut translation = no_think.trim();
+    if translation.len() >= "<answer>".len()
+        && translation.as_bytes()[.."<answer>".len()].eq_ignore_ascii_case(b"<answer>")
+    {
+        let after_open = &translation["<answer>".len()..];
+        translation = match find_ascii_tag_icase(after_open, "</answer>") {
+            Some(idx) => after_open[..idx].trim(),
             None => after_open.trim(),
         };
     }
@@ -229,7 +325,7 @@ pub trait TranslationEngine {
         glossary: Option<&Glossary>,
         prompt_template: Option<&str>,
         cancel: Option<&AtomicBool>,
-        on_partial: Option<&mut dyn FnMut(RichText)>,
+        mut on_partial: Option<&mut dyn FnMut(RichText)>,
     ) -> Result<RichText, TranslationError> {
         let tpl = normalize_prompt_template(prompt_template).map_err(TranslationError::Other)?;
         let content = content.strip();
@@ -262,13 +358,27 @@ pub trait TranslationEngine {
                 .unwrap_or(protected.original));
         }
         let hints = protected.hint();
+        let has_partial = on_partial.is_some();
+        let mut emit_protected = |partial_rt: RichText| {
+            if let Some(cb) = on_partial.as_mut() {
+                let restored = protected.restore_streaming_partial(&partial_rt);
+                if !restored.text.is_empty() {
+                    cb(restored);
+                }
+            }
+        };
+        let partial_arg: Option<&mut dyn FnMut(RichText)> = if has_partial {
+            Some(&mut emit_protected)
+        } else {
+            None
+        };
         match self.translate_rich_chunk(
             &protected.content,
             &target_code,
             tpl.as_deref(),
             &hints,
             cancel,
-            None,
+            partial_arg,
         ) {
             Ok(translated) => {
                 if let Some(restored) = protected.restore(&translated) {
@@ -342,7 +452,24 @@ pub trait TranslationEngine {
             let fragment = marked_source(source, &extras);
             let target_name = language_label(target).unwrap_or("简体中文");
             let instruction = build_instruction(&fragment, target_name, template, hints, true);
-            match self.complete_instruction(&instruction, 0.0, cancel, None) {
+            let marked_res = {
+                let has_partial = on_partial.is_some();
+                let mut emit_marked = |s: &str| {
+                    if let Some(cb) = on_partial.as_mut() {
+                        let streamed = parse_marked_streaming_partial(s, &extras, shared);
+                        if !streamed.text.is_empty() {
+                            cb(streamed);
+                        }
+                    }
+                };
+                let partial_arg: Option<&mut dyn FnMut(&str)> = if has_partial {
+                    Some(&mut emit_marked)
+                } else {
+                    None
+                };
+                self.complete_instruction(&instruction, 0.0, cancel, partial_arg)
+            };
+            match marked_res {
                 Ok(marked) => {
                     if let Some(parsed) = parse_marked(&marked, source, &extras, target) {
                         return Ok(apply_shared_styles(parsed, shared));
@@ -561,12 +688,9 @@ impl<'a> TranslationBackend<'a> {
         }
         let validated =
             validate_cloud_settings(&self.settings.cloud).map_err(TranslationError::Other)?;
-        let cloud = self.cloud_pool.backend(
-            &validated.base_url,
-            &validated.model,
-            &validated.api_key,
-            self.timeout_secs,
-        )?;
+        let cloud = self
+            .cloud_pool
+            .backend_with_settings(&validated, self.timeout_secs)?;
         cloud.stream_translate_image(png_bytes, target, tone, glossary, cancel, on_partial)
     }
 
@@ -890,6 +1014,135 @@ fn parse_marked(
     }
 }
 
+/// Incrementally strip `<mtfN>` / `</mtfN>` markup and map styles during streaming while
+/// hiding incomplete trailing `<...` tag fragments or `&...` XML entities so raw style
+/// markers never leak onto the screen before completion.
+pub fn parse_marked_streaming_partial(
+    raw: &str,
+    spans: &[StyleSpan],
+    shared: InlineStyle,
+) -> RichText {
+    let mut s = raw;
+    // Strip optional leading ``` / ```xml / ```html fence header if model wrapped markup
+    if let Some(after_ticks) = s.strip_prefix("```") {
+        if let Some((lang, rest)) = after_ticks.split_once('\n') {
+            let lang = lang.trim_end_matches('\r').trim();
+            if lang.is_empty()
+                || lang.eq_ignore_ascii_case("xml")
+                || lang.eq_ignore_ascii_case("html")
+            {
+                s = rest;
+            }
+        } else if after_ticks.len() <= 8 {
+            return RichText::default();
+        }
+    }
+    // Strip trailing partial/full closing code fence (`\n``` `)
+    for suffix in ["\n```", "\r\n```", "\n``", "\n`"] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped;
+            break;
+        }
+    }
+
+    let b = s.as_bytes();
+    let mut out_text = String::with_capacity(s.len());
+    let mut out_spans: Vec<StyleSpan> = Vec::new();
+    let mut active_style = InlineStyle::NONE;
+    let mut pos = 0usize;
+    let mut i = 0usize;
+
+    let push_segment = |seg: &str,
+                        style: InlineStyle,
+                        out_text: &mut String,
+                        out_spans: &mut Vec<StyleSpan>| {
+        if seg.is_empty() {
+            return;
+        }
+        let decoded = unescape_xml_text(seg);
+        if decoded.is_empty() {
+            return;
+        }
+        let start_char = out_text.chars().count();
+        let added_chars = decoded.chars().count();
+        out_text.push_str(&decoded);
+        let merged = style.union(shared);
+        if !merged.is_empty() && added_chars > 0 {
+            out_spans.push(StyleSpan::new(start_char, start_char + added_chars, merged));
+        }
+    };
+
+    while i < b.len() {
+        if b[i] == b'<' {
+            let mut j = i + 1;
+            let closing = if j < b.len() && b[j] == b'/' {
+                j += 1;
+                true
+            } else {
+                false
+            };
+            if s[j..].starts_with("mtf") {
+                j += 3;
+                let num_start = j;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > num_start
+                    && j - num_start <= 2
+                    && b[num_start] != b'0'
+                    && j < b.len()
+                    && b[j] == b'>'
+                {
+                    if let Some(idx) = s[num_start..j].parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
+                        if idx < spans.len() {
+                            push_segment(&s[pos..i], active_style, &mut out_text, &mut out_spans);
+                            active_style = if closing {
+                                InlineStyle::NONE
+                            } else {
+                                spans[idx].styles
+                            };
+                            pos = j + 1;
+                            i = pos;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // Hide an incomplete trailing `<mtf...` or `</mtf...` tag or incomplete `&amp`/`&lt` entity
+    let mut tail = &s[pos..];
+    if let Some(lt_idx) = tail.rfind('<') {
+        let after_lt = &tail[lt_idx + 1..];
+        if !after_lt.contains('>') && after_lt.len() <= 8 {
+            let after_slash = after_lt.strip_prefix('/').unwrap_or(after_lt);
+            let looks_mtf_prefix = "mtf".starts_with(after_slash)
+                || after_slash
+                    .strip_prefix("mtf")
+                    .is_some_and(|d| d.len() <= 2 && d.bytes().all(|c| c.is_ascii_digit()));
+            if looks_mtf_prefix {
+                tail = &tail[..lt_idx];
+            }
+        }
+    }
+    if let Some(amp_idx) = tail.rfind('&') {
+        let after_amp = &tail[amp_idx + 1..];
+        if !after_amp.contains(';')
+            && after_amp.len() <= 6
+            && after_amp
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'#')
+        {
+            tail = &tail[..amp_idx];
+        }
+    }
+
+    push_segment(tail, active_style, &mut out_text, &mut out_spans);
+    RichText::new(out_text, out_spans)
+}
+
 fn split_needs_space(left: &str, right: &str, target: &str) -> bool {
     if left.is_empty() || right.is_empty() || is_spaceless_language(target) {
         return false;
@@ -942,5 +1195,186 @@ mod tests {
             "你好世界"
         );
         assert!(clean_translation_text("<answer></answer>").is_err());
+    }
+
+    struct ChunkedMockEngine {
+        deltas: Vec<String>,
+    }
+
+    impl TranslationEngine for ChunkedMockEngine {
+        fn complete_instruction(
+            &self,
+            _instruction: &str,
+            _temperature: f32,
+            _cancel: Option<&AtomicBool>,
+            mut on_partial: Option<&mut dyn FnMut(&str)>,
+        ) -> Result<String, TranslationError> {
+            let mut acc = String::new();
+            for d in &self.deltas {
+                acc.push_str(d);
+                if let Some(cb) = on_partial.as_mut() {
+                    cb(&acc);
+                }
+            }
+            Ok(acc)
+        }
+    }
+
+    #[test]
+    fn streaming_restores_protected_code_math_url_and_glossary_without_leaking_markers() {
+        use crate::core::glossary::GlossaryEntry;
+
+        let glossary = Glossary {
+            entries: vec![GlossaryEntry {
+                source: "Bluefeather".into(),
+                translation: "蓝羽".into(),
+                target: "zh".into(),
+            }],
+            protect_literals: true,
+        };
+        let src = RichText::plain(
+            "Run `cargo test` for $x + y$ on Bluefeather at https://example.com/docs",
+        );
+        let protected = protect_literals(&src, Some(&glossary), "zh", true);
+        assert!(protected.active());
+        assert_eq!(protected.literals.len(), 4);
+
+        // Split tokens right through `⟦`, `⟦BF`, `⟦BFTL1` boundaries to stress-test zero leakage
+        let m1 = &protected.literals[0].marker;
+        let m2 = &protected.literals[1].marker;
+        let m3 = &protected.literals[2].marker;
+        let m4 = &protected.literals[3].marker;
+        let m1_split1 = '⟦'.len_utf8();
+        let m1_split2 = m1_split1 + 2;
+        let m2_split = '⟦'.len_utf8() + 4;
+
+        let engine = ChunkedMockEngine {
+            deltas: vec![
+                "请运行 ".into(),
+                m1[..m1_split1].to_string(),
+                m1[m1_split1..m1_split2].to_string(),
+                m1[m1_split2..].to_string(),
+                " 计算 ".into(),
+                m2[..m2_split].to_string(),
+                m2[m2_split..].to_string(),
+                " 在 ".into(),
+                m3.clone(),
+                " 访问 ".into(),
+                m4.clone(),
+            ],
+        };
+
+        let mut partials: Vec<String> = Vec::new();
+        let mut on_partial = |rt: RichText| {
+            assert!(
+                !rt.text.contains('⟦') && !rt.text.contains("BFTL") && !rt.text.contains("<mtf"),
+                "leaked placeholder/tag in streaming partial: {:?}",
+                rt.text
+            );
+            partials.push(rt.text);
+        };
+
+        let final_rt = engine
+            .translate_rich(&src, "zh", Some(&glossary), None, None, Some(&mut on_partial))
+            .expect("translate_rich succeeded");
+
+        assert!(
+            partials.len() >= 5,
+            "expected multiple progressive streaming callbacks, got {}: {:?}",
+            partials.len(),
+            partials
+        );
+        // Verify restored literals appeared progressively BEFORE the final chunk arrived
+        assert!(
+            partials.iter().any(|p| p.contains("`cargo test`") && !p.contains("https://")),
+            "expected `cargo test` to appear mid-stream before URL arrived: {partials:?}"
+        );
+        assert!(
+            partials.iter().any(|p| p.contains("$x + y$") && !p.contains("https://")),
+            "expected $x + y$ to appear mid-stream: {partials:?}"
+        );
+        assert!(final_rt.text.contains("`cargo test`"));
+        assert!(final_rt.text.contains("$x + y$"));
+        assert!(final_rt.text.contains("蓝羽"));
+        assert!(final_rt.text.contains("https://example.com/docs"));
+    }
+
+    #[test]
+    fn streaming_mtf_rich_text_emits_progressive_styled_partials_without_leaking_tags() {
+        let src = RichText::new(
+            "Hello bold world",
+            vec![StyleSpan::new(6, 10, InlineStyle::BOLD)],
+        );
+        let engine = ChunkedMockEngine {
+            deltas: vec![
+                "你好 <".into(),
+                "mtf".into(),
+                "1>加".into(),
+                "粗<".into(),
+                "/mtf1>".into(),
+                "世界".into(),
+            ],
+        };
+
+        let mut partials: Vec<RichText> = Vec::new();
+        let mut on_partial = |rt: RichText| {
+            assert!(
+                !rt.text.contains("<mtf") && !rt.text.contains("</mtf") && !rt.text.contains('<'),
+                "leaked <mtf> tag in partial: {:?}",
+                rt.text
+            );
+            partials.push(rt);
+        };
+
+        let final_rt = engine
+            .translate_rich(&src, "zh", None, None, None, Some(&mut on_partial))
+            .expect("mtf rich text translation succeeded");
+
+        assert!(
+            partials.len() >= 3,
+            "expected progressive styled partials, got {}: {:?}",
+            partials.len(),
+            partials
+        );
+        assert!(
+            partials
+                .iter()
+                .any(|p| p.text.contains("加") && p.spans.iter().any(|s| s.styles.contains(InlineStyle::BOLD))),
+            "expected incremental BOLD style during streaming: {partials:?}"
+        );
+        assert_eq!(final_rt.text, "你好 加粗世界");
+        assert!(final_rt.spans.iter().any(|s| s.styles.contains(InlineStyle::BOLD)));
+    }
+
+    #[test]
+    fn visible_partial_and_clean_strip_split_multi_case_and_unclosed_think_tags() {
+        // Partial split opening tag at start must stay hidden and report inside-think
+        for prefix in ["<", "<t", "<TH", "<thi", "<think", "<think>推理中", "<think>推理</th"] {
+            assert_eq!(visible_partial(prefix), "", "leaked prefix for {prefix:?}");
+            assert!(is_inside_think_block(prefix), "expected inside_think for {prefix:?}");
+        }
+        assert!(!is_inside_think_block("<think>推理</think>译文"));
+        assert_eq!(visible_partial("<think>推理</think>译文"), "译文");
+
+        // Mid-stream second `<think>` split chunk must never expose `<th`
+        assert_eq!(visible_partial("<THINK>a</THINK>你好<th"), "你好");
+        assert_eq!(visible_partial("<THINK>a</THINK>你好<think>思考中"), "你好");
+        assert_eq!(
+            visible_partial("<THINK>a</THINK>你好<think>思考中</think>世界"),
+            "你好世界"
+        );
+        // Prompt-prefilled `<think>` (orphan `</think>`)
+        assert_eq!(visible_partial("step1\nstep2</think>\n最终译文"), "最终译文");
+        assert_eq!(
+            clean_translation_text("step1\nstep2</think>\n<ANSWER>最终译文</ANSWER>").unwrap(),
+            "最终译文"
+        );
+        // Unclosed `<think>` with no visible content returns error
+        assert!(clean_translation_text("<think>only reasoning without answer").is_err());
+        // Trailing unclosed `<think>` after valid text keeps valid text
+        assert_eq!(
+            clean_translation_text("准确译文<think>dangling thought").unwrap(),
+            "准确译文"
+        );
     }
 }

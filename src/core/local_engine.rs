@@ -13,7 +13,7 @@ use crate::core::llama_runtime::{
     launch_with_fallback, DirectHttpPool, LlamaLaunchSpec, ManagedLlamaProcess,
 };
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
-use std::io::{BufRead, Read};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -529,26 +529,19 @@ impl LocalEngine {
                 model.file_name().unwrap_or_default().to_string_lossy()
             )));
         }
-        let mut f = std::fs::File::open(model).map_err(|e| {
+        let f = std::fs::File::open(model).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 TranslationError::Other(format!("找不到模型文件。\n{}", model.display()))
             } else {
                 TranslationError::Other(format!("无法读取模型文件。\n{}", model.display()))
             }
         })?;
-        let mut magic = [0u8; 4];
-        f.read_exact(&mut magic).map_err(|_| {
+        crate::core::model_manager::verify_gguf_magic(model).map_err(|_| {
             TranslationError::Other(format!(
                 "文件不是有效的 GGUF 模型（{}）。",
                 model.file_name().unwrap_or_default().to_string_lossy()
             ))
         })?;
-        if &magic != b"GGUF" {
-            return Err(TranslationError::Other(format!(
-                "文件不是有效的 GGUF 模型（{}）。",
-                model.file_name().unwrap_or_default().to_string_lossy()
-            )));
-        }
         let size = f.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(size)
     }

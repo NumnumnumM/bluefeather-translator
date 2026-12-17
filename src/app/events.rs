@@ -8,6 +8,7 @@ use crate::app::types::{
 use crate::core::config::save_preferences;
 use crate::core::diff::render_inline_diff_rich;
 use crate::core::languages::{is_single_word, is_word, language_label};
+use crate::core::offline_dict::{merge_offline_and_ai_raw, offline_entry_to_tagged_raw};
 use crate::core::rich_text::RichText;
 use crate::core::updater::{self, ReleaseInfo, DEFAULT_GITHUB_REPO};
 use crate::core::word_card::format_word_card_rich;
@@ -73,6 +74,9 @@ impl App {
                     show_error(self.main_win.hwnd(), "朗读语音", &msg);
                 }
             }
+            AppEvent::SpeechNotice(msg) => {
+                self.set_main_status(&msg, false, false);
+            }
             AppEvent::SpeechFinished => {
                 self.set_speaking_role(SpeakingRole::None);
                 self.main_win.with_state(|s| {
@@ -90,13 +94,23 @@ impl App {
                 x,
                 y,
                 text,
+                ocr_rect,
+                from_clipboard,
             } => {
                 if serial != self.latest_mouse_serial || !self.preferences.popup_enabled {
                     return;
                 }
                 if let Some(rt) = text {
                     if !rt.text.trim().is_empty() {
+                        self.popup_badge_from_clipboard = from_clipboard;
                         self.popup.offer_badge(rt, hwnd, x, y);
+                        return;
+                    }
+                }
+                if let Some(rect) = ocr_rect {
+                    if self.preferences.drag_ocr_badge_enabled {
+                        self.popup_badge_from_clipboard = false;
+                        self.popup.offer_ocr_badge(rect, hwnd, x, y);
                     }
                 }
             }
@@ -169,7 +183,7 @@ impl App {
                 }
             },
             AppEvent::DocProgress { id, done, total } => {
-                if self.main_job.as_ref().is_some_and(|j| j.id == id) {
+                if self.doc_job.as_ref().is_some_and(|j| j.id == id) {
                     self.set_main_status(
                         &format!("文档翻译中：第 {done}/{total} 段…"),
                         false,
@@ -250,6 +264,7 @@ impl App {
                 if origin.is_main() {
                     if self.main_job.as_ref().is_some_and(|j| j.id == id) {
                         self.main_job = None;
+                        self.main_offline_dict = None;
                         self.main_win.with_state(|s| {
                             s.translating = false;
                             s.status_text = "已取消翻译。".into();
@@ -263,6 +278,7 @@ impl App {
                     }
                 } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
                     self.popup_job = None;
+                    self.popup_offline_dict = None;
                     self.popup.set_cancelled();
                 }
             }
@@ -274,6 +290,33 @@ impl App {
                 if origin.is_main() {
                     if self.main_job.as_ref().is_some_and(|j| j.id == id) {
                         self.main_job = None;
+                        if origin.is_word_card() {
+                            if let Some(off) = self.main_offline_dict.take() {
+                                let off_raw =
+                                    offline_entry_to_tagged_raw(&self.main_source.text, &off);
+                                let (_, wc_rt) = format_word_card_rich(
+                                    &self.main_source.text,
+                                    &off_raw,
+                                    true,
+                                    false,
+                                );
+                                self.main_result = wc_rt.clone();
+                                self.main_is_word_card = true;
+                                self.main_win.finish_result_rich(&wc_rt);
+                                self.main_win.with_state(|s| {
+                                    s.translating = false;
+                                    s.has_result = true;
+                                    s.result_badge = "词卡 · 离线词典".into();
+                                    s.status_text =
+                                        "离线模式 · 已展示内置权威词典（AI 语境释义暂不可用）"
+                                            .into();
+                                    s.status_is_error = false;
+                                    s.status_is_success = true;
+                                });
+                                return;
+                            }
+                        }
+                        self.main_offline_dict = None;
                         self.main_win.with_state(|s| {
                             s.translating = false;
                             s.status_text = message;
@@ -288,6 +331,22 @@ impl App {
                     }
                 } else if self.popup_job.as_ref().is_some_and(|j| j.id == id) {
                     self.popup_job = None;
+                    if origin.is_word_card() {
+                        if let Some(off) = self.popup_offline_dict.take() {
+                            let sel = self.popup.selection();
+                            let off_raw = offline_entry_to_tagged_raw(&sel.text, &off);
+                            self.popup_last_badge = "离线词典".into();
+                            self.popup.complete(
+                                &RichText::plain(off_raw),
+                                false,
+                                "离线词典",
+                                false,
+                                Some("词卡释义"),
+                            );
+                            return;
+                        }
+                    }
+                    self.popup_offline_dict = None;
                     self.popup
                         .complete(&RichText::plain(message), true, "", false, None);
                 }
@@ -507,14 +566,15 @@ impl App {
         result: Result<usize, String>,
         cancelled: bool,
     ) {
-        if !self.main_job.as_ref().is_some_and(|j| j.id == id) {
+        if !self.doc_job.as_ref().is_some_and(|j| j.id == id) {
             return;
         }
-        self.main_job = None;
+        self.doc_job = None;
         self.arm_idle_timer();
+        let still_translating = self.main_job.is_some();
         if cancelled {
             self.main_win.with_state(|s| {
-                s.translating = false;
+                s.translating = still_translating;
                 s.status_text = "已取消文档翻译。".into();
                 s.status_is_error = false;
                 s.status_is_success = false;
@@ -528,7 +588,7 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| output_path.to_string_lossy().into_owned());
                 self.main_win.with_state(|s| {
-                    s.translating = false;
+                    s.translating = still_translating;
                     s.status_text = format!("文档翻译完成（共 {count} 段）：{out_name}");
                     s.status_is_error = false;
                     s.status_is_success = true;
@@ -546,7 +606,7 @@ impl App {
             }
             Err(msg) => {
                 self.main_win.with_state(|s| {
-                    s.translating = false;
+                    s.translating = still_translating;
                     s.status_text = msg.clone();
                     s.status_is_error = true;
                     s.status_is_success = false;
@@ -566,8 +626,13 @@ impl App {
         if origin.is_main() {
             if self.main_job.as_ref().is_some_and(|j| j.id == id) {
                 if origin.is_word_card() {
+                    let effective_raw = if let Some(ref off) = self.main_offline_dict {
+                        merge_offline_and_ai_raw(&self.main_source.text, off, &partial.text)
+                    } else {
+                        partial.text.clone()
+                    };
                     let (_, formatted) =
-                        format_word_card_rich(&self.main_source.text, &partial.text, true, true);
+                        format_word_card_rich(&self.main_source.text, &effective_raw, true, true);
                     self.main_win.stream_result_rich(&formatted);
                     self.main_win.set_result_preview_raw("", false);
                 } else {
@@ -594,6 +659,17 @@ impl App {
                 let rendered = self.format_regular_result(&partial, true);
                 self.popup
                     .update_progress_with_raw(&rendered, &partial.text, &status);
+            } else if origin.is_word_card() {
+                if let Some(ref off) = self.popup_offline_dict {
+                    let sel = self.popup.selection();
+                    let merged = merge_offline_and_ai_raw(&sel.text, off, &partial.text);
+                    self.popup.update_progress(
+                        &RichText::plain(merged),
+                        "离线词典 · AI 正在补全语境释义与例句…",
+                    );
+                } else {
+                    self.popup.update_progress(&partial, &status);
+                }
             } else {
                 self.popup.update_progress(&partial, &status);
             }
@@ -678,9 +754,28 @@ impl App {
             self.main_is_polish = is_polish;
             self.main_is_word_card = origin.is_word_card();
 
+            let main_offline_hit = if origin.is_word_card() {
+                self.main_offline_dict.take()
+            } else {
+                self.main_offline_dict = None;
+                None
+            };
+            let used_dual_track = main_offline_hit.is_some();
             let (stored_result, display_result, polish_summary) = if origin.is_word_card() {
+                let effective_raw = if let Some(ref off) = main_offline_hit {
+                    let merged =
+                        merge_offline_and_ai_raw(&self.main_source.text, off, &result.text);
+                    if let Some(rid) = record_id {
+                        let _ = self
+                            .history
+                            .update_record_result(rid, &RichText::plain(&merged));
+                    }
+                    merged
+                } else {
+                    result.text.clone()
+                };
                 let (_, wc_rt) =
-                    format_word_card_rich(&self.main_source.text, &result.text, true, false);
+                    format_word_card_rich(&self.main_source.text, &effective_raw, true, false);
                 (wc_rt.clone(), wc_rt, None)
             } else if is_polish {
                 let (diff_rt, summary) =
@@ -714,7 +809,11 @@ impl App {
             } else if origin == JobOrigin::MainBackTranslate {
                 format!("回译校验 · {lang_name}")
             } else if origin.is_word_card() {
-                format!("词卡 · {badge}")
+                if used_dual_track {
+                    format!("词卡 · 离线+AI · {badge}")
+                } else {
+                    format!("词卡 · {badge}")
+                }
             } else if vision_used {
                 format!("{lang_name} · 视觉直译 · {badge}")
             } else {
@@ -839,10 +938,32 @@ impl App {
                 None
             };
             let is_wc = origin.is_word_card() || origin.is_word_card_deep();
+            let popup_offline_hit = if origin.is_word_card() {
+                self.popup_offline_dict.take()
+            } else {
+                self.popup_offline_dict = None;
+                None
+            };
             self.popup.set_favourite_state(self.popup_favourite);
             if is_wc {
+                let final_wc = if let Some(ref off) = popup_offline_hit {
+                    let merged = merge_offline_and_ai_raw(&source.text, off, &result.text);
+                    let merged_rt = RichText::plain(merged);
+                    if let Some(rid) = record_id {
+                        let _ = self.history.update_record_result(rid, &merged_rt);
+                    }
+                    merged_rt
+                } else {
+                    result
+                };
+                let wc_badge = if popup_offline_hit.is_some() {
+                    format!("离线+AI · {popup_badge}")
+                } else {
+                    popup_badge
+                };
+                self.popup_last_badge = wc_badge.clone();
                 self.popup
-                    .complete(&result, false, &popup_badge, has_segs, heading);
+                    .complete(&final_wc, false, &wc_badge, has_segs, heading);
             } else {
                 let display_result = self.format_regular_result(&result, false);
                 self.popup.complete_with_raw(

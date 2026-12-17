@@ -82,8 +82,7 @@ fn build_speech_config_falls_back_to_active_cloud_profile_when_blank() {
         base_url: "https://api.example.com/v1".into(),
         model: "gpt-4o-mini".into(),
         api_key: "sk-active-profile-key".into(),
-        credential_unavailable: false,
-        protected_key: String::new(),
+        ..Default::default()
     };
 
     let cfg = build_speech_config(&pref, &cloud);

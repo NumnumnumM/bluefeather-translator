@@ -3,7 +3,7 @@
 
 use crate::core::backend::{unescape_xml_text, MAX_DOCUMENT_CHARS};
 use crate::core::rich_text::{char_range_to_bytes, InlineStyle, RichText, StyleSpan};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::w;
@@ -722,14 +722,42 @@ fn key_input(vk: VIRTUAL_KEY, keyup: bool) -> INPUT {
     }
 }
 
+/// Returns `true` if any keyboard modifier (`Shift`, `Ctrl`, `Alt`, `LWin`, `RWin`) is
+/// currently held down. Used to prevent silent Ctrl+C fallback from clobbering user chords.
+pub fn any_modifier_key_down() -> bool {
+    let mods = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+    mods.iter()
+        .any(|&vk| unsafe { (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0 })
+}
+
+/// Pure policy gate for optional silent clipboard fallback when UIA selection reading returns empty.
+/// Strictly skips disabled mode, terminal emulators (`SIGINT` hazard), `shortcut_only` apps,
+/// fullscreen applications, password fields, and any held modifier keys.
+pub fn should_allow_silent_clipboard_fallback(
+    enabled: bool,
+    app_name: &str,
+    shortcut_only: &BTreeSet<String>,
+    is_fullscreen: bool,
+    is_password: bool,
+    modifier_down: bool,
+) -> bool {
+    if !enabled || is_fullscreen || is_password || modifier_down {
+        return false;
+    }
+    let normalized = app_name.trim().to_ascii_lowercase();
+    if is_terminal_process_name(&normalized) {
+        return false;
+    }
+    if !normalized.is_empty() && shortcut_only.contains(&normalized) {
+        return false;
+    }
+    true
+}
+
 fn wait_modifiers_released() {
     let deadline = Instant::now() + Duration::from_millis(600);
-    let mods = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
     while Instant::now() < deadline {
-        let down = mods
-            .iter()
-            .any(|&vk| unsafe { (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0 });
-        if !down {
+        if !any_modifier_key_down() {
             return;
         }
         std::thread::sleep(Duration::from_millis(12));
@@ -851,6 +879,129 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
     copied
         .map(|rt| (rt, target))
         .ok_or_else(|| "未读取到选中的文字，请先选中文字后重试。".into())
+}
+
+/// Non-intrusive silent clipboard fallback for mouse selection hover when UIA returns empty.
+/// Immediately aborts if any modifier key is currently pressed, if the foreground window changed
+/// away from `expected_hwnd`, or if the foreground process is a terminal emulator. Always backs up
+/// and restores the user's prior clipboard with `Win+V` / Cloud Clipboard exclusion markers.
+pub fn capture_foreground_selection_silent(
+    owner_hwnd: HWND,
+    expected_hwnd: HWND,
+) -> Option<RichText> {
+    if any_modifier_key_down() {
+        return None;
+    }
+    let target = unsafe { GetForegroundWindow() };
+    let target_pid = window_pid(target);
+    if target.0.is_null()
+        || (!expected_hwnd.0.is_null() && target != expected_hwnd)
+        || target_pid == std::process::id()
+    {
+        return None;
+    }
+    let fg_app = crate::platform::theme::application_name(target);
+    if is_terminal_process_name(&fg_app) {
+        return None;
+    }
+
+    if open_clipboard_retry(owner_hwnd).is_err() {
+        return None;
+    }
+    let backup = backup_clipboard();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    let Ok(duplicates) = backup else {
+        return None;
+    };
+
+    // Re-check modifiers & foreground right before synthesizing Ctrl+C.
+    if any_modifier_key_down() || unsafe { GetForegroundWindow() } != target {
+        for (f, h) in duplicates {
+            free_duplicate(f, h);
+        }
+        return None;
+    }
+
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+    let events = [
+        key_input(VK_CONTROL, false),
+        key_input(VIRTUAL_KEY(b'C' as u16), false),
+        key_input(VIRTUAL_KEY(b'C' as u16), true),
+        key_input(VK_CONTROL, true),
+    ];
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent != events.len() as u32 {
+        if sent > 0 {
+            let rel = [events[2], events[3]];
+            unsafe {
+                SendInput(&rel, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+        for (f, h) in duplicates {
+            free_duplicate(f, h);
+        }
+        return None;
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(220);
+    let mut copied: Option<RichText> = None;
+    let mut seq_after = seq_before;
+    let mut last_seq_checked = seq_before;
+
+    while Instant::now() < deadline {
+        if unsafe { GetForegroundWindow() } != target {
+            break;
+        }
+        let now_seq = unsafe { GetClipboardSequenceNumber() };
+        if now_seq != seq_before {
+            seq_after = now_seq;
+            let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() };
+            if has_text && now_seq != last_seq_checked {
+                let clip_owner_pid =
+                    window_pid(unsafe { GetClipboardOwner().unwrap_or_default() });
+                if clip_owner_pid != std::process::id()
+                    && open_clipboard_retry(owner_hwnd).is_ok()
+                {
+                    copied = read_clipboard_rich();
+                    seq_after = unsafe { GetClipboardSequenceNumber() };
+                    unsafe {
+                        let _ = CloseClipboard();
+                    }
+                    last_seq_checked = seq_after;
+                    if copied.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Always restore original clipboard with Win+V exclusion markers if unchanged afterwards.
+    if unsafe { GetClipboardSequenceNumber() } == seq_after && seq_after != seq_before {
+        if open_clipboard_retry(owner_hwnd).is_ok() {
+            restore_clipboard(duplicates);
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        } else {
+            for (f, h) in duplicates {
+                free_duplicate(f, h);
+            }
+        }
+    } else {
+        for (f, h) in duplicates {
+            free_duplicate(f, h);
+        }
+    }
+
+    if unsafe { GetForegroundWindow() } == target {
+        copied
+    } else {
+        None
+    }
 }
 
 /// Replace the active selection in `expected_hwnd` by temporarily placing `replacement`
@@ -1381,5 +1532,83 @@ mod tests {
         assert_eq!(bgra2, vec![0, 0, 255, 255, 0, 255, 0, 255]);
         let g2 = crate::platform::screenshot::composite_bgra_over_white_to_gray(&bgra2, false);
         assert_eq!(g2, vec![76, 149]);
+    }
+
+    #[test]
+    fn silent_clipboard_fallback_guard_enforces_all_safety_exclusions() {
+        let mut shortcut_only = BTreeSet::new();
+        shortcut_only.insert("wechat.exe".to_string());
+
+        // Allowed for a normal non-terminal app when explicitly enabled and all checks clear
+        assert!(should_allow_silent_clipboard_fallback(
+            true,
+            "SumatraPDF.exe",
+            &shortcut_only,
+            false,
+            false,
+            false
+        ));
+        // Opt-in disabled
+        assert!(!should_allow_silent_clipboard_fallback(
+            false,
+            "SumatraPDF.exe",
+            &shortcut_only,
+            false,
+            false,
+            false
+        ));
+        // Terminal emulator skipped to avoid Ctrl+C SIGINT
+        assert!(!should_allow_silent_clipboard_fallback(
+            true,
+            "WindowsTerminal.exe",
+            &shortcut_only,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_allow_silent_clipboard_fallback(
+            true,
+            "pwsh.exe",
+            &shortcut_only,
+            false,
+            false,
+            false
+        ));
+        // shortcut_only list skipped (case-insensitive)
+        assert!(!should_allow_silent_clipboard_fallback(
+            true,
+            "WeChat.exe",
+            &shortcut_only,
+            false,
+            false,
+            false
+        ));
+        // Fullscreen app skipped
+        assert!(!should_allow_silent_clipboard_fallback(
+            true,
+            "SumatraPDF.exe",
+            &shortcut_only,
+            true,
+            false,
+            false
+        ));
+        // Password field skipped
+        assert!(!should_allow_silent_clipboard_fallback(
+            true,
+            "SumatraPDF.exe",
+            &shortcut_only,
+            false,
+            true,
+            false
+        ));
+        // Held modifier key skipped
+        assert!(!should_allow_silent_clipboard_fallback(
+            true,
+            "SumatraPDF.exe",
+            &shortcut_only,
+            false,
+            false,
+            true
+        ));
     }
 }

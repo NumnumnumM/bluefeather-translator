@@ -17,6 +17,8 @@ use crate::core::glossary::Glossary;
 use crate::core::history::HistoryRecord;
 use crate::core::languages::{is_word, language_label, resolve_document_target};
 use crate::core::markdown::has_complex_formula_or_table;
+use crate::core::offline_dict::{self, offline_entry_to_tagged_raw};
+use crate::core::word_card::format_word_card_rich;
 use crate::core::prompt::{build_word_card_prompt_template, PolishMode, TranslationTone};
 use crate::core::rich_text::RichText;
 use crate::core::updater;
@@ -208,12 +210,15 @@ impl App {
                 base_url,
                 model,
                 api_key,
-            } => self.handle_save_cloud(base_url, model, api_key),
+                suppress_thinking,
+            } => self.handle_save_cloud(base_url, model, api_key, suppress_thinking),
             MainAction::TestCloud {
                 base_url,
                 model,
                 api_key,
-            } => self.handle_test_cloud(base_url, model, api_key),
+                suppress_thinking,
+            } => self.handle_test_cloud(base_url, model, api_key, suppress_thinking),
+            MainAction::ToggleSuppressThinking => self.handle_toggle_suppress_thinking(),
             MainAction::FetchCloudModels { base_url, api_key } => {
                 self.handle_fetch_cloud_models(base_url, api_key);
             }
@@ -379,6 +384,28 @@ impl App {
             }
             MainAction::TogglePopupEnabled => self.handle_toggle_popup_enabled(),
             MainAction::ToggleAutoWordCard => self.handle_toggle_auto_word_card(),
+            MainAction::ToggleUiaClipboardFallback => {
+                self.preferences.uia_clipboard_fallback = !self.preferences.uia_clipboard_fallback;
+                let on = self.preferences.uia_clipboard_fallback;
+                self.save_prefs_and_sync();
+                let msg = if on {
+                    "已开启 UIA 失败时的非终端静默剪贴板辅助取词（自动跳过终端/密码框/全屏）。"
+                } else {
+                    "已关闭 UIA 失败时的剪贴板辅助取词。"
+                };
+                self.set_main_status(msg, false, on);
+            }
+            MainAction::ToggleDragOcrBadge => {
+                self.preferences.drag_ocr_badge_enabled = !self.preferences.drag_ocr_badge_enabled;
+                let on = self.preferences.drag_ocr_badge_enabled;
+                self.save_prefs_and_sync();
+                let msg = if on {
+                    "已开启拖选无文本区域的「识图翻译」浮标。"
+                } else {
+                    "已关闭拖选区域的「识图翻译」浮标。"
+                };
+                self.set_main_status(msg, false, on);
+            }
 
             // Startup, Storage, OCR, About & Window Lifecycle
             MainAction::ToggleStartup => {
@@ -496,23 +523,41 @@ impl App {
         });
         self.main_source = source.clone();
         self.main_result = RichText::default();
+        self.main_offline_dict = if word_card {
+            offline_dict::lookup(&source.text)
+        } else {
+            None
+        };
         self.reset_main_result_fields(false, word_card);
         let likely_formula = !word_card && has_complex_formula_or_table(&source.text);
         self.prepare_main_result_preview_for_job(likely_formula);
 
         let profile = self.profiles.current();
+        let initial_status = if word_card && self.main_offline_dict.is_some() {
+            "离线权威词典 · AI 正在补全语境释义与例句…".into()
+        } else if word_card {
+            "正在生成词卡…".into()
+        } else {
+            "正在翻译…".into()
+        };
         self.clear_main_view_for_state(
             true,
             !word_card,
             word_card,
             Some(hits),
-            if word_card {
-                "正在生成词卡…".into()
-            } else {
-                "正在翻译…".into()
-            },
+            initial_status,
             false,
         );
+        if let Some(ref off) = self.main_offline_dict {
+            let off_raw = offline_entry_to_tagged_raw(&source.text, off);
+            let (_, wc_rt) = format_word_card_rich(&source.text, &off_raw, true, false);
+            self.main_result = wc_rt.clone();
+            self.main_win.stream_result_rich(&wc_rt);
+            self.main_win.with_state(|s| {
+                s.has_result = true;
+                s.result_badge = "词卡 · 离线词典".into();
+            });
+        }
         if !word_card {
             self.remember_context(&source.text);
         }
@@ -682,10 +727,9 @@ impl App {
         };
         let output_path = default_output_path(&input_path, target_tag, mode);
 
-        self.cancel_main_job();
-        self.speech.prewarm();
+        self.cancel_doc_job();
         let (id, cancel) = self.alloc_job();
-        self.main_job = Some(ActiveJob {
+        self.doc_job = Some(ActiveJob {
             id,
             cancel: Arc::clone(&cancel),
         });
@@ -693,11 +737,11 @@ impl App {
         let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
         self.main_win.with_state(|s| {
             s.translating = true;
-            s.status_text = format!("正在准备翻译文档：{file_name}…");
+            s.status_text = format!("正在后台翻译文档：{file_name}（划词/聚光灯可正常并行使用）…");
             s.status_is_error = false;
             s.status_is_success = false;
         });
-        self.worker.send(WorkerCmd::TranslateDoc(DocJob {
+        self.doc_worker.send(DocJob {
             id,
             input_path,
             output_path,
@@ -708,7 +752,7 @@ impl App {
             model_settings: profile.settings,
             inference_device: profile.inference_device,
             cancel,
-        }));
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -716,10 +760,20 @@ impl App {
     // -----------------------------------------------------------------------
 
     fn handle_cancel_main_translation(&mut self) {
-        self.cancel_main_job();
+        let had_main = self.main_job.is_some();
+        if had_main {
+            self.cancel_main_job();
+        } else {
+            self.cancel_doc_job();
+        }
+        let still_running = self.main_job.is_some() || self.doc_job.is_some();
         self.main_win.with_state(|s| {
-            s.translating = false;
-            s.status_text = "已取消翻译。".into();
+            s.translating = still_running;
+            s.status_text = if had_main {
+                "已取消翻译。".into()
+            } else {
+                "已取消后台文档翻译。".into()
+            };
             s.status_is_error = false;
             s.status_is_success = false;
         });
@@ -1001,11 +1055,18 @@ impl App {
         }
     }
 
-    fn handle_save_cloud(&mut self, base_url: String, model: String, api_key: String) {
+    fn handle_save_cloud(
+        &mut self,
+        base_url: String,
+        model: String,
+        api_key: String,
+        suppress_thinking: bool,
+    ) {
         let mut cur = self.profiles.current();
         cur.settings.backend = "cloud".into();
         cur.settings.cloud.base_url = base_url;
         cur.settings.cloud.model = model;
+        cur.settings.cloud.suppress_thinking = suppress_thinking;
         if !api_key.is_empty() {
             cur.settings.cloud.api_key = api_key;
             cur.settings.cloud.credential_unavailable = false;
@@ -1026,10 +1087,44 @@ impl App {
         }
     }
 
-    fn handle_test_cloud(&mut self, base_url: String, model: String, api_key: String) {
+    fn handle_toggle_suppress_thinking(&mut self) {
+        let mut cur = self.profiles.current();
+        let next = !cur.settings.cloud.suppress_thinking;
+        cur.settings.cloud.suppress_thinking = next;
+        let msg = if next {
+            "已开启极速翻译（混合推理模型将自动抑制思考链，不支持时无感回退）。"
+        } else {
+            "已关闭思考链抑制（允许混合推理模型执行完整思考）。"
+        };
+        if self
+            .profiles
+            .commit(cur.settings, &cur.inference_device, None)
+            .is_ok()
+        {
+            let saved = self.profiles.current();
+            self.apply_profile_change(saved, false);
+        } else {
+            self.main_win.with_state(|s| {
+                s.model_settings.cloud.suppress_thinking = next;
+            });
+        }
+        self.main_win.with_state(|s| {
+            s.cloud_feedback = msg.into();
+            s.cloud_feedback_error = false;
+        });
+    }
+
+    fn handle_test_cloud(
+        &mut self,
+        base_url: String,
+        model: String,
+        api_key: String,
+        suppress_thinking: bool,
+    ) {
         let mut test_cloud = self.profiles.current().settings.cloud;
         test_cloud.base_url = base_url;
         test_cloud.model = model;
+        test_cloud.suppress_thinking = suppress_thinking;
         if !api_key.is_empty() {
             test_cloud.api_key = api_key;
             test_cloud.credential_unavailable = false;
@@ -1055,12 +1150,7 @@ impl App {
         let pool = Arc::clone(&self.cloud_pool);
         let _ = thread::Builder::new().name("cloud-test".into()).spawn(move || {
             let res = pool
-                .backend(
-                    &validated.base_url,
-                    &validated.model,
-                    &validated.api_key,
-                    25,
-                )
+                .backend_with_settings(&validated, 25)
                 .and_then(|cb| cb.test_connection(None))
                 .map_err(|e| e.message().to_string());
             bridge.send(AppEvent::CloudTestFinished { req_id, result: res });

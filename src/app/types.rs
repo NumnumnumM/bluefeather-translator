@@ -1,7 +1,7 @@
 //! Core application types, event bus, unified Quick Access helpers,
 //! `App` controller state, and shared view/formatting helpers.
 
-use crate::app::workers::{TranslationWorker, UiaWorker, WorkerCmd};
+use crate::app::workers::{DocTranslationWorker, TranslationWorker, UiaWorker, WorkerCmd};
 use crate::core::cloud::CloudClientPool;
 use crate::core::config::{
     cloud_provider_origin, save_preferences, CloudSettings, DisplaySettings, InteractionSettings,
@@ -16,6 +16,7 @@ use crate::core::local_ocr_engine::LocalOcrEngine;
 use crate::core::markdown::{
     has_complex_formula_or_table, render_translation_markdown_if_needed,
 };
+use crate::core::offline_dict::OfflineDictEntry;
 use crate::core::prompt::{compose_effective_prompt, PolishMode};
 use crate::core::rich_text::RichText;
 use crate::core::updater::ReleaseInfo;
@@ -355,6 +356,7 @@ pub(super) enum AppEvent {
     Mouse(MouseEvent),
     ForegroundChanged(isize),
     SpeechError(String),
+    SpeechNotice(String),
     SpeechFinished,
     UiaHoverResult {
         serial: u64,
@@ -362,6 +364,8 @@ pub(super) enum AppEvent {
         x: i32,
         y: i32,
         text: Option<RichText>,
+        ocr_rect: Option<RECT>,
+        from_clipboard: bool,
     },
     UiaRichResult {
         job_id: u64,
@@ -532,6 +536,7 @@ pub(super) struct App {
     pub(super) mouse_hook: Option<MouseHook>,
     pub(super) uia: UiaWorker,
     pub(super) worker: TranslationWorker,
+    pub(super) doc_worker: DocTranslationWorker,
     pub(super) engine: Arc<LocalEngine>,
     pub(super) ocr_vl_engine: Arc<LocalOcrEngine>,
     pub(super) cloud_pool: Arc<CloudClientPool>,
@@ -559,12 +564,14 @@ pub(super) struct App {
     // Job tracking
     pub(super) next_job_id: u64,
     pub(super) main_job: Option<ActiveJob>,
+    pub(super) doc_job: Option<ActiveJob>,
     pub(super) popup_job: Option<ActiveJob>,
     pub(super) spotlight_job: Option<ActiveJob>,
     pub(super) ocr_job: Option<ActiveJob>,
     pub(super) pending_rich_trigger: Option<PendingPopupTrigger>,
     pub(super) pending_replace: Option<(u64, isize, POINT)>,
     pub(super) popup_is_screenshot: bool,
+    pub(super) popup_badge_from_clipboard: bool,
 
     // Current results (for Copy / Favourite / Aligned / Speech / BackTranslate / Compare)
     pub(super) main_source: RichText,
@@ -575,6 +582,7 @@ pub(super) struct App {
     pub(super) main_favourite: bool,
     pub(super) main_is_polish: bool,
     pub(super) main_is_word_card: bool,
+    pub(super) main_offline_dict: Option<OfflineDictEntry>,
     pub(super) polish_diff_enabled: bool,
 
     pub(super) popup_segments: Vec<(RichText, RichText)>,
@@ -582,6 +590,7 @@ pub(super) struct App {
     pub(super) popup_favourite: bool,
     pub(super) speaking_role: SpeakingRole,
     pub(super) popup_last_badge: String,
+    pub(super) popup_offline_dict: Option<OfflineDictEntry>,
     pub(super) popup_word_card_stack: Vec<WordCardSnapshot>,
     pub(super) last_context_sentence: Option<String>,
 
@@ -622,7 +631,16 @@ impl App {
     pub(super) fn cancel_main_job(&mut self) {
         if let Some(j) = self.main_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
-            if self.popup_job.is_none() && self.spotlight_job.is_none() {
+            if self.doc_job.is_none() && self.popup_job.is_none() && self.spotlight_job.is_none() {
+                self.cloud_pool.abort_active_requests();
+            }
+        }
+    }
+
+    pub(super) fn cancel_doc_job(&mut self) {
+        if let Some(j) = self.doc_job.take() {
+            j.cancel.store(true, Ordering::Relaxed);
+            if self.main_job.is_none() && self.popup_job.is_none() && self.spotlight_job.is_none() {
                 self.cloud_pool.abort_active_requests();
             }
         }
@@ -633,7 +651,7 @@ impl App {
         self.pending_replace = None;
         if let Some(j) = self.popup_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
-            if self.main_job.is_none() && self.spotlight_job.is_none() {
+            if self.main_job.is_none() && self.doc_job.is_none() && self.spotlight_job.is_none() {
                 self.cloud_pool.abort_active_requests();
             }
         }
@@ -645,7 +663,7 @@ impl App {
     pub(super) fn cancel_spotlight_job(&mut self) {
         if let Some(j) = self.spotlight_job.take() {
             j.cancel.store(true, Ordering::Relaxed);
-            if self.main_job.is_none() && self.popup_job.is_none() {
+            if self.main_job.is_none() && self.doc_job.is_none() && self.popup_job.is_none() {
                 self.cloud_pool.abort_active_requests();
             }
         }

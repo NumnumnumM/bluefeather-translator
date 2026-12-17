@@ -14,6 +14,7 @@ const PREVIEW_TEXT_ASSETS: &[(&str, &str)] = &[
     ("assets/preview/katex.min.css", "preview_katex.min.css.bin"),
     ("assets/preview/katex.min.js", "preview_katex.min.js.bin"),
     ("assets/preview/copy-tex.min.js", "preview_copy-tex.min.js.bin"),
+    ("assets/dict/core_en_zh.tsv", "offline_core_en_zh.tsv.bin"),
 ];
 
 const ASSET_TAG_RAW: u8 = 0;
@@ -171,7 +172,7 @@ fn build_preview_assets(out_dir: &Path) {
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.6.0.0" processorArchitecture="amd64" name="Bluefeather.Translator" type="win32"/>
+  <assemblyIdentity version="2.7.0.0" processorArchitecture="amd64" name="Bluefeather.Translator" type="win32"/>
   <description>蓝羽翻译</description>
   <dependency>
     <dependentAssembly>
@@ -264,11 +265,11 @@ fn build_version_info() -> Vec<u8> {
     let pairs = [
         ("CompanyName", "Bluefeather Translator"),
         ("FileDescription", "蓝羽翻译"),
-        ("FileVersion", "2.6.0.0"),
+        ("FileVersion", "2.7.0.0"),
         ("InternalName", "Bluefeather-Translator"),
         ("OriginalFilename", "Bluefeather-Translator.exe"),
         ("ProductName", "蓝羽翻译"),
-        ("ProductVersion", "2.6.0"),
+        ("ProductVersion", "2.7.0"),
     ];
     let strings: Vec<Vec<u8>> = pairs
         .iter()

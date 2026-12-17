@@ -781,9 +781,7 @@ fn backend_facade_supports_vision_and_local_engine_fallback() {
         cloud: CloudSettings {
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "deepseek-chat".into(),
-            api_key: String::new(),
-            credential_unavailable: false,
-            protected_key: String::new(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -803,9 +801,8 @@ fn backend_facade_supports_vision_and_local_engine_fallback() {
         cloud: CloudSettings {
             base_url: "https://api.openai.com/v1".into(),
             model: "gpt-4o".into(),
-            api_key: String::new(),
             credential_unavailable: true,
-            protected_key: String::new(),
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -829,9 +826,7 @@ fn backend_facade_supports_vision_and_local_engine_fallback() {
         cloud: CloudSettings {
             base_url: format!("http://127.0.0.1:{port}/v1"),
             model: "qwen2.5-vl-72b-instruct".into(),
-            api_key: String::new(),
-            credential_unavailable: false,
-            protected_key: String::new(),
+            ..Default::default()
         },
         ..Default::default()
     };

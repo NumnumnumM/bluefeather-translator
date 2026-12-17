@@ -467,25 +467,45 @@ fn verify_streaming_transport(cloud: bool) {
             return;
         }
         if instruction.contains("<mtf1>") {
-            assert_eq!(req["stream"].as_bool(), Some(false));
-            let resp = br#"{"choices":[{"message":{"content":"<mtf1>\u4f60\u597d</mtf1>\u4e16\u754c"},"finish_reason":"stop"}]}"#;
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                resp.len()
+            assert_eq!(req["stream"].as_bool(), Some(true));
+            let _ = conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
             );
-            let _ = conn.write_all(hdr.as_bytes());
-            let _ = conn.write_all(resp);
+            for chunk in ["<mt", "f1>你", "好</mt", "f1>世界"] {
+                let line = format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"choices":[{"delta":{"content":chunk},"finish_reason":null}]})
+                );
+                let _ = conn.write_all(line.as_bytes());
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let done = format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]})
+            );
+            let _ = conn.write_all(done.as_bytes());
             return;
         }
         if instruction.contains("⟦BFTL1⟧") {
-            assert_eq!(req["stream"].as_bool(), Some(false));
-            let resp = serde_json::json!({"choices":[{"message":{"content":"你好 ⟦BFTL1⟧"},"finish_reason":"stop"}]}).to_string();
-            let hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                resp.len()
+            assert_eq!(req["stream"].as_bool(), Some(true));
+            let _ = conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
             );
-            let _ = conn.write_all(hdr.as_bytes());
-            let _ = conn.write_all(resp.as_bytes());
+            for chunk in ["你好 ", "⟦BF", "TL1⟧", " 完成"] {
+                let line = format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"choices":[{"delta":{"content":chunk},"finish_reason":null}]})
+                );
+                let _ = conn.write_all(line.as_bytes());
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let done = format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]})
+            );
+            let _ = conn.write_all(done.as_bytes());
             return;
         }
 
@@ -553,7 +573,7 @@ fn verify_streaming_transport(cloud: bool) {
             )
             .unwrap();
 
-        // Rich style formatting (<mtf1>)
+        // Rich style formatting (<mtf1>) streams cleanly without leaking partial tags
         let mut fmt_partials = Vec::new();
         let rich = RichText::new("Hello world", vec![StyleSpan::new(0, 5, InlineStyle::BOLD)]);
         let styled_res = client
@@ -569,11 +589,19 @@ fn verify_streaming_transport(cloud: bool) {
                 },
             )
             .unwrap();
-        assert!(fmt_partials.is_empty());
+        assert!(
+            fmt_partials.len() >= 2,
+            "rich <mtf1> translation should stream progressive partials, got {:?}",
+            fmt_partials
+        );
+        assert!(fmt_partials
+            .iter()
+            .all(|p| !p.text.contains("<mtf") && !p.text.contains("</mtf") && !p.text.contains("<mt")));
         assert_eq!(styled_res.text, "你好世界");
         assert!(!styled_res.spans.is_empty());
 
-        // Glossary / literal code protection
+        // Glossary / literal code protection streams cleanly with live placeholder restoration
+        let mut lit_partials = Vec::new();
         let gl = Glossary::default();
         let lit_res = client
             .translate_incrementally(
@@ -583,15 +611,24 @@ fn verify_streaming_transport(cloud: bool) {
                 None,
                 None,
                 IncrementalCallbacks {
-                    on_partial: Some(&mut |p| fmt_partials.push(p)),
+                    on_partial: Some(&mut |p| lit_partials.push(p)),
                     ..Default::default()
                 },
             )
             .unwrap();
-        assert!(fmt_partials.is_empty());
+        assert!(
+            lit_partials.len() >= 2,
+            "protected literal translation should stream progressive partials, got {:?}",
+            lit_partials
+        );
+        assert!(lit_partials
+            .iter()
+            .all(|p| !p.text.contains('⟦') && !p.text.contains('⟧') && !p.text.contains("BFTL")));
+        assert!(lit_partials.iter().any(|p| p.text.contains("`code`")));
         assert!(lit_res.text.contains("`code`") && !lit_res.text.contains("BFTL"));
 
         // 400 non-stream fallback
+        let mut fb_partials = Vec::new();
         let fb_res = client
             .translate_incrementally(
                 &RichText::plain("No stream"),
@@ -600,13 +637,13 @@ fn verify_streaming_transport(cloud: bool) {
                 None,
                 None,
                 IncrementalCallbacks {
-                    on_partial: Some(&mut |p| fmt_partials.push(p)),
+                    on_partial: Some(&mut |p| fb_partials.push(p)),
                     ..Default::default()
                 },
             )
             .unwrap();
         assert_eq!(fb_res.text, "你好");
-        assert!(fmt_partials.is_empty());
+        assert!(fb_partials.is_empty());
         let reqs = requested.lock().unwrap();
         let n = reqs.len();
         assert_eq!(reqs[n - 2]["stream"].as_bool(), Some(true));
@@ -1011,8 +1048,7 @@ fn model_profiles_dpapi_crud_and_ciphertext_preservation() {
         base_url: "https://example.com/v1".into(),
         model: "example-model".into(),
         api_key: "test-key".into(),
-        credential_unavailable: false,
-        protected_key: String::new(),
+        ..Default::default()
     };
     store.commit(cloud.clone(), "auto", Some("论文翻译")).unwrap();
 

@@ -10,13 +10,18 @@ use crate::app::workers::{spawn_compare_worker, TranslateJob, WorkerCmd};
 use crate::core::config::{save_preferences, ModelProfile};
 use crate::core::glossary::Glossary;
 use crate::core::languages::{is_single_word, is_word, language_label};
+use crate::core::offline_dict::{self, offline_entry_to_tagged_raw};
 use crate::core::prompt::{
     build_word_card_prompt_template, build_word_deep_prompt_template, PolishMode,
 };
 use crate::core::rich_text::RichText;
-use crate::platform::clipboard::copy_formatted_text;
+use crate::platform::clipboard::{
+    any_modifier_key_down, copy_formatted_text, should_allow_silent_clipboard_fallback,
+};
+use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::hotkeys::HotkeyAction;
 use crate::platform::mouse_hook::MouseEvent;
+use crate::platform::screenshot::{capture_region_bgra, effective_dpi_for_rect};
 use crate::platform::theme::{application_name, monitor_at, open_shell_target};
 use crate::platform::tray::{TrayEvent, TrayQuickEvent};
 use crate::ui::dialogs::{
@@ -31,6 +36,7 @@ use crate::ui::spotlight::SpotlightEvent;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, KillTimer, SetTimer, WindowFromPoint};
 
 impl App {
@@ -90,6 +96,11 @@ impl App {
         self.popup_record_id = None;
         self.popup_favourite = false;
         self.popup_last_badge.clear();
+        self.popup_offline_dict = if origin.is_word_card() {
+            offline_dict::lookup(&source.text)
+        } else {
+            None
+        };
         if matches!(
             self.speaking_role,
             SpeakingRole::PopupTranslation | SpeakingRole::PopupSource
@@ -145,6 +156,13 @@ impl App {
         if origin.is_word_card() {
             self.popup
                 .set_word_card_mode(true, !self.popup_word_card_stack.is_empty());
+            if let Some(ref off) = self.popup_offline_dict {
+                let off_raw = offline_entry_to_tagged_raw(&source.text, off);
+                self.popup.update_progress(
+                    &RichText::plain(off_raw),
+                    "离线权威词典 · AI 正在补全语境释义与例句…",
+                );
+            }
         }
         if origin == JobOrigin::Replace {
             self.pending_replace = Some((id, source_hwnd, anchor));
@@ -227,8 +245,23 @@ impl App {
                 let sel = self.popup.selection();
                 let src_hwnd = self.popup.source_hwnd();
                 let anchor = self.popup.anchor();
+                let from_clipboard = std::mem::take(&mut self.popup_badge_from_clipboard);
                 if sel.text.trim().is_empty() {
                     self.popup.dismiss();
+                    return;
+                }
+                let auto_wc = self.preferences.auto_word_card_on_single_word
+                    && is_single_word(&sel.text);
+                // If selection already arrived via silent clipboard fallback (which includes CF_HTML),
+                // or no source HWND exists, launch translation directly without re-probing UIA.
+                if src_hwnd == 0 || from_clipboard {
+                    self.pending_rich_trigger = None;
+                    let origin = if auto_wc {
+                        JobOrigin::PopupWordCard
+                    } else {
+                        JobOrigin::Popup
+                    };
+                    self.start_popup_translation(sel, src_hwnd, anchor, origin, true, None);
                     return;
                 }
                 // Upgrade selection with rich-text spans via UIA before starting translation
@@ -238,8 +271,6 @@ impl App {
                     source_hwnd: src_hwnd,
                     anchor,
                 });
-                let auto_wc = self.preferences.auto_word_card_on_single_word
-                    && is_single_word(&sel.text);
                 self.popup.start_card(
                     sel.clone(),
                     src_hwnd,
@@ -253,17 +284,32 @@ impl App {
                 if auto_wc {
                     self.popup.set_word_card_mode(true, false);
                 }
-                if src_hwnd != 0 {
-                    self.uia
-                        .upgrade_rich(job_id, src_hwnd, anchor.x, anchor.y, sel);
-                } else {
-                    self.pending_rich_trigger = None;
-                    let origin = if auto_wc {
-                        JobOrigin::PopupWordCard
-                    } else {
-                        JobOrigin::Popup
-                    };
-                    self.start_popup_translation(sel, src_hwnd, anchor, origin, true, None);
+                self.uia
+                    .upgrade_rich(job_id, src_hwnd, anchor.x, anchor.y, sel);
+            }
+            PopupAction::TriggerDragOcr(rect) => {
+                let anchor = self.popup.anchor();
+                self.popup_badge_from_clipboard = false;
+                self.popup.dismiss();
+                unsafe {
+                    let _ = DwmFlush();
+                }
+                match capture_region_bgra(rect) {
+                    Ok((width, height, bgra)) => {
+                        let dpi = effective_dpi_for_rect(rect);
+                        self.start_popup_image_translation(
+                            ImageInput::Bgra {
+                                width,
+                                height,
+                                bgra,
+                            },
+                            anchor,
+                            dpi,
+                        );
+                    }
+                    Err(e) => {
+                        self.show_popup_error_card(anchor, "识图翻译", e);
+                    }
                 }
             }
             PopupAction::ChangeTarget(code) => {
@@ -915,7 +961,13 @@ impl App {
                     self.popup.dismiss();
                 }
             }
-            MouseEvent::Gesture { serial, hwnd, x, y } => {
+            MouseEvent::Gesture {
+                serial,
+                hwnd,
+                x,
+                y,
+                drag_rect,
+            } => {
                 self.latest_mouse_serial = serial;
                 if !self.preferences.popup_enabled {
                     return;
@@ -924,7 +976,25 @@ impl App {
                 if !app_name.is_empty() && self.interaction.shortcut_only.contains(&app_name) {
                     return;
                 }
-                self.uia.probe_hover(serial, hwnd, x, y);
+                let is_fullscreen = is_foreground_fullscreen(&self.own_window_hwnds());
+                let clipboard_fallback_allowed = should_allow_silent_clipboard_fallback(
+                    self.preferences.uia_clipboard_fallback,
+                    &app_name,
+                    &self.interaction.shortcut_only,
+                    is_fullscreen,
+                    false,
+                    any_modifier_key_down(),
+                );
+                let drag_ocr_allowed = self.preferences.drag_ocr_badge_enabled && !is_fullscreen;
+                self.uia.probe_hover(
+                    serial,
+                    hwnd,
+                    x,
+                    y,
+                    drag_rect,
+                    clipboard_fallback_allowed,
+                    drag_ocr_allowed,
+                );
             }
         }
     }

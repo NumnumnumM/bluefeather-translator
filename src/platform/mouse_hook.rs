@@ -2,13 +2,13 @@
 //! drag and double/multi-click selection gesture detection.
 
 use crate::platform::fullscreen::is_foreground_fullscreen;
-use crate::platform::theme::monitor_at;
+use crate::platform::theme::{monitor_at, scale_px};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
@@ -17,11 +17,12 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint,
-    GA_ROOT, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, SM_CXDOUBLECLK, SM_CXDRAG, SM_CYDOUBLECLK,
-    SM_CYDRAG, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, GetAncestor, GetForegroundWindow, GetMessageW, GetWindowRect,
+    GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    SM_CXDOUBLECLK, SM_CXDRAG, SM_CYDOUBLECLK, SM_CYDRAG, WH_MOUSE_LL, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 /// Monotonic counter incremented on every global mouse click or wheel event
@@ -84,7 +85,59 @@ pub enum MouseEvent {
         hwnd: isize,
         x: i32,
         y: i32,
+        /// Physical screen drag bounding box when the gesture was a stationary-window mouse drag
+        /// (distinct from double/multi-click and window move/resize drags).
+        drag_rect: Option<RECT>,
     },
+}
+
+/// Normalize two arbitrary physical screen endpoints into a non-inverted `RECT`.
+pub fn normalize_drag_rect(start_x: i32, start_y: i32, end_x: i32, end_y: i32) -> RECT {
+    RECT {
+        left: start_x.min(end_x),
+        top: start_y.min(end_y),
+        right: start_x.max(end_x),
+        bottom: start_y.max(end_y),
+    }
+}
+
+/// Minimum logical width (at 96 DPI) for a drag selection to qualify for Drag-Rect OCR badge.
+pub const DRAG_OCR_MIN_WIDTH_LOGICAL: i32 = 24;
+/// Minimum logical height (at 96 DPI) for a drag selection to qualify for Drag-Rect OCR badge.
+pub const DRAG_OCR_MIN_HEIGHT_LOGICAL: i32 = 12;
+
+/// Validate whether a raw screen drag rectangle meets text-line dimensions for one-click
+/// in-memory OCR translation (rejecting tiny accidental slips and huge full-desktop lassos),
+/// adding a small glyph-safe margin and clamping strictly inside `work_area`.
+pub fn qualify_drag_ocr_rect(drag_rect: RECT, work_area: RECT, dpi: u32) -> Option<RECT> {
+    let eff_dpi = dpi.max(72);
+    let raw_w = drag_rect.right.saturating_sub(drag_rect.left);
+    let raw_h = drag_rect.bottom.saturating_sub(drag_rect.top);
+    let min_w = scale_px(DRAG_OCR_MIN_WIDTH_LOGICAL, eff_dpi).max(16);
+    let min_h = scale_px(DRAG_OCR_MIN_HEIGHT_LOGICAL, eff_dpi).max(8);
+    if raw_w < min_w || raw_h < min_h {
+        return None;
+    }
+
+    let work_w = (work_area.right - work_area.left).max(1);
+    let work_h = (work_area.bottom - work_area.top).max(1);
+    // Reject near-fullscreen desktop/canvas lassos (not a text block selection).
+    if raw_w * 100 >= work_w * 85 && raw_h * 100 >= work_h * 85 {
+        return None;
+    }
+
+    let pad_x = scale_px(6, eff_dpi);
+    let pad_y = scale_px(4, eff_dpi);
+    let clamped = RECT {
+        left: drag_rect.left.saturating_sub(pad_x).max(work_area.left),
+        top: drag_rect.top.saturating_sub(pad_y).max(work_area.top),
+        right: drag_rect.right.saturating_add(pad_x).min(work_area.right),
+        bottom: drag_rect.bottom.saturating_add(pad_y).min(work_area.bottom),
+    };
+    if clamped.right - clamped.left < min_w || clamped.bottom - clamped.top < min_h {
+        return None;
+    }
+    Some(clamped)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +200,8 @@ struct PressState {
     y: i32,
     drag_x: i32,
     drag_y: i32,
+    win_rect: RECT,
+    has_win_rect: bool,
     time: Instant,
     multi_click: bool,
     dragged: bool,
@@ -342,12 +397,16 @@ unsafe extern "system" fn low_level_mouse_proc(
                                 && (prev.x - pt.x).abs() <= thresholds.double_x
                                 && (prev.y - pt.y).abs() <= thresholds.double_y
                         });
+                        let mut win_rect = RECT::default();
+                        let has_win_rect = GetWindowRect(HWND(root as _), &mut win_rect).is_ok();
                         ctx.press = Some(PressState {
                             hwnd: root,
                             x: pt.x,
                             y: pt.y,
                             drag_x: thresholds.drag_x,
                             drag_y: thresholds.drag_y,
+                            win_rect,
+                            has_win_rect,
                             time: now,
                             multi_click,
                             dragged: false,
@@ -372,6 +431,20 @@ unsafe extern "system" fn low_level_mouse_proc(
                         }
                         ctx.prev_click = if p.dragged { None } else { Some(p) };
                         if p.dragged || p.multi_click {
+                            let drag_rect = if p.dragged {
+                                // Exclude titlebar window moves & border resizes from drag-selection OCR.
+                                let mut cur_win_rect = RECT::default();
+                                let win_moved = p.has_win_rect
+                                    && GetWindowRect(HWND(fg as _), &mut cur_win_rect).is_ok()
+                                    && cur_win_rect != p.win_rect;
+                                if win_moved {
+                                    None
+                                } else {
+                                    Some(normalize_drag_rect(p.x, p.y, pt.x, pt.y))
+                                }
+                            } else {
+                                None
+                            };
                             pending_event = Some((
                                 Arc::clone(&ctx.callback),
                                 MouseEvent::Gesture {
@@ -379,6 +452,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                                     hwnd: fg,
                                     x: pt.x,
                                     y: pt.y,
+                                    drag_rect,
                                 },
                             ));
                         }
@@ -785,5 +859,95 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn normalize_and_qualify_drag_ocr_rect_enforces_thresholds_clamping_and_dpi() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        // Reversed drag endpoints normalize cleanly
+        let norm = normalize_drag_rect(340, 220, 120, 180);
+        assert_eq!(
+            norm,
+            RECT {
+                left: 120,
+                top: 180,
+                right: 340,
+                bottom: 220,
+            }
+        );
+
+        // Valid text-block drag at 96 DPI gets glyph padding and stays inside work area
+        let q = qualify_drag_ocr_rect(norm, work, 96).expect("valid drag rect");
+        assert_eq!(q.left, 114);
+        assert_eq!(q.top, 176);
+        assert_eq!(q.right, 346);
+        assert_eq!(q.bottom, 224);
+
+        // Tiny accidental slip rejected (below width or height threshold)
+        assert!(qualify_drag_ocr_rect(
+            RECT {
+                left: 100,
+                top: 100,
+                right: 118,
+                bottom: 118,
+            },
+            work,
+            96
+        )
+        .is_none());
+        assert!(qualify_drag_ocr_rect(
+            RECT {
+                left: 100,
+                top: 100,
+                right: 260,
+                bottom: 106,
+            },
+            work,
+            96
+        )
+        .is_none());
+
+        // Higher DPI scales minimum thresholds proportionally (30x16 passes at 96 DPI, rejected at 192 DPI)
+        let small_96 = RECT {
+            left: 200,
+            top: 200,
+            right: 230,
+            bottom: 216,
+        };
+        assert!(qualify_drag_ocr_rect(small_96, work, 96).is_some());
+        assert!(qualify_drag_ocr_rect(small_96, work, 192).is_none());
+
+        // Full-desktop lasso (>= 85% width & height) rejected
+        assert!(qualify_drag_ocr_rect(
+            RECT {
+                left: 10,
+                top: 10,
+                right: 1900,
+                bottom: 1020,
+            },
+            work,
+            96
+        )
+        .is_none());
+
+        // Edge drag clamps cleanly to monitor work area
+        let edge = qualify_drag_ocr_rect(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 160,
+                bottom: 40,
+            },
+            work,
+            96,
+        )
+        .expect("edge drag should clamp instead of failing");
+        assert_eq!(edge.left, 0);
+        assert_eq!(edge.top, 0);
     }
 }

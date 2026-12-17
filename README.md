@@ -2,7 +2,7 @@
 
 Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / DirectWrite），支持划词翻译、截屏 OCR 翻译、本地 GGUF 模型与兼容 OpenAI Chat Completions 的云端 API。
 
-当前版本 **2.6.0** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.7.0** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -116,6 +116,15 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
   <sub><b>云端模型选择器</b> · 实时关键词检索、键盘上下导航与 Fluent 胶囊滚动条</sub>
 </p>
 
+## 2.7.0 六大核心体验与架构全面加固
+
+- **代码 / 公式 / 术语保护与富文本真流式**：彻底消除命中 URL、代码、LaTeX 公式、术语表或 `<mtfN>` 样式标签时的整段阻塞退化，流式阶段实时还原已闭合占位符与样式并自动隐藏末尾未闭合半截标记，完成时仍走严格完整还原与兜底校验。
+- **攻克划词盲区与拖选区域直达 OCR**：放宽跨进程渲染视图 UIA 选区读取（覆盖 CEF / Electron / Firefox / PDF 子进程等）并增加有界焦点子元素探测；新增可选的非终端静默剪贴板辅助取词开关（严格跳过终端、密码框、全屏与修饰键）；针对扫描版 PDF / 图片文字等无文本拖选区域新增「识图翻译」浮标态，一键内存裁剪直达 OCR 翻译。
+- **本地模型国内多镜像断点下载与强校验**：`Hy-MT2-1.8B` / `7B` 升级为 ModelScope + `hf-mirror.com` + `huggingface.co` 多源容错与代理/直连自动切换，支持跨源 `.part` 断点续传校验、`Hy-MT2-1.8B` 固定官方 SHA-256 + `X-Linked-Etag` LFS 摘要动态交叉校验与 24 字节 GGUF v2/v3 深度头校验。
+- **独立文档翻译线程与字幕滑动窗口批量快译**：后台文档翻译解耦至独立 `DocTranslationWorker`（云端模式下与划词/聚光灯完全并行；本地推理在分段间隙主动礼让交互请求），字幕改用带上下文滑动窗口编号批处理（漏号/异常自动单条精准兜底）。
+- **思考模型流式适配、主流服务商预设扩充与 Edge TTS 韧性加固**：完整识别 `reasoning_content` / `<think>`（思考期实时提示「模型正在思考…」且绝不混入译文），新增「极速翻译（抑制思考链）」开关（兼容 Qwen3 / 豆包 / GLM / Gemini 等混合推理模型，不支持时无感剥离重试）；新增**硅基流动**、**OpenRouter**、**火山方舟 (Doubao)** 与 **Google Gemini (OpenAI 兼容)** 4 大预设；Edge TTS 支持多版本 `Sec-MS-GEC-Version` 轮换与直连容错，回退本地语音时状态栏温和提示。
+- **0ms 离线+AI 双轨词卡与全格式文档/字幕支持**：内置 MSZIP 压缩高频核心英汉词典（零空闲内存，支持英文不规则/规则词形还原与 `%LOCALAPPDATA%\Bluefeather-Translator\dict\` 下 `.tsv` / ECDICT SQLite 用户扩展词库），触发词卡 0ms 秒出音标/考纲标签/核心释义并与后台流式 AI 语境义/例句无缝融合（断网亦可离线查词）；新增零外部依赖纯 Rust 有界 ZIP/Inflate（防 Zip Bomb 与路径穿越），文档翻译扩展支持 `.vtt`、`.ass` / `.ssa`（保留 `{\...}` 特效标签与 `\N` 双语）、`.docx` 与 `.epub`（最高 16 MB）。
+
 ## 2.6.0 神经语音朗读全面升级、极速起播与全场景朗读原文
 
 - **三引擎神经语音朗读系统（零外部依赖，开箱即用）**：默认接入 **Microsoft Edge 在线神经语音**（原生 WinHTTP WebSocket + 最新 v2 `Sec-MS-GEC` 鉴权与时钟偏差自动校准），内置 7 种实测可用中文神经音色（晓晓、云希、云扬、晓伊、云健、台湾曉臻、粤语曉曼）与 7 种英文/多语神经音色（Ava、Emma、Andrew、Aria、Guy、Hollie、Oliver），支持 13+ 语种自动匹配母语神经音色；新增 **自定义云端 TTS**（兼容 OpenAI `/v1/audio/speech`、硅基流动、Fish Audio、Kokoro 等，密钥经 Windows DPAPI 加密，留空自动复用当前云端翻译配置）；离线或弱网时自动无感回退至增强版 **Windows OneCore（Yaoyao / Kangkang / Natural）+ SAPI5 SSML** 本地引擎。
@@ -197,7 +206,7 @@ Windows 10/11 原生高性能桌面翻译工具（Rust + Win32 + Direct2D / Dire
 
 ## 安装
 
-下载 `Bluefeather-Translator-Setup-2.6.0.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
+下载 `Bluefeather-Translator-Setup-2.7.0.exe` 在 Windows 10/11 x64 上安装（或已有 v2.3+ 版本直接在软件内一键在线热更新）：
 
 - 安装时可选下载 Hy-MT2 1.8B Q4_K_M 模型（约 1.13 GB），或选择已有兼容 GGUF 文件。
 - 使用云端 API 时可跳过模型下载，在「设置 → 模型与提示词」填写 Base URL、模型 ID 和 API Key（Windows DPAPI 加密保存）。

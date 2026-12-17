@@ -716,7 +716,10 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                         if p.mode == PopupMode::Badge && next_hover == Some(PopupHit::Badge) {
                             p.stop_badge_hide_timer();
                         }
-                        if p.mode == PopupMode::Card && p.drag_kind.is_none() && !p.menu_open {
+                        if matches!(p.mode, PopupMode::Card | PopupMode::Badge)
+                            && p.drag_kind.is_none()
+                            && !p.menu_open
+                        {
                             if let Some(hit) = next_hover {
                                 if popup_hit_tooltip(
                                     hit,
@@ -724,6 +727,7 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                                     p.show_original,
                                     p.copy_feedback,
                                     p.preview.is_active(),
+                                    p.ocr_badge_rect.is_some(),
                                 )
                                 .is_some()
                                 {
@@ -832,7 +836,13 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                     if prev.is_some() && prev == hit {
                         let is_forked = p.is_forked;
                         match hit.unwrap() {
-                            PopupHit::Badge => action = Some(PopupAction::TriggerTranslate),
+                            PopupHit::Badge => {
+                                if let Some(rect) = p.ocr_badge_rect {
+                                    action = Some(PopupAction::TriggerDragOcr(rect));
+                                } else {
+                                    action = Some(PopupAction::TriggerTranslate);
+                                }
+                            }
                             PopupHit::TargetLang if !is_forked => {
                                 if let Some(hb) =
                                     p.hits.iter().find(|h| h.id == PopupHit::TargetLang).copied()

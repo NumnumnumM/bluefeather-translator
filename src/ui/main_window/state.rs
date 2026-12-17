@@ -105,7 +105,7 @@ pub(super) const MOUSE_XBUTTON_CHOICES: &[(&str, &str)] = &[
     ("spotlight", "聚光灯"),
 ];
 
-pub(super) const INTERACTION_CONTENT_BOTTOM_LOGICAL: f32 = 1248.0;
+pub(super) const INTERACTION_CONTENT_BOTTOM_LOGICAL: f32 = 1384.0;
 
 pub(super) fn choice_label<'a>(choices: &[(&str, &'a str)], code: &str, fallback: &'a str) -> &'a str {
     choices
@@ -167,12 +167,15 @@ pub enum MainAction {
         base_url: String,
         model: String,
         api_key: String,
+        suppress_thinking: bool,
     },
     TestCloud {
         base_url: String,
         model: String,
         api_key: String,
+        suppress_thinking: bool,
     },
+    ToggleSuppressThinking,
     FetchCloudModels {
         base_url: String,
         api_key: String,
@@ -210,6 +213,8 @@ pub enum MainAction {
     SetMouseXButton2Action(String),
     TogglePopupEnabled,
     ToggleAutoWordCard,
+    ToggleUiaClipboardFallback,
+    ToggleDragOcrBadge,
     ToggleStartup,
     ToggleHistoryEnabled,
     ToggleCacheEnabled,
@@ -295,6 +300,7 @@ pub(super) enum MainHit {
     CloudPresetBtn,
     CloudFetchModelsBtn,
     CloudKeyEyeBtn,
+    ToggleSuppressThinking,
     CloudTestBtn,
     CloudSaveBtn,
     EditPromptBtn,
@@ -327,6 +333,8 @@ pub(super) enum MainHit {
     MouseX2Picker,
     TogglePopup,
     ToggleAutoWordCard,
+    ToggleUiaClipboardFallback,
+    ToggleDragOcrBadge,
     ToggleStartup,
     // Settings: Data
     ToggleHistory,
@@ -1418,8 +1426,12 @@ pub(super) fn create_edit_brush(rgb: u32) -> HBRUSH {
     unsafe { windows::Win32::Graphics::Gdi::CreateSolidBrush(COLORREF(rgb_to_colorref(rgb))) }
 }
 
-pub(super) fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 11] {
+pub(super) fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 14] {
     [
+        (
+            MainHit::ToggleSuppressThinking,
+            st.model_settings.cloud.suppress_thinking,
+        ),
         (MainHit::ToggleQuickBar, st.preferences.quick_bar_enabled),
         (
             MainHit::ToggleQuickBarAutoHide,
@@ -1429,6 +1441,14 @@ pub(super) fn toggle_targets(st: &MainViewState) -> [(MainHit, bool); 11] {
         (
             MainHit::ToggleAutoWordCard,
             st.preferences.auto_word_card_on_single_word,
+        ),
+        (
+            MainHit::ToggleUiaClipboardFallback,
+            st.preferences.uia_clipboard_fallback,
+        ),
+        (
+            MainHit::ToggleDragOcrBadge,
+            st.preferences.drag_ocr_badge_enabled,
         ),
         (MainHit::ToggleStartup, st.startup_enabled),
         (MainHit::ToggleHistory, st.preferences.history_enabled),
@@ -1514,6 +1534,9 @@ pub(super) fn main_hit_tooltip(
         } else {
             "显示 API 密钥"
         }),
+        MainHit::ToggleSuppressThinking => {
+            Some("对 Qwen3 / 豆包 / GLM / Gemini 等混合推理模型关闭思考链以加速翻译")
+        }
         MainHit::ThemeSystem => Some("切换明暗主题（跟随系统）"),
         MainHit::ThemeLight => Some("切换浅色主题"),
         MainHit::ThemeDark => Some("切换深色主题"),

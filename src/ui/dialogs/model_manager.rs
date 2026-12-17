@@ -7,7 +7,7 @@ use super::message::{confirm_yes_no, show_error};
 use crate::core::config::load_preferences;
 use crate::core::model_manager::{
     delete_local_ocr_model, download_local_ocr_model_with_proxy,
-    download_model_resumable_with_proxy, format_size_human, inspect_local_ocr_model,
+    download_model_from_sources_with_proxy, format_size_human, inspect_local_ocr_model,
     scan_local_models, user_models_dir, user_ocr_models_dir, LocalModelInfo, LocalOcrModelStatus,
     MODEL_CATALOG, PADDLE_OCR_VL_SPEC,
 };
@@ -95,8 +95,8 @@ impl ModelManagerModel {
                     tot_bg.store(t, Ordering::Relaxed);
                 }
             };
-            let res = download_model_resumable_with_proxy(
-                cat.download_url,
+            let res = download_model_from_sources_with_proxy(
+                cat.candidate_urls(),
                 cat.file_name,
                 &dest,
                 cat.expected_sha256,

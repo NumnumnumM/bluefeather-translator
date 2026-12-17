@@ -19,9 +19,31 @@ pub struct CatalogModel {
     pub file_name: &'static str,
     pub description: &'static str,
     pub approx_size_mb: u64,
+    /// Primary backward-compatible download URL (first entry of `download_urls`).
     pub download_url: &'static str,
+    /// Ordered candidate download URLs (domestic-friendly mirrors first, official HuggingFace fallback).
+    pub download_urls: &'static [&'static str],
     pub expected_sha256: Option<&'static str>,
 }
+
+impl CatalogModel {
+    /// Return the ordered list of candidate mirror URLs for this model.
+    pub const fn candidate_urls(&self) -> &'static [&'static str] {
+        self.download_urls
+    }
+}
+
+const HY_MT2_1_8B_URLS: &[&str] = &[
+    "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-1.8B-GGUF/resolve/ef1d40b8b315575d30d1eb6579996130b8fc0bb2/Hy-MT2-1.8B-Q4_K_M.gguf",
+    "https://hf-mirror.com/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf?download=true",
+    "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf?download=true",
+];
+
+const HY_MT2_7B_URLS: &[&str] = &[
+    "https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-7B-GGUF/resolve/master/Hy-MT2-7B-Q4_K_M.gguf",
+    "https://hf-mirror.com/tencent/Hy-MT2-7B-GGUF/resolve/main/Hy-MT2-7B-Q4_K_M.gguf?download=true",
+    "https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/main/Hy-MT2-7B-Q4_K_M.gguf?download=true",
+];
 
 pub const MODEL_CATALOG: &[CatalogModel] = &[
     CatalogModel {
@@ -30,8 +52,9 @@ pub const MODEL_CATALOG: &[CatalogModel] = &[
         file_name: "Hy-MT2-1.8B-Q4_K_M.gguf",
         description: "约 1.13 GB · 低显存占用、响应极快，适合日常划词与文档翻译",
         approx_size_mb: 1157,
-        download_url: "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf?download=true",
-        expected_sha256: None,
+        download_url: HY_MT2_1_8B_URLS[0],
+        download_urls: HY_MT2_1_8B_URLS,
+        expected_sha256: Some("dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699"),
     },
     CatalogModel {
         id: "hy-mt2-7b",
@@ -39,7 +62,8 @@ pub const MODEL_CATALOG: &[CatalogModel] = &[
         file_name: "Hy-MT2-7B-Q4_K_M.gguf",
         description: "约 4.45 GB · 学术与长文质量更高，建议 8 GB 以上显存",
         approx_size_mb: 4557,
-        download_url: "https://huggingface.co/tencent/Hy-MT2-7B-GGUF/resolve/main/Hy-MT2-7B-Q4_K_M.gguf?download=true",
+        download_url: HY_MT2_7B_URLS[0],
+        download_urls: HY_MT2_7B_URLS,
         expected_sha256: None,
     },
 ];
@@ -273,26 +297,207 @@ pub fn validate_resume_content_range(
     Ok(total)
 }
 
-/// Verify that `path` starts with the 4-byte `GGUF` magic header.
+const GGUF_HEADER_BYTES: usize = 24;
+const GGUF_MAX_TENSOR_COUNT: u64 = 1_000_000;
+const GGUF_MAX_METADATA_KV_COUNT: u64 = 1_000_000;
+
+/// Extract a 64-character lowercase hex SHA-256 digest from HuggingFace / LFS mirror
+/// response headers (`X-Linked-Etag` preferred, falling back to `ETag`).
+/// Ignores non-SHA-256 ETags (such as 32-hex MD5 or multipart ETags like `"abc-12"`).
+pub fn extract_lfs_sha256_from_headers(
+    linked_etag: Option<&str>,
+    etag: Option<&str>,
+) -> Option<String> {
+    let parse_one = |raw: &str| -> Option<String> {
+        let mut s = raw.trim();
+        if let Some(rest) = s.strip_prefix("W/").or_else(|| s.strip_prefix("w/")) {
+            s = rest.trim();
+        }
+        let unquoted = s.trim_matches('"').trim();
+        if unquoted.len() == 64 && unquoted.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(unquoted.to_ascii_lowercase())
+        } else {
+            None
+        }
+    };
+    linked_etag
+        .and_then(parse_one)
+        .or_else(|| etag.and_then(parse_one))
+}
+
+fn is_html_content_type(content_type: &str) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(media.as_str(), "text/html" | "application/xhtml+xml")
+}
+
+/// Deep GGUF binary header verification:
+/// - 4-byte `GGUF` magic
+/// - Supported format `version` (`2` or `3`)
+/// - Non-zero, bounded `tensor_count` (`1..=1_000_000`)
+/// - Bounded `metadata_kv_count` (`<= 1_000_000`)
+/// - File length strictly larger than the 24-byte header
 pub fn verify_gguf_magic(path: &Path) -> Result<(), String> {
     let mut file = fs::File::open(path).map_err(|e| format!("无法校验模型文件：{e}"))?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("无法读取模型文件大小：{e}"))?
+        .len();
+    if file_len <= GGUF_HEADER_BYTES as u64 {
+        return Err("下载的模型文件不完整或已损坏（GGUF 文件头过短）。".into());
+    }
+    let mut header = [0u8; GGUF_HEADER_BYTES];
+    file.read_exact(&mut header)
         .map_err(|_| "下载的模型文件不完整或已损坏（缺少 GGUF 文件头）。".to_string())?;
-    if &magic != b"GGUF" {
+    if &header[0..4] != b"GGUF" {
         return Err("下载的文件不是有效的 GGUF 模型（可能被网络代理或错误页面拦截）。".into());
+    }
+    let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    if !(2..=3).contains(&version) {
+        return Err(format!(
+            "下载的模型文件 GGUF 版本不受支持（version={version}，仅支持 v2/v3）。"
+        ));
+    }
+    let tensor_count = u64::from_le_bytes([
+        header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+        header[15],
+    ]);
+    if tensor_count == 0 || tensor_count > GGUF_MAX_TENSOR_COUNT {
+        return Err(format!(
+            "下载的 GGUF 模型张量数量异常（tensor_count={tensor_count}），文件可能已损坏。"
+        ));
+    }
+    let metadata_kv_count = u64::from_le_bytes([
+        header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+        header[23],
+    ]);
+    if metadata_kv_count > GGUF_MAX_METADATA_KV_COUNT {
+        return Err(format!(
+            "下载的 GGUF 模型元数据数量异常（metadata_kv_count={metadata_kv_count}），文件可能已损坏。"
+        ));
     }
     Ok(())
 }
 
 /// Download a GGUF file into `dest_dir` with HTTP `Range` resume support on a `.part` file,
-/// streaming progress callbacks `(downloaded, total)`, cancellation, size/GGUF/SHA-256 verification,
-/// atomic replacement preserving any prior good `.gguf` on failure, and an explicit WinHTTP [`ProxyMode`].
+/// streaming progress callbacks `(downloaded, total)`, cancellation, size/GGUF/SHA-256 (pinned +
+/// dynamic LFS `X-Linked-Etag`/`ETag`) verification, atomic replacement preserving any prior good
+/// `.gguf` on failure, and an explicit WinHTTP [`ProxyMode`].
 pub fn download_model_resumable_with_proxy(
     url_str: &str,
     file_name: &str,
     dest_dir: &Path,
     expected_sha256: Option<&str>,
+    proxy_mode: ProxyMode,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    let mut known_total = None;
+    download_model_resumable_inner(
+        url_str,
+        file_name,
+        dest_dir,
+        expected_sha256,
+        &mut known_total,
+        proxy_mode,
+        cancel,
+        on_progress,
+    )
+}
+
+fn is_retryable_proxy_error(err: &str) -> bool {
+    err.contains("超时")
+        || err.contains("无法连接")
+        || err.contains("下载中断")
+        || err.contains("未完整")
+}
+
+/// Download a GGUF model trying each candidate URL in `urls` in order (e.g. domestic mirrors
+/// first, then official fallback). On each source, when `proxy_mode == ProxyMode::Auto` hits a
+/// network/proxy/timeout error on a non-loopback host, automatically retries `ProxyMode::Direct`.
+///
+/// Cross-mirror `.part` resume: if a previous mirror downloaded valid partial bytes and reported a
+/// total file size `T`, the next mirror seamlessly continues via HTTP `Range` whenever its
+/// `Content-Range` / total size matches `T`; HTML error pages or mismatched mirrors are safely
+/// discarded/restarted without ever corrupting an existing `.gguf` file.
+pub fn download_model_from_sources_with_proxy(
+    urls: &[&str],
+    file_name: &str,
+    dest_dir: &Path,
+    expected_sha256: Option<&str>,
+    proxy_mode: ProxyMode,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> Result<PathBuf, String> {
+    if urls.is_empty() {
+        return Err("未配置有效的模型下载地址。".into());
+    }
+    let mut known_total: Option<u64> = None;
+    let mut last_err = String::from("所有模型镜像源均下载失败，请检查网络或代理设置。");
+
+    for &url in urls {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消下载（已保留断点，下次可续传）。".into());
+        }
+        match download_model_resumable_inner(
+            url,
+            file_name,
+            dest_dir,
+            expected_sha256,
+            &mut known_total,
+            proxy_mode,
+            cancel,
+            on_progress,
+        ) {
+            Ok(path) => return Ok(path),
+            Err(first_err) => {
+                if cancel.load(Ordering::Relaxed) || first_err.contains("已取消下载") {
+                    return Err(first_err);
+                }
+                let is_non_loopback = ParsedUrl::parse(url)
+                    .is_ok_and(|u| !crate::platform::winhttp::is_loopback_host(&u.host));
+                if proxy_mode == ProxyMode::Auto
+                    && is_non_loopback
+                    && is_retryable_proxy_error(&first_err)
+                {
+                    match download_model_resumable_inner(
+                        url,
+                        file_name,
+                        dest_dir,
+                        expected_sha256,
+                        &mut known_total,
+                        ProxyMode::Direct,
+                        cancel,
+                        on_progress,
+                    ) {
+                        Ok(path) => return Ok(path),
+                        Err(direct_err) => {
+                            if cancel.load(Ordering::Relaxed) || direct_err.contains("已取消下载") {
+                                return Err(direct_err);
+                            }
+                            last_err = direct_err;
+                        }
+                    }
+                } else {
+                    last_err = first_err;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_model_resumable_inner(
+    url_str: &str,
+    file_name: &str,
+    dest_dir: &Path,
+    expected_sha256: Option<&str>,
+    known_total: &mut Option<u64>,
     proxy_mode: ProxyMode,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(u64, u64),
@@ -307,9 +512,10 @@ pub fn download_model_resumable_with_proxy(
     let parsed = ParsedUrl::parse(url_str)?;
     let client = HttpClient::new_with_proxy(proxy_mode)?;
 
-    // Bounded loop (at most 1 clean restart from offset 0 on HTTP 416 or mismatched 206 Content-Range).
+    // Bounded loop (at most 1 clean restart from offset 0 on HTTP 416, mismatched 206 Content-Range,
+    // or cross-mirror total size mismatch).
     let mut force_restart = false;
-    let (mut stream, start_offset, total_bytes) = 'attempt: {
+    let (mut stream, start_offset, total_bytes, header_lfs_sha256) = 'attempt: {
         for attempt in 0..=1u8 {
             if cancel.load(Ordering::Relaxed) {
                 return Err("已取消下载。".into());
@@ -333,6 +539,26 @@ pub fn download_model_resumable_with_proxy(
                     _ => "无法连接模型下载服务器，请检查网络或代理设置。".to_string(),
                 })?;
 
+            // Immediately reject HTML proxy/CDN error pages without touching existing .gguf or valid .part.
+            if matches!(stream.status, 200 | 206) && is_html_content_type(&stream.content_type) {
+                return Err(
+                    "下载的文件不是有效的 GGUF 模型（服务器返回了 HTML 错误页面）。".into(),
+                );
+            }
+
+            let lfs_sha = extract_lfs_sha256_from_headers(
+                stream.linked_etag.as_deref(),
+                stream.etag.as_deref(),
+            );
+            // Cross-check pinned expected_sha256 against server's LFS SHA-256 before downloading gigabytes.
+            if let (Some(pinned), Some(remote)) = (expected_sha256, lfs_sha.as_deref()) {
+                if !pinned.eq_ignore_ascii_case(remote) {
+                    return Err(format!(
+                        "镜像源 LFS SHA-256 与官方校验和不匹配（期望 {pinned}，远端 {remote}）。"
+                    ));
+                }
+            }
+
             match stream.status {
                 206 => {
                     let content_range_header = stream.content_range.as_deref();
@@ -345,11 +571,30 @@ pub fn download_model_resumable_with_proxy(
                                         .map(|n| existing_len.saturating_add(n))
                                 })
                                 .unwrap_or(0);
-                            break 'attempt (stream, existing_len, total);
+                            // When resuming across mirrors, ensure the new mirror's total matches the prior mirror.
+                            if let (Some(prev_total), true) = (*known_total, total > 0) {
+                                if prev_total != total {
+                                    drop(stream);
+                                    let _ = fs::remove_file(&part_path);
+                                    *known_total = None;
+                                    if attempt == 0 {
+                                        force_restart = true;
+                                        continue;
+                                    }
+                                    return Err(format!(
+                                        "跨镜像断点总大小不一致（先前 {prev_total}，当前 {total}）。"
+                                    ));
+                                }
+                            }
+                            if total > 0 {
+                                *known_total = Some(total);
+                            }
+                            break 'attempt (stream, existing_len, total, lfs_sha);
                         }
                         Err(err) => {
                             drop(stream);
                             let _ = fs::remove_file(&part_path);
+                            *known_total = None;
                             if attempt == 0 {
                                 force_restart = true;
                                 continue;
@@ -360,12 +605,16 @@ pub fn download_model_resumable_with_proxy(
                 }
                 200 => {
                     let total = stream.content_length.unwrap_or(0);
-                    break 'attempt (stream, 0, total);
+                    if total > 0 {
+                        *known_total = Some(total);
+                    }
+                    break 'attempt (stream, 0, total, lfs_sha);
                 }
                 416 if existing_len > 0 && attempt == 0 => {
                     // Range not satisfiable: discard stale .part and restart cleanly once.
                     drop(stream);
                     let _ = fs::remove_file(&part_path);
+                    *known_total = None;
                     force_restart = true;
                     continue;
                 }
@@ -438,6 +687,7 @@ pub fn download_model_resumable_with_proxy(
     // 1. Verify completeness BEFORE touching any existing valid model file.
     if downloaded == 0 {
         let _ = fs::remove_file(&part_path);
+        *known_total = None;
         return Err("模型下载内容为空，未替换现有模型文件。".into());
     }
     if total_bytes > 0 && downloaded != total_bytes {
@@ -449,6 +699,7 @@ pub fn download_model_resumable_with_proxy(
             ));
         }
         let _ = fs::remove_file(&part_path);
+        *known_total = None;
         return Err(format!(
             "模型下载大小异常（期望 {}，实际 {}），已清理损坏文件。",
             format_size_human(total_bytes),
@@ -456,18 +707,25 @@ pub fn download_model_resumable_with_proxy(
         ));
     }
 
-    // 2. Verify SHA-256 (when pinned) or 4-byte GGUF magic header BEFORE replacing existing model.
-    if let Some(expected) = expected_sha256 {
+    // 2. Verify pinned SHA-256, dynamic LFS header SHA-256 (X-Linked-Etag / 64-hex ETag),
+    // and deep GGUF v2/v3 header BEFORE replacing any existing valid model.
+    let effective_sha = expected_sha256.or(header_lfs_sha256.as_deref());
+    if let Some(expected) = effective_sha {
         let actual = sha256_file(&part_path)?;
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(&part_path);
+            *known_total = None;
             return Err(format!(
                 "模型文件 SHA-256 校验失败（期望 {expected}，实际 {actual}），已清理损坏文件。"
             ));
         }
-    } else if let Err(e) = verify_gguf_magic(&part_path) {
-        let _ = fs::remove_file(&part_path);
-        return Err(e);
+    }
+    if expected_sha256.is_none() {
+        if let Err(e) = verify_gguf_magic(&part_path) {
+            let _ = fs::remove_file(&part_path);
+            *known_total = None;
+            return Err(e);
+        }
     }
 
     // 3. Replace existing model safely with backup & rollback on rename failure.
@@ -690,8 +948,20 @@ mod tests {
         assert_eq!(validate_resume_content_range(None, 4096).unwrap(), None);
     }
 
+    fn make_valid_gguf(version: u32, tensors: u64, kvs: u64, tail: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + tail.len());
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&tensors.to_le_bytes());
+        out.extend_from_slice(&kvs.to_le_bytes());
+        out.extend_from_slice(tail);
+        out
+    }
+
     #[test]
     fn rejects_html_and_truncated_downloads_without_deleting_existing_gguf() {
+        let valid_payload = make_valid_gguf(3, 32, 16, b"-new-valid-model-data");
+        let valid_payload_srv = valid_payload.clone();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = thread::spawn(move || {
@@ -721,21 +991,19 @@ mod tests {
                     }
                     "/truncated" => {
                         // Advertise 4096 bytes but close after only 128 bytes of GGUF data
-                        let mut body = b"GGUF".to_vec();
+                        let mut body = make_valid_gguf(3, 32, 16, &[]);
                         body.resize(128, 0xAB);
                         let hdr = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
                         let _ = conn.write_all(hdr.as_bytes());
                         let _ = conn.write_all(&body);
                     }
                     "/valid" => {
-                        let mut body = b"GGUF".to_vec();
-                        body.extend_from_slice(b"-new-valid-model-data");
                         let hdr = format!(
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            body.len()
+                            valid_payload_srv.len()
                         );
                         let _ = conn.write_all(hdr.as_bytes());
-                        let _ = conn.write_all(&body);
+                        let _ = conn.write_all(&valid_payload_srv);
                     }
                     _ => {}
                 }
@@ -745,7 +1013,8 @@ mod tests {
 
         let dir = tmp_dir("integrity");
         let existing = dir.join("Hy-MT2-1.8B-Q4_K_M.gguf");
-        fs::write(&existing, b"GGUF-existing-working-model").unwrap();
+        let existing_bytes = make_valid_gguf(3, 16, 8, b"-existing-working-model");
+        fs::write(&existing, &existing_bytes).unwrap();
         let cancel = AtomicBool::new(false);
 
         // 1. HTML error page rejected -> existing .gguf preserved & .part cleaned up
@@ -760,7 +1029,7 @@ mod tests {
         )
         .expect_err("HTML payload must be rejected");
         assert!(err_html.contains("GGUF"), "got: {err_html}");
-        assert_eq!(fs::read(&existing).unwrap(), b"GGUF-existing-working-model");
+        assert_eq!(fs::read(&existing).unwrap(), existing_bytes);
         assert!(!dir.join("Hy-MT2-1.8B-Q4_K_M.gguf.part").exists());
 
         // 2. Truncated GGUF rejected -> existing .gguf preserved & .part retained for resume
@@ -775,7 +1044,7 @@ mod tests {
         )
         .expect_err("truncated download must be rejected");
         assert!(err_trunc.contains("未完整"), "got: {err_trunc}");
-        assert_eq!(fs::read(&existing).unwrap(), b"GGUF-existing-working-model");
+        assert_eq!(fs::read(&existing).unwrap(), existing_bytes);
         assert!(dir.join("Hy-MT2-1.8B-Q4_K_M.gguf.part").exists());
         let _ = fs::remove_file(dir.join("Hy-MT2-1.8B-Q4_K_M.gguf.part"));
 
@@ -791,7 +1060,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok, existing);
-        assert_eq!(fs::read(&existing).unwrap(), b"GGUF-new-valid-model-data");
+        assert_eq!(fs::read(&existing).unwrap(), valid_payload);
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
@@ -804,7 +1073,7 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = Arc::clone(&hits);
 
-        let mut big_gguf = b"GGUF".to_vec();
+        let mut big_gguf = make_valid_gguf(3, 64, 24, &[]);
         big_gguf.resize(1024 * 1024, 0x42); // 1 MiB (16 x 64 KB chunks)
         let big_clone = big_gguf.clone();
 
@@ -904,7 +1173,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = Arc::clone(&hits);
-        let full_payload = b"GGUF-clean-restarted-model-payload".to_vec();
+        let full_payload = make_valid_gguf(3, 16, 8, b"-clean-restarted-model-payload");
         let payload_bg = full_payload.clone();
 
         let srv = thread::spawn(move || {
@@ -965,6 +1234,248 @@ mod tests {
 
         assert_eq!(hits.load(Ordering::Relaxed), 2);
         assert_eq!(fs::read(&path).unwrap(), full_payload);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_exposes_domestic_mirrors_and_pinned_sha256() {
+        let m18 = MODEL_CATALOG
+            .iter()
+            .find(|m| m.id == "hy-mt2-1.8b")
+            .expect("hy-mt2-1.8b present");
+        assert!(m18.candidate_urls().len() >= 3);
+        assert!(m18
+            .candidate_urls()
+            .iter()
+            .any(|u| u.contains("modelscope.cn")));
+        assert!(m18
+            .candidate_urls()
+            .iter()
+            .any(|u| u.contains("hf-mirror.com")));
+        assert!(m18
+            .candidate_urls()
+            .iter()
+            .any(|u| u.contains("huggingface.co")));
+        assert_eq!(m18.expected_sha256.map(str::len), Some(64));
+
+        let m7 = MODEL_CATALOG
+            .iter()
+            .find(|m| m.id == "hy-mt2-7b")
+            .expect("hy-mt2-7b present");
+        assert!(m7.candidate_urls().len() >= 3);
+        assert!(m7
+            .candidate_urls()
+            .iter()
+            .any(|u| u.contains("hf-mirror.com")));
+    }
+
+    #[test]
+    fn deep_gguf_header_verification_accepts_v2_v3_and_rejects_corrupt_headers() {
+        let dir = tmp_dir("deep-gguf");
+
+        let p_v2 = dir.join("v2.gguf");
+        fs::write(&p_v2, make_valid_gguf(2, 12, 5, &[1, 2, 3, 4])).unwrap();
+        assert!(verify_gguf_magic(&p_v2).is_ok());
+
+        let p_v3 = dir.join("v3.gguf");
+        fs::write(&p_v3, make_valid_gguf(3, 512, 64, &[0u8; 64])).unwrap();
+        assert!(verify_gguf_magic(&p_v3).is_ok());
+
+        // Unsupported version 1 and version 99
+        let p_v1 = dir.join("v1.gguf");
+        fs::write(&p_v1, make_valid_gguf(1, 12, 5, &[1, 2, 3, 4])).unwrap();
+        assert!(verify_gguf_magic(&p_v1).is_err());
+
+        let p_v99 = dir.join("v99.gguf");
+        fs::write(&p_v99, make_valid_gguf(99, 12, 5, &[1, 2, 3, 4])).unwrap();
+        assert!(verify_gguf_magic(&p_v99).is_err());
+
+        // Zero tensors rejected
+        let p_zero = dir.join("zero.gguf");
+        fs::write(&p_zero, make_valid_gguf(3, 0, 10, &[1, 2, 3, 4])).unwrap();
+        assert!(verify_gguf_magic(&p_zero).is_err());
+
+        // Huge garbage tensor_count / metadata_kv_count rejected (e.g. GGUF magic + garbage ASCII)
+        let p_garbage = dir.join("garbage.gguf");
+        fs::write(&p_garbage, b"GGUF\x03\x00\x00\x00<html>gateway error</html>").unwrap();
+        assert!(verify_gguf_magic(&p_garbage).is_err());
+
+        // Header-only 24-byte file with zero payload rejected
+        let p_short = dir.join("short.gguf");
+        fs::write(&p_short, make_valid_gguf(3, 4, 2, &[])).unwrap();
+        assert!(verify_gguf_magic(&p_short).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_lfs_sha256_parses_quoted_and_weak_headers_only_for_64_hex() {
+        let h = "dc5f44fcf1fa496ee7ad725982c0c8c553a4de00259b53af84c4b89fb0c06699";
+        assert_eq!(
+            extract_lfs_sha256_from_headers(Some(&format!("\"{}\"", h.to_uppercase())), None),
+            Some(h.to_string())
+        );
+        assert_eq!(
+            extract_lfs_sha256_from_headers(None, Some(&format!("W/\"{h}\""))),
+            Some(h.to_string())
+        );
+        // Short MD5 or multipart ETag ignored
+        assert_eq!(
+            extract_lfs_sha256_from_headers(None, Some("\"d41d8cd98f00b204e9800998ecf8427e\"")),
+            None
+        );
+        assert_eq!(
+            extract_lfs_sha256_from_headers(Some("\"abc-12\""), Some("\"not-hex\"")),
+            None
+        );
+    }
+
+    #[test]
+    fn multi_mirror_failover_resumes_part_and_verifies_linked_etag_sha256() {
+        use crate::core::crypto::sha256_hex;
+
+        let mut payload = make_valid_gguf(3, 48, 12, &[]);
+        payload.extend((0..8192usize).map(|i| ((i * 17 + 3) & 0xFF) as u8));
+        let real_sha = sha256_hex(&payload);
+        let payload_srv = payload.clone();
+        let sha_srv = real_sha.clone();
+        let saw_mirror2_range = Arc::new(AtomicBool::new(false));
+        let saw_range_bg = Arc::clone(&saw_mirror2_range);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                let mut range_start: Option<usize> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':') {
+                        if k.eq_ignore_ascii_case("range") {
+                            if let Some(s) = v
+                                .trim()
+                                .strip_prefix("bytes=")
+                                .and_then(|r| r.split('-').next())
+                            {
+                                range_start = s.parse().ok();
+                            }
+                        }
+                    }
+                }
+                match path {
+                    "/mirror1-html" => {
+                        let body = b"<html>Blocked by captive portal</html>";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(body);
+                    }
+                    "/mirror2-partial" => {
+                        // Send first 2048 bytes of valid payload then disconnect abruptly
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Linked-Etag: \"{}\"\r\nConnection: close\r\n\r\n",
+                            payload_srv.len(),
+                            sha_srv
+                        );
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(&payload_srv[..2048]);
+                    }
+                    "/mirror3-resume-ok" => {
+                        let start = range_start.unwrap_or(0).min(payload_srv.len());
+                        if start > 0 {
+                            saw_range_bg.store(true, Ordering::Relaxed);
+                            let slice = &payload_srv[start..];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nX-Linked-Etag: \"{}\"\r\nConnection: close\r\n\r\n",
+                                start,
+                                payload_srv.len() - 1,
+                                payload_srv.len(),
+                                slice.len(),
+                                sha_srv
+                            );
+                            let _ = conn.write_all(hdr.as_bytes());
+                            let _ = conn.write_all(slice);
+                        } else {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Linked-Etag: \"{}\"\r\nConnection: close\r\n\r\n",
+                                payload_srv.len(),
+                                sha_srv
+                            );
+                            let _ = conn.write_all(hdr.as_bytes());
+                            let _ = conn.write_all(&payload_srv);
+                        }
+                    }
+                    "/bad-etag" => {
+                        let wrong_sha =
+                            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nX-Linked-Etag: \"{}\"\r\nConnection: close\r\n\r\n",
+                            payload_srv.len(),
+                            wrong_sha
+                        );
+                        let _ = conn.write_all(hdr.as_bytes());
+                        let _ = conn.write_all(&payload_srv);
+                    }
+                    _ => {}
+                }
+                let _ = conn.flush();
+            }
+        });
+
+        let dir = tmp_dir("multi-mirror");
+        let existing = dir.join("hy.gguf");
+        let orig_bytes = make_valid_gguf(3, 8, 4, b"existing-safe-gguf");
+        fs::write(&existing, &orig_bytes).unwrap();
+        let cancel = AtomicBool::new(false);
+
+        let u1 = format!("http://127.0.0.1:{port}/mirror1-html");
+        let u2 = format!("http://127.0.0.1:{port}/mirror2-partial");
+        let u3 = format!("http://127.0.0.1:{port}/mirror3-resume-ok");
+        let out = download_model_from_sources_with_proxy(
+            &[u1.as_str(), u2.as_str(), u3.as_str()],
+            "hy.gguf",
+            &dir,
+            None,
+            ProxyMode::Direct,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("multi-mirror failover with cross-mirror Range resume must succeed");
+        assert_eq!(out, existing);
+        assert!(
+            saw_mirror2_range.load(Ordering::Relaxed),
+            "mirror 3 should have resumed .part bytes downloaded by mirror 2"
+        );
+        assert_eq!(fs::read(&existing).unwrap(), payload);
+
+        // Dynamic X-Linked-Etag SHA-256 mismatch must fail and preserve the existing .gguf
+        let u_bad = format!("http://127.0.0.1:{port}/bad-etag");
+        let err = download_model_from_sources_with_proxy(
+            &[u_bad.as_str()],
+            "hy.gguf",
+            &dir,
+            None,
+            ProxyMode::Direct,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect_err("mismatched X-Linked-Etag SHA-256 must be rejected");
+        assert!(err.contains("SHA-256"), "got: {err}");
+        assert_eq!(fs::read(&existing).unwrap(), payload);
+        assert!(!dir.join("hy.gguf.part").exists());
+
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);
     }

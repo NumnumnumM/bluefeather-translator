@@ -49,10 +49,17 @@ fn paddle_ocr_vl_spec_has_verified_modelscope_urls_and_sha256() {
 
 #[test]
 fn two_file_ocr_model_download_verifies_gguf_sha256_and_skips_in_translation_scan() {
-    let mut model_bytes = b"GGUF\x03\x00\x00\x00".to_vec();
-    model_bytes.extend_from_slice(&vec![0xABu8; 4096]);
-    let mut mmproj_bytes = b"GGUF\x03\x00\x00\x00".to_vec();
-    mmproj_bytes.extend_from_slice(&vec![0xCDu8; 2048]);
+    let make_gguf = |tensors: u64, kvs: u64, fill: u8, payload_len: usize| -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + payload_len);
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&tensors.to_le_bytes());
+        out.extend_from_slice(&kvs.to_le_bytes());
+        out.resize(24 + payload_len, fill);
+        out
+    };
+    let model_bytes = make_gguf(128, 32, 0xAB, 4096);
+    let mmproj_bytes = make_gguf(64, 16, 0xCD, 2048);
 
     let model_sha: &'static str = Box::leak(sha256_hex(&model_bytes).into_boxed_str());
     let mmproj_sha: &'static str = Box::leak(sha256_hex(&mmproj_bytes).into_boxed_str());

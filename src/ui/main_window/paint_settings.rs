@@ -109,7 +109,7 @@ pub(super) fn settings_content_bottom_logical(st: &MainViewState, w_log: f32) ->
     match st.section {
         SettingsSection::Model => {
             if st.model_settings.backend == "cloud" {
-                618.0
+                674.0
             } else {
                 530.0
             }
@@ -345,7 +345,7 @@ fn paint_settings_model(
         left: cx,
         top: 190.0 * sc + sy,
         right: cx + cw,
-        bottom: (if is_cloud { 506.0 } else { 418.0 }) * sc + sy,
+        bottom: (if is_cloud { 562.0 } else { 418.0 }) * sc + sy,
     };
     ctx.c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
     ctx.c.draw_text(
@@ -448,6 +448,16 @@ fn paint_settings_model(
                 );
             }
         }
+        draw_toggle_row(
+            ctx,
+            c2.left,
+            c2.right,
+            c2.top + 266.0 * sc,
+            "极速翻译（抑制思考链）",
+            "对 Qwen3 / 豆包 / GLM / Gemini 等混合推理模型关闭思考过程，不支持时自动兼容回退。",
+            MainHit::ToggleSuppressThinking,
+            st.model_settings.cloud.suppress_thinking,
+        );
         let by = c2.bottom - 48.0 * sc;
         let sv = D2D_RECT_F { left: c2.right - 116.0 * sc, top: by, right: c2.right - 18.0 * sc, bottom: by + 32.0 * sc };
         let ts = D2D_RECT_F { left: sv.left - 102.0 * sc, top: by, right: sv.left - 8.0 * sc, bottom: by + 32.0 * sc };
@@ -706,14 +716,18 @@ fn paint_settings_interaction(
         false,
     );
 
-    // Card 5: Selection Popup & Launch on Startup
-    let c2 = D2D_RECT_F { left: cx, top: 982.0 * sc + sy, right: cx + cw, bottom: 1188.0 * sc + sy };
+    // Card 5: Selection Popup, Fallbacks & Launch on Startup
+    let c2 = D2D_RECT_F { left: cx, top: 982.0 * sc + sy, right: cx + cw, bottom: 1324.0 * sc + sy };
     ctx.c.draw_card(c2, card_rad, pal.card, pal.border, pal.dark);
     draw_toggle_row(ctx, c2.left, c2.right, c2.top + 16.0 * sc, "划词浮窗", "选中文字后在光标旁轻巧浮现蓝羽按钮。", MainHit::TogglePopup, st.preferences.popup_enabled);
     ctx.sep(c2.left + 18.0 * sc, c2.top + 70.0 * sc, c2.right - 18.0 * sc);
     draw_toggle_row(ctx, c2.left, c2.right, c2.top + 84.0 * sc, "划词直出词卡", "选中单个词时直接展示结构化词卡释义（免再点击词卡）。", MainHit::ToggleAutoWordCard, st.preferences.auto_word_card_on_single_word);
     ctx.sep(c2.left + 18.0 * sc, c2.top + 138.0 * sc, c2.right - 18.0 * sc);
-    draw_toggle_row(ctx, c2.left, c2.right, c2.top + 152.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", MainHit::ToggleStartup, st.startup_enabled);
+    draw_toggle_row(ctx, c2.left, c2.right, c2.top + 152.0 * sc, "剪贴板辅助取词（UIA 兜底）", "UIA 读字失败时对非终端应用静默复制并无损还原（跳过终端/密码框/全屏）。", MainHit::ToggleUiaClipboardFallback, st.preferences.uia_clipboard_fallback);
+    ctx.sep(c2.left + 18.0 * sc, c2.top + 206.0 * sc, c2.right - 18.0 * sc);
+    draw_toggle_row(ctx, c2.left, c2.right, c2.top + 220.0 * sc, "拖选区域识图浮标", "扫描 PDF 或图片拖选无文本时，浮现「识图翻译」徽标一键 OCR 翻译。", MainHit::ToggleDragOcrBadge, st.preferences.drag_ocr_badge_enabled);
+    ctx.sep(c2.left + 18.0 * sc, c2.top + 274.0 * sc, c2.right - 18.0 * sc);
+    draw_toggle_row(ctx, c2.left, c2.right, c2.top + 288.0 * sc, "开机自动启动", "登录 Windows 后在通知区域静默运行（极低占用）。", MainHit::ToggleStartup, st.startup_enabled);
     ctx.c.draw_text("关闭主窗口后，蓝羽翻译会继续在系统通知区域常驻运行。", D2D_RECT_F { left: cx + 2.0 * sc, top: c2.bottom + 14.0 * sc, right: cx + cw, bottom: c2.bottom + 36.0 * sc }, 11.5 * sc, 0, 0, pal.muted, false);
 }
 

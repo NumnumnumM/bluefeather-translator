@@ -174,6 +174,17 @@ fn decompress_mszip(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, &
     }
 }
 
+pub(crate) fn decompress_embedded_blob(blob: &[u8]) -> Result<Vec<u8>, &'static str> {
+    match blob.first().copied() {
+        Some(ASSET_TAG_RAW) => Ok(blob[1..].to_vec()),
+        Some(ASSET_TAG_MSZIP) if blob.len() >= 5 => {
+            let expected_len = u32::from_le_bytes([blob[1], blob[2], blob[3], blob[4]]) as usize;
+            decompress_mszip(&blob[5..], expected_len)
+        }
+        _ => Ok(blob.to_vec()),
+    }
+}
+
 fn resolve_embedded_text_asset(
     blob: &'static [u8],
     cache: &'static OnceLock<Vec<u8>>,
