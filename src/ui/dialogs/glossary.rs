@@ -12,7 +12,7 @@ use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox};
 use crate::ui::palette::Palette;
-use crate::ui::win32_util::drag_scroll_px;
+use crate::ui::scroll_list::{ScrollListState, ScrollbarMetrics};
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -21,14 +21,14 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, MoveWindow, SendMessageW, WM_SETFONT};
 
+const GLOSSARY_ROW_H_LOGICAL: f32 = 36.0;
+
 struct GlossaryModel {
     entries: Vec<GlossaryEntry>,
     protect_literals: bool,
     editing: Option<usize>,
-    scroll_px: f32,
-    max_scroll: f32,
-    list_rect: D2D_RECT_F,
-    scroll_track: Option<D2D_RECT_F>,
+    list: ScrollListState,
+    list_scrollbar: Option<ScrollbarMetrics>,
     dragging_scroll: bool,
     lang_choices: Vec<(String, String)>,
     recent_targets: Vec<String>,
@@ -224,11 +224,12 @@ impl FluentDialogModel for GlossaryModel {
             right: c1.right - 16.0 * sc,
             bottom: c1.bottom - 8.0 * sc,
         };
-        self.list_rect = body;
+        self.list
+            .set_fixed_rows(self.entries.len(), GLOSSARY_ROW_H_LOGICAL * sc);
+        self.list.set_viewport(body);
 
         if self.entries.is_empty() {
-            self.max_scroll = 0.0;
-            self.scroll_track = None;
+            self.list_scrollbar = None;
             c.draw_text(
                 "暂无术语条目 · 在下方输入后添加，或点击左下角「导入…」批量导入",
                 body,
@@ -239,27 +240,11 @@ impl FluentDialogModel for GlossaryModel {
                 false,
             );
         } else {
-            let row_h = 36.0 * sc;
-            let total_h = (self.entries.len() as f32) * row_h;
-            let vis_h = (body.bottom - body.top).max(1.0);
-            let max_scroll = (total_h - vis_h).max(0.0);
-            self.max_scroll = max_scroll;
-            self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
-
             c.push_clip(body);
-            for (i, e) in self.entries.iter().enumerate() {
-                let ry = body.top + (i as f32) * row_h - self.scroll_px;
-                if ry >= body.bottom {
-                    break;
-                }
-                if ry + row_h <= body.top {
+            for i in self.list.visible_range() {
+                let e = &self.entries[i];
+                let Some(r) = self.list.row_rect(i, 1.5 * sc) else {
                     continue;
-                }
-                let r = D2D_RECT_F {
-                    left: body.left,
-                    top: ry + 1.5 * sc,
-                    right: body.right,
-                    bottom: ry + row_h - 1.5 * sc,
                 };
                 let id = 200 + i as u32;
                 let is_sel = self.editing == Some(i);
@@ -305,37 +290,29 @@ impl FluentDialogModel for GlossaryModel {
                 };
                 c.fill_round_rect(pill, 11.0 * sc, pal.subtle, 1.0);
                 c.draw_text(lang_lbl, pill, 10.5 * sc, 0, 1, pal.muted, false);
-                let hit_r = D2D_RECT_F {
-                    left: r.left,
-                    top: r.top.max(body.top),
-                    right: r.right,
-                    bottom: r.bottom.min(body.bottom),
-                };
-                if hit_r.bottom > hit_r.top + 2.0 {
+                if let Some(hit_r) = self.list.row_hit_rect(i, 1.5 * sc) {
                     hits.push(HitBox { id, rect: hit_r, enabled: true });
                 }
             }
             c.pop_clip();
 
-            if max_scroll > 1.0 {
-                let tr = D2D_RECT_F {
-                    left: c1.right - 12.0 * sc,
-                    top: body.top,
-                    right: c1.right - 3.0 * sc,
-                    bottom: body.bottom,
-                };
-                self.scroll_track = Some(tr);
+            let tr = D2D_RECT_F {
+                left: c1.right - 12.0 * sc,
+                top: body.top,
+                right: c1.right - 3.0 * sc,
+                bottom: body.bottom,
+            };
+            self.list_scrollbar = self.list.scrollbar_metrics(tr, tr, sc);
+            if let Some(sb) = self.list_scrollbar {
                 c.draw_fluent_scrollbar(
-                    tr,
-                    self.scroll_px / max_scroll,
-                    (vis_h / total_h).clamp(0.14, 0.92),
+                    sb.track,
+                    sb.ratio_top,
+                    sb.ratio_size,
                     false,
                     self.dragging_scroll,
                     sc,
                     &pal,
                 );
-            } else {
-                self.scroll_track = None;
             }
         }
 
@@ -491,9 +468,9 @@ impl FluentDialogModel for GlossaryModel {
         hits.push(HitBox { id: 1, rect: save_r, enabled: true });
     }
 
-    fn on_click(&mut self, hwnd: HWND, id: u32, anchor: D2D_RECT_F, _y: f32) -> bool {
+    fn on_click(&mut self, hwnd: HWND, id: u32, anchor: D2D_RECT_F, y: f32) -> bool {
         if id >= 200 {
-            let idx = (id - 200) as usize;
+            let idx = self.list.hit_test(y).unwrap_or((id - 200) as usize);
             if let Some(e) = self.entries.get(idx).cloned() {
                 self.editing = Some(idx);
                 set_win_text(self.ed_src, &e.source);
@@ -612,22 +589,18 @@ impl FluentDialogModel for GlossaryModel {
     }
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
-        if x >= self.list_rect.left
-            && x <= self.list_rect.right + 16.0
-            && y >= self.list_rect.top
-            && y <= self.list_rect.bottom
-        {
-            self.scroll_px = (self.scroll_px - (delta as f32) * 0.45).max(0.0);
+        if self.list.contains_wheel_point(x, y, 16.0) {
+            let _ = self.list.scroll_wheel_px(delta, 0.45);
             return true;
         }
         false
     }
 
     fn on_mouse_down(&mut self, x: f32, y: f32) -> bool {
-        if let Some(tr) = self.scroll_track {
-            if rect_contains(tr, x, y) {
+        if let Some(sb) = self.list_scrollbar {
+            if rect_contains(sb.hit_rect, x, y) {
                 self.dragging_scroll = true;
-                return drag_scroll_px(Some(tr), y, self.max_scroll, &mut self.scroll_px);
+                return self.list.drag_scrollbar_direct(sb.track, y);
             }
         }
         false
@@ -635,7 +608,9 @@ impl FluentDialogModel for GlossaryModel {
 
     fn on_drag(&mut self, _x: f32, y: f32) -> bool {
         if self.dragging_scroll {
-            return drag_scroll_px(self.scroll_track, y, self.max_scroll, &mut self.scroll_px);
+            if let Some(sb) = self.list_scrollbar {
+                return self.list.drag_scrollbar_direct(sb.track, y);
+            }
         }
         false
     }
@@ -746,10 +721,8 @@ pub fn open_glossary_dialog(
             entries: init_entries,
             protect_literals: protect_init,
             editing: None,
-            scroll_px: 0.0,
-            max_scroll: 0.0,
-            list_rect: D2D_RECT_F::default(),
-            scroll_track: None,
+            list: ScrollListState::with_fixed_rows(0, GLOSSARY_ROW_H_LOGICAL),
+            list_scrollbar: None,
             dragging_scroll: false,
             lang_choices,
             recent_targets: recent_init,
@@ -763,4 +736,41 @@ pub fn open_glossary_dialog(
     });
     let val = result.borrow().clone();
     val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glossary_dialog_virtualized_list_bounds_and_hit_test() {
+        let mut list = ScrollListState::with_fixed_rows(MAX_ENTRIES, GLOSSARY_ROW_H_LOGICAL);
+        let body = D2D_RECT_F {
+            left: 32.0,
+            top: 96.0,
+            right: 660.0,
+            bottom: 246.0,
+        };
+        list.set_viewport(body);
+        assert!(list.has_scrollbar());
+        let vis = list.visible_range();
+        assert_eq!(vis, 0..5);
+
+        // Drag scrollbar to bottom and verify last entry hit-tests accurately
+        let tr = D2D_RECT_F {
+            left: 664.0,
+            top: body.top,
+            right: 673.0,
+            bottom: body.bottom,
+        };
+        assert!(list.drag_scrollbar_direct(tr, tr.bottom));
+        let vis_bot = list.visible_range();
+        assert_eq!(vis_bot.end, MAX_ENTRIES);
+        assert!(vis_bot.len() <= 6);
+        let last_r = list.row_rect(MAX_ENTRIES - 1, 1.5).expect("last row rect");
+        assert_eq!(
+            list.hit_test((last_r.top + last_r.bottom) * 0.5),
+            Some(MAX_ENTRIES - 1)
+        );
+    }
 }

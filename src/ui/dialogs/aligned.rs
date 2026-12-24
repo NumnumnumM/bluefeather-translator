@@ -6,7 +6,8 @@ use crate::platform::theme::scale_px;
 use crate::ui::d2d::{Canvas, HitBox};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
-use crate::ui::win32_util::{drag_richedit_scroll, drag_scroll_px};
+use crate::ui::scroll_list::{ScrollListState, ScrollbarMetrics};
+use crate::ui::win32_util::drag_richedit_scroll;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -19,13 +20,13 @@ enum AlignedDrag {
     Trans,
 }
 
+const ALIGNED_ROW_H_LOGICAL: f32 = 36.0;
+
 struct AlignedModel {
     segments: Vec<(RichText, RichText)>,
     selected: usize,
-    scroll_px: f32,
-    max_scroll: f32,
-    list_rect: D2D_RECT_F,
-    list_track: Option<D2D_RECT_F>,
+    list: ScrollListState,
+    list_scrollbar: Option<ScrollbarMetrics>,
     orig_track: Option<D2D_RECT_F>,
     tr_track: Option<D2D_RECT_F>,
     active_drag: Option<AlignedDrag>,
@@ -58,9 +59,9 @@ impl AlignedModel {
 
     fn apply_drag(&mut self, which: AlignedDrag, y: f32) -> bool {
         match which {
-            AlignedDrag::List => {
-                drag_scroll_px(self.list_track, y, self.max_scroll, &mut self.scroll_px)
-            }
+            AlignedDrag::List => self
+                .list_scrollbar
+                .is_some_and(|sb| self.list.drag_scrollbar_direct(sb.track, y)),
             AlignedDrag::Orig => drag_richedit_scroll(self.orig_track, y, &self.orig_box),
             AlignedDrag::Trans => drag_richedit_scroll(self.tr_track, y, &self.tr_box),
         }
@@ -123,28 +124,15 @@ impl FluentDialogModel for AlignedModel {
             right: left_card.right - 16.0 * sc,
             bottom: left_card.bottom - 8.0 * sc,
         };
-        self.list_rect = body;
-        let row_h = 36.0 * sc;
-        let total_h = (self.segments.len() as f32) * row_h;
-        let vis_h = (body.bottom - body.top).max(1.0);
-        let max_scroll = (total_h - vis_h).max(0.0);
-        self.max_scroll = max_scroll;
-        self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
+        self.list
+            .set_fixed_rows(self.segments.len(), ALIGNED_ROW_H_LOGICAL * sc);
+        self.list.set_viewport(body);
 
         c.push_clip(body);
-        for (i, (src, _)) in self.segments.iter().enumerate() {
-            let ry = body.top + (i as f32) * row_h - self.scroll_px;
-            if ry >= body.bottom {
-                break;
-            }
-            if ry + row_h <= body.top {
+        for i in self.list.visible_range() {
+            let (src, _) = &self.segments[i];
+            let Some(r) = self.list.row_rect(i, 2.0 * sc) else {
                 continue;
-            }
-            let r = D2D_RECT_F {
-                left: body.left,
-                top: ry + 2.0 * sc,
-                right: body.right,
-                bottom: ry + row_h - 2.0 * sc,
             };
             let id = 100 + i as u32;
             let is_sel = i == self.selected;
@@ -174,37 +162,29 @@ impl FluentDialogModel for AlignedModel {
                 if is_sel { pal.accent_text } else { pal.ink },
                 false,
             );
-            let hit_r = D2D_RECT_F {
-                left: r.left,
-                top: r.top.max(body.top),
-                right: r.right,
-                bottom: r.bottom.min(body.bottom),
-            };
-            if hit_r.bottom > hit_r.top + 2.0 {
+            if let Some(hit_r) = self.list.row_hit_rect(i, 2.0 * sc) {
                 hits.push(HitBox { id, rect: hit_r, enabled: true });
             }
         }
         c.pop_clip();
 
-        if max_scroll > 1.0 {
-            let tr = D2D_RECT_F {
-                left: left_card.right - 12.0 * sc,
-                top: body.top,
-                right: left_card.right - 3.0 * sc,
-                bottom: body.bottom,
-            };
-            self.list_track = Some(tr);
+        let tr = D2D_RECT_F {
+            left: left_card.right - 12.0 * sc,
+            top: body.top,
+            right: left_card.right - 3.0 * sc,
+            bottom: body.bottom,
+        };
+        self.list_scrollbar = self.list.scrollbar_metrics(tr, tr, sc);
+        if let Some(sb) = self.list_scrollbar {
             c.draw_fluent_scrollbar(
-                tr,
-                self.scroll_px / max_scroll,
-                (vis_h / total_h).clamp(0.14, 0.92),
+                sb.track,
+                sb.ratio_top,
+                sb.ratio_size,
                 false,
                 matches!(self.active_drag, Some(AlignedDrag::List)),
                 sc,
                 &pal,
             );
-        } else {
-            self.list_track = None;
         }
 
         let rx = left_card.right + gap;
@@ -312,9 +292,9 @@ impl FluentDialogModel for AlignedModel {
         }
     }
 
-    fn on_click(&mut self, _hwnd: HWND, id: u32, _anchor: D2D_RECT_F, _y: f32) -> bool {
+    fn on_click(&mut self, _hwnd: HWND, id: u32, _anchor: D2D_RECT_F, y: f32) -> bool {
         if id >= 100 {
-            let idx = (id - 100) as usize;
+            let idx = self.list.hit_test(y).unwrap_or((id - 100) as usize);
             if idx < self.segments.len() {
                 self.selected = idx;
                 self.orig_box.set_rich_text(&self.segments[idx].0);
@@ -325,12 +305,8 @@ impl FluentDialogModel for AlignedModel {
     }
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
-        if x >= self.list_rect.left
-            && x <= self.list_rect.right + 16.0
-            && y >= self.list_rect.top
-            && y <= self.list_rect.bottom
-        {
-            self.scroll_px = (self.scroll_px - (delta as f32) * 0.45).max(0.0);
+        if self.list.contains_wheel_point(x, y, 16.0) {
+            let _ = self.list.scroll_wheel_px(delta, 0.45);
             return true;
         }
         false
@@ -338,7 +314,7 @@ impl FluentDialogModel for AlignedModel {
 
     fn on_mouse_down(&mut self, x: f32, y: f32) -> bool {
         for (which, track) in [
-            (AlignedDrag::List, self.list_track),
+            (AlignedDrag::List, self.list_scrollbar.map(|sb| sb.hit_rect)),
             (AlignedDrag::Orig, self.orig_track),
             (AlignedDrag::Trans, self.tr_track),
         ] {
@@ -406,12 +382,10 @@ pub fn open_aligned_reading(owner: HWND, segments: &[(RichText, RichText)], pale
         tr_box.set_rich_text(&segs[0].1);
 
         let model = AlignedModel {
+            list: ScrollListState::with_fixed_rows(segs.len(), ALIGNED_ROW_H_LOGICAL),
             segments: segs,
             selected: 0,
-            scroll_px: 0.0,
-            max_scroll: 0.0,
-            list_rect: D2D_RECT_F::default(),
-            list_track: None,
+            list_scrollbar: None,
             orig_track: None,
             tr_track: None,
             active_drag: None,
@@ -421,4 +395,33 @@ pub fn open_aligned_reading(owner: HWND, segments: &[(RichText, RichText)], pale
         model.layout_children(hwnd, dpi);
         Box::new(model)
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_dialog_virtualized_list_handles_large_documents() {
+        let count = 1_500usize;
+        let mut list = ScrollListState::with_fixed_rows(count, ALIGNED_ROW_H_LOGICAL);
+        let body = D2D_RECT_F {
+            left: 30.0,
+            top: 70.0,
+            right: 246.0,
+            bottom: 558.0,
+        };
+        list.set_viewport(body);
+        assert!(list.has_scrollbar());
+        let vis0 = list.visible_range();
+        assert!(vis0.len() <= 15, "expected <= 15 visible rows, got {}", vis0.len());
+
+        // Jump to segment 1,200 and verify O(1) visible range & hit test
+        assert!(list.scroll_centered_on(1_200));
+        let vis = list.visible_range();
+        assert!(vis.contains(&1_200));
+        assert!(vis.len() <= 15);
+        let r = list.row_rect(1_200, 2.0).expect("segment 1200 rect");
+        assert_eq!(list.hit_test((r.top + r.bottom) * 0.5), Some(1_200));
+    }
 }

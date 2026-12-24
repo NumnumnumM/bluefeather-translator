@@ -7,7 +7,7 @@ use super::host::{
 use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
-use crate::ui::win32_util::drag_scroll_px_with_offset;
+use crate::ui::scroll_list::{ScrollListState, ScrollbarMetrics};
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::core::HSTRING;
@@ -61,6 +61,7 @@ fn initial_selection(models: &[String], filtered: &[usize], current_model: &str)
 }
 
 /// Adjust `scroll_px` minimally so row `selected` is fully visible inside `vis_h`.
+#[cfg(test)]
 fn scroll_to_keep_visible(
     scroll_px: f32,
     selected: usize,
@@ -68,50 +69,33 @@ fn scroll_to_keep_visible(
     vis_h: f32,
     max_scroll: f32,
 ) -> f32 {
-    let row_top = (selected as f32) * row_h;
-    let row_bot = row_top + row_h;
-    let mut next = scroll_px;
-    if row_top < next {
-        next = row_top;
-    } else if row_bot > next + vis_h {
-        next = (row_bot - vis_h).max(0.0);
-    }
-    next.clamp(0.0, max_scroll.max(0.0))
+    let count = ((max_scroll.max(0.0) + vis_h.max(0.0)) / row_h.max(1.0)).round() as usize;
+    let mut list = ScrollListState::with_fixed_rows(count.max(selected + 1), row_h);
+    list.set_viewport_height(vis_h);
+    list.set_scroll_y(scroll_px);
+    let _ = list.scroll_to_keep_visible(selected);
+    list.scroll_y()
 }
 
 /// Center row `selected` inside `vis_h` on initial dialog open.
+#[cfg(test)]
 fn scroll_centered_on(selected: usize, row_h: f32, vis_h: f32, max_scroll: f32) -> f32 {
-    let target = (selected as f32) * row_h - (vis_h - row_h).max(0.0) * 0.5;
-    target.clamp(0.0, max_scroll.max(0.0))
+    let count = ((max_scroll.max(0.0) + vis_h.max(0.0)) / row_h.max(1.0)).round() as usize;
+    let mut list = ScrollListState::with_fixed_rows(count.max(selected + 1), row_h);
+    list.set_viewport_height(vis_h);
+    let _ = list.scroll_centered_on(selected);
+    list.scroll_y()
 }
 
 /// Compute updated scroll offset for one `WM_MOUSEWHEEL` event (3 rows per 120-unit notch).
+#[cfg(test)]
 fn wheel_step_scroll(scroll_px: f32, delta: i32, row_h: f32, max_scroll: f32) -> f32 {
-    let notches = (delta as f32) / 120.0;
-    let step = row_h.max(1.0) * 3.0;
-    (scroll_px - notches * step).clamp(0.0, max_scroll.max(0.0))
-}
-
-/// Compute thumb geometry `(thumb_top, thumb_h, travel)` matching `Canvas::draw_fluent_scrollbar`.
-fn scrollbar_thumb_metrics(
-    track: D2D_RECT_F,
-    scroll_px: f32,
-    max_scroll: f32,
-    vis_h: f32,
-    total_h: f32,
-    sc: f32,
-) -> (f32, f32, f32) {
-    let track_h = (track.bottom - track.top).max(1.0);
-    let ratio_size = (vis_h / total_h.max(1.0)).clamp(0.14, 0.92);
-    let thumb_h = (track_h * ratio_size).clamp(24.0 * sc, track_h);
-    let travel = (track_h - thumb_h).max(0.0);
-    let ratio_top = if max_scroll > 0.0 {
-        (scroll_px / max_scroll).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let thumb_top = track.top + travel * ratio_top;
-    (thumb_top, thumb_h, travel)
+    let count = ((max_scroll.max(0.0) + row_h.max(1.0)) / row_h.max(1.0)).ceil() as usize;
+    let mut list = ScrollListState::with_fixed_rows(count.max(1), row_h);
+    list.set_viewport_height(row_h);
+    list.set_scroll_y(scroll_px);
+    let _ = list.scroll_wheel_rows(delta, 3.0, row_h);
+    list.scroll_y().min(max_scroll.max(0.0))
 }
 
 struct ModelPickerModel {
@@ -120,15 +104,10 @@ struct ModelPickerModel {
     query: String,
     filtered: Vec<usize>,
     selected: Option<usize>,
-    scroll_px: f32,
-    max_scroll: f32,
+    list: ScrollListState,
     last_sc: f32,
-    last_row_h: f32,
-    last_vis_h: f32,
-    last_total_h: f32,
     need_initial_scroll: bool,
-    scroll_track: Option<D2D_RECT_F>,
-    scroll_hit_rect: Option<D2D_RECT_F>,
+    scrollbar: Option<ScrollbarMetrics>,
     dragging_scroll: bool,
     drag_grab_offset: f32,
     ed_search: HWND,
@@ -159,67 +138,48 @@ impl ModelPickerModel {
             );
             let sc = dpi as f32 / 96.0;
             self.last_sc = sc;
-            self.last_row_h = ROW_H_LOGICAL * sc;
-            self.last_vis_h = ((ch as f32) - 62.0 * sc - 94.0 * sc - 16.0 * sc).max(self.last_row_h);
-            self.recompute_scroll_bounds();
+            let row_h = ROW_H_LOGICAL * sc;
+            let vis_h = ((ch as f32) - 62.0 * sc - 94.0 * sc - 16.0 * sc).max(row_h);
+            self.list.set_fixed_rows(self.filtered.len(), row_h);
+            self.list.set_viewport_height(vis_h);
         }
-    }
-
-    fn recompute_scroll_bounds(&mut self) {
-        self.last_total_h = (self.filtered.len() as f32) * self.last_row_h;
-        self.max_scroll = (self.last_total_h - self.last_vis_h).max(0.0);
-        self.scroll_px = self.scroll_px.clamp(0.0, self.max_scroll);
     }
 
     fn apply_filter(&mut self) {
         let prev_orig = self.selected.and_then(|vi| self.filtered.get(vi).copied());
         self.filtered = filter_model_indices(&self.models, &self.query);
-        self.recompute_scroll_bounds();
+        let row_h = self
+            .list
+            .fixed_row_height()
+            .unwrap_or(ROW_H_LOGICAL * self.last_sc.max(0.5));
+        self.list.set_fixed_rows(self.filtered.len(), row_h);
         self.need_initial_scroll = false;
 
         if self.filtered.is_empty() {
             self.selected = None;
-            self.scroll_px = 0.0;
+            self.list.set_scroll_y(0.0);
             return;
         }
 
         if let Some(orig) = prev_orig {
             if let Some(pos) = self.filtered.iter().position(|&idx| idx == orig) {
                 self.selected = Some(pos);
-                self.scroll_px = scroll_to_keep_visible(
-                    0.0,
-                    pos,
-                    self.last_row_h,
-                    self.last_vis_h,
-                    self.max_scroll,
-                );
+                self.list.set_scroll_y(0.0);
+                let _ = self.list.scroll_to_keep_visible(pos);
                 return;
             }
         }
 
         self.selected = initial_selection(&self.models, &self.filtered, &self.current_model);
+        self.list.set_scroll_y(0.0);
         if let Some(pos) = self.selected {
-            self.scroll_px = scroll_to_keep_visible(
-                0.0,
-                pos,
-                self.last_row_h,
-                self.last_vis_h,
-                self.max_scroll,
-            );
-        } else {
-            self.scroll_px = 0.0;
+            let _ = self.list.scroll_to_keep_visible(pos);
         }
     }
 
     fn ensure_selected_visible(&mut self) {
         if let Some(sel) = self.selected {
-            self.scroll_px = scroll_to_keep_visible(
-                self.scroll_px,
-                sel,
-                self.last_row_h,
-                self.last_vis_h,
-                self.max_scroll,
-            );
+            let _ = self.list.scroll_to_keep_visible(sel);
         }
     }
 
@@ -260,28 +220,11 @@ impl ModelPickerModel {
     }
 
     fn apply_scrollbar_drag(&mut self, y: f32) -> bool {
-        let Some(tr) = self.scroll_track else {
+        let Some(sb) = self.scrollbar else {
             return false;
         };
-        if self.max_scroll <= 0.0 {
-            return false;
-        }
-        let (_, _, travel) = scrollbar_thumb_metrics(
-            tr,
-            self.scroll_px,
-            self.max_scroll,
-            self.last_vis_h,
-            self.last_total_h,
-            self.last_sc,
-        );
-        drag_scroll_px_with_offset(
-            Some(tr),
-            y,
-            self.drag_grab_offset,
-            travel,
-            self.max_scroll,
-            &mut self.scroll_px,
-        )
+        self.list
+            .drag_scrollbar_with_offset(sb, y, self.drag_grab_offset)
     }
 }
 
@@ -402,23 +345,19 @@ impl FluentDialogModel for ModelPickerModel {
         let body_bot = list_card.bottom - 8.0 * sc;
         let vis_h = (body_bot - body_top).max(1.0);
         let row_h = ROW_H_LOGICAL * sc;
-        let total_h = (self.filtered.len() as f32) * row_h;
-        let max_scroll = (total_h - vis_h).max(0.0);
 
-        self.last_row_h = row_h;
-        self.last_vis_h = vis_h;
-        self.last_total_h = total_h;
-        self.max_scroll = max_scroll;
+        self.list.set_fixed_rows(self.filtered.len(), row_h);
+        self.list.set_viewport_height(vis_h);
 
         if self.need_initial_scroll {
             self.need_initial_scroll = false;
             if let Some(sel) = self.selected {
-                self.scroll_px = scroll_centered_on(sel, row_h, vis_h, max_scroll);
+                let _ = self.list.scroll_centered_on(sel);
             }
         }
-        self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
+        self.list.clamp_scroll();
 
-        let has_scrollbar = max_scroll > 1.0;
+        let has_scrollbar = self.list.has_scrollbar();
         let body = D2D_RECT_F {
             left: list_card.left + 8.0 * sc,
             top: body_top,
@@ -429,10 +368,10 @@ impl FluentDialogModel for ModelPickerModel {
             },
             bottom: body_bot,
         };
+        self.list.set_viewport(body);
 
         if self.filtered.is_empty() {
-            self.scroll_track = None;
-            self.scroll_hit_rect = None;
+            self.scrollbar = None;
             c.draw_text(
                 "未找到匹配的模型，请调整关键词",
                 body,
@@ -444,21 +383,10 @@ impl FluentDialogModel for ModelPickerModel {
             );
         } else {
             c.push_clip(body);
-            let first = (self.scroll_px / row_h).floor().max(0.0) as usize;
-            for (vis_idx, &orig_idx) in self.filtered.iter().enumerate().skip(first) {
-                let ry = body.top + (vis_idx as f32) * row_h - self.scroll_px;
-                if ry >= body.bottom {
-                    break;
-                }
-                if ry + row_h <= body.top {
+            for vis_idx in self.list.visible_range() {
+                let orig_idx = self.filtered[vis_idx];
+                let Some(row) = self.list.row_rect(vis_idx, 1.5 * sc) else {
                     continue;
-                }
-
-                let row = D2D_RECT_F {
-                    left: body.left,
-                    top: ry + 1.5 * sc,
-                    right: body.right,
-                    bottom: ry + row_h - 1.5 * sc,
                 };
                 let id = ID_ROW_BASE + vis_idx as u32;
                 let model_id = &self.models[orig_idx];
@@ -533,13 +461,7 @@ impl FluentDialogModel for ModelPickerModel {
                     false,
                 );
 
-                let hit_rect = D2D_RECT_F {
-                    left: row.left,
-                    top: row.top.max(body.top),
-                    right: row.right,
-                    bottom: row.bottom.min(body.bottom),
-                };
-                if hit_rect.bottom > hit_rect.top + 2.0 {
+                if let Some(hit_rect) = self.list.row_hit_rect(vis_idx, 1.5 * sc) {
                     hits.push(HitBox {
                         id,
                         rect: hit_rect,
@@ -549,25 +471,24 @@ impl FluentDialogModel for ModelPickerModel {
             }
             c.pop_clip();
 
-            if has_scrollbar {
-                let tr = D2D_RECT_F {
-                    left: list_card.right - 12.0 * sc,
-                    top: body.top + 2.0 * sc,
-                    right: list_card.right - 3.0 * sc,
-                    bottom: body.bottom - 2.0 * sc,
-                };
-                let hit_tr = D2D_RECT_F {
-                    left: list_card.right - 15.0 * sc,
-                    top: tr.top,
-                    right: list_card.right - 1.0 * sc,
-                    bottom: tr.bottom,
-                };
-                self.scroll_track = Some(tr);
-                self.scroll_hit_rect = Some(hit_tr);
+            let tr = D2D_RECT_F {
+                left: list_card.right - 12.0 * sc,
+                top: body.top + 2.0 * sc,
+                right: list_card.right - 3.0 * sc,
+                bottom: body.bottom - 2.0 * sc,
+            };
+            let hit_tr = D2D_RECT_F {
+                left: list_card.right - 15.0 * sc,
+                top: tr.top,
+                right: list_card.right - 1.0 * sc,
+                bottom: tr.bottom,
+            };
+            self.scrollbar = self.list.scrollbar_metrics(tr, hit_tr, sc);
+            if let Some(sb) = self.scrollbar {
                 c.draw_fluent_scrollbar(
-                    tr,
-                    self.scroll_px / max_scroll,
-                    (vis_h / total_h).clamp(0.14, 0.92),
+                    sb.track,
+                    sb.ratio_top,
+                    sb.ratio_size,
                     hover == Some(ID_SCROLLBAR),
                     self.dragging_scroll,
                     sc,
@@ -575,12 +496,9 @@ impl FluentDialogModel for ModelPickerModel {
                 );
                 hits.push(HitBox {
                     id: ID_SCROLLBAR,
-                    rect: hit_tr,
+                    rect: sb.hit_rect,
                     enabled: true,
                 });
-            } else {
-                self.scroll_track = None;
-                self.scroll_hit_rect = None;
             }
         }
 
@@ -655,9 +573,9 @@ impl FluentDialogModel for ModelPickerModel {
         });
     }
 
-    fn on_click(&mut self, _hwnd: HWND, id: u32, _anchor: D2D_RECT_F, _y: f32) -> bool {
+    fn on_click(&mut self, _hwnd: HWND, id: u32, _anchor: D2D_RECT_F, y: f32) -> bool {
         if id >= ID_ROW_BASE {
-            let vis_idx = (id - ID_ROW_BASE) as usize;
+            let vis_idx = self.list.hit_test(y).unwrap_or((id - ID_ROW_BASE) as usize);
             if vis_idx < self.filtered.len() {
                 self.selected = Some(vis_idx);
                 self.ensure_selected_visible();
@@ -692,37 +610,20 @@ impl FluentDialogModel for ModelPickerModel {
     }
 
     fn on_wheel(&mut self, delta: i32, _x: f32, _y: f32) -> bool {
-        if self.max_scroll <= 0.0 {
+        if self.list.max_scroll() <= 0.0 {
             return false;
         }
         self.need_initial_scroll = false;
-        let next = wheel_step_scroll(self.scroll_px, delta, self.last_row_h, self.max_scroll);
-        if (next - self.scroll_px).abs() > 0.01 {
-            self.scroll_px = next;
-            return true;
-        }
-        false
+        let fallback_row_h = ROW_H_LOGICAL * self.last_sc.max(0.5);
+        self.list.scroll_wheel_rows(delta, 3.0, fallback_row_h)
     }
 
     fn on_mouse_down(&mut self, x: f32, y: f32) -> bool {
-        if let (Some(hit_tr), Some(tr)) = (self.scroll_hit_rect, self.scroll_track) {
-            if rect_contains(hit_tr, x, y) && self.max_scroll > 0.0 {
+        if let Some(sb) = self.scrollbar {
+            if rect_contains(sb.hit_rect, x, y) && self.list.max_scroll() > 0.0 {
                 self.need_initial_scroll = false;
-                let (thumb_top, thumb_h, _) = scrollbar_thumb_metrics(
-                    tr,
-                    self.scroll_px,
-                    self.max_scroll,
-                    self.last_vis_h,
-                    self.last_total_h,
-                    self.last_sc,
-                );
                 self.dragging_scroll = true;
-                if y >= thumb_top && y <= thumb_top + thumb_h {
-                    self.drag_grab_offset = y - thumb_top;
-                } else {
-                    self.drag_grab_offset = thumb_h * 0.5;
-                    let _ = self.apply_scrollbar_drag(y);
-                }
+                self.drag_grab_offset = self.list.begin_thumb_drag(sb, y);
                 return true;
             }
         }
@@ -762,14 +663,22 @@ impl FluentDialogModel for ModelPickerModel {
             return (true, false);
         }
         if vk == VK_NEXT.0 as u32 {
-            let page = (self.last_vis_h / self.last_row_h.max(1.0))
+            let row_h = self
+                .list
+                .fixed_row_height()
+                .unwrap_or(ROW_H_LOGICAL * self.last_sc.max(0.5));
+            let page = (self.list.viewport_height() / row_h.max(1.0))
                 .floor()
                 .max(1.0) as isize;
             let _ = self.move_selection(page);
             return (true, false);
         }
         if vk == VK_PRIOR.0 as u32 {
-            let page = (self.last_vis_h / self.last_row_h.max(1.0))
+            let row_h = self
+                .list
+                .fixed_row_height()
+                .unwrap_or(ROW_H_LOGICAL * self.last_sc.max(0.5));
+            let page = (self.list.viewport_height() / row_h.max(1.0))
                 .floor()
                 .max(1.0) as isize;
             let _ = self.move_selection(-page);
@@ -847,8 +756,8 @@ pub fn open_cloud_model_picker_dialog(
             let row_h = ROW_H_LOGICAL * sc;
             let ch = (rc.bottom - rc.top).max(px(240)) as f32;
             let vis_h = (ch - 62.0 * sc - 94.0 * sc - 16.0 * sc).max(row_h);
-            let total_h = (filtered.len() as f32) * row_h;
-            let max_scroll = (total_h - vis_h).max(0.0);
+            let mut list = ScrollListState::with_fixed_rows(filtered.len(), row_h);
+            list.set_viewport_height(vis_h);
 
             let mut model = ModelPickerModel {
                 models: owned_models,
@@ -856,15 +765,10 @@ pub fn open_cloud_model_picker_dialog(
                 query: String::new(),
                 filtered,
                 selected,
-                scroll_px: 0.0,
-                max_scroll,
+                list,
                 last_sc: sc,
-                last_row_h: row_h,
-                last_vis_h: vis_h,
-                last_total_h: total_h,
                 need_initial_scroll: true,
-                scroll_track: None,
-                scroll_hit_rect: None,
+                scrollbar: None,
                 dragging_scroll: false,
                 drag_grab_offset: 0.0,
                 ed_search,
@@ -872,12 +776,7 @@ pub fn open_cloud_model_picker_dialog(
             };
             model.layout_children(hwnd, dpi, font);
             if let Some(sel) = model.selected {
-                model.scroll_px = scroll_centered_on(
-                    sel,
-                    model.last_row_h,
-                    model.last_vis_h,
-                    model.max_scroll,
-                );
+                let _ = model.list.scroll_centered_on(sel);
             }
             Box::new(model)
         },
@@ -948,5 +847,28 @@ mod tests {
         // Keeping row 2 visible from scroll=102 pulls scroll back to 68
         let kept_up = scroll_to_keep_visible(102.0, 2, row_h, vis_h, max_scroll);
         assert!((kept_up - 68.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn model_picker_virtualized_list_handles_large_catalog() {
+        let models: Vec<String> = (0..1_500).map(|i| format!("provider/model-{i:04}")).collect();
+        let filtered = filter_model_indices(&models, "");
+        assert_eq!(filtered.len(), 1_500);
+        let sel = initial_selection(&models, &filtered, "provider/model-1234").expect("selected");
+        assert_eq!(sel, 1_234);
+
+        let mut list = ScrollListState::with_fixed_rows(filtered.len(), ROW_H_LOGICAL);
+        list.set_viewport(D2D_RECT_F {
+            left: 30.0,
+            top: 102.0,
+            right: 462.0,
+            bottom: 416.0,
+        });
+        assert!(list.scroll_centered_on(sel));
+        let vis = list.visible_range();
+        assert!(vis.contains(&sel));
+        assert!(vis.len() <= 10, "expected <= 10 visible rows, got {}", vis.len());
+        let row_r = list.row_rect(sel, 1.5).expect("selected row rect");
+        assert_eq!(list.hit_test((row_r.top + row_r.bottom) * 0.5), Some(sel));
     }
 }

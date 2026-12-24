@@ -14,7 +14,8 @@ use crate::platform::theme::scale_px;
 use crate::ui::d2d::{BtnStyle, Canvas, HitBox, IconKind};
 use crate::ui::palette::Palette;
 use crate::ui::richedit::RichEditBox;
-use crate::ui::win32_util::{drag_richedit_scroll, drag_scroll_px};
+use crate::ui::scroll_list::{ScrollListState, ScrollbarMetrics};
+use crate::ui::win32_util::drag_richedit_scroll;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,14 +32,14 @@ enum HistoryDrag {
     Trans,
 }
 
+const HISTORY_ROW_H_LOGICAL: f32 = 36.0;
+
 struct HistoryModel {
     store: Arc<HistoryStore>,
     records: Vec<HistoryRecord>,
     selected: Option<usize>,
-    scroll_px: f32,
-    max_scroll: f32,
-    list_rect: D2D_RECT_F,
-    list_track: Option<D2D_RECT_F>,
+    list: ScrollListState,
+    list_scrollbar: Option<ScrollbarMetrics>,
     orig_track: Option<D2D_RECT_F>,
     tr_track: Option<D2D_RECT_F>,
     active_drag: Option<HistoryDrag>,
@@ -95,7 +96,9 @@ impl HistoryModel {
         match self.store.search_summaries(&q, self.fav_only, kind, 200) {
             Ok(list) => {
                 self.records = list;
-                self.scroll_px = 0.0;
+                let row_h = self.list.fixed_row_height().unwrap_or(HISTORY_ROW_H_LOGICAL);
+                self.list.set_fixed_rows(self.records.len(), row_h);
+                self.list.set_scroll_y(0.0);
                 if !self.records.is_empty() {
                     self.selected = Some(0);
                     self.orig_box.set_rich_text(&self.records[0].source);
@@ -122,7 +125,9 @@ impl HistoryModel {
 
     fn apply_drag(&mut self, which: HistoryDrag, y: f32) -> bool {
         match which {
-            HistoryDrag::List => drag_scroll_px(self.list_track, y, self.max_scroll, &mut self.scroll_px),
+            HistoryDrag::List => self
+                .list_scrollbar
+                .is_some_and(|sb| self.list.drag_scrollbar_direct(sb.track, y)),
             HistoryDrag::Orig => drag_richedit_scroll(self.orig_track, y, &self.orig_box),
             HistoryDrag::Trans => drag_richedit_scroll(self.tr_track, y, &self.tr_box),
         }
@@ -231,34 +236,19 @@ impl FluentDialogModel for HistoryModel {
             right: list_card.right - 16.0 * sc,
             bottom: list_card.bottom - 8.0 * sc,
         };
-        self.list_rect = body;
+        self.list
+            .set_fixed_rows(self.records.len(), HISTORY_ROW_H_LOGICAL * sc);
+        self.list.set_viewport(body);
 
         if self.records.is_empty() {
-            self.max_scroll = 0.0;
-            self.list_track = None;
+            self.list_scrollbar = None;
             c.draw_text("暂无匹配的历史记录", body, 12.0 * sc, 0, 1, pal.muted, false);
         } else {
-            let row_h = 36.0 * sc;
-            let total_h = (self.records.len() as f32) * row_h;
-            let vis_h = (body.bottom - body.top).max(1.0);
-            let max_scroll = (total_h - vis_h).max(0.0);
-            self.max_scroll = max_scroll;
-            self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
-
             c.push_clip(body);
-            for (i, r) in self.records.iter().enumerate() {
-                let ry = body.top + (i as f32) * row_h - self.scroll_px;
-                if ry >= body.bottom {
-                    break;
-                }
-                if ry + row_h <= body.top {
+            for i in self.list.visible_range() {
+                let r = &self.records[i];
+                let Some(row) = self.list.row_rect(i, 1.5 * sc) else {
                     continue;
-                }
-                let row = D2D_RECT_F {
-                    left: body.left,
-                    top: ry + 1.5 * sc,
-                    right: body.right,
-                    bottom: ry + row_h - 1.5 * sc,
                 };
                 let id = 300 + i as u32;
                 let is_sel = self.selected == Some(i);
@@ -348,37 +338,29 @@ impl FluentDialogModel for HistoryModel {
                         false,
                     );
                 }
-                let hit_r = D2D_RECT_F {
-                    left: row.left,
-                    top: row.top.max(body.top),
-                    right: row.right,
-                    bottom: row.bottom.min(body.bottom),
-                };
-                if hit_r.bottom > hit_r.top + 2.0 {
+                if let Some(hit_r) = self.list.row_hit_rect(i, 1.5 * sc) {
                     hits.push(HitBox { id, rect: hit_r, enabled: true });
                 }
             }
             c.pop_clip();
 
-            if max_scroll > 1.0 {
-                let tr = D2D_RECT_F {
-                    left: list_card.right - 12.0 * sc,
-                    top: body.top,
-                    right: list_card.right - 3.0 * sc,
-                    bottom: body.bottom,
-                };
-                self.list_track = Some(tr);
+            let tr = D2D_RECT_F {
+                left: list_card.right - 12.0 * sc,
+                top: body.top,
+                right: list_card.right - 3.0 * sc,
+                bottom: body.bottom,
+            };
+            self.list_scrollbar = self.list.scrollbar_metrics(tr, tr, sc);
+            if let Some(sb) = self.list_scrollbar {
                 c.draw_fluent_scrollbar(
-                    tr,
-                    self.scroll_px / max_scroll,
-                    (vis_h / total_h).clamp(0.14, 0.92),
+                    sb.track,
+                    sb.ratio_top,
+                    sb.ratio_size,
                     false,
                     matches!(self.active_drag, Some(HistoryDrag::List)),
                     sc,
                     &pal,
                 );
-            } else {
-                self.list_track = None;
             }
         }
 
@@ -472,9 +454,10 @@ impl FluentDialogModel for HistoryModel {
         hits.push(HitBox { id: 1, rect: b_open, enabled: has_sel });
     }
 
-    fn on_click(&mut self, hwnd: HWND, id: u32, anchor: D2D_RECT_F, _y: f32) -> bool {
+    fn on_click(&mut self, hwnd: HWND, id: u32, anchor: D2D_RECT_F, y: f32) -> bool {
         if id >= 300 {
-            self.select_row((id - 300) as usize);
+            let idx = self.list.hit_test(y).unwrap_or((id - 300) as usize);
+            self.select_row(idx);
             return false;
         }
         match id {
@@ -595,12 +578,8 @@ impl FluentDialogModel for HistoryModel {
     }
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
-        if x >= self.list_rect.left
-            && x <= self.list_rect.right + 16.0
-            && y >= self.list_rect.top
-            && y <= self.list_rect.bottom
-        {
-            self.scroll_px = (self.scroll_px - (delta as f32) * 0.45).max(0.0);
+        if self.list.contains_wheel_point(x, y, 16.0) {
+            let _ = self.list.scroll_wheel_px(delta, 0.45);
             return true;
         }
         false
@@ -608,7 +587,7 @@ impl FluentDialogModel for HistoryModel {
 
     fn on_mouse_down(&mut self, x: f32, y: f32) -> bool {
         for (which, track) in [
-            (HistoryDrag::List, self.list_track),
+            (HistoryDrag::List, self.list_scrollbar.map(|sb| sb.hit_rect)),
             (HistoryDrag::Orig, self.orig_track),
             (HistoryDrag::Trans, self.tr_track),
         ] {
@@ -705,10 +684,8 @@ pub fn open_history_dialog(
             store: store_bg,
             records: Vec::new(),
             selected: None,
-            scroll_px: 0.0,
-            max_scroll: 0.0,
-            list_rect: D2D_RECT_F::default(),
-            list_track: None,
+            list: ScrollListState::with_fixed_rows(0, HISTORY_ROW_H_LOGICAL),
+            list_scrollbar: None,
             orig_track: None,
             tr_track: None,
             active_drag: None,
@@ -727,4 +704,38 @@ pub fn open_history_dialog(
     });
     let val = reuse.borrow().clone();
     val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_dialog_virtualized_list_renders_only_visible_window_for_large_history() {
+        let mut list = ScrollListState::with_fixed_rows(MAX_HISTORY, HISTORY_ROW_H_LOGICAL);
+        let body = D2D_RECT_F {
+            left: 32.0,
+            top: 102.0,
+            right: 840.0,
+            bottom: 314.0,
+        };
+        list.set_viewport(body);
+        let vis0 = list.visible_range();
+        assert!(vis0.len() <= 8, "expected <= 8 visible rows, got {}", vis0.len());
+        assert_eq!(vis0.start, 0);
+
+        // Scroll deep into 1,000-item history via wheel and verify exact hit_test
+        for _ in 0..100 {
+            let _ = list.scroll_wheel_px(-120, 0.45);
+        }
+        let vis_mid = list.visible_range();
+        assert!(vis_mid.start >= 100);
+        assert!(vis_mid.len() <= 8);
+        let hit_row = vis_mid.start + 2;
+        let row_r = list.row_rect(hit_row, 1.5).expect("visible row rect");
+        assert_eq!(
+            list.hit_test((row_r.top + row_r.bottom) * 0.5),
+            Some(hit_row)
+        );
+    }
 }

@@ -9,7 +9,7 @@
 //! - Translucent top-right hover mini-toolbar (Copy / OCR Translate / Close)
 //! - Double-click or `Esc` to close, `Ctrl+C` to copy, right-click native Win32 context menu.
 
-use crate::platform::screenshot::{capture_region_bgra, MonitorSnapshot};
+use crate::platform::screenshot::{capture_region_bgra, crop_snapshots_bgra, MonitorSnapshot};
 use crate::platform::theme::{decorate_window, monitor_at, set_window_border_color, window_dpi};
 use crate::ui::d2d::{
     shared_d2d_factory, shared_dwrite_factory, shared_round_stroke, D2dDibBackbuffer,
@@ -161,57 +161,14 @@ impl PinnedImage {
 }
 
 /// Crop `bounds` directly from pre-captured full-color BGRA `MonitorSnapshot`s without re-capturing.
+///
+/// Thin compatibility delegate over [`crate::platform::screenshot::crop_snapshots_bgra`].
 pub fn crop_snapshots_to_bgra(
     snapshots: &[MonitorSnapshot],
     bounds: RECT,
 ) -> Result<PinnedImage, String> {
-    if snapshots.is_empty() {
-        return Err("屏幕快照为空。".into());
-    }
-    let width = bounds.right - bounds.left;
-    let height = bounds.bottom - bounds.top;
-    if width < 1 || height < 1 {
-        return Err("截图区域无效。".into());
-    }
-    let total_bytes = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "截图尺寸溢出。".to_string())?;
-    let mut out = vec![0xFFu8; total_bytes];
-    let mut copied_pixels: usize = 0;
-
-    for snap in snapshots {
-        if snap.width <= 0 || snap.height <= 0 {
-            continue;
-        }
-        let expected = (snap.width as usize)
-            .saturating_mul(snap.height as usize)
-            .saturating_mul(4);
-        if snap.bgra.len() < expected {
-            continue;
-        }
-        let left = snap.bounds.left.max(bounds.left);
-        let top = snap.bounds.top.max(bounds.top);
-        let right = snap.bounds.right.min(bounds.right);
-        let bottom = snap.bounds.bottom.min(bounds.bottom);
-        if left >= right || top >= bottom {
-            continue;
-        }
-        let row_pixels = (right - left) as usize;
-        let row_bytes = row_pixels * 4;
-        for row in top..bottom {
-            let src_px = ((row - snap.bounds.top) * snap.width + (left - snap.bounds.left)) as usize;
-            let dst_px = ((row - bounds.top) * width + (left - bounds.left)) as usize;
-            out[dst_px * 4..dst_px * 4 + row_bytes]
-                .copy_from_slice(&snap.bgra[src_px * 4..src_px * 4 + row_bytes]);
-            copied_pixels += row_pixels;
-        }
-    }
-
-    if copied_pixels == 0 {
-        return Err("框选区域未与屏幕快照重叠。".into());
-    }
-    PinnedImage::new(width as u32, height as u32, out)
+    let (width, height, bgra) = crop_snapshots_bgra(snapshots, bounds)?;
+    PinnedImage::new(width as u32, height as u32, bgra)
 }
 
 /// Write a `PinnedImage` (top-down 32-bit BGRA) to the Windows clipboard as a universally
