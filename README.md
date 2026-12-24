@@ -2,7 +2,7 @@
 
 Windows 10/11 原生轻量级全场景桌面翻译与阅读辅助工具（纯 Rust + Win32 + Direct2D / DirectWrite 构建），集无盲区划词浮窗、聚光灯快译、多模态截屏与公式 OCR、本地 GGUF / 云端大模型双引擎、0ms 双轨词卡及多格式文档翻译于一体。
 
-当前版本 **2.7.1** · 运行平台 **Windows 10 / 11 (x64)** · 联系邮箱 **shuaishek@gmail.com**
+当前版本 **2.8.0** · 运行平台 **Windows 10 / 11 (x64)** · 联系邮箱 **shuaishek@gmail.com**
 
 <p align="center">
   <picture>
@@ -90,7 +90,7 @@ Windows 10/11 原生轻量级全场景桌面翻译与阅读辅助工具（纯 Ru
 
 ## 安装与更新
 
-下载最新安装包 `Bluefeather-Translator-Setup-2.7.1.exe` 在 Windows 10/11 x64 上运行安装（已安装 v2.3+ 版本可在「设置 → 关于」一键在线热更新）：
+下载最新安装包 `Bluefeather-Translator-Setup-2.8.0.exe` 在 Windows 10/11 x64 上运行安装（已安装 v2.3+ 版本可在「设置 → 关于」一键在线热更新）：
 
 - **按需选择引擎**：安装时可勾选下载本地 `Hy-MT2-1.8B` 模型（约 1.13 GB），也可跳过下载并在「设置 → 模型与提示词」中配置云端 API（或安装后在「本地模型管理」随时下载）。
 - **无损覆盖升级**：安装器与内置热更新器（支持 GitHub 直连与加速镜像自动回退、PE 头与 `SHA-256` 严格校验）会自动保留既有配置、已下载 GGUF 模型、SQLite 历史记录与生词本数据。
@@ -98,8 +98,9 @@ Windows 10/11 原生轻量级全场景桌面翻译与阅读辅助工具（纯 Ru
 详细使用指南见 [使用说明](installer/使用说明-在线安装版.txt)。
 
 <details>
-<summary><b>近期更新摘要（v2.7.1 / v2.7.0）</b></summary>
+<summary><b>近期更新摘要（v2.8.0 / v2.7.1 / v2.7.0）</b></summary>
 
+- **v2.8.0**：全链路第一性原理深度性能与架构重构——消除贴图重绘 33MB 原图克隆、低级鼠标钩子同步 RPC 脱钩隐患与 WebView2 普通截图/空闲内存驻留（180s 自动回收）；新增统一 `CancelToken`、云端 3 并发 + 本地单线程混合调度、文档/字幕/MD 8 路 AIMD 并发批译、`BDC1` 零拷贝二进制词典 + 外部 ECDICT 三态索引路由、紧凑 CSR 翻译记忆与 SQLite v2 索引/LRU/预编译语句缓存；升级 UIA `BuildCache`、事件驱动剪贴板、`ImageInput::Encoded` 零解码直通、帧级流式 TTS 与持久 `WaveOutStream`、Windows CNG 硬件 SHA-256、9-bit Huffman ZIP 与单遍 XML；统一四套 Markdown 解析器至 `pulldown-cmark` 并引入增量流式排版、WebView2 `patch` 增量协议、软件 D2D 脏矩形裁剪与四大列表弹窗虚拟化绘制。
 - **v2.7.1**：新增批量文档/字幕行级独立占位符消歧与语气提示词注入；非简中目标语自动隔离内置简中词库释义；完善 DOCX `<m:oMath>` 公式 / `<w:txbxContent>` 文本框、ASS 特效标签与 ZIP 遗留 GBK 附件兼容；精准消除桌面/资源管理器与滚动条等控件上的拖选识图浮标误触发；补充用户扩展词库热重载缓存与本地引擎文档任务互斥确认。
 - **v2.7.0**：实现代码 / 公式 / 术语保护与富文本真流式实时还原；扩充跨进程 UIA 选区探测、可选静默剪贴板取词与扫描 PDF 拖选直达「识图翻译」；新增本地模型 ModelScope / `hf-mirror` 多源断点续传与强校验；解耦独立后台文档翻译线程与字幕滑动窗口快译；适配思考模型状态感知与抑制开关并扩充 10 大云端预设；内置 0ms 离线+AI 双轨词卡及 `.docx` / `.epub` / `.ass` / `.vtt` 全格式支持。
 </details>
