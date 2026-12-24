@@ -1541,6 +1541,7 @@ fn streaming_sha256_and_resumable_model_download_with_range_and_verification() {
 
 #[test]
 fn selection_popup_first_show_and_cross_dpi_badge_size_stays_exact() {
+    let _ui_guard = crate::lock_win32_ui();
     use bluefeather_translator::core::config::DisplaySettings;
     use bluefeather_translator::platform::theme::{all_monitors, monitor_at, scale_px, window_dpi};
     use bluefeather_translator::ui::palette::Palette;

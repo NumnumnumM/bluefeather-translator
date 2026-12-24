@@ -9,8 +9,9 @@ use std::sync::{Mutex, MutexGuard};
 
 static WIN32_FOREGROUND_UI_LOCK: Mutex<()> = Mutex::new(());
 
-/// Serialize live Win32 window tests that depend on or mutate global desktop foreground focus
-/// or fullscreen state (`BluefeatherScreenOverlay`, `SpotlightBar`, `QuickBar`, `SnipPinManager`).
+/// Serialize live Win32 window tests that create/mutate shared RichEdit (`MSFTEDIT`),
+/// `SelectionPopup`, `BluefeatherScreenOverlay`, `SpotlightBar`, `QuickBar`, `SnipPinManager`,
+/// or desktop foreground/DPI state.
 pub(crate) fn lock_win32_ui() -> MutexGuard<'static, ()> {
     WIN32_FOREGROUND_UI_LOCK
         .lock()
@@ -76,6 +77,7 @@ pub(crate) mod webview_sta {
     where
         F: FnOnce(&WebViewEnvHub) + Send + 'static,
     {
+        let _ui_guard = super::lock_win32_ui();
         let _serial = LIVE_WEBVIEW_SERIAL_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

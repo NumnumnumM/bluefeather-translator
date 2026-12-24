@@ -506,6 +506,7 @@ fn detection_helpers_distinguish_plain_simple_rich_and_complex_content() {
 
 #[test]
 fn live_win32_richedit_styles_math_sup_sub_link_across_themes_and_streaming() {
+    let _ui_guard = crate::lock_win32_ui();
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;

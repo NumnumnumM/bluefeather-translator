@@ -385,6 +385,7 @@ fn markdown_renderer_leaves_plain_text_math_and_snake_case_completely_untouched(
 
 #[test]
 fn live_win32_richedit_renders_code_diff_strike_and_preserves_across_theme_switch() {
+    let _ui_guard = crate::lock_win32_ui();
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;

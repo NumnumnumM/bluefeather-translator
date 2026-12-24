@@ -219,6 +219,7 @@ fn preferences_auto_word_card_flag_defaults_false_and_roundtrips() {
 
 #[test]
 fn live_win32_popup_structured_and_legacy_word_card_renders_without_raw_markdown() {
+    let _ui_guard = crate::lock_win32_ui();
     let mons = all_monitors();
     let mon = mons.first().copied().expect("at least one monitor");
     let popup = SelectionPopup::create(DARK_PALETTE, DisplaySettings::default(), |_| {})
@@ -290,6 +291,7 @@ fn live_win32_popup_structured_and_legacy_word_card_renders_without_raw_markdown
 
 #[test]
 fn selection_popup_auto_matches_height_for_short_long_and_deep_word_card_content() {
+    let _ui_guard = crate::lock_win32_ui();
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
