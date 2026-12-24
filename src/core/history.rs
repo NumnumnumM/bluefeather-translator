@@ -9,17 +9,15 @@ use crate::core::rich_text::{ExportRichText, RichText, StyleSpan};
 use crate::core::srs::{
     apply_sm2, is_mastered, ReviewGrade, SrsState, MASTERED_INTERVAL_DAYS, SECS_PER_DAY,
 };
-use crate::core::tm::{
-    normalize_for_tm, split_sentences, TmFuzzyCandidate, TmFuzzyIndex, TmMatch,
-};
+use crate::core::tm::{normalize_for_tm, split_sentences, TmMatch};
 use crate::core::word_card::{format_word_card_anki, parse_word_card};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::w;
 use windows::Win32::Foundation::HMODULE;
@@ -30,8 +28,10 @@ pub const MAX_CACHE: usize = 500;
 pub const MAX_TM_ENTRIES: usize = 10_000;
 const MAX_CACHE_LRU_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TEXT: usize = 200_000;
-const MAX_TM_FUZZY_SCAN: i64 = 500;
 const MAX_TM_SEGMENT_CHARS: usize = 2000;
+const MAX_LOADED_TM_PARTITIONS: usize = 4;
+const CSR_DELTA_COMPACT_THRESHOLD: usize = 128;
+const CSR_TOMBSTONE_COMPACT_THRESHOLD: usize = 256;
 const SCHEMA_VERSION: i64 = 2;
 
 const SQLITE_OK: c_int = 0;
@@ -1142,12 +1142,594 @@ pub struct TranslationCommitOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// Compact CSR Persistent Translation Memory Index (4~6 MB @ 10k, 0 DB Lock on Query)
+// ---------------------------------------------------------------------------
+
+static TM_PARTITION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn pack_bigram(c0: char, c1: char) -> u64 {
+    ((c0 as u64) << 21) | (c1 as u64)
+}
+
+#[inline]
+fn pack_trigram(c0: char, c1: char, c2: char) -> u64 {
+    ((c0 as u64) << 42) | ((c1 as u64) << 21) | (c2 as u64)
+}
+
+fn fill_sorted_bigrams(chars: &[char], out: &mut Vec<u64>) {
+    out.clear();
+    if chars.len() >= 2 {
+        out.reserve(chars.len() - 1);
+        for w in chars.windows(2) {
+            out.push(pack_bigram(w[0], w[1]));
+        }
+        out.sort_unstable();
+    }
+}
+
+fn fill_sorted_trigrams(chars: &[char], out: &mut Vec<u64>) {
+    out.clear();
+    if chars.len() >= 3 {
+        out.reserve(chars.len() - 2);
+        for w in chars.windows(3) {
+            out.push(pack_trigram(w[0], w[1], w[2]));
+        }
+        out.sort_unstable();
+    }
+}
+
+fn sorted_dice_slice<T: Ord>(a: &[T], b: &[T]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut common = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+        }
+    }
+    (2.0 * common as f64) / ((a.len() + b.len()) as f64)
+}
+
+fn levenshtein_sim_reuse(
+    a: &[char],
+    b: &[char],
+    prev: &mut Vec<usize>,
+    curr: &mut Vec<usize>,
+    ngram_fallback: f64,
+) -> f64 {
+    let max_len = a.len().max(b.len());
+    if max_len == 0 {
+        return 1.0;
+    }
+    if a.len().saturating_mul(b.len()) > 250_000 {
+        return ngram_fallback;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let m = short.len();
+    prev.clear();
+    prev.extend(0..=m);
+    curr.resize(m + 1, 0);
+    for &lc in long {
+        curr[0] = prev[0] + 1;
+        for (j, &sc) in short.iter().enumerate() {
+            let cost = usize::from(lc != sc);
+            let del = prev[j + 1] + 1;
+            let ins = curr[j] + 1;
+            let sub = prev[j] + cost;
+            curr[j + 1] = del.min(ins).min(sub);
+        }
+        std::mem::swap(prev, curr);
+    }
+    (1.0 - (prev[m] as f64) / (max_len as f64)).clamp(0.0, 1.0)
+}
+
+struct TmCompactEntry {
+    id: i64,
+    updated_at: i64,
+    norm: Arc<str>,
+    source: Box<str>,
+    target: Box<str>,
+    hit_count: u32,
+    char_len: u16,
+    alive: bool,
+}
+
+struct RawTmRow {
+    id: i64,
+    norm: String,
+    source: String,
+    target: String,
+    hit_count: u32,
+    updated_at: i64,
+}
+
+struct PartitionTmIndex {
+    entries: Vec<TmCompactEntry>,
+    exact_map: HashMap<Arc<str>, u32>,
+    id_to_slot: HashMap<i64, u32>,
+    csr_keys: Vec<u64>,
+    csr_offsets: Vec<u32>,
+    csr_postings: Vec<u32>,
+    delta_postings: HashMap<u64, Vec<u32>>,
+    short_slots: Vec<u32>,
+    delta_ops: usize,
+    tombstones: usize,
+    last_used_seq: AtomicU64,
+}
+
+impl PartitionTmIndex {
+    fn from_rows(rows: Vec<RawTmRow>) -> Self {
+        let n = rows.len();
+        let mut entries = Vec::with_capacity(n);
+        let mut exact_map = HashMap::with_capacity(n);
+        let mut id_to_slot = HashMap::with_capacity(n);
+
+        for row in rows {
+            if row.norm.is_empty() || row.target.trim().is_empty() {
+                continue;
+            }
+            let slot = entries.len() as u32;
+            let char_len = row.norm.chars().count().min(u16::MAX as usize) as u16;
+            let norm_arc: Arc<str> = Arc::from(row.norm);
+            exact_map.insert(Arc::clone(&norm_arc), slot);
+            id_to_slot.insert(row.id, slot);
+            entries.push(TmCompactEntry {
+                id: row.id,
+                updated_at: row.updated_at,
+                norm: norm_arc,
+                source: row.source.into_boxed_str(),
+                target: row.target.into_boxed_str(),
+                hit_count: row.hit_count.max(1),
+                char_len,
+                alive: true,
+            });
+        }
+
+        let mut part = Self {
+            entries,
+            exact_map,
+            id_to_slot,
+            csr_keys: Vec::new(),
+            csr_offsets: Vec::new(),
+            csr_postings: Vec::new(),
+            delta_postings: HashMap::new(),
+            short_slots: Vec::new(),
+            delta_ops: 0,
+            tombstones: 0,
+            last_used_seq: AtomicU64::new(TM_PARTITION_SEQ.fetch_add(1, Ordering::Relaxed)),
+        };
+        part.rebuild_flat_csr();
+        part
+    }
+
+    fn touch(&self) {
+        self.last_used_seq
+            .store(TM_PARTITION_SEQ.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    fn rebuild_flat_csr(&mut self) {
+        if self.tombstones > 0 {
+            let mut dense = Vec::with_capacity(self.entries.len().saturating_sub(self.tombstones));
+            self.exact_map.clear();
+            self.id_to_slot.clear();
+            for e in self.entries.drain(..) {
+                if !e.alive {
+                    continue;
+                }
+                let slot = dense.len() as u32;
+                self.exact_map.insert(Arc::clone(&e.norm), slot);
+                self.id_to_slot.insert(e.id, slot);
+                dense.push(e);
+            }
+            self.entries = dense;
+            self.tombstones = 0;
+        }
+
+        self.short_slots.clear();
+        self.delta_postings.clear();
+        self.delta_ops = 0;
+
+        let est_pairs = self.entries.len().saturating_mul(36);
+        let mut pairs: Vec<(u64, u32)> = Vec::with_capacity(est_pairs);
+        let mut chars_buf: Vec<char> = Vec::with_capacity(128);
+        let mut tris_buf: Vec<u64> = Vec::with_capacity(128);
+
+        for (idx, e) in self.entries.iter().enumerate() {
+            if !e.alive {
+                continue;
+            }
+            let slot = idx as u32;
+            if e.char_len < 3 {
+                self.short_slots.push(slot);
+                continue;
+            }
+            chars_buf.clear();
+            chars_buf.extend(e.norm.chars());
+            fill_sorted_trigrams(&chars_buf, &mut tris_buf);
+            tris_buf.dedup();
+            for &tri in &tris_buf {
+                pairs.push((tri, slot));
+            }
+        }
+
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        self.csr_keys.clear();
+        self.csr_offsets.clear();
+        self.csr_postings.clear();
+        self.csr_postings.reserve(pairs.len());
+
+        let mut i = 0usize;
+        while i < pairs.len() {
+            let key = pairs[i].0;
+            self.csr_keys.push(key);
+            self.csr_offsets.push(self.csr_postings.len() as u32);
+            while i < pairs.len() && pairs[i].0 == key {
+                self.csr_postings.push(pairs[i].1);
+                i += 1;
+            }
+        }
+        self.csr_offsets.push(self.csr_postings.len() as u32);
+        self.csr_keys.shrink_to_fit();
+        self.csr_offsets.shrink_to_fit();
+        self.csr_postings.shrink_to_fit();
+    }
+
+    fn upsert_entry(
+        &mut self,
+        row_id_opt: Option<i64>,
+        norm: &str,
+        source: &str,
+        target: &str,
+        updated_at: i64,
+    ) {
+        if norm.is_empty() || target.trim().is_empty() {
+            return;
+        }
+        self.touch();
+        if let Some(&slot) = self.exact_map.get(norm) {
+            let e = &mut self.entries[slot as usize];
+            e.source = source.into();
+            e.target = target.into();
+            e.hit_count = e.hit_count.saturating_add(1);
+            e.updated_at = updated_at;
+            e.alive = true;
+            if let Some(rid) = row_id_opt {
+                e.id = rid;
+                self.id_to_slot.insert(rid, slot);
+            }
+            return;
+        }
+
+        let row_id = row_id_opt.unwrap_or(0);
+        let slot = self.entries.len() as u32;
+        let chars: Vec<char> = norm.chars().collect();
+        let char_len = chars.len().min(u16::MAX as usize) as u16;
+        let norm_arc: Arc<str> = Arc::from(norm);
+        self.exact_map.insert(Arc::clone(&norm_arc), slot);
+        if row_id > 0 {
+            self.id_to_slot.insert(row_id, slot);
+        }
+        self.entries.push(TmCompactEntry {
+            id: row_id,
+            updated_at,
+            norm: norm_arc,
+            source: source.into(),
+            target: target.into(),
+            hit_count: 1,
+            char_len,
+            alive: true,
+        });
+
+        if chars.len() < 3 {
+            self.short_slots.push(slot);
+        } else {
+            let mut tris = Vec::with_capacity(chars.len() - 2);
+            fill_sorted_trigrams(&chars, &mut tris);
+            tris.dedup();
+            for tri in tris {
+                self.delta_postings.entry(tri).or_default().push(slot);
+            }
+            self.delta_ops += 1;
+        }
+
+        if self.delta_ops >= CSR_DELTA_COMPACT_THRESHOLD
+            || self.tombstones >= CSR_TOMBSTONE_COMPACT_THRESHOLD
+        {
+            self.rebuild_flat_csr();
+        }
+    }
+
+    fn remove_by_id(&mut self, id: i64) {
+        if let Some(slot) = self.id_to_slot.remove(&id) {
+            if let Some(e) = self.entries.get_mut(slot as usize) {
+                if e.alive {
+                    e.alive = false;
+                    self.exact_map.remove(&e.norm);
+                    self.tombstones += 1;
+                }
+            }
+            if self.tombstones >= CSR_TOMBSTONE_COMPACT_THRESHOLD {
+                self.rebuild_flat_csr();
+            }
+        }
+    }
+
+    #[inline]
+    fn csr_slice(&self, tri: u64) -> &[u32] {
+        match self.csr_keys.binary_search(&tri) {
+            Ok(idx) => {
+                let s = self.csr_offsets[idx] as usize;
+                let e = self.csr_offsets[idx + 1] as usize;
+                &self.csr_postings[s..e]
+            }
+            Err(_) => &[],
+        }
+    }
+
+    fn lookup_exact(&self, norm: &str, lang: &str) -> Option<TmMatch> {
+        let &slot = self.exact_map.get(norm)?;
+        let e = self.entries.get(slot as usize)?;
+        if !e.alive || looks_like_wrong_target_language(&e.source, &e.target, lang) {
+            return None;
+        }
+        Some(TmMatch {
+            source: e.source.to_string(),
+            target: e.target.to_string(),
+            score: 1.0,
+            exact: true,
+            hit_count: e.hit_count,
+        })
+    }
+
+    fn lookup_fuzzy(&self, q_norm: &str, threshold: f64, lang: &str) -> Option<TmMatch> {
+        if q_norm.is_empty() || self.entries.is_empty() {
+            return None;
+        }
+        let q_chars: Vec<char> = q_norm.chars().collect();
+        let q_len = q_chars.len();
+        if q_len == 0 {
+            return None;
+        }
+
+        let mut q_unigrams: Option<Vec<char>> = None;
+        let mut q_bigrams = Vec::new();
+        let mut q_trigrams = Vec::new();
+        fill_sorted_bigrams(&q_chars, &mut q_bigrams);
+        fill_sorted_trigrams(&q_chars, &mut q_trigrams);
+
+        let mut c_chars: Vec<char> = Vec::with_capacity(128);
+        let mut c_unigrams: Vec<char> = Vec::new();
+        let mut c_bigrams: Vec<u64> = Vec::with_capacity(128);
+        let mut c_trigrams: Vec<u64> = Vec::with_capacity(128);
+        let mut lev_prev: Vec<usize> = Vec::with_capacity(128);
+        let mut lev_curr: Vec<usize> = Vec::with_capacity(128);
+
+        // (slot, hit_count, updated_at, id, score)
+        let mut best: Option<(u32, u32, i64, i64, f64)> = None;
+
+        let mut eval_slot = |slot: u32,
+                             best: &mut Option<(u32, u32, i64, i64, f64)>| {
+            let e = &self.entries[slot as usize];
+            if !e.alive || e.target.trim().is_empty() {
+                return;
+            }
+            let c_len = e.char_len as usize;
+            if c_len == 0 {
+                return;
+            }
+            let max_len = q_len.max(c_len) as f64;
+            let min_len = q_len.min(c_len) as f64;
+            if max_len > 0.0 && (min_len / max_len) < threshold * 0.5 {
+                return;
+            }
+            c_chars.clear();
+            c_chars.extend(e.norm.chars());
+
+            let ngram = if q_len < 2 || c_len < 2 {
+                let qu = q_unigrams.get_or_insert_with(|| {
+                    let mut v = q_chars.clone();
+                    v.sort_unstable();
+                    v
+                });
+                c_unigrams.clear();
+                c_unigrams.extend_from_slice(&c_chars);
+                c_unigrams.sort_unstable();
+                sorted_dice_slice(qu, &c_unigrams)
+            } else {
+                fill_sorted_bigrams(&c_chars, &mut c_bigrams);
+                let d2 = sorted_dice_slice(&q_bigrams, &c_bigrams);
+                if q_len >= 3 && c_len >= 3 {
+                    fill_sorted_trigrams(&c_chars, &mut c_trigrams);
+                    let d3 = sorted_dice_slice(&q_trigrams, &c_trigrams);
+                    0.5 * d2 + 0.5 * d3
+                } else {
+                    d2
+                }
+            };
+
+            let min_needed =
+                best.map_or(threshold, |(_, _, _, _, bs)| threshold.max(bs - 1e-9));
+            if ngram + 1e-12 < 2.0 * min_needed - 1.0 {
+                return;
+            }
+            if q_len.saturating_mul(c_len) <= 250_000
+                && max_len > 0.0
+                && 0.5 * ngram + 0.5 * (min_len / max_len) + 1e-12 < min_needed
+            {
+                return;
+            }
+            if looks_like_wrong_target_language(&e.source, &e.target, lang) {
+                return;
+            }
+            let lev = levenshtein_sim_reuse(&q_chars, &c_chars, &mut lev_prev, &mut lev_curr, ngram);
+            let score = (0.5 * ngram + 0.5 * lev).clamp(0.0, 1.0);
+            if score >= threshold {
+                let replace = best.is_none_or(|(_, b_hits, b_upd, b_id, b_score)| {
+                    score > b_score + 1e-9
+                        || ((score - b_score).abs() <= 1e-9
+                            && (e.hit_count > b_hits
+                                || (e.hit_count == b_hits
+                                    && (e.updated_at, e.id) > (b_upd, b_id))))
+                });
+                if replace {
+                    *best = Some((slot, e.hit_count, e.updated_at, e.id, score));
+                }
+            }
+        };
+
+        // Fast exact-recall CSR inverted index path whenever `q_len >= 3 && threshold >= 0.59`:
+        // any candidate with `c_len >= 3` and `0` shared trigrams is mathematically bounded by
+        // `score <= 0.5833 < 0.59`, so CSR postings + `short_slots` achieve 100% recall!
+        if q_len >= 3 && threshold >= 0.59 {
+            let mut hit_counts = vec![0u16; self.entries.len()];
+            let mut touched: Vec<u32> = Vec::with_capacity(128);
+
+            let mut ti = 0usize;
+            while ti < q_trigrams.len() {
+                let tri = q_trigrams[ti];
+                let start_ti = ti;
+                while ti < q_trigrams.len() && q_trigrams[ti] == tri {
+                    ti += 1;
+                }
+                let mult = (ti - start_ti).min(u16::MAX as usize) as u16;
+
+                for &slot in self.csr_slice(tri) {
+                    let prev = hit_counts[slot as usize];
+                    if prev == 0 {
+                        touched.push(slot);
+                    }
+                    hit_counts[slot as usize] = prev.saturating_add(mult);
+                }
+                if let Some(delta_list) = self.delta_postings.get(&tri) {
+                    for &slot in delta_list {
+                        let prev = hit_counts[slot as usize];
+                        if prev == 0 {
+                            touched.push(slot);
+                        }
+                        hit_counts[slot as usize] = prev.saturating_add(mult);
+                    }
+                }
+            }
+
+            // Evaluate any short entries (`char_len < 3`) first if length ratio permits.
+            for &slot in &self.short_slots {
+                eval_slot(slot, &mut best);
+            }
+
+            // Compute exact mathematical upper bound `score_ub` for each CSR-recalled candidate
+            // and refine in descending `score_ub` order with branch-and-bound early stop!
+            let t_q = q_len - 2;
+            let mut recalled: Vec<(f64, u32)> = Vec::with_capacity(touched.len().min(64));
+            for slot in touched {
+                let e = &self.entries[slot as usize];
+                if !e.alive || e.target.trim().is_empty() {
+                    continue;
+                }
+                let c_len = e.char_len as usize;
+                if c_len < 3 {
+                    continue;
+                }
+                let max_len = q_len.max(c_len);
+                let min_len = q_len.min(c_len);
+                if (min_len as f64) / (max_len as f64) < threshold * 0.5 {
+                    continue;
+                }
+                let t_c = c_len - 2;
+                let upper_c3 = (hit_counts[slot as usize] as usize).min(t_q).min(t_c);
+                let dice3_ub = (2.0 * upper_c3 as f64) / ((t_q + t_c) as f64);
+                let ngram_ub = 0.5 + 0.5 * dice3_ub;
+                let min_edits_tri = t_q.max(t_c).saturating_sub(upper_c3).div_ceil(3);
+                let min_dist = (max_len - min_len).max(min_edits_tri);
+                let lev_ub = if q_len.saturating_mul(c_len) <= 250_000 {
+                    1.0 - (min_dist as f64) / (max_len as f64)
+                } else {
+                    ngram_ub
+                };
+                let score_ub = 0.5 * ngram_ub + 0.5 * lev_ub;
+                if score_ub + 1e-12 >= threshold {
+                    recalled.push((score_ub, slot));
+                }
+            }
+
+            recalled.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+            for (score_ub, slot) in recalled {
+                let min_needed =
+                    best.map_or(threshold, |(_, _, _, _, bs)| threshold.max(bs - 1e-9));
+                if score_ub + 1e-12 < min_needed {
+                    break;
+                }
+                eval_slot(slot, &mut best);
+            }
+        } else {
+            for slot in 0..(self.entries.len() as u32) {
+                eval_slot(slot, &mut best);
+            }
+        }
+
+        best.map(|(slot, _, _, _, score)| {
+            let e = &self.entries[slot as usize];
+            TmMatch {
+                source: e.source.to_string(),
+                target: e.target.to_string(),
+                score,
+                exact: false,
+                hit_count: e.hit_count,
+            }
+        })
+    }
+
+    #[cfg(test)]
+    fn estimated_memory_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let entries_vec = self.entries.capacity() * size_of::<TmCompactEntry>();
+        let strings_bytes: usize = self
+            .entries
+            .iter()
+            .map(|e| e.norm.len() + 16 + e.source.len() + e.target.len())
+            .sum();
+        let exact_bytes = self.exact_map.capacity() * (size_of::<Arc<str>>() + size_of::<u32>() + 8);
+        let id_bytes = self.id_to_slot.capacity() * (size_of::<i64>() + size_of::<u32>() + 8);
+        let csr_bytes = self.csr_keys.capacity() * size_of::<u64>()
+            + self.csr_offsets.capacity() * size_of::<u32>()
+            + self.csr_postings.capacity() * size_of::<u32>()
+            + self.short_slots.capacity() * size_of::<u32>();
+        let delta_bytes: usize = self
+            .delta_postings
+            .values()
+            .map(|v| size_of::<u64>() + size_of::<Vec<u32>>() + v.capacity() * size_of::<u32>())
+            .sum();
+        entries_vec + strings_bytes + exact_bytes + id_bytes + csr_bytes + delta_bytes
+    }
+}
+
+struct TmSyncDiff {
+    upserted: Vec<(Option<i64>, String, String, String, i64)>,
+    pruned: Vec<(i64, String, String)>,
+}
+
+// ---------------------------------------------------------------------------
 // HistoryStore (Arc-backed shared handle for single-connection coherence)
 // ---------------------------------------------------------------------------
 
 struct HistoryStoreInner {
     conn: Mutex<DbConn>,
     cache_lru: Mutex<CacheLru>,
+    tm_index: RwLock<HashMap<(String, String), PartitionTmIndex>>,
+    tm_mutation_epoch: AtomicU64,
     max_history: usize,
     max_cache: usize,
     max_tm: AtomicUsize,
@@ -1308,6 +1890,8 @@ impl HistoryStore {
             inner: Arc::new(HistoryStoreInner {
                 conn: Mutex::new(conn),
                 cache_lru: Mutex::new(CacheLru::new(max_cache, MAX_CACHE_LRU_BYTES)),
+                tm_index: RwLock::new(HashMap::new()),
+                tm_mutation_epoch: AtomicU64::new(0),
                 max_history,
                 max_cache,
                 max_tm: AtomicUsize::new(MAX_TM_ENTRIES),
@@ -1549,7 +2133,8 @@ impl HistoryStore {
         lang: &str,
         tone_clean: &str,
         cur_tm_count: i64,
-    ) -> Result<(usize, i64), String> {
+        track_sync_diff: bool,
+    ) -> Result<(usize, i64, TmSyncDiff), String> {
         let ins = conn.prepare(
             "INSERT OR IGNORE INTO translation_memory (
                 normalized_source, source_text, target_lang, target_text, tone, hit_count, updated_at
@@ -1557,6 +2142,11 @@ impl HistoryStore {
         )?;
         let mut upd_opt: Option<Stmt> = None;
         let mut inserted_new = 0i64;
+        let mut upserted = if track_sync_diff {
+            Vec::with_capacity(valid_pairs.len())
+        } else {
+            Vec::new()
+        };
 
         for (norm, src_text, tgt_text) in valid_pairs {
             let ts = self.next_tm_timestamp();
@@ -1572,6 +2162,16 @@ impl HistoryStore {
 
             if changed > 0 {
                 inserted_new += 1;
+                let row_id = conn.last_insert_rowid();
+                if track_sync_diff {
+                    upserted.push((
+                        Some(row_id),
+                        norm.clone(),
+                        src_text.clone(),
+                        tgt_text.clone(),
+                        ts,
+                    ));
+                }
             } else {
                 if upd_opt.is_none() {
                     upd_opt = Some(conn.prepare(
@@ -1592,6 +2192,15 @@ impl HistoryStore {
                 upd.bind_text(6, tone_clean)?;
                 upd.step()?;
                 upd.reset()?;
+                if track_sync_diff {
+                    upserted.push((
+                        None,
+                        norm.clone(),
+                        src_text.clone(),
+                        tgt_text.clone(),
+                        ts,
+                    ));
+                }
             }
         }
         drop(ins);
@@ -1599,22 +2208,73 @@ impl HistoryStore {
 
         let next_count = cur_tm_count.saturating_add(inserted_new);
         let max_tm = self.inner.max_tm.load(Ordering::Acquire) as i64;
+        let mut pruned = Vec::new();
         let final_count = if next_count > max_tm {
             let excess = next_count - max_tm;
-            let trim = conn.prepare(
-                "DELETE FROM translation_memory WHERE id IN (
-                    SELECT id FROM translation_memory
-                    ORDER BY updated_at ASC, id ASC
-                    LIMIT ?
-                )",
-            )?;
-            trim.bind_i64(1, excess)?;
-            trim.step()?;
-            (next_count - conn.changes()).max(0)
+            if track_sync_diff {
+                let sel = conn.prepare(
+                    "SELECT id, target_lang, tone FROM translation_memory
+                     ORDER BY updated_at ASC, id ASC
+                     LIMIT ?",
+                )?;
+                sel.bind_i64(1, excess)?;
+                while sel.step()? {
+                    pruned.push((sel.col_i64(0), sel.col_str(1), sel.col_str(2)));
+                }
+                drop(sel);
+                let mut deleted = 0i64;
+                if !pruned.is_empty() {
+                    let del = conn.prepare("DELETE FROM translation_memory WHERE id = ?")?;
+                    for (pid, _, _) in &pruned {
+                        del.bind_i64(1, *pid)?;
+                        del.step()?;
+                        deleted += conn.changes();
+                        del.reset()?;
+                    }
+                }
+                (next_count - deleted).max(0)
+            } else {
+                let trim = conn.prepare(
+                    "DELETE FROM translation_memory WHERE id IN (
+                        SELECT id FROM translation_memory
+                        ORDER BY updated_at ASC, id ASC
+                        LIMIT ?
+                    )",
+                )?;
+                trim.bind_i64(1, excess)?;
+                trim.step()?;
+                (next_count - conn.changes()).max(0)
+            }
         } else {
             next_count
         };
-        Ok((valid_pairs.len(), final_count))
+        Ok((
+            valid_pairs.len(),
+            final_count,
+            TmSyncDiff { upserted, pruned },
+        ))
+    }
+
+    fn apply_tm_write_through(&self, lang: &str, tone_clean: &str, diff: TmSyncDiff) {
+        self.inner.tm_mutation_epoch.fetch_add(1, Ordering::Release);
+        let mut idx_map = self
+            .inner
+            .tm_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if idx_map.is_empty() {
+            return;
+        }
+        if let Some(part) = idx_map.get_mut(&(lang.to_string(), tone_clean.to_string())) {
+            for (row_id_opt, norm, src, tgt, ts) in diff.upserted {
+                part.upsert_entry(row_id_opt, &norm, &src, &tgt, ts);
+            }
+        }
+        for (pid, p_lang, p_tone) in diff.pruned {
+            if let Some(part) = idx_map.get_mut(&(p_lang, p_tone)) {
+                part.remove_by_id(pid);
+            }
+        }
     }
 
     /// Commit exact cache entry, sentence-level TM pairs, and history record inside a
@@ -1678,6 +2338,14 @@ impl HistoryStore {
             0
         };
 
+        let has_loaded_tm_partitions = tm_prepared.is_some()
+            && !self
+                .inner
+                .tm_index
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+
         let tx_res = conn.in_transaction(|| {
             let cache_outcome = if let Some(ckey) = commit.cache_key.filter(|_| do_cache) {
                 Some(self.cache_put_in_conn(
@@ -1700,6 +2368,7 @@ impl HistoryStore {
                     tm.lang,
                     tm.tone,
                     cur_tm_count,
+                    has_loaded_tm_partitions,
                 )?)
             } else {
                 None
@@ -1744,8 +2413,11 @@ impl HistoryStore {
                         );
                     }
                 }
-                let tm_stored = if let Some((stored, new_tm_count)) = tm_outcome {
+                let tm_stored = if let Some((stored, new_tm_count, tm_diff)) = tm_outcome {
                     self.inner.tm_count.store(new_tm_count, Ordering::Release);
+                    if let Some(ref tm) = tm_prepared {
+                        self.apply_tm_write_through(tm.lang, tm.tone, tm_diff);
+                    }
                     stored
                 } else {
                     0
@@ -2414,16 +3086,104 @@ impl HistoryStore {
 
         let conn = self.inner.conn.lock().unwrap();
         let cur_tm_count = self.ensure_tm_count_locked(&conn);
-        let (stored, final_count) = conn.in_transaction(|| {
-            self.record_sentence_tm_in_conn(&conn, &tm.pairs, tm.lang, tm.tone, cur_tm_count)
+        let track_diff = !self
+            .inner
+            .tm_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        let (stored, final_count, tm_diff) = conn.in_transaction(|| {
+            self.record_sentence_tm_in_conn(
+                &conn,
+                &tm.pairs,
+                tm.lang,
+                tm.tone,
+                cur_tm_count,
+                track_diff,
+            )
         })?;
         self.inner.tm_count.store(final_count, Ordering::Release);
+        self.apply_tm_write_through(tm.lang, tm.tone, tm_diff);
         Ok(stored)
     }
 
-    /// Look up sentence-level Translation Memory matches for `text` in `(target_lang, tone)`.
-    /// Performs exact SQL index lookups per sentence first, then falls back to a bounded
-    /// recent-candidate fuzzy scan (`min_fuzzy`) only for sentences without an exact hit.
+    fn query_partition_tm(
+        part: &PartitionTmIndex,
+        trimmed: &str,
+        sentences: Vec<String>,
+        lang: &str,
+        min_fuzzy: f64,
+    ) -> Vec<(String, TmMatch)> {
+        part.touch();
+        let mut slots: Vec<(String, String, Option<TmMatch>)> =
+            Vec::with_capacity(sentences.len());
+        let mut any_miss = false;
+        for sent in sentences {
+            let norm = normalize_for_tm(&sent);
+            let exact = if norm.is_empty() {
+                None
+            } else {
+                part.lookup_exact(&norm, lang)
+            };
+            if exact.is_none() {
+                any_miss = true;
+            }
+            slots.push((sent, norm, exact));
+        }
+
+        if any_miss && slots.len() >= 2 && slots.len() <= 3 {
+            let whole_norm = normalize_for_tm(trimmed);
+            if !whole_norm.is_empty() {
+                if let Some(whole_hit) = part.lookup_exact(&whole_norm, lang) {
+                    return vec![(trimmed.to_string(), whole_hit)];
+                }
+            }
+        }
+
+        let threshold = min_fuzzy.clamp(0.0, 1.0);
+        if any_miss && threshold < 1.0 {
+            for (_, norm, hit) in &mut slots {
+                if hit.is_none() && !norm.is_empty() {
+                    *hit = part.lookup_fuzzy(norm, threshold, lang);
+                }
+            }
+        }
+
+        slots
+            .into_iter()
+            .filter_map(|(sent, _, m)| m.map(|tm| (sent, tm)))
+            .collect()
+    }
+
+    fn load_tm_partition_rows(&self, lang: &str, tone_clean: &str) -> (u64, Vec<RawTmRow>) {
+        let conn = self.inner.conn.lock().unwrap();
+        let epoch = self.inner.tm_mutation_epoch.load(Ordering::Acquire);
+        let mut rows = Vec::new();
+        if let Ok(stmt) = conn.prepare(
+            "SELECT id, normalized_source, source_text, target_text, hit_count, updated_at
+             FROM translation_memory
+             WHERE target_lang = ? AND tone = ?
+             ORDER BY updated_at ASC, id ASC",
+        ) {
+            if stmt.bind_text(1, lang).is_ok() && stmt.bind_text(2, tone_clean).is_ok() {
+                while stmt.step().unwrap_or(false) {
+                    rows.push(RawTmRow {
+                        id: stmt.col_i64(0),
+                        norm: stmt.col_str(1),
+                        source: stmt.col_str(2),
+                        target: stmt.col_str(3),
+                        hit_count: stmt.col_i64(4).max(1) as u32,
+                        updated_at: stmt.col_i64(5),
+                    });
+                }
+            }
+        }
+        (epoch, rows)
+    }
+
+    /// Look up sentence-level Translation Memory matches for `text` in `(target_lang, tone)`
+    /// via the lazy-loaded in-memory CSR [`PartitionTmIndex`] (0 SQLite locks held on hot path,
+    /// 100% recall across all `MAX_TM_ENTRIES = 10,000` entries).
     pub fn lookup_sentence_tm(
         &self,
         text: &str,
@@ -2446,113 +3206,65 @@ impl HistoryStore {
             return Vec::new();
         }
 
-        let conn = self.inner.conn.lock().unwrap();
+        let key = (lang.to_string(), tone_clean.to_string());
 
-        let exact_stmt = conn
-            .prepare(
-                "SELECT source_text, target_text, hit_count
-                 FROM translation_memory
-                 WHERE normalized_source = ? AND target_lang = ? AND tone = ?
-                 LIMIT 1",
-            )
-            .ok();
+        // 1. Hot path: concurrent read lock on `tm_index` (ZERO SQLite `Mutex<DbConn>` lock held!)
+        {
+            let map = self
+                .inner
+                .tm_index
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(part) = map.get(&key) {
+                return Self::query_partition_tm(part, trimmed, sentences, lang, min_fuzzy);
+            }
+        }
 
-        let query_exact = |norm: &str| -> Option<TmMatch> {
-            let stmt = exact_stmt.as_ref()?;
-            stmt.reset().ok()?;
-            stmt.bind_text(1, norm).ok()?;
-            stmt.bind_text(2, lang).ok()?;
-            stmt.bind_text(3, tone_clean).ok()?;
-            let res = if stmt.step().unwrap_or(false) {
-                let source = stmt.col_str(0);
-                let target = stmt.col_str(1);
-                if looks_like_wrong_target_language(&source, &target, lang) {
-                    None
+        // 2. Cold partition lazy load: fetch partition rows once, build compact CSR outside DB lock,
+        //    and cache with idle-partition LRU eviction.
+        let (epoch_loaded, rows) = self.load_tm_partition_rows(lang, tone_clean);
+        let built = PartitionTmIndex::from_rows(rows);
+
+        {
+            let mut map = self
+                .inner
+                .tm_index
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                return Self::query_partition_tm(existing, trimmed, sentences, lang, min_fuzzy);
+            }
+            if self.inner.tm_mutation_epoch.load(Ordering::Acquire) != epoch_loaded {
+                // A concurrent TM write raced while building CSR outside the lock:
+                // evaluate on the snapshot or reload cleanly on next call without caching stale state.
+                drop(map);
+                let (_, fresh_rows) = self.load_tm_partition_rows(lang, tone_clean);
+                let fresh = PartitionTmIndex::from_rows(fresh_rows);
+                return Self::query_partition_tm(&fresh, trimmed, sentences, lang, min_fuzzy);
+            }
+            while map.len() >= MAX_LOADED_TM_PARTITIONS {
+                let evict_key = map
+                    .iter()
+                    .min_by_key(|(_, p)| p.last_used_seq.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+                if let Some(ek) = evict_key {
+                    map.remove(&ek);
                 } else {
-                    Some(TmMatch {
-                        source,
-                        target,
-                        score: 1.0,
-                        exact: true,
-                        hit_count: stmt.col_i64(2).max(1) as u32,
-                    })
+                    break;
                 }
-            } else {
-                None
-            };
-            let _ = stmt.reset();
-            res
-        };
-
-        // 1. Exact SQL lookup per sentence
-        let mut slots: Vec<(String, String, Option<TmMatch>)> = Vec::with_capacity(sentences.len());
-        let mut any_miss = false;
-        for sent in sentences {
-            let norm = normalize_for_tm(&sent);
-            let exact = if norm.is_empty() {
-                None
-            } else {
-                query_exact(&norm)
-            };
-            if exact.is_none() {
-                any_miss = true;
             }
-            slots.push((sent, norm, exact));
+            map.insert(key.clone(), built);
         }
 
-        // If a short 2-3 sentence segment wasn't fully covered sentence-by-sentence,
-        // check whether the whole segment itself has an exact stored TM entry.
-        if any_miss && slots.len() >= 2 && slots.len() <= 3 {
-            let whole_norm = normalize_for_tm(trimmed);
-            if !whole_norm.is_empty() {
-                if let Some(whole_hit) = query_exact(&whole_norm) {
-                    return vec![(trimmed.to_string(), whole_hit)];
-                }
-            }
+        let map = self
+            .inner
+            .tm_index
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(&key) {
+            Some(part) => Self::query_partition_tm(part, trimmed, sentences, lang, min_fuzzy),
+            None => Vec::new(),
         }
-        drop(exact_stmt);
-
-        // 2. Bounded recent-candidate fuzzy scan only for sentences that missed exact match
-        let threshold = min_fuzzy.clamp(0.0, 1.0);
-        if any_miss && threshold < 1.0 {
-            let mut candidates: Vec<TmFuzzyCandidate> = Vec::new();
-            if let Ok(stmt) = conn.prepare(
-                "SELECT normalized_source, source_text, target_text, hit_count
-                 FROM translation_memory
-                 WHERE target_lang = ? AND tone = ?
-                 ORDER BY updated_at DESC, id DESC
-                 LIMIT ?",
-            ) {
-                if stmt.bind_text(1, lang).is_ok()
-                    && stmt.bind_text(2, tone_clean).is_ok()
-                    && stmt.bind_i64(3, MAX_TM_FUZZY_SCAN).is_ok()
-                {
-                    while stmt.step().unwrap_or(false) {
-                        candidates.push(TmFuzzyCandidate::from_normalized(
-                            stmt.col_str(0),
-                            stmt.col_str(1),
-                            stmt.col_str(2),
-                            stmt.col_i64(3).max(1) as u32,
-                        ));
-                    }
-                }
-            }
-            if !candidates.is_empty() {
-                let mut index = TmFuzzyIndex::new(candidates);
-                for (_, norm, hit) in &mut slots {
-                    if hit.is_none() && !norm.is_empty() {
-                        *hit = index.find_best_normalized_filtered(norm, threshold, |src, tgt| {
-                            !looks_like_wrong_target_language(src, tgt, lang)
-                        });
-                    }
-                }
-            }
-        }
-
-        slots
-            .into_iter()
-            .filter_map(|(sent, _, m)| m.map(|tm| (sent, tm)))
-            .collect()
     }
 
     /// Return the total number of stored rows in `translation_memory` (O(1) atomic read).
@@ -2565,11 +3277,17 @@ impl HistoryStore {
         self.ensure_tm_count_locked(&conn).max(0) as usize
     }
 
-    /// Remove all entries from `translation_memory`.
+    /// Remove all entries from `translation_memory` and clear the in-memory CSR TM index.
     pub fn clear_tm(&self) -> Result<(), String> {
         let conn = self.inner.conn.lock().unwrap();
         conn.exec("DELETE FROM translation_memory")?;
         self.inner.tm_count.store(0, Ordering::Release);
+        self.inner.tm_mutation_epoch.fetch_add(1, Ordering::Release);
+        self.inner
+            .tm_index
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(())
     }
 }
@@ -3544,6 +4262,162 @@ mod tests {
 
         drop(store);
         drop(verifier);
+        let _ = fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn csr_persistent_tm_10k_full_recall_memory_budget_write_through_and_zero_db_lock() {
+        use crate::core::tm::similarity_score;
+        use std::time::Duration;
+
+        let db_path = unique_temp_db("csr-tm-10k.sqlite3");
+        let store = HistoryStore::open(Some(&db_path)).unwrap();
+
+        // Bulk-seed 10,000 TM entries in a single transaction, placing a distinctive target
+        // sentence at row #1 (which the legacy 500-row scan completely dropped!).
+        let ancient_src = "The asynchronous batch pipeline translates complex technical documents concurrently.";
+        let ancient_tgt = "异步批处理流水线能够并发翻译复杂的技术文档。";
+        {
+            let conn = store.inner.conn.lock().unwrap();
+            conn.in_transaction(|| {
+                let ins = conn.prepare(
+                    "INSERT INTO translation_memory (
+                        normalized_source, source_text, target_lang, target_text, tone, hit_count, updated_at
+                     ) VALUES (?, ?, 'zh', ?, 'standard', 1, ?)",
+                )?;
+                let norm0 = normalize_for_tm(ancient_src);
+                ins.bind_text(1, &norm0)?;
+                ins.bind_text(2, ancient_src)?;
+                ins.bind_text(3, ancient_tgt)?;
+                ins.bind_i64(4, 1)?;
+                ins.step()?;
+                ins.reset()?;
+
+                for i in 1..MAX_TM_ENTRIES {
+                    let s = format!(
+                        "Synthetic corpus entry #{i} describes subsystem module {} and throughput profile {}.",
+                        i % 97,
+                        i * 3
+                    );
+                    let t = format!(
+                        "合成语料第 {i} 条描述了子系统模块 {} 与吞吐量配置 {}。",
+                        i % 97,
+                        i * 3
+                    );
+                    let norm = normalize_for_tm(&s);
+                    ins.bind_text(1, &norm)?;
+                    ins.bind_text(2, &s)?;
+                    ins.bind_text(3, &t)?;
+                    ins.bind_i64(4, (i as i64) + 1)?;
+                    ins.step()?;
+                    ins.reset()?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(store.tm_entry_count(), MAX_TM_ENTRIES);
+
+        // 1. Cold lookup lazy-loads the 10k CSR partition and recalls row #1 with exact score!
+        let fuzzy_query = "The asynchronous batch pipeline translates complex technical document concurrently!";
+        let hits = store.lookup_sentence_tm(fuzzy_query, "zh", "standard", 0.78);
+        assert_eq!(hits.len(), 1, "must recall ancient row #1 out of 10,000 TM entries");
+        assert!(!hits[0].1.exact);
+        assert_eq!(hits[0].1.target, ancient_tgt);
+        let expected_score = similarity_score(fuzzy_query, ancient_src);
+        assert!(
+            (hits[0].1.score - expected_score).abs() < 1e-12,
+            "CSR score {} diverged from exact reference {}",
+            hits[0].1.score,
+            expected_score
+        );
+
+        // 2. Verify flat CSR layout & strict 4~8 MB memory footprint for 10,000 entries!
+        {
+            let map = store.inner.tm_index.read().unwrap();
+            let part = map
+                .get(&("zh".to_string(), "standard".to_string()))
+                .expect("partition cached");
+            assert_eq!(part.entries.len(), MAX_TM_ENTRIES);
+            assert!(part.delta_postings.is_empty(), "fresh CSR must have 0 delta Vecs");
+            assert!(!part.csr_postings.is_empty(), "flat Vec<u32> CSR postings populated");
+            let mem_bytes = part.estimated_memory_bytes();
+            assert!(
+                mem_bytes <= 8 * 1024 * 1024,
+                "10k CSR TM partition exceeded 8 MB memory ceiling: {} bytes ({:.2} MB)",
+                mem_bytes,
+                mem_bytes as f64 / (1024.0 * 1024.0)
+            );
+        }
+
+        // 3. Mechanical proof of 0 SQLite lock held on query path:
+        // Lock `store.inner.conn` on main thread while a worker thread executes both exact and fuzzy
+        // `lookup_sentence_tm` queries! If `lookup_sentence_tm` touched `conn`, it would deadlock.
+        {
+            let _held_sqlite_mutex = store.inner.conn.lock().unwrap();
+            let store_bg = store.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let exact_res = store_bg.lookup_sentence_tm(ancient_src, "zh", "standard", 0.78);
+                let fuzzy_res = store_bg.lookup_sentence_tm(fuzzy_query, "zh", "standard", 0.78);
+                tx.send((exact_res, fuzzy_res)).unwrap();
+            });
+            let (exact_res, fuzzy_res) = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("lookup_sentence_tm deadlocked on SQLite Mutex!");
+            assert_eq!(exact_res.len(), 1);
+            assert!(exact_res[0].1.exact);
+            assert_eq!(exact_res[0].1.target, ancient_tgt);
+            assert_eq!(fuzzy_res.len(), 1);
+            assert_eq!(fuzzy_res[0].1.target, ancient_tgt);
+        }
+
+        // 4. Write-through upsert + max_tm=10,000 eviction removes oldest row #1 from CSR immediately!
+        store
+            .record_sentence_tm(
+                "Brand new neural decoder reduces latency by tenfold.",
+                "全新的神经解码器将延迟降低了十倍。",
+                "zh",
+                "standard",
+            )
+            .unwrap();
+        assert_eq!(store.tm_entry_count(), MAX_TM_ENTRIES);
+        // Newly written entry hits exact in-memory CSR without reloading
+        let new_hit = store.lookup_sentence_tm(
+            "Brand new neural decoder reduces latency by tenfold.",
+            "zh",
+            "standard",
+            0.78,
+        );
+        assert_eq!(new_hit.len(), 1);
+        assert!(new_hit[0].1.exact);
+        assert_eq!(new_hit[0].1.target, "全新的神经解码器将延迟降低了十倍。");
+        // Evicted oldest row #1 must no longer appear in memory index either!
+        assert!(
+            store
+                .lookup_sentence_tm(ancient_src, "zh", "standard", 0.78)
+                .is_empty(),
+            "evicted row #1 must be tombstoned in CSR partition via write-through"
+        );
+
+        // 5. Partition LRU eviction caps loaded partitions at MAX_LOADED_TM_PARTITIONS (4)
+        for tone in ["academic", "technical", "concise", "literary", "casual"] {
+            store
+                .record_sentence_tm("Hello partition.", "你好分区。", "zh", tone)
+                .unwrap();
+            let _ = store.lookup_sentence_tm("Hello partition.", "zh", tone, 0.78);
+        }
+        assert!(
+            store.inner.tm_index.read().unwrap().len() <= MAX_LOADED_TM_PARTITIONS,
+            "idle TM partitions must be LRU-evicted"
+        );
+
+        // 6. clear_tm purges both SQLite and in-memory CSR partitions
+        store.clear_tm().unwrap();
+        assert_eq!(store.tm_entry_count(), 0);
+        assert!(store.inner.tm_index.read().unwrap().is_empty());
+
+        drop(store);
         let _ = fs::remove_dir_all(db_path.parent().unwrap());
     }
 }

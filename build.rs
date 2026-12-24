@@ -14,8 +14,10 @@ const PREVIEW_TEXT_ASSETS: &[(&str, &str)] = &[
     ("assets/preview/katex.min.css", "preview_katex.min.css.bin"),
     ("assets/preview/katex.min.js", "preview_katex.min.js.bin"),
     ("assets/preview/copy-tex.min.js", "preview_copy-tex.min.js.bin"),
-    ("assets/dict/core_en_zh.tsv", "offline_core_en_zh.tsv.bin"),
 ];
+
+const CORE_DICT_TSV_SRC: &str = "assets/dict/core_en_zh.tsv";
+const CORE_DICT_BIN_DST: &str = "offline_core_en_zh.dict.bin";
 
 const ASSET_TAG_RAW: u8 = 0;
 const ASSET_TAG_MSZIP: u8 = 1;
@@ -135,6 +137,211 @@ mod mszip {
     }
 }
 
+fn format_dict_phonetic(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    if (t.starts_with('/') && t.ends_with('/')) || (t.starts_with('[') && t.ends_with(']')) {
+        t.to_string()
+    } else {
+        format!("/{t}/")
+    }
+}
+
+fn normalize_dict_exam_tags(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains('·') {
+        return trimmed.to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '/' | '|')) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let mapped = match t.to_ascii_lowercase().as_str() {
+            "zk" => "中考",
+            "gk" => "高考",
+            "cet4" => "CET4",
+            "cet6" => "CET6",
+            "ky" => "考研",
+            "ielts" => "IELTS",
+            "toefl" => "TOEFL",
+            "gre" => "GRE",
+            "ox3000" => "牛津3000",
+            "ox5000" => "牛津5000",
+            _ => t,
+        };
+        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(mapped)) {
+            out.push(mapped.to_string());
+        }
+    }
+    out.join(" · ")
+}
+
+fn split_dict_senses(raw: &str) -> Vec<String> {
+    let normalized = raw
+        .replace("\\n", "\n")
+        .replace(" || ", "\n")
+        .replace("||", "\n");
+    normalized
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Compile `assets/dict/core_en_zh.tsv` into a compact, zero-copy `BDC1` binary index sorted
+/// by ASCII-lowercase headword:
+/// - `[0..16]` Header: `b"BDC1"`, `entry_count: u32`, `tag_count: u16`, `reserved: u16`, `pool_offset: u32`
+/// - `[16 .. 16 + tag_count * 8]` Tag Table: `(str_off: u32, str_len: u32)` into UTF-8 pool
+/// - `[16 + tag_count * 8 .. pool_offset]` Fixed 12-byte Entry Table:
+///   `(str_off: u32, word_len: u16, phon_len: u16, defs_len: u16, tag_id: u16)`
+/// - `[pool_offset..]` Contiguous UTF-8 String Pool (`tags` + `[word][phonetic][senses joined by 0x1F]`)
+fn encode_core_dict_bdc1(tsv_text: &str) -> Vec<u8> {
+    struct RawEntry {
+        key: String,
+        word: String,
+        phonetic: String,
+        tags: String,
+        defs_joined: String,
+    }
+
+    let cleaned = tsv_text.strip_prefix('\u{FEFF}').unwrap_or(tsv_text);
+    let mut by_key: BTreeMap<String, RawEntry> = BTreeMap::new();
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut cols = line.splitn(4, '\t');
+        let Some(word_raw) = cols.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let phonetic_raw = cols.next().map(str::trim).unwrap_or("");
+        let tags_raw = cols.next().map(str::trim).unwrap_or("");
+        let def_raw = cols.next().map(str::trim).unwrap_or("");
+        if def_raw.is_empty() {
+            continue;
+        }
+        let senses = split_dict_senses(def_raw);
+        if senses.is_empty() {
+            continue;
+        }
+        assert!(
+            word_raw.is_ascii(),
+            "core_en_zh.tsv headword must be ASCII: {word_raw}"
+        );
+        assert!(
+            !senses.iter().any(|s| s.contains('\x1F')),
+            "core_en_zh.tsv sense must not contain 0x1F delimiter"
+        );
+        let key = word_raw.to_ascii_lowercase();
+        by_key.entry(key.clone()).or_insert_with(|| RawEntry {
+            key,
+            word: word_raw.to_string(),
+            phonetic: format_dict_phonetic(phonetic_raw),
+            tags: normalize_dict_exam_tags(tags_raw),
+            defs_joined: senses.join("\x1F"),
+        });
+    }
+
+    let entries: Vec<RawEntry> = by_key.into_values().collect();
+    for pair in entries.windows(2) {
+        assert!(pair[0].key < pair[1].key, "BDC1 entries must be strictly sorted");
+    }
+
+    let mut tag_map: BTreeMap<String, u16> = BTreeMap::new();
+    let mut unique_tags: Vec<String> = Vec::new();
+    for e in &entries {
+        if !tag_map.contains_key(&e.tags) {
+            let id = u16::try_from(unique_tags.len()).expect("tag_count exceeds u16::MAX");
+            unique_tags.push(e.tags.clone());
+            tag_map.insert(e.tags.clone(), id);
+        }
+    }
+
+    let mut pool: Vec<u8> = Vec::with_capacity(110 * 1024);
+    let mut tag_records: Vec<(u32, u32)> = Vec::with_capacity(unique_tags.len());
+    for tag in &unique_tags {
+        let off = u32::try_from(pool.len()).expect("pool offset overflow");
+        let len = u32::try_from(tag.len()).expect("tag len overflow");
+        pool.extend_from_slice(tag.as_bytes());
+        tag_records.push((off, len));
+    }
+
+    let mut entry_records: Vec<(u32, u16, u16, u16, u16)> = Vec::with_capacity(entries.len());
+    for e in &entries {
+        let str_off = u32::try_from(pool.len()).expect("pool offset overflow");
+        let word_len = u16::try_from(e.word.len()).expect("word_len exceeds u16::MAX");
+        let phon_len = u16::try_from(e.phonetic.len()).expect("phon_len exceeds u16::MAX");
+        let defs_len = u16::try_from(e.defs_joined.len()).expect("defs_len exceeds u16::MAX");
+        let tag_id = tag_map[&e.tags];
+        pool.extend_from_slice(e.word.as_bytes());
+        pool.extend_from_slice(e.phonetic.as_bytes());
+        pool.extend_from_slice(e.defs_joined.as_bytes());
+        entry_records.push((str_off, word_len, phon_len, defs_len, tag_id));
+    }
+
+    let header_size = 16usize;
+    let tag_table_size = tag_records.len() * 8;
+    let entry_table_size = entry_records.len() * 12;
+    let pool_offset = header_size + tag_table_size + entry_table_size;
+
+    let mut out = Vec::with_capacity(pool_offset + pool.len());
+    out.extend_from_slice(b"BDC1");
+    push_u32(&mut out, entries.len() as u32);
+    push_u16(&mut out, tag_records.len() as u16);
+    push_u16(&mut out, 0);
+    push_u32(&mut out, pool_offset as u32);
+
+    for (off, len) in tag_records {
+        push_u32(&mut out, off);
+        push_u32(&mut out, len);
+    }
+    for (str_off, w_len, p_len, d_len, tag_id) in entry_records {
+        push_u32(&mut out, str_off);
+        push_u16(&mut out, w_len);
+        push_u16(&mut out, p_len);
+        push_u16(&mut out, d_len);
+        push_u16(&mut out, tag_id);
+    }
+    debug_assert_eq!(out.len(), pool_offset);
+    out.extend_from_slice(&pool);
+    out
+}
+
+fn wrap_asset_blob(
+    raw: &[u8],
+    #[cfg(windows)] cabinet: Option<&mszip::CabinetLib>,
+) -> Vec<u8> {
+    #[cfg(windows)]
+    let compressed = cabinet.and_then(|c| c.compress_mszip(raw));
+    #[cfg(not(windows))]
+    let compressed: Option<Vec<u8>> = None;
+
+    match compressed {
+        Some(c) if raw.len() <= u32::MAX as usize && c.len().saturating_add(5) < raw.len() => {
+            let mut buf = Vec::with_capacity(5 + c.len());
+            buf.push(ASSET_TAG_MSZIP);
+            buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&c);
+            buf
+        }
+        _ => {
+            let mut buf = Vec::with_capacity(1 + raw.len());
+            buf.push(ASSET_TAG_RAW);
+            buf.extend_from_slice(raw);
+            buf
+        }
+    }
+}
+
 fn build_preview_assets(out_dir: &Path) {
     #[cfg(windows)]
     let cabinet = mszip::CabinetLib::load();
@@ -143,31 +350,25 @@ fn build_preview_assets(out_dir: &Path) {
         println!("cargo:rerun-if-changed={src_rel}");
         let raw = fs::read(src_rel)
             .unwrap_or_else(|e| panic!("failed to read preview asset {src_rel}: {e}"));
-
         #[cfg(windows)]
-        let compressed = cabinet.as_ref().and_then(|c| c.compress_mszip(&raw));
+        let blob = wrap_asset_blob(&raw, cabinet.as_ref());
         #[cfg(not(windows))]
-        let compressed: Option<Vec<u8>> = None;
-
-        let blob = match compressed {
-            Some(c) if raw.len() <= u32::MAX as usize && c.len().saturating_add(5) < raw.len() => {
-                let mut buf = Vec::with_capacity(5 + c.len());
-                buf.push(ASSET_TAG_MSZIP);
-                buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-                buf.extend_from_slice(&c);
-                buf
-            }
-            _ => {
-                let mut buf = Vec::with_capacity(1 + raw.len());
-                buf.push(ASSET_TAG_RAW);
-                buf.extend_from_slice(&raw);
-                buf
-            }
-        };
+        let blob = wrap_asset_blob(&raw);
 
         fs::write(out_dir.join(dst_name), blob)
             .unwrap_or_else(|e| panic!("failed to write preview asset {dst_name}: {e}"));
     }
+
+    println!("cargo:rerun-if-changed={CORE_DICT_TSV_SRC}");
+    let dict_tsv = fs::read_to_string(CORE_DICT_TSV_SRC)
+        .unwrap_or_else(|e| panic!("failed to read {CORE_DICT_TSV_SRC}: {e}"));
+    let dict_bdc1 = encode_core_dict_bdc1(&dict_tsv);
+    #[cfg(windows)]
+    let dict_blob = wrap_asset_blob(&dict_bdc1, cabinet.as_ref());
+    #[cfg(not(windows))]
+    let dict_blob = wrap_asset_blob(&dict_bdc1);
+    fs::write(out_dir.join(CORE_DICT_BIN_DST), dict_blob)
+        .unwrap_or_else(|e| panic!("failed to write {CORE_DICT_BIN_DST}: {e}"));
 }
 
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

@@ -7,13 +7,14 @@
 //! `config::atomic_write_bytes`.
 
 use crate::core::backend::{
-    check_cancelled, clean_translation_text, unescape_xml_text, IncrementalCallbacks,
-    TranslationEngine, TranslationError,
+    check_cancelled, clean_translation_text, unescape_xml_text, TranslationEngine, TranslationError,
+    MAX_SOURCE_CHARS,
 };
 use crate::core::config::atomic_write_bytes;
-use crate::core::document::translation_ranges;
+use crate::core::document::{split_passage, translation_ranges};
 use crate::core::glossary::{
-    protect_literals_with_prefix, Glossary, ProtectedText, MAX_PROMPT_TERMS,
+    protect_literals_compiled_with_prefix, CompiledGlossary, Glossary, ProtectedText,
+    MAX_PROMPT_TERMS,
 };
 use crate::core::languages::{
     is_spaceless_language, language_label, qwen_mt_language_name, resolve_document_target,
@@ -24,22 +25,64 @@ use crate::core::rich_text::RichText;
 use crate::core::zip_lite::{
     resolve_zip_rel_path, validate_zip_entry_name, ZipArchive, MAX_ZIP_ARCHIVE_BYTES,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 pub const MAX_DOC_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum allowed file size for ZIP-based container documents (`.docx` / `.epub`).
 pub const MAX_CONTAINER_DOC_BYTES: usize = MAX_ZIP_ARCHIVE_BYTES;
-/// Default number of non-empty subtitle cues translated per sliding-window batch request.
+/// Default number of non-empty subtitle cues translated per sliding-window batch request (local engine).
 pub const SUBTITLE_BATCH_SIZE: usize = 10;
-/// Maximum total source characters grouped into a single subtitle batch request.
+/// Maximum total source characters grouped into a single local subtitle batch request.
 const SUBTITLE_BATCH_MAX_CHARS: usize = 1800;
-/// Number of preceding cues supplied as read-only context for cross-cue continuity.
+/// Default cloud concurrent batch size (`concurrency = 8, batch_items = 25, max_chars = 4500`).
+pub const CLOUD_BATCH_SIZE: usize = 25;
+pub const CLOUD_BATCH_MAX_CHARS: usize = 4500;
+pub const CLOUD_DEFAULT_CONCURRENCY: usize = 8;
+/// Number of preceding source sentences supplied as read-only context for cross-cue continuity.
 pub const SUBTITLE_CONTEXT_WINDOW: usize = 3;
+/// Number of lookahead source sentences supplied as read-only forward context.
+pub const SUBTITLE_LOOKAHEAD_WINDOW: usize = 2;
 const SUBTITLE_PROMPT_SENTINEL: &str = "SUBTITLE_BATCH_INPUT:";
+const MAX_AIMD_RATE_RETRIES: u32 = 4;
+
+/// Batch sizing and AIMD concurrency configuration for document and subtitle translation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocBatchConfig {
+    pub concurrency: usize,
+    pub batch_items: usize,
+    pub max_chars: usize,
+    pub rate_limit_backoff_ms: u64,
+}
+
+impl DocBatchConfig {
+    /// Conservative serial batch profile for single-GPU/CPU local GGUF engines and mock fixtures.
+    pub const LOCAL: Self = Self {
+        concurrency: 1,
+        batch_items: SUBTITLE_BATCH_SIZE,
+        max_chars: SUBTITLE_BATCH_MAX_CHARS,
+        rate_limit_backoff_ms: 80,
+    };
+
+    /// High-throughput AIMD concurrent batch profile for cloud LLM endpoints.
+    pub const CLOUD: Self = Self {
+        concurrency: CLOUD_DEFAULT_CONCURRENCY,
+        batch_items: CLOUD_BATCH_SIZE,
+        max_chars: CLOUD_BATCH_MAX_CHARS,
+        rate_limit_backoff_ms: 120,
+    };
+}
+
+impl Default for DocBatchConfig {
+    fn default() -> Self {
+        Self::LOCAL
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocFileFormat {
@@ -1595,10 +1638,643 @@ pub fn parse_numbered_subtitle_batch(
     results
 }
 
-/// Translate an ordered list of subtitle/paragraph text items using sliding-window numbered
-/// batching (`SUBTITLE_BATCH_SIZE` items per batch + `SUBTITLE_CONTEXT_WINDOW` prior context
-/// cues) with strict index validation and automatic per-item single-cue fallback for any
-/// missing or malformed entries. Guarantees 1:1 output count and monotonic `on_progress`.
+/// Build a numbered source-only sliding-window batch prompt carrying up to
+/// [`SUBTITLE_CONTEXT_WINDOW`] preceding source items and [`SUBTITLE_LOOKAHEAD_WINDOW`]
+/// lookahead source items so batches have zero serial dependency on prior batch outputs.
+pub fn build_source_window_batch_prompt(
+    batch_items: &[String],
+    preceding_sources: &[&str],
+    lookahead_sources: &[&str],
+    target_code: &str,
+    extra_hints: &str,
+) -> String {
+    let target_name = qwen_mt_language_name(target_code)
+        .or_else(|| language_label(target_code))
+        .unwrap_or(target_code);
+    let mut prompt = format!(
+        "Translate the following numbered items into {target_name}.\n\
+         Rules:\n\
+         - Output ONLY the translated items using the exact same `[1]`..`[{}]` markers in order.\n\
+         - Keep EVERY index `[k]` strictly 1-to-1. NEVER merge, split, reorder, skip, or add indices.\n\
+         - Preserve any placeholder tokens (`⟦...⟧`) verbatim.\n\
+         - Do NOT include explanations, commentary, or the read-only context lines in your output.\n",
+        batch_items.len()
+    );
+    if !extra_hints.trim().is_empty() {
+        prompt.push_str(extra_hints.trim());
+        prompt.push('\n');
+    }
+    if !preceding_sources.is_empty() {
+        prompt.push_str(
+            "\nRead-only preceding source context (for continuity only, DO NOT translate or repeat):\n",
+        );
+        for src in preceding_sources
+            .iter()
+            .rev()
+            .take(SUBTITLE_CONTEXT_WINDOW)
+            .rev()
+        {
+            let s_flat = src.replace('\n', " ");
+            prompt.push_str(&format!("- {s_flat}\n"));
+        }
+    }
+    if !lookahead_sources.is_empty() {
+        prompt.push_str(
+            "\nRead-only lookahead source context (for continuity only, DO NOT translate or repeat):\n",
+        );
+        for src in lookahead_sources.iter().take(SUBTITLE_LOOKAHEAD_WINDOW) {
+            let s_flat = src.replace('\n', " ");
+            prompt.push_str(&format!("- {s_flat}\n"));
+        }
+    }
+    prompt.push('\n');
+    prompt.push_str(SUBTITLE_PROMPT_SENTINEL);
+    prompt.push('\n');
+    for (i, item) in batch_items.iter().enumerate() {
+        prompt.push_str(&format!("[{}] {}\n", i + 1, item));
+    }
+    prompt
+}
+
+fn is_rate_limit_error(err: &TranslationError) -> bool {
+    let msg = err.message();
+    if msg.contains("429") || msg.contains("频率") || msg.contains("速率限制") {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+}
+
+struct PreparedBatch<'a> {
+    unique_ids: Vec<usize>,
+    preceding: Vec<&'a str>,
+    lookahead: Vec<&'a str>,
+}
+
+struct DeduplicatedItems<'a> {
+    unique_texts: Vec<&'a str>,
+    unique_rep_slots: Vec<usize>,
+    slot_to_unique: Vec<Option<usize>>,
+}
+
+fn deduplicate_batch_items<'a>(items: &'a [String]) -> DeduplicatedItems<'a> {
+    let mut seen: HashMap<&'a str, usize> = HashMap::with_capacity(items.len());
+    let mut unique_texts: Vec<&'a str> = Vec::with_capacity(items.len());
+    let mut unique_rep_slots: Vec<usize> = Vec::with_capacity(items.len());
+    let mut slot_to_unique: Vec<Option<usize>> = Vec::with_capacity(items.len());
+
+    for (slot, raw) in items.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            slot_to_unique.push(None);
+            continue;
+        }
+        // Preserve exact item slice when internal newlines/tabs exist; deduplicate identical trimmed items.
+        let key = if raw.starts_with(char::is_whitespace) || raw.ends_with(char::is_whitespace) {
+            trimmed
+        } else {
+            raw.as_str()
+        };
+        let uid = *seen.entry(key).or_insert_with(|| {
+            let id = unique_texts.len();
+            unique_texts.push(key);
+            unique_rep_slots.push(slot);
+            id
+        });
+        slot_to_unique.push(Some(uid));
+    }
+
+    DeduplicatedItems {
+        unique_texts,
+        unique_rep_slots,
+        slot_to_unique,
+    }
+}
+
+fn build_prepared_batches<'a>(
+    items: &'a [String],
+    dedup: &DeduplicatedItems<'a>,
+    batch_items_cap: usize,
+    max_chars_cap: usize,
+) -> Vec<PreparedBatch<'a>> {
+    let cap_items = batch_items_cap.max(1);
+    let cap_chars = max_chars_cap.max(256);
+    let u_total = dedup.unique_texts.len();
+    let mut batches = Vec::new();
+    let mut u_cursor = 0usize;
+
+    while u_cursor < u_total {
+        let mut uids = Vec::with_capacity(cap_items);
+        let mut chars = 0usize;
+        while u_cursor < u_total && uids.len() < cap_items {
+            let item_chars = dedup.unique_texts[u_cursor].chars().count();
+            if !uids.is_empty() && chars + item_chars > cap_chars {
+                break;
+            }
+            uids.push(u_cursor);
+            chars += item_chars;
+            u_cursor += 1;
+        }
+
+        let first_slot = dedup.unique_rep_slots[uids[0]];
+        let last_slot = dedup.unique_rep_slots[*uids.last().unwrap()];
+
+        let mut preceding: Vec<&'a str> = (0..first_slot)
+            .rev()
+            .filter_map(|s| {
+                let t = items[s].trim();
+                (!t.is_empty()).then_some(t)
+            })
+            .take(SUBTITLE_CONTEXT_WINDOW)
+            .collect();
+        preceding.reverse();
+
+        let lookahead: Vec<&'a str> = ((last_slot + 1)..items.len())
+            .filter_map(|s| {
+                let t = items[s].trim();
+                (!t.is_empty()).then_some(t)
+            })
+            .take(SUBTITLE_LOOKAHEAD_WINDOW)
+            .collect();
+
+        batches.push(PreparedBatch {
+            unique_ids: uids,
+            preceding,
+            lookahead,
+        });
+    }
+    batches
+}
+
+enum BatchOutcome {
+    Done(Vec<(usize, String)>),
+    RateLimited(TranslationError),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_batch<E: TranslationEngine + ?Sized>(
+    batch: &PreparedBatch<'_>,
+    unique_texts: &[&str],
+    engine: &E,
+    resolved_target: &str,
+    glossary: Option<&Glossary>,
+    compiled_glossary: Option<&CompiledGlossary>,
+    prompt_template: Option<&str>,
+    style_guidance: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    intercept_rate_limit: bool,
+) -> Result<BatchOutcome, TranslationError> {
+    check_cancelled(cancel)?;
+
+    let mut batch_base = String::from("BFTL");
+    let mut batch_base_lower = String::from("bftl");
+    while batch
+        .unique_ids
+        .iter()
+        .any(|&uid| unique_texts[uid].to_ascii_lowercase().contains(&batch_base_lower))
+    {
+        batch_base.push('X');
+        batch_base_lower.push('x');
+    }
+
+    let protected_cues: Vec<ProtectedText> = batch
+        .unique_ids
+        .iter()
+        .enumerate()
+        .map(|(bi, &uid)| {
+            let cue_prefix = format!("{batch_base}{}_", bi + 1);
+            protect_literals_compiled_with_prefix(
+                &RichText::plain(unique_texts[uid]),
+                compiled_glossary,
+                true,
+                &cue_prefix,
+            )
+        })
+        .collect();
+
+    let mut parsed_batch: HashMap<usize, String> = HashMap::new();
+    if batch.unique_ids.len() >= 2
+        || !batch.preceding.is_empty()
+        || !batch.lookahead.is_empty()
+    {
+        let prompt_inputs: Vec<String> = protected_cues
+            .iter()
+            .map(|p| p.content.text.clone())
+            .collect();
+        let extra_hints = format_batch_extra_hints(style_guidance, &protected_cues);
+        let instruction = build_source_window_batch_prompt(
+            &prompt_inputs,
+            &batch.preceding,
+            &batch.lookahead,
+            resolved_target,
+            &extra_hints,
+        );
+        let temp = if glossary.is_some_and(|g| !g.entries.is_empty()) {
+            0.0
+        } else {
+            0.2
+        };
+        match engine.complete_instruction(&instruction, temp, cancel, None) {
+            Ok(raw_batch) => {
+                check_cancelled(cancel)?;
+                parsed_batch =
+                    parse_numbered_subtitle_batch(&raw_batch, batch.unique_ids.len());
+            }
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) if intercept_rate_limit && is_rate_limit_error(&e) => {
+                return Ok(BatchOutcome::RateLimited(e));
+            }
+            Err(_) => {
+                // Non-cancellation error (e.g. context/protocol limit): fall back cleanly per item.
+            }
+        }
+    }
+
+    let mut pairs = Vec::with_capacity(batch.unique_ids.len());
+    for (bi, &uid) in batch.unique_ids.iter().enumerate() {
+        check_cancelled(cancel)?;
+        let one_based = bi + 1;
+        let restored = parsed_batch.remove(&one_based).and_then(|cand| {
+            let prot = &protected_cues[bi];
+            if prot.active() {
+                prot.restore(&RichText::plain(&cand)).map(|rt| rt.text)
+            } else {
+                Some(cand)
+            }
+        });
+        let final_line = match restored {
+            Some(text) if !text.trim().is_empty() => text,
+            _ => {
+                let rt = engine.translate_rich(
+                    &RichText::plain(unique_texts[uid]),
+                    resolved_target,
+                    glossary,
+                    prompt_template,
+                    cancel,
+                    None,
+                )?;
+                rt.text
+            }
+        };
+        pairs.push((uid, final_line));
+    }
+    Ok(BatchOutcome::Done(pairs))
+}
+
+fn advance_ordered_progress(
+    commit_cursor: &mut usize,
+    outputs: &mut [String],
+    slot_to_unique: &[Option<usize>],
+    unique_results: &[Option<String>],
+    on_progress: &mut dyn FnMut(usize, usize),
+) {
+    let total = outputs.len();
+    while *commit_cursor < total {
+        match slot_to_unique[*commit_cursor] {
+            None => {
+                outputs[*commit_cursor] = String::new();
+                *commit_cursor += 1;
+                on_progress(*commit_cursor, total);
+            }
+            Some(uid) => {
+                if let Some(ref tr) = unique_results[uid] {
+                    outputs[*commit_cursor] = tr.clone();
+                    *commit_cursor += 1;
+                    on_progress(*commit_cursor, total);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn translate_items_serial<E: TranslationEngine + ?Sized>(
+    items: &[String],
+    dedup: &DeduplicatedItems<'_>,
+    batches: &[PreparedBatch<'_>],
+    engine: &E,
+    resolved_target: &str,
+    glossary: Option<&Glossary>,
+    compiled_glossary: Option<&CompiledGlossary>,
+    prompt_template: Option<&str>,
+    style_guidance: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<String>, TranslationError> {
+    let total = items.len();
+    let mut outputs = vec![String::new(); total];
+    let mut unique_results: Vec<Option<String>> = vec![None; dedup.unique_texts.len()];
+    let mut commit_cursor = 0usize;
+
+    // Emit leading empty items immediately
+    advance_ordered_progress(
+        &mut commit_cursor,
+        &mut outputs,
+        &dedup.slot_to_unique,
+        &unique_results,
+        on_progress,
+    );
+
+    for batch in batches {
+        check_cancelled(cancel)?;
+        let outcome = execute_single_batch(
+            batch,
+            &dedup.unique_texts,
+            engine,
+            resolved_target,
+            glossary,
+            compiled_glossary,
+            prompt_template,
+            style_guidance,
+            cancel,
+            false,
+        )?;
+        if let BatchOutcome::Done(pairs) = outcome {
+            for (uid, tr) in pairs {
+                unique_results[uid] = Some(tr);
+            }
+            advance_ordered_progress(
+                &mut commit_cursor,
+                &mut outputs,
+                &dedup.slot_to_unique,
+                &unique_results,
+                on_progress,
+            );
+        }
+    }
+
+    advance_ordered_progress(
+        &mut commit_cursor,
+        &mut outputs,
+        &dedup.slot_to_unique,
+        &unique_results,
+        on_progress,
+    );
+    Ok(outputs)
+}
+
+struct AimdState {
+    window: usize,
+    max_window: usize,
+    min_window_seen: usize,
+    in_flight: usize,
+    success_streak: usize,
+    cooldown_until: Option<Instant>,
+    queue: VecDeque<(usize, u32)>,
+    remaining_batches: usize,
+    aborted: bool,
+}
+
+enum WorkerEvent {
+    BatchDone(Vec<(usize, String)>),
+    Failed(TranslationError),
+}
+
+/// Translate an ordered list of subtitle/paragraph items with configurable batch size and
+/// `std::thread::scope` AIMD adaptive concurrency (multiplicative decrease on HTTP 429,
+/// additive increase on sustained success, cross-document exact deduplication, and 1:1
+/// ordered monotonic `on_progress` reporting).
+#[allow(clippy::too_many_arguments)]
+pub fn translate_subtitle_items_with_config<E: TranslationEngine + Sync + ?Sized>(
+    items: &[String],
+    engine: &E,
+    config: DocBatchConfig,
+    resolved_target: &str,
+    glossary: Option<&Glossary>,
+    prompt_template: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<String>, TranslationError> {
+    check_cancelled(cancel)?;
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dedup = deduplicate_batch_items(items);
+    if dedup.unique_texts.is_empty() {
+        for done in 1..=items.len() {
+            on_progress(done, items.len());
+        }
+        return Ok(vec![String::new(); items.len()]);
+    }
+
+    let compiled_glossary = glossary.map(|g| g.compiled(resolved_target));
+    let style_guidance = extract_batch_style_guidance(prompt_template, resolved_target);
+    let batches = build_prepared_batches(items, &dedup, config.batch_items, config.max_chars);
+    let max_workers = config.concurrency.clamp(1, 16).min(batches.len());
+
+    if max_workers <= 1 {
+        return translate_items_serial(
+            items,
+            &dedup,
+            &batches,
+            engine,
+            resolved_target,
+            glossary,
+            compiled_glossary.as_deref(),
+            prompt_template,
+            style_guidance.as_deref(),
+            cancel,
+            on_progress,
+        );
+    }
+
+    let total = items.len();
+    let mut outputs = vec![String::new(); total];
+    let mut unique_results: Vec<Option<String>> = vec![None; dedup.unique_texts.len()];
+    let mut commit_cursor = 0usize;
+    advance_ordered_progress(
+        &mut commit_cursor,
+        &mut outputs,
+        &dedup.slot_to_unique,
+        &unique_results,
+        on_progress,
+    );
+
+    let queue: VecDeque<(usize, u32)> = (0..batches.len()).map(|i| (i, 0u32)).collect();
+    let shared = (
+        Mutex::new(AimdState {
+            window: max_workers,
+            max_window: max_workers,
+            min_window_seen: max_workers,
+            in_flight: 0,
+            success_streak: 0,
+            cooldown_until: None,
+            queue,
+            remaining_batches: batches.len(),
+            aborted: false,
+        }),
+        Condvar::new(),
+    );
+    let abort_flag = AtomicBool::new(false);
+    let base_backoff_ms = config.rate_limit_backoff_ms.max(5);
+
+    let mut fatal_err: Option<TranslationError> = None;
+
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<WorkerEvent>();
+        let shared_ref = &shared;
+        let abort_ref = &abort_flag;
+        let batches_ref = &batches;
+        let unique_texts_ref = &dedup.unique_texts;
+        let compiled_opt = compiled_glossary.as_deref();
+        let style_opt = style_guidance.as_deref();
+
+        for _ in 0..max_workers {
+            let worker_tx = tx.clone();
+            scope.spawn(move || loop {
+                let task = {
+                    let (lock, cv) = shared_ref;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if st.aborted
+                            || abort_ref.load(Ordering::Relaxed)
+                            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        {
+                            st.aborted = true;
+                            cv.notify_all();
+                            return;
+                        }
+                        if st.remaining_batches == 0 {
+                            return;
+                        }
+                        if let Some(until) = st.cooldown_until {
+                            let now = Instant::now();
+                            if now < until {
+                                let wait = (until - now).min(Duration::from_millis(25));
+                                let (g, _) = cv
+                                    .wait_timeout(st, wait)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                st = g;
+                                continue;
+                            }
+                            st.cooldown_until = None;
+                        }
+                        if st.in_flight < st.window {
+                            if let Some(item) = st.queue.pop_front() {
+                                st.in_flight += 1;
+                                break item;
+                            }
+                        }
+                        if st.queue.is_empty() && st.in_flight == 0 {
+                            return;
+                        }
+                        let (g, _) = cv
+                            .wait_timeout(st, Duration::from_millis(25))
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = g;
+                    }
+                };
+
+                let (batch_idx, attempt) = task;
+                let intercept_429 = attempt < MAX_AIMD_RATE_RETRIES;
+                let res = execute_single_batch(
+                    &batches_ref[batch_idx],
+                    unique_texts_ref,
+                    engine,
+                    resolved_target,
+                    glossary,
+                    compiled_opt,
+                    prompt_template,
+                    style_opt,
+                    cancel,
+                    intercept_429,
+                );
+
+                match res {
+                    Ok(BatchOutcome::Done(pairs)) => {
+                        {
+                            let (lock, cv) = shared_ref;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            st.in_flight = st.in_flight.saturating_sub(1);
+                            st.remaining_batches = st.remaining_batches.saturating_sub(1);
+                            if st.window < st.max_window {
+                                st.success_streak += 1;
+                                if st.success_streak >= st.window {
+                                    st.window += 1;
+                                    st.success_streak = 0;
+                                }
+                            }
+                            cv.notify_all();
+                        }
+                        let _ = worker_tx.send(WorkerEvent::BatchDone(pairs));
+                    }
+                    Ok(BatchOutcome::RateLimited(_err)) => {
+                        let (lock, cv) = shared_ref;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                        // Multiplicative decrease (AIMD)
+                        st.window = (st.window / 2).max(1);
+                        st.min_window_seen = st.min_window_seen.min(st.window);
+                        st.success_streak = 0;
+                        let backoff = base_backoff_ms.saturating_mul(1u64 << attempt.min(4));
+                        st.cooldown_until = Some(Instant::now() + Duration::from_millis(backoff));
+                        st.queue.push_front((batch_idx, attempt + 1));
+                        cv.notify_all();
+                    }
+                    Err(err) => {
+                        abort_ref.store(true, Ordering::Relaxed);
+                        {
+                            let (lock, cv) = shared_ref;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            st.in_flight = st.in_flight.saturating_sub(1);
+                            st.aborted = true;
+                            cv.notify_all();
+                        }
+                        let _ = worker_tx.send(WorkerEvent::Failed(err));
+                        return;
+                    }
+                }
+            });
+        }
+        drop(tx);
+
+        let mut completed_batches = 0usize;
+        while completed_batches < batches.len() {
+            match rx.recv() {
+                Ok(WorkerEvent::BatchDone(pairs)) => {
+                    completed_batches += 1;
+                    for (uid, tr) in pairs {
+                        unique_results[uid] = Some(tr);
+                    }
+                    advance_ordered_progress(
+                        &mut commit_cursor,
+                        &mut outputs,
+                        &dedup.slot_to_unique,
+                        &unique_results,
+                        on_progress,
+                    );
+                }
+                Ok(WorkerEvent::Failed(err)) => {
+                    fatal_err = Some(err);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
+    check_cancelled(cancel)?;
+    advance_ordered_progress(
+        &mut commit_cursor,
+        &mut outputs,
+        &dedup.slot_to_unique,
+        &unique_results,
+        on_progress,
+    );
+    Ok(outputs)
+}
+
+/// Translate an ordered list of subtitle/paragraph text items using source-sliding-window
+/// numbered batching (`SUBTITLE_BATCH_SIZE` items per batch + `SUBTITLE_CONTEXT_WINDOW`
+/// preceding & `SUBTITLE_LOOKAHEAD_WINDOW` lookahead source items), cross-document exact
+/// deduplication, strict index validation, and per-item single-cue fallback.
 #[allow(clippy::too_many_arguments)]
 pub fn translate_subtitle_items(
     items: &[String],
@@ -1609,168 +2285,71 @@ pub fn translate_subtitle_items(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<String>, TranslationError> {
-    let total = items.len();
-    let mut outputs = vec![String::new(); total];
-    let mut done = 0usize;
-    let mut context_history: Vec<(String, String)> = Vec::new();
-    let style_guidance = extract_batch_style_guidance(prompt_template, resolved_target);
-
-    let mut cursor = 0usize;
-    while cursor < total {
-        check_cancelled(cancel)?;
-        if items[cursor].trim().is_empty() {
-            outputs[cursor] = String::new();
-            done += 1;
-            on_progress(done, total);
-            cursor += 1;
-            continue;
-        }
-
-        // Collect a batch of up to SUBTITLE_BATCH_SIZE non-empty items (respecting char budget)
-        // while keeping track of any intervening empty items to advance progress in exact order.
-        let mut batch_slots: Vec<usize> = Vec::with_capacity(SUBTITLE_BATCH_SIZE);
-        let mut batch_chars = 0usize;
-        let mut scan = cursor;
-        while scan < total && batch_slots.len() < SUBTITLE_BATCH_SIZE {
-            if items[scan].trim().is_empty() {
-                scan += 1;
-                continue;
-            }
-            let item_chars = items[scan].chars().count();
-            if !batch_slots.is_empty() && batch_chars + item_chars > SUBTITLE_BATCH_MAX_CHARS {
-                break;
-            }
-            batch_slots.push(scan);
-            batch_chars += item_chars;
-            scan += 1;
-        }
-        let batch_end = scan;
-
-        // Protect glossary/literals for every cue in the batch using a distinct per-cue
-        // placeholder prefix (`⟦BFTL1_1⟧`, `⟦BFTL2_1⟧`, ...) so markers and glossary hints
-        // never collide across lines inside the same batch prompt.
-        let mut batch_base = String::from("BFTL");
-        let mut batch_base_lower = String::from("bftl");
-        while batch_slots
-            .iter()
-            .any(|&slot| items[slot].to_lowercase().contains(&batch_base_lower))
-        {
-            batch_base.push('X');
-            batch_base_lower.push('x');
-        }
-        let protected_cues: Vec<ProtectedText> = batch_slots
-            .iter()
-            .enumerate()
-            .map(|(bi, &slot)| {
-                let cue_prefix = format!("{batch_base}{}_", bi + 1);
-                protect_literals_with_prefix(
-                    &RichText::plain(&items[slot]),
-                    glossary,
-                    resolved_target,
-                    true,
-                    &cue_prefix,
-                )
-            })
-            .collect();
-
-        // Try sliding-window batch call when there are >= 2 cues (or >= 1 with prior context).
-        let mut parsed_batch: HashMap<usize, String> = HashMap::new();
-        if batch_slots.len() >= 2 || !context_history.is_empty() {
-            let prompt_inputs: Vec<String> = protected_cues
-                .iter()
-                .map(|p| p.content.text.clone())
-                .collect();
-            let extra_hints =
-                format_batch_extra_hints(style_guidance.as_deref(), &protected_cues);
-            let instruction = build_subtitle_batch_prompt(
-                &prompt_inputs,
-                &context_history,
-                resolved_target,
-                &extra_hints,
-            );
-            let temp = if glossary.is_some_and(|g| !g.entries.is_empty()) {
-                0.0
-            } else {
-                0.2
-            };
-            match engine.complete_instruction(&instruction, temp, cancel, None) {
-                Ok(raw_batch) => {
-                    check_cancelled(cancel)?;
-                    parsed_batch = parse_numbered_subtitle_batch(&raw_batch, batch_slots.len());
-                }
-                Err(e) if e.is_cancelled() => return Err(e),
-                Err(_) => {
-                    // Non-cancellation error (e.g. context/protocol limit): fall back cleanly per cue.
-                }
-            }
-        }
-
-        // Validate every cue in the batch; any missing or placeholder-corrupted cue falls back
-        // deterministically to exact single-cue `translate_rich`.
-        let mut batch_results: Vec<String> = Vec::with_capacity(batch_slots.len());
-        for (bi, &slot) in batch_slots.iter().enumerate() {
-            check_cancelled(cancel)?;
-            let one_based = bi + 1;
-            let restored = parsed_batch.remove(&one_based).and_then(|cand| {
-                let prot = &protected_cues[bi];
-                if prot.active() {
-                    prot.restore(&RichText::plain(&cand)).map(|rt| rt.text)
-                } else {
-                    Some(cand)
-                }
-            });
-            let final_line = match restored {
-                Some(text) if !text.trim().is_empty() => text,
-                _ => {
-                    let rt = engine.translate_rich(
-                        &RichText::plain(&items[slot]),
-                        resolved_target,
-                        glossary,
-                        prompt_template,
-                        cancel,
-                        None,
-                    )?;
-                    rt.text
-                }
-            };
-            batch_results.push(final_line);
-        }
-
-        // Commit batch & intervening empty slots in exact original order, updating context & progress.
-        let mut bi = 0usize;
-        for slot in cursor..batch_end {
-            if items[slot].trim().is_empty() {
-                outputs[slot] = String::new();
-            } else {
-                let tr = std::mem::take(&mut batch_results[bi]);
-                bi += 1;
-                context_history.push((items[slot].clone(), tr.clone()));
-                if context_history.len() > SUBTITLE_CONTEXT_WINDOW * 2 {
-                    let drain_n = context_history.len() - SUBTITLE_CONTEXT_WINDOW;
-                    context_history.drain(..drain_n);
-                }
-                outputs[slot] = tr;
-            }
-            done += 1;
-            on_progress(done, total);
-        }
-        cursor = batch_end;
+    check_cancelled(cancel)?;
+    if items.is_empty() {
+        return Ok(Vec::new());
     }
-
-    Ok(outputs)
+    let dedup = deduplicate_batch_items(items);
+    if dedup.unique_texts.is_empty() {
+        for done in 1..=items.len() {
+            on_progress(done, items.len());
+        }
+        return Ok(vec![String::new(); items.len()]);
+    }
+    let compiled_glossary = glossary.map(|g| g.compiled(resolved_target));
+    let style_guidance = extract_batch_style_guidance(prompt_template, resolved_target);
+    let batches = build_prepared_batches(
+        items,
+        &dedup,
+        SUBTITLE_BATCH_SIZE,
+        SUBTITLE_BATCH_MAX_CHARS,
+    );
+    translate_items_serial(
+        items,
+        &dedup,
+        &batches,
+        engine,
+        resolved_target,
+        glossary,
+        compiled_glossary.as_deref(),
+        prompt_template,
+        style_guidance.as_deref(),
+        cancel,
+        on_progress,
+    )
 }
 
+/// Subdivide any prose range exceeding `max_segment_chars` via `document::split_passage`
+/// so `.txt` / `.md` batching handles arbitrarily large paragraphs cleanly without hitting
+/// `MAX_SOURCE_CHARS` (`4000`).
+fn expand_markdown_prose_ranges(text: &str, max_segment_chars: usize) -> Vec<(usize, usize)> {
+    let top = translation_ranges(text);
+    let limit = max_segment_chars.clamp(500, MAX_SOURCE_CHARS);
+    let mut out = Vec::with_capacity(top.len());
+    let mut stack: Vec<(usize, usize)> = top.into_iter().rev().collect();
+    while let Some((s, e)) = stack.pop() {
+        if text[s..e].chars().count() > limit {
+            if let Some([left, right]) = split_passage(text, s, e) {
+                stack.push(right);
+                stack.push(left);
+                continue;
+            }
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+type DocItemsRunner<'a> = dyn FnMut(&[String], &str) -> Result<Vec<String>, TranslationError> + 'a;
+
 #[allow(clippy::too_many_arguments)]
-pub fn translate_document_file(
+fn translate_document_with_runner(
     input: &Path,
     output: &Path,
     mode: DocOutputMode,
-    engine: &dyn TranslationEngine,
     target: &str,
-    glossary: Option<&Glossary>,
-    prompt_template: Option<&str>,
     cancel: Option<&AtomicBool>,
-    on_progress: &mut dyn FnMut(usize, usize),
+    run_items: &mut DocItemsRunner<'_>,
 ) -> Result<usize, TranslationError> {
     check_cancelled(cancel)?;
     let fmt = DocFileFormat::from_path(input).map_err(TranslationError::Other)?;
@@ -1788,15 +2367,7 @@ pub fn translate_document_file(
             let resolved_target = resolve_target(&sample, target).map_err(TranslationError::Other)?;
             let total = cues.len();
             let source_texts: Vec<String> = cues.iter().map(|c| c.text.clone()).collect();
-            let translated_texts = translate_subtitle_items(
-                &source_texts,
-                engine,
-                &resolved_target,
-                glossary,
-                prompt_template,
-                cancel,
-                on_progress,
-            )?;
+            let translated_texts = run_items(&source_texts, &resolved_target)?;
             let out_cues: Vec<SrtCue> = cues
                 .into_iter()
                 .zip(translated_texts)
@@ -1847,15 +2418,7 @@ pub fn translate_document_file(
                 .join("\n");
             let resolved_target = resolve_target(&sample, target).map_err(TranslationError::Other)?;
             let total = source_texts.len();
-            let translated_texts = translate_subtitle_items(
-                &source_texts,
-                engine,
-                &resolved_target,
-                glossary,
-                prompt_template,
-                cancel,
-                on_progress,
-            )?;
+            let translated_texts = run_items(&source_texts, &resolved_target)?;
             for (&blk_idx, translated_text) in cue_indices.iter().zip(translated_texts) {
                 if let VttBlock::Cue { text, .. } = &mut doc.blocks[blk_idx] {
                     *text = match mode {
@@ -1900,15 +2463,7 @@ pub fn translate_document_file(
                 resolve_target(&sample, target).map_err(TranslationError::Other)?
             };
             let total = doc.dialogues.len();
-            let translated_texts = translate_subtitle_items(
-                &source_texts,
-                engine,
-                &resolved_target,
-                glossary,
-                prompt_template,
-                cancel,
-                on_progress,
-            )?;
+            let translated_texts = run_items(&source_texts, &resolved_target)?;
             for ((dlg, prot), translated_raw) in doc
                 .dialogues
                 .iter()
@@ -1939,8 +2494,8 @@ pub fn translate_document_file(
             Ok(total)
         }
         DocFileFormat::Docx => {
-            let bytes =
-                read_doc_bytes(input, MAX_CONTAINER_DOC_BYTES, "16 MB").map_err(TranslationError::Other)?;
+            let bytes = read_doc_bytes(input, MAX_CONTAINER_DOC_BYTES, "16 MB")
+                .map_err(TranslationError::Other)?;
             let mut archive = ZipArchive::from_bytes(&bytes).map_err(TranslationError::Other)?;
             if !archive.contains("word/document.xml") {
                 return Err(TranslationError::Other(
@@ -1973,20 +2528,14 @@ pub fn translate_document_file(
                 part_docs.push((part_name, xml, spans, added));
             }
             if all_texts.is_empty() {
-                return Err(TranslationError::Other("DOCX 文档中未找到可翻译的正文段落。".into()));
+                return Err(TranslationError::Other(
+                    "DOCX 文档中未找到可翻译的正文段落。".into(),
+                ));
             }
             let sample: String = all_texts.iter().take(10).cloned().collect::<Vec<_>>().join("\n");
             let resolved_target = resolve_target(&sample, target).map_err(TranslationError::Other)?;
             let total = all_texts.len();
-            let translated_all = translate_subtitle_items(
-                &all_texts,
-                engine,
-                &resolved_target,
-                glossary,
-                prompt_template,
-                cancel,
-                on_progress,
-            )?;
+            let translated_all = run_items(&all_texts, &resolved_target)?;
 
             let mut offset = 0usize;
             for (part_name, xml, spans, n) in part_docs {
@@ -2005,8 +2554,8 @@ pub fn translate_document_file(
             Ok(total)
         }
         DocFileFormat::Epub => {
-            let bytes =
-                read_doc_bytes(input, MAX_CONTAINER_DOC_BYTES, "16 MB").map_err(TranslationError::Other)?;
+            let bytes = read_doc_bytes(input, MAX_CONTAINER_DOC_BYTES, "16 MB")
+                .map_err(TranslationError::Other)?;
             let mut archive = ZipArchive::from_bytes(&bytes).map_err(TranslationError::Other)?;
             let opf_path = find_epub_opf_path(&archive).map_err(TranslationError::Other)?;
             let chapters =
@@ -2025,20 +2574,14 @@ pub fn translate_document_file(
                 chapter_docs.push((ch_path, xhtml, blocks));
             }
             if all_texts.is_empty() {
-                return Err(TranslationError::Other("EPUB 电子书中未找到可翻译的正文段落。".into()));
+                return Err(TranslationError::Other(
+                    "EPUB 电子书中未找到可翻译的正文段落。".into(),
+                ));
             }
             let sample: String = all_texts.iter().take(10).cloned().collect::<Vec<_>>().join("\n");
             let resolved_target = resolve_target(&sample, target).map_err(TranslationError::Other)?;
             let total = all_texts.len();
-            let translated_all = translate_subtitle_items(
-                &all_texts,
-                engine,
-                &resolved_target,
-                glossary,
-                prompt_template,
-                cancel,
-                on_progress,
-            )?;
+            let translated_all = run_items(&all_texts, &resolved_target)?;
 
             let mut offset = 0usize;
             for (ch_path, xhtml, blocks) in chapter_docs {
@@ -2063,46 +2606,64 @@ pub fn translate_document_file(
             if normalized.trim().is_empty() {
                 return Err(TranslationError::Other("文档内容为空。".into()));
             }
-            let mut segments: Vec<(RichText, RichText)> = Vec::new();
-            let mut progress_cb = |_partial: RichText, done: usize, total: usize| {
-                on_progress(done, total);
-            };
-            let mut seg_cb = |src: RichText, res: RichText| {
-                segments.push((src, res));
-            };
-            let translated = engine.translate_incrementally(
-                &RichText::plain(&normalized),
-                target,
-                glossary,
-                prompt_template,
-                cancel,
-                IncrementalCallbacks {
-                    on_partial: None,
-                    on_segment: Some(&mut seg_cb),
-                    on_progress: Some(&mut progress_cb),
-                },
-            )?;
+            let sub_ranges = expand_markdown_prose_ranges(&normalized, 2400);
+            if sub_ranges.is_empty() {
+                let mut final_bytes = normalized.into_bytes();
+                if !final_bytes.ends_with(b"\n") {
+                    final_bytes.push(b'\n');
+                }
+                atomic_write_bytes(output, &final_bytes)
+                    .map_err(|e| TranslationError::Other(format!("写入译文文档失败：{e}")))?;
+                return Ok(1);
+            }
+            let resolved_target = resolve_document_target(&normalized, target)
+                .map_err(TranslationError::Other)?;
+            let source_items: Vec<String> = sub_ranges
+                .iter()
+                .map(|&(s, e)| normalized[s..e].to_string())
+                .collect();
+            let translated_items = run_items(&source_items, &resolved_target)?;
+
             let output_text = match mode {
-                DocOutputMode::TranslatedOnly => translated.text,
-                DocOutputMode::Bilingual => match fmt {
-                    DocFileFormat::Md => {
-                        let resolved = resolve_document_target(&normalized, target)
-                            .unwrap_or_else(|_| target.to_string());
-                        build_bilingual_markdown(&normalized, &segments, &resolved)
-                    }
-                    DocFileFormat::Txt => {
-                        if segments.is_empty() {
-                            format!("{normalized}\n\n---\n\n{}", translated.text)
-                        } else {
-                            segments
-                                .iter()
-                                .map(|(s, t)| format!("{}\n\n{}", s.text.trim(), t.text.trim()))
-                                .collect::<Vec<_>>()
-                                .join("\n\n---\n\n")
+                DocOutputMode::TranslatedOnly => {
+                    let mut out = String::with_capacity(normalized.len() + normalized.len() / 3);
+                    let mut cursor = 0usize;
+                    for (&(start, end), tr) in sub_ranges.iter().zip(translated_items.iter()) {
+                        if cursor < start {
+                            out.push_str(&normalized[cursor..start]);
+                        } else if !out.is_empty()
+                            && !is_spaceless_language(&resolved_target)
+                            && !out.ends_with(char::is_whitespace)
+                            && !tr.starts_with(char::is_whitespace)
+                        {
+                            out.push(' ');
                         }
+                        out.push_str(tr);
+                        cursor = end;
                     }
-                    _ => unreachable!(),
-                },
+                    if cursor < normalized.len() {
+                        out.push_str(&normalized[cursor..]);
+                    }
+                    out
+                }
+                DocOutputMode::Bilingual => {
+                    let segments: Vec<(RichText, RichText)> = source_items
+                        .into_iter()
+                        .zip(translated_items)
+                        .map(|(s, t)| (RichText::plain(s), RichText::plain(t)))
+                        .collect();
+                    match fmt {
+                        DocFileFormat::Md => {
+                            build_bilingual_markdown(&normalized, &segments, &resolved_target)
+                        }
+                        DocFileFormat::Txt => segments
+                            .iter()
+                            .map(|(s, t)| format!("{}\n\n{}", s.text.trim(), t.text.trim()))
+                            .collect::<Vec<_>>()
+                            .join("\n\n---\n\n"),
+                        _ => unreachable!(),
+                    }
+                }
             };
             let mut final_bytes = output_text.into_bytes();
             if !final_bytes.ends_with(b"\n") {
@@ -2110,9 +2671,104 @@ pub fn translate_document_file(
             }
             atomic_write_bytes(output, &final_bytes)
                 .map_err(|e| TranslationError::Other(format!("写入译文文档失败：{e}")))?;
-            Ok(segments.len().max(1))
+            Ok(sub_ranges.len().max(1))
         }
     }
+}
+
+/// Translate a document or subtitle file with explicit [`DocBatchConfig`] (enabling 8-way AIMD
+/// cloud concurrency, large batches, cross-document deduplication, and `.md`/`.txt` batching).
+#[allow(clippy::too_many_arguments)]
+pub fn translate_document_file_with_config<E: TranslationEngine + Sync + ?Sized>(
+    input: &Path,
+    output: &Path,
+    mode: DocOutputMode,
+    engine: &E,
+    config: DocBatchConfig,
+    target: &str,
+    glossary: Option<&Glossary>,
+    prompt_template: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize, TranslationError> {
+    translate_document_with_runner(
+        input,
+        output,
+        mode,
+        target,
+        cancel,
+        &mut |items, resolved| {
+            translate_subtitle_items_with_config(
+                items,
+                engine,
+                config,
+                resolved,
+                glossary,
+                prompt_template,
+                cancel,
+                on_progress,
+            )
+        },
+    )
+}
+
+/// Convenience cloud entrypoint using [`DocBatchConfig::CLOUD`] (`concurrency = 8, batch_items = 25, max_chars = 4500`).
+#[allow(clippy::too_many_arguments)]
+pub fn translate_document_file_cloud<E: TranslationEngine + Sync + ?Sized>(
+    input: &Path,
+    output: &Path,
+    mode: DocOutputMode,
+    engine: &E,
+    target: &str,
+    glossary: Option<&Glossary>,
+    prompt_template: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize, TranslationError> {
+    translate_document_file_with_config(
+        input,
+        output,
+        mode,
+        engine,
+        DocBatchConfig::CLOUD,
+        target,
+        glossary,
+        prompt_template,
+        cancel,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn translate_document_file(
+    input: &Path,
+    output: &Path,
+    mode: DocOutputMode,
+    engine: &dyn TranslationEngine,
+    target: &str,
+    glossary: Option<&Glossary>,
+    prompt_template: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize, TranslationError> {
+    translate_document_with_runner(
+        input,
+        output,
+        mode,
+        target,
+        cancel,
+        &mut |items, resolved| {
+            translate_subtitle_items(
+                items,
+                engine,
+                resolved,
+                glossary,
+                prompt_template,
+                cancel,
+                on_progress,
+            )
+        },
+    )
 }
 
 fn quote_prefix_len(line_prefix: &str) -> usize {
@@ -2482,11 +3138,20 @@ End paragraph.
         // Exactly 2 batch requests instead of 13 sequential requests
         let seen_prompts = prompts.lock().unwrap();
         assert_eq!(seen_prompts.len(), 2);
-        // Second batch MUST carry sliding context from previous translated cues (e.g. cue 10)
+        // Batch 1 carries 2-sentence source lookahead (`11`, `12`); Batch 2 carries 3-sentence
+        // preceding source window (`8`, `9`, `10`) with zero serial dependency on Batch 1's output!
         assert!(
-            seen_prompts[1].contains("Line number 10.")
-                && seen_prompts[1].contains("译:Line number 10."),
-            "batch 2 missing sliding window context:\n{}",
+            seen_prompts[0].contains("Line number 11.")
+                && seen_prompts[0].contains("Line number 12."),
+            "batch 1 missing lookahead source window:\n{}",
+            seen_prompts[0]
+        );
+        assert!(
+            seen_prompts[1].contains("Line number 8.")
+                && seen_prompts[1].contains("Line number 9.")
+                && seen_prompts[1].contains("Line number 10.")
+                && !seen_prompts[1].contains("译:Line number 10."),
+            "batch 2 missing decoupled source sliding-window context:\n{}",
             seen_prompts[1]
         );
         // Only the dropped index (#4) fell back to single-cue translation!
@@ -2887,6 +3552,252 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Line one\\NLine two
         );
         assert!(!rendered.contains("⟦ASS"), "raw ASS marker leaked:\n{rendered}");
         assert!(!rendered.contains("⟦BFTL"), "raw BFTL marker leaked:\n{rendered}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_200_cues_aimd_429_backoff_dedup_1to1_alignment_and_md_batching() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        struct CloudAimdMockEngine {
+            delay_ms: u64,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+            batch_calls: AtomicUsize,
+            single_fallbacks: AtomicUsize,
+            injected_429s: AtomicUsize,
+            target_429s: usize,
+        }
+
+        impl TranslationEngine for CloudAimdMockEngine {
+            fn complete_instruction(
+                &self,
+                instruction: &str,
+                _temperature: f32,
+                cancel: Option<&AtomicBool>,
+                _on_partial: Option<&mut dyn FnMut(&str)>,
+            ) -> Result<String, TranslationError> {
+                check_cancelled(cancel)?;
+                let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut prev_max = self.max_in_flight.load(Ordering::SeqCst);
+                while cur > prev_max {
+                    match self.max_in_flight.compare_exchange_weak(
+                        prev_max,
+                        cur,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => prev_max = actual,
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(self.delay_ms));
+                let call_no = self.batch_calls.fetch_add(1, Ordering::SeqCst);
+
+                // Inject transient HTTP 429 rate-limit errors once concurrency ramps up
+                if cur >= 2 && call_no >= 2 {
+                    let prev_429 = self.injected_429s.load(Ordering::SeqCst);
+                    if prev_429 < self.target_429s
+                        && self
+                            .injected_429s
+                            .compare_exchange(
+                                prev_429,
+                                prev_429 + 1,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                            .is_ok()
+                    {
+                        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                        return Err(TranslationError::Other(
+                            "云端 API 达到请求频率或用量限制（HTTP 429），请稍后重试。".into(),
+                        ));
+                    }
+                }
+
+                let body = instruction
+                    .split_once(SUBTITLE_PROMPT_SENTINEL)
+                    .map(|(_, b)| b)
+                    .unwrap_or("");
+                let mut out = String::new();
+                for line in body.lines() {
+                    if let Some(rest) = line.trim().strip_prefix('[') {
+                        if let Some((k, txt)) = rest.split_once(']') {
+                            if let Ok(num) = k.parse::<usize>() {
+                                out.push_str(&format!("[{num}] 云译:{}\n", txt.trim()));
+                            }
+                        }
+                    }
+                }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(out)
+            }
+
+            fn translate_plain(
+                &self,
+                text: &str,
+                _target: &str,
+                _template: Option<&str>,
+                _hints: &str,
+                cancel: Option<&AtomicBool>,
+                _on_partial: Option<&mut dyn FnMut(&str)>,
+            ) -> Result<String, TranslationError> {
+                check_cancelled(cancel)?;
+                self.single_fallbacks.fetch_add(1, Ordering::SeqCst);
+                Ok(format!("兜底:{}", text.trim()))
+            }
+        }
+
+        // 1. 200 SRT cues with 50 exact duplicates (150 unique cues -> 6 batches of 25!)
+        let mut items = Vec::with_capacity(200);
+        for i in 0..200usize {
+            if i % 4 == 3 {
+                items.push("Recurring chorus line!".to_string());
+            } else {
+                items.push(format!("Unique dialogue cue #{i}."));
+            }
+        }
+
+        let engine = CloudAimdMockEngine {
+            delay_ms: 40,
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            single_fallbacks: AtomicUsize::new(0),
+            injected_429s: AtomicUsize::new(0),
+            target_429s: 2,
+        };
+        let cfg = DocBatchConfig {
+            concurrency: 8,
+            batch_items: 25,
+            max_chars: 4500,
+            rate_limit_backoff_ms: 10,
+        };
+
+        let mut progress = Vec::new();
+        let t0 = Instant::now();
+        let outputs = translate_subtitle_items_with_config(
+            &items,
+            &engine,
+            cfg,
+            "zh",
+            None,
+            None,
+            None,
+            &mut |d, t| progress.push((d, t)),
+        )
+        .unwrap();
+        let elapsed = t0.elapsed();
+
+        assert_eq!(outputs.len(), 200);
+        assert!(
+            engine.max_in_flight.load(Ordering::SeqCst) >= 3,
+            "expected concurrent thread::scope execution, max_in_flight={}",
+            engine.max_in_flight.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            engine.injected_429s.load(Ordering::SeqCst),
+            2,
+            "both injected 429 rate-limit responses must trigger AIMD retry"
+        );
+        assert_eq!(
+            engine.single_fallbacks.load(Ordering::SeqCst),
+            0,
+            "AIMD batch retry must recover from 429 without exploding into single-item fallbacks"
+        );
+        // 151 unique cues (150 unique + 1 recurring) -> 7 batches + 2 AIMD retries = 9 calls (vs 20 serial 10-item batches)
+        assert_eq!(engine.batch_calls.load(Ordering::SeqCst), 9);
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "concurrent 200-cue batching took too long: {elapsed:?}"
+        );
+
+        // Strictly monotonic 1:1 progress & exact output alignment
+        assert_eq!(progress.len(), 200);
+        for (idx, &(d, t)) in progress.iter().enumerate() {
+            assert_eq!((d, t), (idx + 1, 200));
+        }
+        for (i, out) in outputs.iter().enumerate() {
+            if i % 4 == 3 {
+                assert_eq!(out, "云译:Recurring chorus line!");
+            } else {
+                assert_eq!(out, &format!("云译:Unique dialogue cue #{i}."));
+            }
+        }
+
+        // 2. Markdown 60-bullet document translates via unified cloud batch pipeline (<= 3 batch calls!)
+        let dir = std::env::temp_dir().join(format!(
+            "bf-md-batch-cloud-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let md_in = dir.join("release_notes.md");
+        let md_pure = dir.join("release_notes.zh.md");
+        let md_bi = dir.join("release_notes.zh.bilingual.md");
+
+        let mut md_src = String::from("# Release Highlights\n\n```rust\nlet keep_code = 100;\n```\n\n");
+        for i in 1..=50 {
+            md_src.push_str(&format!("- Bullet feature item {i}\n"));
+        }
+        md_src.push_str("\n> Closing note here.\n");
+        fs::write(&md_in, &md_src).unwrap();
+
+        let md_engine = CloudAimdMockEngine {
+            delay_ms: 5,
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            single_fallbacks: AtomicUsize::new(0),
+            injected_429s: AtomicUsize::new(0),
+            target_429s: 0,
+        };
+        let seg_count = translate_document_file_cloud(
+            &md_in,
+            &md_pure,
+            DocOutputMode::TranslatedOnly,
+            &md_engine,
+            "zh",
+            None,
+            None,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(seg_count, 52); // 1 heading + 50 bullets + 1 blockquote
+        assert_eq!(
+            md_engine.batch_calls.load(Ordering::SeqCst),
+            3,
+            "52 Markdown items at batch_items=25 must batch into 3 requests instead of 52 serial calls"
+        );
+        let pure_text = fs::read_to_string(&md_pure).unwrap();
+        assert!(pure_text.contains("# 云译:Release Highlights"));
+        assert!(pure_text.contains("```rust\nlet keep_code = 100;\n```"));
+        assert!(pure_text.contains("- 云译:Bullet feature item 1\n"));
+        assert!(pure_text.contains("- 云译:Bullet feature item 50\n"));
+        assert!(pure_text.contains("> 云译:Closing note here."));
+
+        translate_document_file_cloud(
+            &md_in,
+            &md_bi,
+            DocOutputMode::Bilingual,
+            &md_engine,
+            "zh",
+            None,
+            None,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let bi_text = fs::read_to_string(&md_bi).unwrap();
+        assert!(bi_text.contains("# Release Highlights\n# 云译:Release Highlights"));
+        assert!(bi_text.contains("- Bullet feature item 25\n  云译:Bullet feature item 25"));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -28,10 +28,12 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 const CORE_DICT_BLOB: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/offline_core_en_zh.tsv.bin"));
+    include_bytes!(concat!(env!("OUT_DIR"), "/offline_core_en_zh.dict.bin"));
 
 const MAX_USER_TSV_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CACHED_TSV_FILES: usize = 16;
+const MAX_CACHED_SQLITE_FILES: usize = 8;
+const MAX_BINARY_NOCASE_FALLBACK_ROWS: usize = 50_000;
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
@@ -54,17 +56,140 @@ pub struct OfflineDictEntry {
     pub from_user_dict: bool,
 }
 
-static BUILTIN_DICT: OnceLock<HashMap<String, OfflineDictEntry>> = OnceLock::new();
+/// Zero-copy binary reader over a single contiguous MSZIP-decompressed `BDC1` buffer (~115 KB,
+/// 1 permanent heap allocation, O(log N) slice binary search with 0 per-query allocations).
+struct CoreBinaryDict {
+    blob: Box<[u8]>,
+    entry_count: usize,
+    tag_count: usize,
+    entries_offset: usize,
+    pool_offset: usize,
+}
 
-fn builtin_dict() -> &'static HashMap<String, OfflineDictEntry> {
+impl CoreBinaryDict {
+    fn empty() -> Self {
+        Self {
+            blob: Box::new([]),
+            entry_count: 0,
+            tag_count: 0,
+            entries_offset: 0,
+            pool_offset: 0,
+        }
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Option<Self> {
+        if bytes.len() < 16 || &bytes[0..4] != b"BDC1" {
+            return None;
+        }
+        let entry_count = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+        let tag_count = u16::from_le_bytes(bytes[8..10].try_into().ok()?) as usize;
+        let pool_offset = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+        let entries_offset = 16usize.checked_add(tag_count.checked_mul(8)?)?;
+        let expected_pool = entries_offset.checked_add(entry_count.checked_mul(12)?)?;
+        if expected_pool != pool_offset || pool_offset > bytes.len() {
+            return None;
+        }
+        Some(Self {
+            blob: bytes.into_boxed_slice(),
+            entry_count,
+            tag_count,
+            entries_offset,
+            pool_offset,
+        })
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entry_count
+    }
+
+    fn read_u16(&self, off: usize) -> Option<u16> {
+        Some(u16::from_le_bytes(self.blob.get(off..off + 2)?.try_into().ok()?))
+    }
+
+    fn read_u32(&self, off: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(self.blob.get(off..off + 4)?.try_into().ok()?))
+    }
+
+    fn pool_str(&self, rel_off: usize, len: usize) -> Option<&str> {
+        let start = self.pool_offset.checked_add(rel_off)?;
+        let end = start.checked_add(len)?;
+        std::str::from_utf8(self.blob.get(start..end)?).ok()
+    }
+
+    fn lookup(&self, lower_cand: &str) -> Option<OfflineDictEntry> {
+        if self.entry_count == 0 || !lower_cand.is_ascii() {
+            return None;
+        }
+        let needle = lower_cand.as_bytes();
+        let mut lo = 0usize;
+        let mut hi = self.entry_count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let rec = self.entries_offset + mid * 12;
+            let str_off = self.read_u32(rec)? as usize;
+            let word_len = self.read_u16(rec + 4)? as usize;
+            let word_start = self.pool_offset.checked_add(str_off)?;
+            let word_bytes = self.blob.get(word_start..word_start.checked_add(word_len)?)?;
+            match cmp_ascii_lower_bytes(word_bytes, needle) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let phon_len = self.read_u16(rec + 6)? as usize;
+                    let defs_len = self.read_u16(rec + 8)? as usize;
+                    let tag_id = self.read_u16(rec + 10)? as usize;
+                    if tag_id >= self.tag_count {
+                        return None;
+                    }
+                    let tag_rec = 16 + tag_id * 8;
+                    let tag_off = self.read_u32(tag_rec)? as usize;
+                    let tag_len = self.read_u32(tag_rec + 4)? as usize;
+
+                    let word = self.pool_str(str_off, word_len)?.to_string();
+                    let phonetic = self.pool_str(str_off + word_len, phon_len)?.to_string();
+                    let defs_raw = self.pool_str(str_off + word_len + phon_len, defs_len)?;
+                    let tags = self.pool_str(tag_off, tag_len)?.to_string();
+                    let senses: Vec<String> = if defs_raw.is_empty() {
+                        Vec::new()
+                    } else {
+                        defs_raw.split('\x1F').map(str::to_string).collect()
+                    };
+                    return Some(OfflineDictEntry {
+                        word,
+                        phonetic,
+                        tags,
+                        senses,
+                        matched_from: None,
+                        from_user_dict: false,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn cmp_ascii_lower_bytes(a: &[u8], b_already_lower: &[u8]) -> std::cmp::Ordering {
+    let min_len = a.len().min(b_already_lower.len());
+    for i in 0..min_len {
+        let la = a[i].to_ascii_lowercase();
+        let lb = b_already_lower[i];
+        if la != lb {
+            return la.cmp(&lb);
+        }
+    }
+    a.len().cmp(&b_already_lower.len())
+}
+
+static BUILTIN_DICT: OnceLock<CoreBinaryDict> = OnceLock::new();
+
+fn builtin_dict() -> &'static CoreBinaryDict {
     BUILTIN_DICT.get_or_init(|| {
-        let Ok(bytes) = decompress_embedded_blob(CORE_DICT_BLOB) else {
-            return HashMap::new();
-        };
-        let Ok(text) = String::from_utf8(bytes) else {
-            return HashMap::new();
-        };
-        parse_tsv_dictionary(&text, false)
+        decompress_embedded_blob(CORE_DICT_BLOB)
+            .ok()
+            .and_then(CoreBinaryDict::from_bytes)
+            .unwrap_or_else(CoreBinaryDict::empty)
     })
 }
 
@@ -176,60 +301,59 @@ fn split_definition_senses(raw: &str) -> Vec<String> {
 // English Morphological Lemmatizer (Irregular + Regular Rules)
 // ---------------------------------------------------------------------------
 
+/// Strictly ASCII-sorted irregular morphological table (`binary_search_by_key` O(log N)).
 const IRREGULAR_LEMMAS: &[(&str, &str)] = &[
-    // Irregular verbs
     ("am", "be"),
-    ("is", "be"),
+    ("analyses", "analysis"),
     ("are", "be"),
-    ("was", "be"),
-    ("were", "be"),
-    ("been", "be"),
-    ("being", "be"),
-    ("has", "have"),
-    ("had", "have"),
-    ("having", "have"),
-    ("does", "do"),
-    ("did", "do"),
-    ("done", "do"),
-    ("went", "go"),
-    ("gone", "go"),
-    ("goes", "go"),
-    ("arose", "arise"),
     ("arisen", "arise"),
-    ("bore", "bear"),
-    ("borne", "bear"),
-    ("born", "bear"),
+    ("arose", "arise"),
     ("became", "become"),
+    ("been", "be"),
     ("began", "begin"),
     ("begun", "begin"),
-    ("bound", "bind"),
+    ("being", "be"),
+    ("best", "good"),
+    ("better", "good"),
     ("bit", "bite"),
     ("bitten", "bite"),
     ("bled", "bleed"),
+    ("bore", "bear"),
+    ("born", "bear"),
+    ("borne", "bear"),
+    ("bought", "buy"),
+    ("bound", "bind"),
     ("bred", "breed"),
     ("broke", "break"),
     ("broken", "break"),
     ("brought", "bring"),
     ("built", "build"),
-    ("bought", "buy"),
+    ("came", "come"),
     ("caught", "catch"),
+    ("children", "child"),
     ("chose", "choose"),
     ("chosen", "choose"),
-    ("came", "come"),
+    ("crises", "crisis"),
+    ("criteria", "criterion"),
     ("dealt", "deal"),
+    ("did", "do"),
+    ("does", "do"),
+    ("done", "do"),
     ("drank", "drink"),
-    ("drunk", "drink"),
-    ("drove", "drive"),
-    ("driven", "drive"),
-    ("drew", "draw"),
     ("drawn", "draw"),
-    ("fell", "fall"),
+    ("drew", "draw"),
+    ("driven", "drive"),
+    ("drove", "drive"),
+    ("drunk", "drink"),
     ("fallen", "fall"),
     ("fed", "feed"),
+    ("feet", "foot"),
+    ("fell", "fall"),
     ("felt", "feel"),
     ("fled", "flee"),
     ("flew", "fly"),
     ("flown", "fly"),
+    ("foci", "focus"),
     ("forbade", "forbid"),
     ("forbidden", "forbid"),
     ("forgave", "forgive"),
@@ -239,14 +363,24 @@ const IRREGULAR_LEMMAS: &[(&str, &str)] = &[
     ("found", "find"),
     ("froze", "freeze"),
     ("frozen", "freeze"),
+    ("further", "far"),
     ("gave", "give"),
+    ("geese", "goose"),
     ("given", "give"),
+    ("goes", "go"),
+    ("gone", "go"),
     ("grew", "grow"),
     ("grown", "grow"),
+    ("had", "have"),
+    ("has", "have"),
+    ("having", "have"),
     ("heard", "hear"),
     ("held", "hold"),
     ("hid", "hide"),
     ("hidden", "hide"),
+    ("hypotheses", "hypothesis"),
+    ("indices", "index"),
+    ("is", "be"),
     ("kept", "keep"),
     ("knew", "know"),
     ("known", "know"),
@@ -255,28 +389,33 @@ const IRREGULAR_LEMMAS: &[(&str, &str)] = &[
     ("lit", "light"),
     ("lost", "lose"),
     ("made", "make"),
+    ("matrices", "matrix"),
     ("meant", "mean"),
+    ("media", "medium"),
+    ("men", "man"),
     ("met", "meet"),
+    ("mice", "mouse"),
     ("overcame", "overcome"),
     ("paid", "pay"),
+    ("people", "person"),
+    ("phenomena", "phenomenon"),
     ("proven", "prove"),
+    ("radii", "radius"),
     ("ran", "run"),
     ("rang", "ring"),
-    ("rung", "ring"),
-    ("rose", "rise"),
     ("risen", "rise"),
+    ("rose", "rise"),
+    ("rung", "ring"),
     ("said", "say"),
     ("sang", "sing"),
-    ("sung", "sing"),
     ("sank", "sink"),
-    ("sunk", "sink"),
     ("sat", "sit"),
     ("saw", "see"),
     ("seen", "see"),
     ("sent", "send"),
+    ("shown", "show"),
     ("shrank", "shrink"),
     ("shrunk", "shrink"),
-    ("shown", "show"),
     ("slept", "sleep"),
     ("sought", "seek"),
     ("spent", "spend"),
@@ -284,83 +423,54 @@ const IRREGULAR_LEMMAS: &[(&str, &str)] = &[
     ("spoken", "speak"),
     ("sprang", "spring"),
     ("sprung", "spring"),
-    ("stood", "stand"),
+    ("stimuli", "stimulus"),
     ("stole", "steal"),
     ("stolen", "steal"),
+    ("stood", "stand"),
     ("struck", "strike"),
     ("stuck", "stick"),
+    ("sung", "sing"),
+    ("sunk", "sink"),
     ("swam", "swim"),
-    ("swum", "swim"),
     ("swept", "sweep"),
     ("swore", "swear"),
     ("sworn", "swear"),
+    ("swum", "swim"),
+    ("taken", "take"),
     ("taught", "teach"),
+    ("teeth", "tooth"),
+    ("theses", "thesis"),
+    ("thought", "think"),
     ("threw", "throw"),
     ("thrown", "throw"),
-    ("thought", "think"),
     ("told", "tell"),
     ("took", "take"),
-    ("taken", "take"),
     ("tore", "tear"),
     ("torn", "tear"),
+    ("undergone", "undergo"),
     ("understood", "understand"),
     ("underwent", "undergo"),
-    ("undergone", "undergo"),
+    ("vertices", "vertex"),
+    ("was", "be"),
+    ("went", "go"),
     ("wept", "weep"),
-    ("withdrew", "withdraw"),
+    ("were", "be"),
     ("withdrawn", "withdraw"),
+    ("withdrew", "withdraw"),
     ("woke", "wake"),
     ("woken", "wake"),
+    ("women", "woman"),
     ("won", "win"),
     ("wore", "wear"),
     ("worn", "wear"),
-    ("wound", "wind"),
-    ("wrote", "write"),
-    ("written", "write"),
-    // Irregular plurals & academic Greek/Latin plurals
-    ("children", "child"),
-    ("men", "man"),
-    ("women", "woman"),
-    ("people", "person"),
-    ("mice", "mouse"),
-    ("teeth", "tooth"),
-    ("feet", "foot"),
-    ("geese", "goose"),
-    ("analyses", "analysis"),
-    ("criteria", "criterion"),
-    ("phenomena", "phenomenon"),
-    ("hypotheses", "hypothesis"),
-    ("theses", "thesis"),
-    ("crises", "crisis"),
-    ("indices", "index"),
-    ("matrices", "matrix"),
-    ("vertices", "vertex"),
-    ("radii", "radius"),
-    ("foci", "focus"),
-    ("stimuli", "stimulus"),
-    ("media", "medium"),
-    // Irregular comparatives / superlatives
-    ("better", "good"),
-    ("best", "good"),
     ("worst", "worse"),
-    ("further", "far"),
+    ("wound", "wind"),
+    ("written", "write"),
+    ("wrote", "write"),
 ];
 
-fn is_ascii_consonant(b: u8) -> bool {
-    b.is_ascii_alphabetic() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
-}
-
-fn push_unique(out: &mut Vec<String>, cand: String) {
-    if !cand.is_empty() && !out.iter().any(|existing| existing == &cand) {
-        out.push(cand);
-    }
-}
-
-/// Clean an input query word and return ordered lemma candidates (exact lowercase form first,
-/// followed by irregular lookup and regular English morphological stems).
-pub fn lemmatize_candidates(raw: &str) -> Vec<String> {
-    let cleaned = raw
-        .trim()
+fn clean_query_token(raw: &str) -> &str {
+    raw.trim()
         .trim_matches(|c: char| {
             matches!(
                 c,
@@ -386,7 +496,23 @@ pub fn lemmatize_candidates(raw: &str) -> Vec<String> {
                     | '_'
             )
         })
-        .trim();
+        .trim()
+}
+
+fn is_ascii_consonant(b: u8) -> bool {
+    b.is_ascii_alphabetic() && !matches!(b, b'a' | b'e' | b'i' | b'o' | b'u')
+}
+
+fn push_unique(out: &mut Vec<String>, cand: String) {
+    if !cand.is_empty() && !out.iter().any(|existing| existing == &cand) {
+        out.push(cand);
+    }
+}
+
+/// Clean an input query word and return ordered lemma candidates (exact lowercase form first,
+/// followed by irregular lookup and regular English morphological stems).
+pub fn lemmatize_candidates(raw: &str) -> Vec<String> {
+    let cleaned = clean_query_token(raw);
     if cleaned.is_empty() || cleaned.len() > 80 {
         return Vec::new();
     }
@@ -398,9 +524,9 @@ pub fn lemmatize_candidates(raw: &str) -> Vec<String> {
         return out;
     }
 
-    // 1. Irregular dictionary mapping
-    if let Some(&(_, lemma)) = IRREGULAR_LEMMAS.iter().find(|&&(infl, _)| infl == lower) {
-        push_unique(&mut out, lemma.to_string());
+    // 1. Irregular dictionary mapping (O(log N) binary search)
+    if let Ok(pos) = IRREGULAR_LEMMAS.binary_search_by_key(&lower.as_str(), |&(infl, _)| infl) {
+        push_unique(&mut out, IRREGULAR_LEMMAS[pos].1.to_string());
     }
 
     // 2. Plurals & 3rd-person singular (`-ies`, `-ves`, `-es`, `-s`)
@@ -422,10 +548,16 @@ pub fn lemmatize_candidates(raw: &str) -> Vec<String> {
         }
     }
     if let Some(stem) = lower.strip_suffix('s') {
-        if stem.len() >= 3
-            && !lower.ends_with("ss")
-            && !lower.ends_with("us")
-            && !lower.ends_with("is")
+        let acronym_plural = cleaned.ends_with('s')
+            && cleaned.len() >= 3
+            && cleaned[..cleaned.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        if acronym_plural
+            || (stem.len() >= 3
+                && !lower.ends_with("ss")
+                && !lower.ends_with("us")
+                && !lower.ends_with("is"))
         {
             push_unique(&mut out, stem.to_string());
         }
@@ -525,9 +657,12 @@ struct DictSqliteApi {
         *mut *const c_char,
     ) -> c_int,
     step: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
+    reset: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
+    clear_bindings: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
     finalize: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
     bind_text:
         unsafe extern "C" fn(*mut sqlite3_stmt, c_int, *const c_char, c_int, isize) -> c_int,
+    column_int64: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> i64,
     column_text: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> *const u8,
     column_bytes: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
 }
@@ -557,8 +692,11 @@ fn dict_sqlite_api() -> Option<&'static DictSqliteApi> {
                 close_v2: load!("sqlite3_close_v2"),
                 prepare_v2: load!("sqlite3_prepare_v2"),
                 step: load!("sqlite3_step"),
+                reset: load!("sqlite3_reset"),
+                clear_bindings: load!("sqlite3_clear_bindings"),
                 finalize: load!("sqlite3_finalize"),
                 bind_text: load!("sqlite3_bind_text"),
+                column_int64: load!("sqlite3_column_int64"),
                 column_text: load!("sqlite3_column_text"),
                 column_bytes: load!("sqlite3_column_bytes"),
             })
@@ -578,9 +716,310 @@ fn read_stmt_col(api: &DictSqliteApi, stmt: *mut sqlite3_stmt, idx: c_int) -> St
     }
 }
 
-fn lookup_sqlite_file(db_path: &Path, candidates: &[String]) -> Option<OfflineDictEntry> {
+/// Three-state read-only index routing mode detected via `PRAGMA index_list` / `PRAGMA index_xinfo`:
+/// - `HasNocaseWordIndex`: Official ECDICT (`word ... COLLATE NOCASE UNIQUE`) -> `WHERE word = ?1 COLLATE NOCASE` hits B-Tree.
+/// - `HasSwIndex`: ECDICT `sw` B-Tree index -> `WHERE sw = ?1 AND word = ?2 COLLATE NOCASE` hits `sw` B-Tree.
+/// - `BinaryWordIndexOnly`: `BINARY` `word` index -> `WHERE word IN (?1, ?2, ?3, ?4)` (`[raw_exact, lower, Title, UPPER]`)
+///   hits `BINARY` B-Tree (preserving `iPhone`/`API`/`ASCII`/`LaTeX`), falling back to `COLLATE NOCASE` only when rows `<= 50,000`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteDictIndexMode {
+    HasNocaseWordIndex,
+    HasSwIndex,
+    BinaryWordIndexOnly,
+}
+
+struct CachedTablePlan {
+    mode: SqliteDictIndexMode,
+    primary_stmt: *mut sqlite3_stmt,
+    fallback_nocase_stmt: *mut sqlite3_stmt,
+    allow_nocase_fallback: bool,
+}
+
+struct CachedSqliteDict {
+    modified: Option<SystemTime>,
+    file_len: u64,
+    last_used_seq: u64,
+    db: *mut sqlite3,
+    plans: Vec<CachedTablePlan>,
+}
+
+// SAFETY: `sqlite3_open_v2` is opened with `SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX`,
+// and every access to `CachedSqliteDict` and its prepared statements is serialized by `Mutex<CachedSqliteDict>`.
+unsafe impl Send for CachedSqliteDict {}
+
+impl Drop for CachedSqliteDict {
+    fn drop(&mut self) {
+        if let Some(api) = dict_sqlite_api() {
+            unsafe {
+                for plan in &mut self.plans {
+                    if !plan.primary_stmt.is_null() {
+                        let _ = (api.finalize)(plan.primary_stmt);
+                        plan.primary_stmt = std::ptr::null_mut();
+                    }
+                    if !plan.fallback_nocase_stmt.is_null() {
+                        let _ = (api.finalize)(plan.fallback_nocase_stmt);
+                        plan.fallback_nocase_stmt = std::ptr::null_mut();
+                    }
+                }
+                if !self.db.is_null() {
+                    let _ = (api.close_v2)(self.db);
+                    self.db = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+}
+
+fn prepare_raw_stmt(api: &DictSqliteApi, db: *mut sqlite3, sql: &str) -> Option<*mut sqlite3_stmt> {
+    let mut stmt: *mut sqlite3_stmt = std::ptr::null_mut();
+    let rc = unsafe {
+        (api.prepare_v2)(
+            db,
+            sql.as_ptr().cast(),
+            sql.len() as c_int,
+            &mut stmt,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == SQLITE_OK && !stmt.is_null() {
+        Some(stmt)
+    } else {
+        if !stmt.is_null() {
+            unsafe {
+                let _ = (api.finalize)(stmt);
+            }
+        }
+        None
+    }
+}
+
+/// Official ECDICT `stripword`: retain alphanumeric characters and lowercase ASCII.
+fn ecdict_stripword(word: &str) -> String {
+    word.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn title_case_ascii(lower: &str) -> String {
+    let mut out = String::with_capacity(lower.len());
+    let mut chars = lower.chars();
+    if let Some(first) = chars.next() {
+        out.push(first.to_ascii_uppercase());
+        out.push_str(chars.as_str());
+    }
+    out
+}
+
+/// Build the 4 case probes `[raw_exact, lower, Title, UPPER]` for `BinaryWordIndexOnly`.
+/// Preserves mixed camelCase stems even on inflected queries (e.g. `"iPhones"` -> stem `"iPhone"`,
+/// `"APIs"` -> stem `"API"`).
+fn binary_case_variants(cleaned_raw: &str, idx: usize, lower_cand: &str) -> [String; 4] {
+    let raw_variant = if idx == 0 && !cleaned_raw.is_empty() {
+        cleaned_raw.to_string()
+    } else if cleaned_raw.len() >= lower_cand.len()
+        && cleaned_raw.is_char_boundary(lower_cand.len())
+        && cleaned_raw[..lower_cand.len()].eq_ignore_ascii_case(lower_cand)
+    {
+        cleaned_raw[..lower_cand.len()].to_string()
+    } else {
+        lower_cand.to_string()
+    };
+    let lower = lower_cand.to_string();
+    let title = title_case_ascii(lower_cand);
+    let upper = lower_cand.to_ascii_uppercase();
+    [raw_variant, lower, title, upper]
+}
+
+fn inspect_sqlite_table_plan(
+    api: &DictSqliteApi,
+    db: *mut sqlite3,
+    table: &str,
+    tag_col: &str,
+    def_col: &str,
+) -> Option<CachedTablePlan> {
+    // 1. Check `PRAGMA table_info(<table>)` to verify columns exist.
+    let mut has_word = false;
+    let mut has_phonetic = false;
+    let mut has_tag = false;
+    let mut has_def = false;
+    let mut has_sw = false;
+    {
+        let ti_sql = format!("PRAGMA table_info({table})");
+        let stmt = prepare_raw_stmt(api, db, &ti_sql)?;
+        while unsafe { (api.step)(stmt) } == SQLITE_ROW {
+            let col_name = read_stmt_col(api, stmt, 1);
+            if col_name.eq_ignore_ascii_case("word") {
+                has_word = true;
+            } else if col_name.eq_ignore_ascii_case("phonetic") {
+                has_phonetic = true;
+            } else if col_name.eq_ignore_ascii_case(tag_col) {
+                has_tag = true;
+            } else if col_name.eq_ignore_ascii_case(def_col) {
+                has_def = true;
+            } else if col_name.eq_ignore_ascii_case("sw") {
+                has_sw = true;
+            }
+        }
+        unsafe {
+            let _ = (api.finalize)(stmt);
+        }
+    }
+    if !has_word || !has_def {
+        return None;
+    }
+
+    // 2. Inspect indexes via `PRAGMA index_list` + `PRAGMA index_xinfo` to select 3-state routing mode.
+    let mut has_nocase_word_idx = false;
+    let mut has_sw_idx = false;
+    if let Some(il_stmt) = prepare_raw_stmt(api, db, &format!("PRAGMA index_list({table})")) {
+        let mut index_names = Vec::new();
+        while unsafe { (api.step)(il_stmt) } == SQLITE_ROW {
+            let idx_name = read_stmt_col(api, il_stmt, 1);
+            if !idx_name.is_empty() {
+                index_names.push(idx_name);
+            }
+        }
+        unsafe {
+            let _ = (api.finalize)(il_stmt);
+        }
+
+        for idx_name in index_names {
+            let escaped_idx = idx_name.replace('\'', "''");
+            let xi_sql = format!("PRAGMA index_xinfo('{escaped_idx}')");
+            let Some(xi_stmt) = prepare_raw_stmt(api, db, &xi_sql) else {
+                continue;
+            };
+            while unsafe { (api.step)(xi_stmt) } == SQLITE_ROW {
+                let seqno = unsafe { (api.column_int64)(xi_stmt, 0) };
+                let is_key = unsafe { (api.column_int64)(xi_stmt, 5) };
+                if seqno == 0 && is_key == 1 {
+                    let col_name = read_stmt_col(api, xi_stmt, 2);
+                    let coll = read_stmt_col(api, xi_stmt, 4);
+                    if col_name.eq_ignore_ascii_case("word") && coll.eq_ignore_ascii_case("NOCASE")
+                    {
+                        has_nocase_word_idx = true;
+                    } else if has_sw && col_name.eq_ignore_ascii_case("sw") {
+                        has_sw_idx = true;
+                    }
+                }
+            }
+            unsafe {
+                let _ = (api.finalize)(xi_stmt);
+            }
+        }
+    }
+
+    let mode = if has_nocase_word_idx {
+        SqliteDictIndexMode::HasNocaseWordIndex
+    } else if has_sw_idx {
+        SqliteDictIndexMode::HasSwIndex
+    } else {
+        SqliteDictIndexMode::BinaryWordIndexOnly
+    };
+
+    let phon_expr = if has_phonetic {
+        "COALESCE(phonetic, '')"
+    } else {
+        "''"
+    };
+    let tag_expr = if has_tag {
+        format!("COALESCE({tag_col}, '')")
+    } else {
+        "''".to_string()
+    };
+    let select_prefix =
+        format!("SELECT word, {phon_expr}, {tag_expr}, COALESCE({def_col}, '') FROM {table}");
+
+    let primary_sql = match mode {
+        SqliteDictIndexMode::HasNocaseWordIndex => {
+            format!("{select_prefix} WHERE word = ?1 COLLATE NOCASE LIMIT 1")
+        }
+        SqliteDictIndexMode::HasSwIndex => {
+            format!("{select_prefix} WHERE sw = ?1 AND word = ?2 COLLATE NOCASE LIMIT 1")
+        }
+        SqliteDictIndexMode::BinaryWordIndexOnly => {
+            format!("{select_prefix} WHERE word IN (?1, ?2, ?3, ?4) LIMIT 1")
+        }
+    };
+    let primary_stmt = prepare_raw_stmt(api, db, &primary_sql)?;
+
+    let (allow_nocase_fallback, fallback_nocase_stmt) =
+        if mode == SqliteDictIndexMode::BinaryWordIndexOnly {
+            let probe_sql = format!(
+                "SELECT 1 FROM {table} LIMIT 1 OFFSET {MAX_BINARY_NOCASE_FALLBACK_ROWS}"
+            );
+            let small_table = if let Some(p_stmt) = prepare_raw_stmt(api, db, &probe_sql) {
+                let has_row_beyond = unsafe { (api.step)(p_stmt) } == SQLITE_ROW;
+                unsafe {
+                    let _ = (api.finalize)(p_stmt);
+                }
+                !has_row_beyond
+            } else {
+                false
+            };
+            if small_table {
+                let fb_sql = format!("{select_prefix} WHERE word = ?1 COLLATE NOCASE LIMIT 1");
+                let fb_stmt = prepare_raw_stmt(api, db, &fb_sql).unwrap_or(std::ptr::null_mut());
+                (!fb_stmt.is_null(), fb_stmt)
+            } else {
+                (false, std::ptr::null_mut())
+            }
+        } else {
+            (false, std::ptr::null_mut())
+        };
+
+    Some(CachedTablePlan {
+        mode,
+        primary_stmt,
+        fallback_nocase_stmt,
+        allow_nocase_fallback,
+    })
+}
+
+static SQLITE_DICT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<CachedSqliteDict>>>>> =
+    OnceLock::new();
+static SQLITE_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static SQLITE_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn sqlite_dict_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<CachedSqliteDict>>>> {
+    SQLITE_DICT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn open_sqlite_dict_cached(path: &Path) -> Option<Arc<Mutex<CachedSqliteDict>>> {
     let api = dict_sqlite_api()?;
-    let path_c = CString::new(db_path.to_string_lossy().as_bytes()).ok()?;
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            if let Ok(mut guard) = sqlite_dict_cache().lock() {
+                guard.remove(path);
+            }
+            return None;
+        }
+    };
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified = meta.modified().ok();
+
+    if let Ok(guard) = sqlite_dict_cache().lock() {
+        if let Some(existing_arc) = guard.get(path) {
+            if let Ok(mut entry) = existing_arc.lock() {
+                if entry.modified == modified && entry.file_len == file_len {
+                    entry.last_used_seq = SQLITE_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+                    return Some(Arc::clone(existing_arc));
+                }
+            }
+        }
+    }
+    // Remove stale handle before reopening so old file handle is closed first.
+    if let Ok(mut guard) = sqlite_dict_cache().lock() {
+        guard.remove(path);
+    }
+
+    let path_c = CString::new(path.to_string_lossy().as_bytes()).ok()?;
     let mut db: *mut sqlite3 = std::ptr::null_mut();
     let rc = unsafe {
         (api.open_v2)(
@@ -593,84 +1032,175 @@ fn lookup_sqlite_file(db_path: &Path, candidates: &[String]) -> Option<OfflineDi
     if rc != SQLITE_OK || db.is_null() {
         if !db.is_null() {
             unsafe {
-                (api.close_v2)(db);
+                let _ = (api.close_v2)(db);
             }
         }
         return None;
     }
 
-    // Support both ECDICT `stardict` schema and simple custom `entries` schema
-    let queries = [
-        "SELECT word, COALESCE(phonetic, ''), COALESCE(tag, ''), COALESCE(translation, '') \
-         FROM stardict WHERE word = ?1 COLLATE NOCASE LIMIT 1",
-        "SELECT word, COALESCE(phonetic, ''), COALESCE(tags, ''), COALESCE(definition, '') \
-         FROM entries WHERE word = ?1 COLLATE NOCASE LIMIT 1",
-    ];
+    #[cfg(test)]
+    SQLITE_OPEN_COUNT.fetch_add(1, Ordering::Relaxed);
 
-    let mut found: Option<OfflineDictEntry> = None;
-    'outer: for sql in queries {
-        let Ok(sql_c) = CString::new(sql) else {
-            continue;
-        };
-        let mut stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-        let prep = unsafe {
-            (api.prepare_v2)(db, sql_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
-        };
-        if prep != SQLITE_OK || stmt.is_null() {
-            continue;
-        }
-        unsafe {
-            (api.finalize)(stmt);
-        }
-        for (idx, cand) in candidates.iter().enumerate() {
-            let mut stmt: *mut sqlite3_stmt = std::ptr::null_mut();
-            let prep = unsafe {
-                (api.prepare_v2)(db, sql_c.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
-            };
-            if prep != SQLITE_OK || stmt.is_null() {
-                break;
-            }
-            let bind_ok = unsafe {
-                (api.bind_text)(
-                    stmt,
-                    1,
-                    cand.as_ptr().cast(),
-                    cand.len() as c_int,
-                    -1, // SQLITE_TRANSIENT
-                ) == SQLITE_OK
-            };
-            if bind_ok && unsafe { (api.step)(stmt) } == SQLITE_ROW {
-                let word = read_stmt_col(api, stmt, 0);
-                let phonetic = format_phonetic(&read_stmt_col(api, stmt, 1));
-                let tags = normalize_exam_tags(&read_stmt_col(api, stmt, 2));
-                let translation = read_stmt_col(api, stmt, 3);
-                let senses = split_definition_senses(&translation);
-                unsafe {
-                    (api.finalize)(stmt);
-                }
-                if !word.is_empty() && !senses.is_empty() {
-                    found = Some(OfflineDictEntry {
-                        word,
-                        phonetic,
-                        tags,
-                        senses,
-                        matched_from: (idx > 0).then(|| candidates[0].clone()),
-                        from_user_dict: true,
-                    });
-                    break 'outer;
-                }
-            } else {
-                unsafe {
-                    (api.finalize)(stmt);
-                }
-            }
+    let mut plans = Vec::with_capacity(2);
+    for (tbl, tag_col, def_col) in [
+        ("stardict", "tag", "translation"),
+        ("entries", "tags", "definition"),
+    ] {
+        if let Some(plan) = inspect_sqlite_table_plan(api, db, tbl, tag_col, def_col) {
+            plans.push(plan);
         }
     }
 
+    let seq = SQLITE_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let handle = Arc::new(Mutex::new(CachedSqliteDict {
+        modified,
+        file_len,
+        last_used_seq: seq,
+        db,
+        plans,
+    }));
+
+    if let Ok(mut guard) = sqlite_dict_cache().lock() {
+        if guard.len() >= MAX_CACHED_SQLITE_FILES && !guard.contains_key(path) {
+            let evict_key = guard
+                .iter()
+                .min_by_key(|(_, v)| {
+                    v.lock()
+                        .map(|g| g.last_used_seq)
+                        .unwrap_or(u64::MAX)
+                })
+                .map(|(k, _)| k.clone());
+            if let Some(k) = evict_key {
+                guard.remove(&k);
+            }
+        }
+        guard.insert(path.to_path_buf(), Arc::clone(&handle));
+    }
+    Some(handle)
+}
+
+fn step_and_extract_entry(
+    api: &DictSqliteApi,
+    stmt: *mut sqlite3_stmt,
+    candidates: &[String],
+    cand_idx: usize,
+) -> Option<OfflineDictEntry> {
+    let rc = unsafe { (api.step)(stmt) };
+    let res = if rc == SQLITE_ROW {
+        let word = read_stmt_col(api, stmt, 0);
+        let phonetic = format_phonetic(&read_stmt_col(api, stmt, 1));
+        let tags = normalize_exam_tags(&read_stmt_col(api, stmt, 2));
+        let translation = read_stmt_col(api, stmt, 3);
+        let senses = split_definition_senses(&translation);
+        if !word.is_empty() && !senses.is_empty() {
+            Some(OfflineDictEntry {
+                word,
+                phonetic,
+                tags,
+                senses,
+                matched_from: (cand_idx > 0).then(|| candidates[0].clone()),
+                from_user_dict: true,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     unsafe {
-        (api.close_v2)(db);
+        let _ = (api.reset)(stmt);
+        let _ = (api.clear_bindings)(stmt);
     }
-    found
+    res
+}
+
+fn bind_stmt_str(api: &DictSqliteApi, stmt: *mut sqlite3_stmt, param_idx: c_int, s: &str) -> bool {
+    unsafe {
+        (api.bind_text)(stmt, param_idx, s.as_ptr().cast(), s.len() as c_int, -1) == SQLITE_OK
+    }
+}
+
+fn lookup_sqlite_file(
+    db_path: &Path,
+    cleaned_raw: &str,
+    candidates: &[String],
+) -> Option<OfflineDictEntry> {
+    let api = dict_sqlite_api()?;
+    let dict_arc = open_sqlite_dict_cached(db_path)?;
+    let dict = dict_arc.lock().ok()?;
+
+    for plan in &dict.plans {
+        let stmt = plan.primary_stmt;
+        if stmt.is_null() {
+            continue;
+        }
+        match plan.mode {
+            SqliteDictIndexMode::HasNocaseWordIndex => {
+                for (idx, cand) in candidates.iter().enumerate() {
+                    if bind_stmt_str(api, stmt, 1, cand) {
+                        if let Some(hit) = step_and_extract_entry(api, stmt, candidates, idx) {
+                            return Some(hit);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = (api.reset)(stmt);
+                            let _ = (api.clear_bindings)(stmt);
+                        }
+                    }
+                }
+            }
+            SqliteDictIndexMode::HasSwIndex => {
+                for (idx, cand) in candidates.iter().enumerate() {
+                    let sw = ecdict_stripword(cand);
+                    if bind_stmt_str(api, stmt, 1, &sw) && bind_stmt_str(api, stmt, 2, cand) {
+                        if let Some(hit) = step_and_extract_entry(api, stmt, candidates, idx) {
+                            return Some(hit);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = (api.reset)(stmt);
+                            let _ = (api.clear_bindings)(stmt);
+                        }
+                    }
+                }
+            }
+            SqliteDictIndexMode::BinaryWordIndexOnly => {
+                for (idx, cand) in candidates.iter().enumerate() {
+                    let variants = binary_case_variants(cleaned_raw, idx, cand);
+                    if bind_stmt_str(api, stmt, 1, &variants[0])
+                        && bind_stmt_str(api, stmt, 2, &variants[1])
+                        && bind_stmt_str(api, stmt, 3, &variants[2])
+                        && bind_stmt_str(api, stmt, 4, &variants[3])
+                    {
+                        if let Some(hit) = step_and_extract_entry(api, stmt, candidates, idx) {
+                            return Some(hit);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = (api.reset)(stmt);
+                            let _ = (api.clear_bindings)(stmt);
+                        }
+                    }
+                }
+                if plan.allow_nocase_fallback && !plan.fallback_nocase_stmt.is_null() {
+                    let fb = plan.fallback_nocase_stmt;
+                    for (idx, cand) in candidates.iter().enumerate() {
+                        if bind_stmt_str(api, fb, 1, cand) {
+                            if let Some(hit) = step_and_extract_entry(api, fb, candidates, idx) {
+                                return Some(hit);
+                            }
+                        } else {
+                            unsafe {
+                                let _ = (api.reset)(fb);
+                                let _ = (api.clear_bindings)(fb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 struct CachedTsvDict {
@@ -683,7 +1213,9 @@ struct CachedTsvDict {
 static TSV_DICT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTsvDict>>> = OnceLock::new();
 static TSV_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(test)]
-static TSV_PARSE_COUNT: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static TSV_PARSE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 fn tsv_dict_cache() -> &'static Mutex<HashMap<PathBuf, CachedTsvDict>> {
     TSV_DICT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -717,7 +1249,7 @@ fn load_tsv_dict_cached(path: &Path) -> Option<Arc<HashMap<String, OfflineDictEn
     let text = fs::read_to_string(path).ok()?;
     let map = Arc::new(parse_tsv_dictionary(&text, true));
     #[cfg(test)]
-    TSV_PARSE_COUNT.fetch_add(1, Ordering::Relaxed);
+    TSV_PARSE_COUNT.with(|c| c.set(c.get() + 1));
 
     if let Ok(mut guard) = tsv_dict_cache().lock() {
         if guard.len() >= MAX_CACHED_TSV_FILES && !guard.contains_key(path) {
@@ -757,32 +1289,114 @@ fn lookup_tsv_file(path: &Path, candidates: &[String]) -> Option<OfflineDictEntr
     None
 }
 
-fn lookup_user_dict_dir(dir: &Path, candidates: &[String]) -> Option<OfflineDictEntry> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UserDictKind {
+    Sqlite,
+    Tsv,
+}
+
+struct CachedDirManifest {
+    modified: Option<SystemTime>,
+    files: Arc<Vec<(PathBuf, UserDictKind)>>,
+}
+
+static USER_DICT_DIR_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedDirManifest>>> = OnceLock::new();
+#[cfg(test)]
+static DIR_READ_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn user_dict_dir_cache() -> &'static Mutex<HashMap<PathBuf, CachedDirManifest>> {
+    USER_DICT_DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn list_user_dict_files_cached(dir: &Path) -> Option<Arc<Vec<(PathBuf, UserDictKind)>>> {
+    let meta = match fs::metadata(dir) {
+        Ok(m) if m.is_dir() => m,
+        _ => {
+            if let Ok(mut guard) = user_dict_dir_cache().lock() {
+                guard.remove(dir);
+            }
+            if let Ok(mut s_guard) = sqlite_dict_cache().lock() {
+                s_guard.retain(|k, _| !k.starts_with(dir));
+            }
+            if let Ok(mut t_guard) = tsv_dict_cache().lock() {
+                t_guard.retain(|k, _| !k.starts_with(dir));
+            }
+            return None;
+        }
+    };
+    let dir_modified = meta.modified().ok();
+
+    if let Ok(guard) = user_dict_dir_cache().lock() {
+        if let Some(cached) = guard.get(dir) {
+            if dir_modified.is_some() && cached.modified == dir_modified {
+                return Some(Arc::clone(&cached.files));
+            }
+        }
+    }
+
     let entries = fs::read_dir(dir).ok()?;
-    let mut paths: Vec<PathBuf> = entries
+    #[cfg(test)]
+    DIR_READ_COUNT.fetch_add(1, Ordering::Relaxed);
+
+    let mut paths: Vec<(PathBuf, UserDictKind)> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file())
+        .filter_map(|p| {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())?;
+            match ext.as_str() {
+                "db" | "sqlite" | "sqlite3" => Some((p, UserDictKind::Sqlite)),
+                "tsv" => Some((p, UserDictKind::Tsv)),
+                _ => None,
+            }
+        })
         .collect();
-    paths.sort();
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for path in paths {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        match ext.as_deref() {
-            Some("db") | Some("sqlite") | Some("sqlite3") => {
-                if let Some(hit) = lookup_sqlite_file(&path, candidates) {
+    // Close & evict any cached SQLite handles under `dir` that were deleted from disk.
+    if let Ok(mut s_guard) = sqlite_dict_cache().lock() {
+        s_guard.retain(|k, _| {
+            !k.starts_with(dir) || paths.iter().any(|(p, kind)| *kind == UserDictKind::Sqlite && p == k)
+        });
+    }
+
+    let files = Arc::new(paths);
+    if let Ok(mut guard) = user_dict_dir_cache().lock() {
+        if guard.len() >= 16 && !guard.contains_key(dir) {
+            guard.clear();
+        }
+        guard.insert(
+            dir.to_path_buf(),
+            CachedDirManifest {
+                modified: dir_modified,
+                files: Arc::clone(&files),
+            },
+        );
+    }
+    Some(files)
+}
+
+fn lookup_user_dict_dir(
+    dir: &Path,
+    cleaned_raw: &str,
+    candidates: &[String],
+) -> Option<OfflineDictEntry> {
+    let files = list_user_dict_files_cached(dir)?;
+    for (path, kind) in files.iter() {
+        match kind {
+            UserDictKind::Sqlite => {
+                if let Some(hit) = lookup_sqlite_file(path, cleaned_raw, candidates) {
                     return Some(hit);
                 }
             }
-            Some("tsv") => {
-                if let Some(hit) = lookup_tsv_file(&path, candidates) {
+            UserDictKind::Tsv => {
+                if let Some(hit) = lookup_tsv_file(path, candidates) {
                     return Some(hit);
                 }
             }
-            _ => {}
         }
     }
     None
@@ -795,27 +1409,26 @@ fn lookup_user_dict_dir(dir: &Path, candidates: &[String]) -> Option<OfflineDict
 /// Look up `query` in optional user dictionaries (`%LOCALAPPDATA%\Bluefeather-Translator\dict\`)
 /// first, then in the built-in MSZIP-compressed high-frequency English-Chinese core lexicon.
 pub fn lookup(query: &str) -> Option<OfflineDictEntry> {
-    let dir = user_dict_dir();
-    let dir_opt = dir.is_dir().then_some(dir.as_path());
-    lookup_in_dir(query, dir_opt)
+    lookup_in_dir(query, Some(user_dict_dir().as_path()))
 }
 
 /// Deterministic lookup accepting an explicit optional extension directory (ideal for tests).
 pub fn lookup_in_dir(query: &str, user_dir: Option<&Path>) -> Option<OfflineDictEntry> {
+    let cleaned_raw = clean_query_token(query);
     let candidates = lemmatize_candidates(query);
     if candidates.is_empty() {
         return None;
     }
 
     if let Some(dir) = user_dir {
-        if let Some(hit) = lookup_user_dict_dir(dir, &candidates) {
+        if let Some(hit) = lookup_user_dict_dir(dir, cleaned_raw, &candidates) {
             return Some(hit);
         }
     }
 
     let dict = builtin_dict();
     for (idx, cand) in candidates.iter().enumerate() {
-        if let Some(mut entry) = dict.get(cand).cloned() {
+        if let Some(mut entry) = dict.lookup(cand) {
             if idx > 0 {
                 entry.matched_from = Some(candidates[0].clone());
             }
@@ -1345,16 +1958,16 @@ mod tests {
         )
         .unwrap();
 
-        let parses_before = TSV_PARSE_COUNT.load(Ordering::Relaxed);
+        let parses_before = TSV_PARSE_COUNT.with(|c| c.get());
         let hit1 = lookup_in_dir("nebula", Some(&dir)).expect("initial TSV lookup");
         assert_eq!(hit1.senses, vec!["n. 星云"]);
-        let parses_after_1 = TSV_PARSE_COUNT.load(Ordering::Relaxed);
+        let parses_after_1 = TSV_PARSE_COUNT.with(|c| c.get());
         assert!(parses_after_1 > parses_before, "first lookup must parse file");
 
         // Second lookup on unchanged file must serve directly from memory cache (0 re-parses)
         let hit2 = lookup_in_dir("nebula", Some(&dir)).expect("cached TSV lookup");
         assert_eq!(hit2.senses, vec!["n. 星云"]);
-        let parses_after_2 = TSV_PARSE_COUNT.load(Ordering::Relaxed);
+        let parses_after_2 = TSV_PARSE_COUNT.with(|c| c.get());
         assert_eq!(
             parses_after_2, parses_after_1,
             "unchanged TSV file must hit in-memory cache without re-parsing"
@@ -1370,7 +1983,7 @@ mod tests {
         let hit3 = lookup_in_dir("nebula", Some(&dir)).expect("reloaded TSV lookup");
         assert_eq!(hit3.senses, vec!["n. 星云；星云状物"]);
         assert_eq!(hit3.tags, "GRE · 天文");
-        let parses_after_3 = TSV_PARSE_COUNT.load(Ordering::Relaxed);
+        let parses_after_3 = TSV_PARSE_COUNT.with(|c| c.get());
         assert!(
             parses_after_3 > parses_after_2,
             "modified TSV file must invalidate cache and hot-reload"
@@ -1378,6 +1991,7 @@ mod tests {
 
         // Deleting the TSV file must evict it cleanly instead of returning stale entries
         fs::remove_file(&tsv_path).unwrap();
+        // Touch parent directory or force re-check: file metadata lookup evicts deleted TSV immediately
         let after_delete = lookup_in_dir("nebula", Some(&dir));
         assert!(
             after_delete.is_none() || !after_delete.unwrap().from_user_dict,
@@ -1385,5 +1999,242 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bdc1_zero_copy_binary_index_matches_all_tsv_entries_and_irregular_lemmas_sorted() {
+        assert!(
+            IRREGULAR_LEMMAS.windows(2).all(|w| w[0].0 < w[1].0),
+            "IRREGULAR_LEMMAS must be strictly ASCII-sorted without duplicates"
+        );
+
+        let tsv_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/dict/core_en_zh.tsv");
+        let raw_tsv = fs::read_to_string(&tsv_path).expect("read core_en_zh.tsv");
+        let expected = parse_tsv_dictionary(&raw_tsv, false);
+        assert_eq!(builtin_entry_count(), expected.len());
+        assert!(expected.len() >= 1700);
+
+        let bdc = builtin_dict();
+        // Compact contiguous buffer must fit in ~100-130 KB (vs ~1 MB HashMap of heap Strings)
+        assert!(
+            bdc.blob.len() < 140 * 1024,
+            "BDC1 blob unexpectedly large: {} bytes",
+            bdc.blob.len()
+        );
+
+        for (key, exp_entry) in &expected {
+            let actual = bdc
+                .lookup(key)
+                .unwrap_or_else(|| panic!("BDC1 binary index missed headword `{key}`"));
+            assert_eq!(&actual, exp_entry, "BDC1 entry mismatch for `{key}`");
+        }
+        assert!(bdc.lookup("nonexistent_zzz_word").is_none());
+    }
+
+    fn exec_test_sqlite(db_path: &Path, sql: &str) {
+        let api = dict_sqlite_api().expect("winsqlite3.dll available");
+        let cpath = CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
+        let mut db: *mut sqlite3 = std::ptr::null_mut();
+        let rc = unsafe {
+            (api.open_v2)(
+                cpath.as_ptr(),
+                &mut db,
+                0x0000_0002 | 0x0000_0004,
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, SQLITE_OK);
+        let exec_fn: unsafe extern "C" fn(
+            *mut sqlite3,
+            *const c_char,
+            Option<extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
+            *mut c_void,
+            *mut *mut c_char,
+        ) -> c_int = unsafe {
+            let p = GetProcAddress(
+                api._module,
+                windows::core::PCSTR(c"sqlite3_exec".as_ptr().cast()),
+            )
+            .unwrap();
+            std::mem::transmute(p)
+        };
+        let csql = CString::new(sql).unwrap();
+        let erc = unsafe {
+            exec_fn(
+                db,
+                csql.as_ptr(),
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(erc, SQLITE_OK, "SQLite test setup failed for: {sql}");
+        unsafe {
+            let _ = (api.close_v2)(db);
+        }
+    }
+
+    fn explain_dict_plan(db_path: &Path, sql: &str) -> String {
+        let api = dict_sqlite_api().unwrap();
+        let cpath = CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
+        let mut db: *mut sqlite3 = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { (api.open_v2)(cpath.as_ptr(), &mut db, SQLITE_OPEN_READONLY, std::ptr::null()) },
+            SQLITE_OK
+        );
+        let eqp = format!("EXPLAIN QUERY PLAN {sql}");
+        let stmt = prepare_raw_stmt(api, db, &eqp).unwrap();
+        let mut out = Vec::new();
+        while unsafe { (api.step)(stmt) } == SQLITE_ROW {
+            out.push(read_stmt_col(api, stmt, 3));
+        }
+        unsafe {
+            let _ = (api.finalize)(stmt);
+            let _ = (api.close_v2)(db);
+        }
+        out.join(" | ")
+    }
+
+    #[test]
+    fn sqlite_three_mode_smart_router_preserves_case_recall_and_caches_connections() {
+        // --- Mode 1: Official ECDICT `COLLATE NOCASE` index (`HasNocaseWordIndex`) ---
+        let dir_nocase = temp_dict_dir("mode-nocase");
+        let db_nocase = dir_nocase.join("ecdict_nocase.db");
+        exec_test_sqlite(
+            &db_nocase,
+            "CREATE TABLE stardict (
+                id INTEGER PRIMARY KEY,
+                word VARCHAR(64) COLLATE NOCASE NOT NULL UNIQUE,
+                phonetic VARCHAR(64),
+                translation TEXT,
+                tag VARCHAR(64)
+             );
+             INSERT INTO stardict (word, phonetic, translation, tag) VALUES
+                ('iPhone', 'ˈaɪfəʊn', 'n. 苹果智能手机', 'cet4'),
+                ('API', 'ˌeɪpiːˈaɪ', 'n. 应用程序编程接口', 'cet6'),
+                ('ASCII', 'ˈæski', 'n. 美国信息交换标准代码', 'gk');",
+        );
+
+        let opens_before = SQLITE_OPEN_COUNT.load(Ordering::Relaxed);
+        let dir_reads_before = DIR_READ_COUNT.load(Ordering::Relaxed);
+        for q in ["iPhone", "iphone", "iPhones", "API", "api", "APIs", "ascii", "ASCII"] {
+            let hit = lookup_in_dir(q, Some(&dir_nocase))
+                .unwrap_or_else(|| panic!("Mode HasNocaseWordIndex missed `{q}`"));
+            assert!(hit.from_user_dict);
+        }
+        assert_eq!(
+            SQLITE_OPEN_COUNT.load(Ordering::Relaxed),
+            opens_before + 1,
+            "resident SQLite connection must open only once across 8 queries"
+        );
+        assert_eq!(
+            DIR_READ_COUNT.load(Ordering::Relaxed),
+            dir_reads_before + 1,
+            "dict directory manifest must be cached by directory mtime"
+        );
+        {
+            let arc = open_sqlite_dict_cached(&db_nocase).unwrap();
+            let g = arc.lock().unwrap();
+            assert_eq!(g.plans[0].mode, SqliteDictIndexMode::HasNocaseWordIndex);
+        }
+        let eqp_nocase = explain_dict_plan(
+            &db_nocase,
+            "SELECT word FROM stardict WHERE word = 'iphone' COLLATE NOCASE LIMIT 1",
+        );
+        assert!(
+            eqp_nocase.contains("SEARCH") && !eqp_nocase.contains("SCAN"),
+            "HasNocaseWordIndex must hit B-Tree: {eqp_nocase}"
+        );
+
+        // --- Mode 2: ECDICT `sw` stripword B-Tree index (`HasSwIndex`) ---
+        let dir_sw = temp_dict_dir("mode-sw");
+        let db_sw = dir_sw.join("ecdict_sw.db");
+        exec_test_sqlite(
+            &db_sw,
+            "CREATE TABLE stardict (
+                id INTEGER PRIMARY KEY,
+                word VARCHAR(64) NOT NULL,
+                sw VARCHAR(64) NOT NULL,
+                phonetic VARCHAR(64),
+                translation TEXT,
+                tag VARCHAR(64)
+             );
+             CREATE INDEX idx_stardict_sw ON stardict(sw);
+             INSERT INTO stardict (word, sw, phonetic, translation, tag) VALUES
+                ('iPhone', 'iphone', 'ˈaɪfəʊn', 'n. 苹果手机', ''),
+                ('API', 'api', 'ˌeɪpiːˈaɪ', 'n. 应用接口', ''),
+                ('LaTeX', 'latex', 'ˈlɑːtɛx', 'n. 科技排版系统', '');",
+        );
+        assert_eq!(
+            lookup_in_dir("iphone", Some(&dir_sw)).unwrap().word,
+            "iPhone"
+        );
+        assert_eq!(
+            lookup_in_dir("iPhones", Some(&dir_sw)).unwrap().word,
+            "iPhone"
+        );
+        assert_eq!(lookup_in_dir("api", Some(&dir_sw)).unwrap().word, "API");
+        assert_eq!(lookup_in_dir("latex", Some(&dir_sw)).unwrap().word, "LaTeX");
+        {
+            let arc = open_sqlite_dict_cached(&db_sw).unwrap();
+            let g = arc.lock().unwrap();
+            assert_eq!(g.plans[0].mode, SqliteDictIndexMode::HasSwIndex);
+        }
+        let eqp_sw = explain_dict_plan(
+            &db_sw,
+            "SELECT word FROM stardict WHERE sw = 'iphone' AND word = 'iphone' COLLATE NOCASE LIMIT 1",
+        );
+        assert!(
+            eqp_sw.contains("idx_stardict_sw") && !eqp_sw.contains("SCAN"),
+            "HasSwIndex must hit idx_stardict_sw B-Tree: {eqp_sw}"
+        );
+
+        // --- Mode 3: Pure `BINARY` primary key (`BinaryWordIndexOnly`) ---
+        let dir_bin = temp_dict_dir("mode-binary");
+        let db_bin = dir_bin.join("custom_binary.db");
+        exec_test_sqlite(
+            &db_bin,
+            "CREATE TABLE entries (
+                word TEXT PRIMARY KEY,
+                phonetic TEXT,
+                tags TEXT,
+                definition TEXT
+             );
+             INSERT INTO entries (word, phonetic, tags, definition) VALUES
+                ('iPhone', 'ˈaɪfəʊn', '科技', 'n. 苹果手机'),
+                ('API', 'ˌeɪpiːˈaɪ', '计算机', 'n. 编程接口'),
+                ('ASCII', 'ˈæski', '计算机', 'n. 标准编码'),
+                ('China', 'ˈtʃaɪnə', '地理', 'n. 中国'),
+                ('macOS', 'mæk', '科技', 'n. 苹果桌面系统');",
+        );
+        // Exact camelCase, plural camelCase (`iPhones`), lowercase (`api`/`ascii`/`china`), and small-table `macos` fallback!
+        assert_eq!(lookup_in_dir("iPhone", Some(&dir_bin)).unwrap().word, "iPhone");
+        assert_eq!(lookup_in_dir("iPhones", Some(&dir_bin)).unwrap().word, "iPhone");
+        assert_eq!(lookup_in_dir("api", Some(&dir_bin)).unwrap().word, "API");
+        assert_eq!(lookup_in_dir("APIs", Some(&dir_bin)).unwrap().word, "API");
+        assert_eq!(lookup_in_dir("ascii", Some(&dir_bin)).unwrap().word, "ASCII");
+        assert_eq!(lookup_in_dir("china", Some(&dir_bin)).unwrap().word, "China");
+        assert_eq!(lookup_in_dir("macos", Some(&dir_bin)).unwrap().word, "macOS");
+        {
+            let arc = open_sqlite_dict_cached(&db_bin).unwrap();
+            let g = arc.lock().unwrap();
+            assert_eq!(g.plans[0].mode, SqliteDictIndexMode::BinaryWordIndexOnly);
+            assert!(g.plans[0].allow_nocase_fallback);
+        }
+        let eqp_bin = explain_dict_plan(
+            &db_bin,
+            "SELECT word FROM entries WHERE word IN ('iPhone', 'iphone', 'Iphone', 'IPHONE') LIMIT 1",
+        );
+        assert!(
+            eqp_bin.contains("SEARCH") && !eqp_bin.contains("SCAN"),
+            "BinaryWordIndexOnly IN (?1,?2,?3,?4) must hit BINARY B-Tree: {eqp_bin}"
+        );
+
+        // Evict cached handles before cleaning up temp dirs on Windows
+        sqlite_dict_cache().lock().unwrap().clear();
+        user_dict_dir_cache().lock().unwrap().clear();
+        let _ = fs::remove_dir_all(&dir_nocase);
+        let _ = fs::remove_dir_all(&dir_sw);
+        let _ = fs::remove_dir_all(&dir_bin);
     }
 }

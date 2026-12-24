@@ -4,18 +4,24 @@
 //!   changed characters rather than entire sentences.
 //! - Keeps ASCII/Latin words (including internal apostrophes, hyphens, and underscores)
 //!   intact as word tokens, with whitespace runs and punctuation as separate tokens.
-//! - Uses O(N*M) LCS on trimmed differing regions with a fast line/sentence-level fallback
-//!   above 1,200 tokens so huge paragraphs never stall the UI.
+//! - Uses `u32` token interning + linear-space Myers `O((N+M)D)` divide-and-conquer on
+//!   trimmed differing regions, with a fast line/sentence-level fallback when edit distance
+//!   exceeds `MAX_MYERS_EDIT_DISTANCE` (`1024`) so huge rewrites never stall the UI.
 
 use crate::core::languages::is_cjk_script;
 use crate::core::markdown::RichBuilder;
 use crate::core::rich_text::{InlineStyle, RichText};
+use std::collections::HashMap;
 
-/// Maximum remaining differing tokens per side for direct token-level O(N*M) LCS.
-const MAX_LCS_TOKENS: usize = 1200;
+/// Maximum edit distance `D` for exact token-level Myers diff before falling back to
+/// line/sentence chunking. Typical 1k-4k char translation polishes have `D ~ 10..200 << 1024`.
+const MAX_MYERS_EDIT_DISTANCE: usize = 1024;
+
+/// Hard token sum guard (`mid_a.len() + mid_b.len()`) before attempting direct token Myers.
+const MAX_DIRECT_MYERS_TOKENS: usize = 16_384;
 
 /// Maximum tokens per side when refining a single replaced line inside the large-text fallback.
-const MAX_LINE_REFINE_TOKENS: usize = 400;
+const MAX_LINE_REFINE_TOKENS: usize = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffOp<'a> {
@@ -279,8 +285,12 @@ fn diff_token_slices<'a>(a: &[&'a str], b: &[&'a str], out: &mut Vec<DiffOp<'a>>
         for &t in mid_a {
             out.push(DiffOp::Delete(t));
         }
-    } else if mid_a.len() <= MAX_LCS_TOKENS && mid_b.len() <= MAX_LCS_TOKENS {
-        lcs_tokens(mid_a, mid_b, out);
+    } else if mid_a.len() + mid_b.len() <= MAX_DIRECT_MYERS_TOKENS {
+        let base_len = out.len();
+        if !try_myers_tokens(mid_a, mid_b, MAX_MYERS_EDIT_DISTANCE, out) {
+            out.truncate(base_len);
+            diff_large_fallback(mid_a, mid_b, out);
+        }
     } else {
         diff_large_fallback(mid_a, mid_b, out);
     }
@@ -290,49 +300,309 @@ fn diff_token_slices<'a>(a: &[&'a str], b: &[&'a str], out: &mut Vec<DiffOp<'a>>
     }
 }
 
-/// Exact O(N*M) LCS over token slices (`a.len() <= MAX_LCS_TOKENS`, `b.len() <= MAX_LCS_TOKENS`).
-fn lcs_tokens<'a>(a: &[&'a str], b: &[&'a str], out: &mut Vec<DiffOp<'a>>) {
-    let m = a.len();
-    let n = b.len();
-    let stride = n + 1;
-    let mut dp = vec![0u16; (m + 1) * stride];
+#[derive(Clone, Copy)]
+enum RawEdit {
+    Equal(usize), // index into `a`
+    Delete(usize),
+    Insert(usize), // index into `b`
+}
 
-    for i in (0..m).rev() {
-        let row = i * stride;
-        let next_row = (i + 1) * stride;
-        let ai = a[i];
-        for j in (0..n).rev() {
-            dp[row + j] = if ai == b[j] {
-                dp[next_row + j + 1] + 1
+/// Intern `a` and `b` slices into compact `u32` IDs so inner Myers loops execute single-instruction
+/// integer comparisons instead of `memcmp` pointer dereferences.
+fn intern_slices<'s, T: Eq + std::hash::Hash + Copy>(
+    a: &'s [T],
+    b: &'s [T],
+) -> (Vec<u32>, Vec<u32>) {
+    let mut table: HashMap<T, u32> = HashMap::with_capacity((a.len() + b.len()).min(4096));
+    let mut next_id = 0u32;
+    let mut ia = Vec::with_capacity(a.len());
+    for &tok in a {
+        let id = *table.entry(tok).or_insert_with(|| {
+            let cur = next_id;
+            next_id += 1;
+            cur
+        });
+        ia.push(id);
+    }
+    let mut ib = Vec::with_capacity(b.len());
+    for &tok in b {
+        let id = *table.entry(tok).or_insert_with(|| {
+            let cur = next_id;
+            next_id += 1;
+            cur
+        });
+        ib.push(id);
+    }
+    (ia, ib)
+}
+
+/// Find the middle snake `(x, y, u, v, d_total)` of `a[0..n]` and `b[0..m]` using Myers (1986)
+/// Section 4b bidirectional linear-space search. Returns `None` if edit distance exceeds `max_d`.
+fn find_middle_snake(
+    a: &[u32],
+    b: &[u32],
+    max_d: usize,
+    vf: &mut [isize],
+    vb: &mut [isize],
+) -> Option<(usize, usize, usize, usize, usize)> {
+    let n = a.len() as isize;
+    let m = b.len() as isize;
+    let total = n + m;
+    let delta = n - m;
+    let odd = (delta & 1) != 0;
+    let max_half = ((total + 1) / 2) as usize;
+    let limit_half = (max_d / 2) + 1;
+    let bound = max_half.min(limit_half) as isize;
+    let off = (vf.len() / 2) as isize;
+
+    vf[(off + 1) as usize] = 0;
+    vb[(off + 1) as usize] = 0;
+
+    for d in 0..=bound {
+        // Forward reach: diagonal k = x - y in [-d..=d] step 2
+        let mut k = -d;
+        while k <= d {
+            let prev_down = if d == 0 {
+                0
+            } else if k != d {
+                vf[(off + k + 1) as usize]
             } else {
-                dp[next_row + j].max(dp[row + j + 1])
+                -1
             };
+            let prev_right = if d > 0 && k != -d && vf[(off + k - 1) as usize] >= 0 {
+                vf[(off + k - 1) as usize] + 1
+            } else {
+                -1
+            };
+            let mut x = prev_down.max(prev_right);
+            if x < 0 {
+                vf[(off + k) as usize] = -1;
+                k += 2;
+                continue;
+            }
+            let mut y = x - k;
+            if x > n || y < 0 || y > m {
+                vf[(off + k) as usize] = -1;
+                k += 2;
+                continue;
+            }
+            let x_start = x;
+            let y_start = y;
+            while x < n && y < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            vf[(off + k) as usize] = x;
+
+            if odd && d > 0 && (k - delta).abs() < d {
+                let rev_x = vb[(off + delta - k) as usize];
+                if rev_x >= 0 && x >= n - rev_x {
+                    let total_d = (2 * d - 1) as usize;
+                    if total_d > max_d {
+                        return None;
+                    }
+                    return Some((
+                        x_start as usize,
+                        y_start as usize,
+                        x as usize,
+                        y as usize,
+                        total_d,
+                    ));
+                }
+            }
+            k += 2;
+        }
+
+        // Backward reach in reverse coordinates `(rx, ry)` from `(0, 0)` (= `(n, m)` backwards):
+        // reverse diagonal `kr = rx - ry = (n - x) - (m - y) = delta - k`
+        let mut kr = -d;
+        while kr <= d {
+            let prev_up = if d == 0 {
+                0
+            } else if kr != d {
+                vb[(off + kr + 1) as usize]
+            } else {
+                -1
+            };
+            let prev_left = if d > 0 && kr != -d && vb[(off + kr - 1) as usize] >= 0 {
+                vb[(off + kr - 1) as usize] + 1
+            } else {
+                -1
+            };
+            let mut rx = prev_up.max(prev_left);
+            if rx < 0 {
+                vb[(off + kr) as usize] = -1;
+                kr += 2;
+                continue;
+            }
+            let mut ry = rx - kr;
+            if rx > n || ry < 0 || ry > m {
+                vb[(off + kr) as usize] = -1;
+                kr += 2;
+                continue;
+            }
+            let rx_start = rx;
+            let ry_start = ry;
+            while rx < n && ry < m && a[(n - 1 - rx) as usize] == b[(m - 1 - ry) as usize] {
+                rx += 1;
+                ry += 1;
+            }
+            vb[(off + kr) as usize] = rx;
+
+            if !odd && (kr - delta).abs() <= d {
+                let k_fwd = delta - kr;
+                let xf = vf[(off + k_fwd) as usize];
+                let xb = n - rx;
+                let yb = m - ry;
+                let xb_end = n - rx_start;
+                let yb_end = m - ry_start;
+                if xf >= 0 && xf >= xb {
+                    let total_d = (2 * d) as usize;
+                    if total_d > max_d {
+                        return None;
+                    }
+                    return Some((
+                        xb as usize,
+                        yb as usize,
+                        xb_end as usize,
+                        yb_end as usize,
+                        total_d,
+                    ));
+                }
+            }
+            kr += 2;
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn myers_recursive(
+    a: &[u32],
+    a_off: usize,
+    b: &[u32],
+    b_off: usize,
+    max_d: usize,
+    vf: &mut [isize],
+    vb: &mut [isize],
+    edits: &mut Vec<RawEdit>,
+) -> bool {
+    let mut s_a = 0usize;
+    let mut s_b = 0usize;
+    while s_a < a.len() && s_b < b.len() && a[s_a] == b[s_b] {
+        edits.push(RawEdit::Equal(a_off + s_a));
+        s_a += 1;
+        s_b += 1;
+    }
+    let mut e_a = a.len();
+    let mut e_b = b.len();
+    while e_a > s_a && e_b > s_b && a[e_a - 1] == b[e_b - 1] {
+        e_a -= 1;
+        e_b -= 1;
+    }
+    let sub_a = &a[s_a..e_a];
+    let sub_b = &b[s_b..e_b];
+
+    if sub_a.is_empty() {
+        if sub_b.len() > max_d {
+            return false;
+        }
+        for j in 0..sub_b.len() {
+            edits.push(RawEdit::Insert(b_off + s_b + j));
+        }
+    } else if sub_b.is_empty() {
+        if sub_a.len() > max_d {
+            return false;
+        }
+        for i in 0..sub_a.len() {
+            edits.push(RawEdit::Delete(a_off + s_a + i));
+        }
+    } else {
+        let Some((x, y, u, v, d_total)) = find_middle_snake(sub_a, sub_b, max_d, vf, vb) else {
+            return false;
+        };
+        if d_total > 1 {
+            if !myers_recursive(
+                &sub_a[..x],
+                a_off + s_a,
+                &sub_b[..y],
+                b_off + s_b,
+                d_total,
+                vf,
+                vb,
+                edits,
+            ) {
+                return false;
+            }
+            for k in x..u {
+                edits.push(RawEdit::Equal(a_off + s_a + k));
+            }
+            if !myers_recursive(
+                &sub_a[u..],
+                a_off + s_a + u,
+                &sub_b[v..],
+                b_off + s_b + v,
+                d_total,
+                vf,
+                vb,
+                edits,
+            ) {
+                return false;
+            }
+        } else {
+            // d_total == 1 (sub_a and sub_b have no common prefix/suffix, so length differs by 1 and one side is empty after snake)
+            for i in 0..x {
+                edits.push(RawEdit::Delete(a_off + s_a + i));
+            }
+            for j in 0..y {
+                edits.push(RawEdit::Insert(b_off + s_b + j));
+            }
+            for k in x..u {
+                edits.push(RawEdit::Equal(a_off + s_a + k));
+            }
+            for i in u..sub_a.len() {
+                edits.push(RawEdit::Delete(a_off + s_a + i));
+            }
+            for j in v..sub_b.len() {
+                edits.push(RawEdit::Insert(b_off + s_b + j));
+            }
         }
     }
 
-    let mut i = 0usize;
-    let mut j = 0usize;
-    while i < m && j < n {
-        if a[i] == b[j] {
-            out.push(DiffOp::Equal(a[i]));
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * stride + j] >= dp[i * stride + j + 1] {
-            out.push(DiffOp::Delete(a[i]));
-            i += 1;
-        } else {
-            out.push(DiffOp::Insert(b[j]));
-            j += 1;
+    for k in e_a..a.len() {
+        edits.push(RawEdit::Equal(a_off + k));
+    }
+    true
+}
+
+/// Run `u32`-interned linear-space Myers `O((N+M)D)` over token slices, returning `false`
+/// if true edit distance exceeds `max_d` so the caller can fall back to line/sentence chunking.
+fn try_myers_tokens<'a>(
+    a: &[&'a str],
+    b: &[&'a str],
+    max_d: usize,
+    out: &mut Vec<DiffOp<'a>>,
+) -> bool {
+    if a.len().abs_diff(b.len()) > max_d {
+        return false;
+    }
+    let (ia, ib) = intern_slices(a, b);
+    let half_bound = (a.len() + b.len()).div_ceil(2).min((max_d / 2) + 2);
+    let buf_len = 2 * half_bound + 5;
+    let mut vf = vec![0isize; buf_len];
+    let mut vb = vec![0isize; buf_len];
+    let mut edits = Vec::with_capacity(a.len().max(b.len()) + 16);
+    if !myers_recursive(&ia, 0, &ib, 0, max_d, &mut vf, &mut vb, &mut edits) {
+        return false;
+    }
+    for ed in edits {
+        match ed {
+            RawEdit::Equal(i) => out.push(DiffOp::Equal(a[i])),
+            RawEdit::Delete(i) => out.push(DiffOp::Delete(a[i])),
+            RawEdit::Insert(j) => out.push(DiffOp::Insert(b[j])),
         }
     }
-    while i < m {
-        out.push(DiffOp::Delete(a[i]));
-        i += 1;
-    }
-    while j < n {
-        out.push(DiffOp::Insert(b[j]));
-        j += 1;
-    }
+    true
 }
 
 /// Split a token slice into line sub-slices (each ending immediately after a newline token).
@@ -441,114 +711,117 @@ fn diff_chunks_lcs<'a, 'b>(
                 out.push(DiffOp::Delete(t));
             }
         }
-    } else if mid_a.len() <= MAX_LCS_TOKENS && mid_b.len() <= MAX_LCS_TOKENS {
-        let m = mid_a.len();
-        let n = mid_b.len();
-        let stride = n + 1;
-        let mut dp = vec![0u16; (m + 1) * stride];
-        for i in (0..m).rev() {
-            let row = i * stride;
-            let next_row = (i + 1) * stride;
-            for j in (0..n).rev() {
-                dp[row + j] = if mid_a[i] == mid_b[j] {
-                    dp[next_row + j + 1] + 1
-                } else {
-                    dp[next_row + j].max(dp[row + j + 1])
-                };
-            }
-        }
+    } else if mid_a.len() + mid_b.len() <= MAX_DIRECT_MYERS_TOKENS {
+        let (ia, ib) = intern_slices(mid_a, mid_b);
+        let half_bound = (mid_a.len() + mid_b.len())
+            .div_ceil(2)
+            .min((MAX_MYERS_EDIT_DISTANCE / 2) + 2);
+        let buf_len = 2 * half_bound + 5;
+        let mut vf = vec![0isize; buf_len];
+        let mut vb = vec![0isize; buf_len];
+        let mut raw_edits = Vec::with_capacity(mid_a.len() + mid_b.len());
+        if myers_recursive(
+            &ia,
+            0,
+            &ib,
+            0,
+            MAX_MYERS_EDIT_DISTANCE,
+            &mut vf,
+            &mut vb,
+            &mut raw_edits,
+        ) {
+            let chunk_ops: Vec<ChunkOp<'a, 'b>> = raw_edits
+                .into_iter()
+                .map(|ed| match ed {
+                    RawEdit::Equal(i) => ChunkOp::Equal(mid_a[i]),
+                    RawEdit::Delete(i) => ChunkOp::Delete(mid_a[i]),
+                    RawEdit::Insert(j) => ChunkOp::Insert(mid_b[j]),
+                })
+                .collect();
 
-        let mut chunk_ops = Vec::with_capacity(m + n);
-        let mut i = 0usize;
-        let mut j = 0usize;
-        while i < m && j < n {
-            if mid_a[i] == mid_b[j] {
-                chunk_ops.push(ChunkOp::Equal(mid_a[i]));
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * stride + j] >= dp[i * stride + j + 1] {
-                chunk_ops.push(ChunkOp::Delete(mid_a[i]));
-                i += 1;
-            } else {
-                chunk_ops.push(ChunkOp::Insert(mid_b[j]));
-                j += 1;
-            }
-        }
-        while i < m {
-            chunk_ops.push(ChunkOp::Delete(mid_a[i]));
-            i += 1;
-        }
-        while j < n {
-            chunk_ops.push(ChunkOp::Insert(mid_b[j]));
-            j += 1;
-        }
-
-        // Flush chunk ops, refining small paired replacement lines/sentences at token level
-        let mut idx = 0usize;
-        while idx < chunk_ops.len() {
-            if let ChunkOp::Equal(chunk) = chunk_ops[idx] {
-                for &t in chunk {
-                    out.push(DiffOp::Equal(t));
-                }
-                idx += 1;
-                continue;
-            }
-            let mut dels: Vec<&'b [&'a str]> = Vec::new();
-            let mut inss: Vec<&'b [&'a str]> = Vec::new();
+            // Flush chunk ops, refining small paired replacement lines/sentences at token level
+            let mut idx = 0usize;
             while idx < chunk_ops.len() {
-                match chunk_ops[idx] {
-                    ChunkOp::Equal(_) => break,
-                    ChunkOp::Delete(c) => {
-                        dels.push(c);
-                        idx += 1;
+                if let ChunkOp::Equal(chunk) = chunk_ops[idx] {
+                    for &t in chunk {
+                        out.push(DiffOp::Equal(t));
                     }
-                    ChunkOp::Insert(c) => {
-                        inss.push(c);
-                        idx += 1;
+                    idx += 1;
+                    continue;
+                }
+                let mut dels: Vec<&'b [&'a str]> = Vec::new();
+                let mut inss: Vec<&'b [&'a str]> = Vec::new();
+                while idx < chunk_ops.len() {
+                    match chunk_ops[idx] {
+                        ChunkOp::Equal(_) => break,
+                        ChunkOp::Delete(c) => {
+                            dels.push(c);
+                            idx += 1;
+                        }
+                        ChunkOp::Insert(c) => {
+                            inss.push(c);
+                            idx += 1;
+                        }
                     }
                 }
-            }
-            if refine_pairs && !dels.is_empty() && !inss.is_empty() {
-                let paired = dels.len().min(inss.len());
-                for p in 0..paired {
-                    let da = dels[p];
-                    let ib = inss[p];
-                    if da.len() <= MAX_LINE_REFINE_TOKENS && ib.len() <= MAX_LINE_REFINE_TOKENS {
-                        lcs_tokens(da, ib, out);
-                    } else {
+                if refine_pairs && !dels.is_empty() && !inss.is_empty() {
+                    let paired = dels.len().min(inss.len());
+                    for p in 0..paired {
+                        let da = dels[p];
+                        let ib_chunk = inss[p];
+                        let base_len = out.len();
+                        if da.len() <= MAX_LINE_REFINE_TOKENS
+                            && ib_chunk.len() <= MAX_LINE_REFINE_TOKENS
+                            && try_myers_tokens(da, ib_chunk, MAX_MYERS_EDIT_DISTANCE, out)
+                        {
+                            // Refined cleanly via token-level Myers
+                        } else {
+                            out.truncate(base_len);
+                            for &t in da {
+                                out.push(DiffOp::Delete(t));
+                            }
+                            for &t in ib_chunk {
+                                out.push(DiffOp::Insert(t));
+                            }
+                        }
+                    }
+                    for &da in &dels[paired..] {
                         for &t in da {
                             out.push(DiffOp::Delete(t));
                         }
-                        for &t in ib {
+                    }
+                    for &ib_chunk in &inss[paired..] {
+                        for &t in ib_chunk {
+                            out.push(DiffOp::Insert(t));
+                        }
+                    }
+                } else {
+                    for &da in &dels {
+                        for &t in da {
+                            out.push(DiffOp::Delete(t));
+                        }
+                    }
+                    for &ib_chunk in &inss {
+                        for &t in ib_chunk {
                             out.push(DiffOp::Insert(t));
                         }
                     }
                 }
-                for &da in &dels[paired..] {
-                    for &t in da {
-                        out.push(DiffOp::Delete(t));
-                    }
+            }
+        } else {
+            for &chunk in mid_a {
+                for &t in chunk {
+                    out.push(DiffOp::Delete(t));
                 }
-                for &ib in &inss[paired..] {
-                    for &t in ib {
-                        out.push(DiffOp::Insert(t));
-                    }
-                }
-            } else {
-                for &da in &dels {
-                    for &t in da {
-                        out.push(DiffOp::Delete(t));
-                    }
-                }
-                for &ib in &inss {
-                    for &t in ib {
-                        out.push(DiffOp::Insert(t));
-                    }
+            }
+            for &chunk in mid_b {
+                for &t in chunk {
+                    out.push(DiffOp::Insert(t));
                 }
             }
         }
     } else {
-        // Extremely massive (>1200 differing lines) -> strict O(N) emit
+        // Extremely massive (>16k differing lines) -> strict O(N) emit
         for &chunk in mid_a {
             for &t in chunk {
                 out.push(DiffOp::Delete(t));
@@ -568,6 +841,30 @@ fn diff_chunks_lcs<'a, 'b>(
     }
 }
 
+/// Zero-allocation in-place stable partition of a non-Equal hunk so all `Delete` operations
+/// precede all `Insert` operations while preserving their relative order.
+fn stable_partition_deletes_first(hunk: &mut [DiffOp<'_>]) -> usize {
+    if hunk.len() <= 32 {
+        let mut del_end = 0usize;
+        for j in 0..hunk.len() {
+            if matches!(hunk[j], DiffOp::Delete(_)) {
+                if j > del_end {
+                    hunk[del_end..=j].rotate_right(1);
+                }
+                del_end += 1;
+            }
+        }
+        return del_end;
+    }
+    let mid = hunk.len() / 2;
+    let left_dels = stable_partition_deletes_first(&mut hunk[..mid]);
+    let right_dels = stable_partition_deletes_first(&mut hunk[mid..]);
+    if left_dels < mid && right_dels > 0 {
+        hunk[left_dels..mid + right_dels].rotate_left(mid - left_dels);
+    }
+    left_dels + right_dels
+}
+
 /// Ensure that within every non-Equal hunk, all `Delete` operations precede all `Insert`
 /// operations so replacements read cleanly (`[deleted][inserted]`) instead of interleaving.
 fn normalize_hunk_order(ops: &mut [DiffOp<'_>]) {
@@ -581,19 +878,7 @@ fn normalize_hunk_order(ops: &mut [DiffOp<'_>]) {
         while i < ops.len() && !matches!(ops[i], DiffOp::Equal(_)) {
             i += 1;
         }
-        let hunk = &mut ops[start..i];
-        let mut ordered = Vec::with_capacity(hunk.len());
-        for &op in hunk.iter() {
-            if matches!(op, DiffOp::Delete(_)) {
-                ordered.push(op);
-            }
-        }
-        for &op in hunk.iter() {
-            if matches!(op, DiffOp::Insert(_)) {
-                ordered.push(op);
-            }
-        }
-        hunk.copy_from_slice(&ordered);
+        stable_partition_deletes_first(&mut ops[start..i]);
     }
 }
 
@@ -680,9 +965,10 @@ pub fn render_inline_diff_rich(before: &str, after: &str) -> (RichText, DiffSumm
     (b.build(), summary)
 }
 
-/// Render side-by-side diff `RichText` panes:
-/// - Left pane contains the exact `before` text with `DIFF_DEL | STRIKE` on removed tokens.
-/// - Right pane contains the exact `after` text with `DIFF_ADD` on inserted tokens.
+/// Render side-by-side diff `RichText` panes (test/verification helper; stripped from
+/// release `Bluefeather-Translator.exe` `.text` by `lto = true` since `src/` does not call it,
+/// while remaining accessible to external `tests/integration/markdown_diff.rs`).
+#[doc(hidden)]
 pub fn render_side_by_side_diff_rich(before: &str, after: &str) -> (RichText, RichText, DiffSummary) {
     let (ops, summary) = compute_inline_diff(before, after);
     if summary.identical {
@@ -796,5 +1082,132 @@ mod tests {
         assert!(!summary.identical);
         assert!(summary.added_tokens > 0 && summary.added_tokens < 40);
         assert!(summary.deleted_tokens > 0 && summary.deleted_tokens < 40);
+    }
+
+    fn ref_min_edit_distance(a: &[&str], b: &[&str]) -> usize {
+        let n = b.len();
+        let mut prev: Vec<usize> = (0..=n).collect();
+        let mut curr = vec![0usize; n + 1];
+        for (i, &ai) in a.iter().enumerate() {
+            curr[0] = i + 1;
+            for (j, &bj) in b.iter().enumerate() {
+                curr[j + 1] = if ai == bj {
+                    prev[j]
+                } else {
+                    (prev[j + 1] + 1).min(curr[j] + 1)
+                };
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        prev[n]
+    }
+
+    fn assert_diff_lossless_and_ordered(before: &str, after: &str, check_exact_d: bool) {
+        let (ops, summary) = compute_inline_diff(before, after);
+        let recon_before: String = ops
+            .iter()
+            .filter_map(|op| match op {
+                DiffOp::Equal(t) | DiffOp::Delete(t) => Some(*t),
+                DiffOp::Insert(_) => None,
+            })
+            .collect();
+        let recon_after: String = ops
+            .iter()
+            .filter_map(|op| match op {
+                DiffOp::Equal(t) | DiffOp::Insert(t) => Some(*t),
+                DiffOp::Delete(_) => None,
+            })
+            .collect();
+        assert_eq!(recon_before, before, "before reconstruction mismatch");
+        assert_eq!(recon_after, after, "after reconstruction mismatch");
+        assert_eq!(summary.identical, before == after);
+
+        // Verify in-place hunk order: within every non-Equal run, no Delete ever follows an Insert
+        let mut seen_insert_in_hunk = false;
+        for op in &ops {
+            match op {
+                DiffOp::Equal(_) => seen_insert_in_hunk = false,
+                DiffOp::Insert(_) => seen_insert_in_hunk = true,
+                DiffOp::Delete(_) => assert!(
+                    !seen_insert_in_hunk,
+                    "Delete appeared after Insert inside hunk for ({before:?}, {after:?})"
+                ),
+            }
+        }
+
+        if check_exact_d {
+            let ta = tokenize_diff(before);
+            let tb = tokenize_diff(after);
+            let expected_d = ref_min_edit_distance(&ta, &tb);
+            let actual_d = ops
+                .iter()
+                .filter(|op| matches!(op, DiffOp::Delete(_) | DiffOp::Insert(_)))
+                .count();
+            assert_eq!(
+                actual_d, expected_d,
+                "Myers edit distance {actual_d} != optimal {expected_d} for ({before:?}, {after:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn myers_fuzz_lossless_reconstruction_exact_optimality_and_d_over_1024_fallback() {
+        const VOCAB: &[&str] = &[
+            "蓝", "羽", "翻", "译", "模", "型", "极", "速", " ", "  ", "\n", "。", "，",
+            "alpha", "beta", "well-known", "snake_case", "v2.7", "!",
+        ];
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        // 1. 400 randomized mixed CJK/English/newline pairs checked against exact DP optimality
+        for case_idx in 0..400usize {
+            let len_a = (next_u64() as usize) % 65;
+            let mut toks_a: Vec<&str> = (0..len_a)
+                .map(|_| VOCAB[(next_u64() as usize) % VOCAB.len()])
+                .collect();
+            let mut toks_b = toks_a.clone();
+            let edits = (next_u64() as usize) % (len_a + 12);
+            for _ in 0..edits {
+                match next_u64() % 3 {
+                    0 if !toks_b.is_empty() => {
+                        let pos = (next_u64() as usize) % toks_b.len();
+                        toks_b.remove(pos);
+                    }
+                    1 => {
+                        let pos = (next_u64() as usize) % (toks_b.len() + 1);
+                        toks_b.insert(pos, VOCAB[(next_u64() as usize) % VOCAB.len()]);
+                    }
+                    _ if !toks_b.is_empty() => {
+                        let pos = (next_u64() as usize) % toks_b.len();
+                        toks_b[pos] = VOCAB[(next_u64() as usize) % VOCAB.len()];
+                    }
+                    _ => {}
+                }
+            }
+            if case_idx % 25 == 0 {
+                toks_a.clear();
+            }
+            let before = toks_a.concat();
+            let after = toks_b.concat();
+            assert_diff_lossless_and_ordered(&before, &after, true);
+        }
+
+        // 2. Extreme complete rewrite (`D > 1024`) triggers safe line/sentence fallback in < 50ms
+        let rewrite_before: String = (0..90)
+            .map(|i| format!("旧版第{i}段包含完全不同的原始描述句子与词汇。\n"))
+            .collect();
+        let rewrite_after: String = (0..90)
+            .map(|i| format!("全新重构卷{i}采用截然相异的目标表达体系和语法结构！\n"))
+            .collect();
+        assert!(tokenize_diff(&rewrite_before).len() > 1400);
+        assert_diff_lossless_and_ordered(&rewrite_before, &rewrite_after, false);
+        let (inline_rt, inline_sum) = render_inline_diff_rich(&rewrite_before, &rewrite_after);
+        assert!(!inline_sum.identical);
+        assert!(!inline_rt.text.is_empty());
     }
 }

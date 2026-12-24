@@ -4,7 +4,8 @@
 use crate::core::languages::is_cjk;
 use crate::core::rich_text::{InlineStyle, RichText, StyleSpan};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const MAX_ENTRIES: usize = 300;
 pub const MAX_TERM_LENGTH: usize = 160;
@@ -95,16 +96,297 @@ impl Glossary {
     }
 
     pub fn active_entries(&self, target: &str) -> Vec<&GlossaryEntry> {
-        let mut chosen: HashMap<String, &GlossaryEntry> = HashMap::new();
-        for entry in &self.entries {
+        let mut chosen_idx: HashMap<String, usize> = HashMap::with_capacity(self.entries.len());
+        let mut chosen: Vec<(usize, &GlossaryEntry)> = Vec::with_capacity(self.entries.len());
+        for (idx, entry) in self.entries.iter().enumerate() {
             let key = entry.source.to_lowercase();
-            if entry.target == target || (entry.target.is_empty() && !chosen.contains_key(&key)) {
-                chosen.insert(key, entry);
+            if entry.target == target {
+                if let Some(&slot) = chosen_idx.get(&key) {
+                    chosen[slot] = (idx, entry);
+                } else {
+                    chosen_idx.insert(key, chosen.len());
+                    chosen.push((idx, entry));
+                }
+            } else if entry.target.is_empty() && !chosen_idx.contains_key(&key) {
+                chosen_idx.insert(key, chosen.len());
+                chosen.push((idx, entry));
             }
         }
-        let mut list: Vec<&GlossaryEntry> = chosen.into_values().collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.source.chars().count()));
-        list
+        chosen.sort_by_key(|&(idx, a)| (std::cmp::Reverse(a.source.chars().count()), idx));
+        chosen.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// Return a lazily-cached precompiled Aho-Corasick automaton for `(self, target)`.
+    pub fn compiled(&self, target: &str) -> Arc<CompiledGlossary> {
+        if self.entries.is_empty() {
+            return CompiledGlossary::empty_arc(target, self.protect_literals);
+        }
+        let fp = glossary_fingerprint(self, target);
+        let cache = compiled_glossary_cache();
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(pos) = guard.iter().position(|(h, t, p, c)| {
+                *h == fp
+                    && *p == self.protect_literals
+                    && t == target
+                    && c.source_count == self.entries.len()
+            }) {
+                let item = guard.remove(pos);
+                let arc = Arc::clone(&item.3);
+                guard.push(item);
+                return arc;
+            }
+        }
+        let compiled = Arc::new(CompiledGlossary::compile(self, target));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 16 {
+                guard.remove(0);
+            }
+            guard.push((
+                fp,
+                target.to_string(),
+                self.protect_literals,
+                Arc::clone(&compiled),
+            ));
+        }
+        compiled
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CompiledPattern {
+    source: String,
+    lower_bytes: Vec<u8>,
+    translation: String,
+    check_left: bool,
+    check_right: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AcNode {
+    edges_start: u32,
+    edges_len: u16,
+    term_pat: u16,
+    fail: u32,
+    dict_link: u32,
+}
+
+/// Zero-dependency precompiled Aho-Corasick glossary automaton for single-pass O(N) matching.
+#[derive(Debug, Clone)]
+pub struct CompiledGlossary {
+    pub protect_literals: bool,
+    source_count: usize,
+    has_unicode_cased_terms: bool,
+    patterns: Vec<CompiledPattern>,
+    root_goto: Box<[u32; 256]>,
+    nodes: Vec<AcNode>,
+    edges: Vec<(u8, u32)>,
+}
+
+type CompiledCacheEntry = (u64, String, bool, Arc<CompiledGlossary>);
+
+fn compiled_glossary_cache() -> &'static Mutex<Vec<CompiledCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<CompiledCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(16)))
+}
+
+fn glossary_fingerprint(glossary: &Glossary, target: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&[u8::from(glossary.protect_literals)]);
+    mix(target.as_bytes());
+    for e in &glossary.entries {
+        mix(e.source.as_bytes());
+        mix(e.translation.as_bytes());
+        mix(e.target.as_bytes());
+    }
+    h
+}
+
+#[inline]
+fn find_ac_edge(nodes: &[AcNode], edges: &[(u8, u32)], state: u32, ch: u8) -> Option<u32> {
+    let node = &nodes[state as usize];
+    let start = node.edges_start as usize;
+    let slice = &edges[start..start + node.edges_len as usize];
+    if slice.len() <= 6 {
+        for &(b, nxt) in slice {
+            if b == ch {
+                return Some(nxt);
+            }
+        }
+        None
+    } else {
+        slice
+            .binary_search_by_key(&ch, |&(b, _)| b)
+            .ok()
+            .map(|idx| slice[idx].1)
+    }
+}
+
+impl CompiledGlossary {
+    fn empty_arc(_target: &str, protect_literals: bool) -> Arc<Self> {
+        static EMPTY_PROTECT: OnceLock<Arc<CompiledGlossary>> = OnceLock::new();
+        static EMPTY_PLAIN: OnceLock<Arc<CompiledGlossary>> = OnceLock::new();
+        let make = |p: bool| {
+            Arc::new(Self {
+                protect_literals: p,
+                source_count: 0,
+                has_unicode_cased_terms: false,
+                patterns: Vec::new(),
+                root_goto: Box::new([0u32; 256]),
+                nodes: vec![AcNode {
+                    edges_start: 0,
+                    edges_len: 0,
+                    term_pat: u16::MAX,
+                    fail: 0,
+                    dict_link: 0,
+                }],
+                edges: Vec::new(),
+            })
+        };
+        if protect_literals {
+            Arc::clone(EMPTY_PROTECT.get_or_init(|| make(true)))
+        } else {
+            Arc::clone(EMPTY_PLAIN.get_or_init(|| make(false)))
+        }
+    }
+
+    pub fn compile(glossary: &Glossary, target: &str) -> Self {
+        let active = glossary.active_entries(target);
+        let mut patterns = Vec::with_capacity(active.len());
+        let mut has_unicode_cased_terms = false;
+
+        for entry in active {
+            if entry.source.is_empty() {
+                continue;
+            }
+            let lower = entry.source.to_lowercase();
+            if lower.len() != entry.source.len()
+                || entry
+                    .source
+                    .chars()
+                    .any(|c| !c.is_ascii() && (c.is_uppercase() || c.is_lowercase()))
+            {
+                has_unicode_cased_terms = true;
+            }
+            let first = entry.source.as_bytes()[0];
+            let last = *entry.source.as_bytes().last().unwrap();
+            patterns.push(CompiledPattern {
+                source: entry.source.clone(),
+                lower_bytes: lower.into_bytes(),
+                translation: entry.translation.clone(),
+                check_left: first.is_ascii() && is_ascii_word(first),
+                check_right: last.is_ascii() && is_ascii_word(last),
+            });
+        }
+
+        let mut temp_edges: Vec<Vec<(u8, u32)>> = vec![Vec::new()];
+        let mut term_pats: Vec<u16> = vec![u16::MAX];
+
+        for (pat_id, pat) in patterns.iter().enumerate() {
+            let mut cur = 0usize;
+            for &b in &pat.lower_bytes {
+                if let Some(&(_, nxt)) = temp_edges[cur].iter().find(|&&(eb, _)| eb == b) {
+                    cur = nxt as usize;
+                } else {
+                    let nxt = temp_edges.len() as u32;
+                    temp_edges[cur].push((b, nxt));
+                    temp_edges.push(Vec::new());
+                    term_pats.push(u16::MAX);
+                    cur = nxt as usize;
+                }
+            }
+            term_pats[cur] = pat_id as u16;
+        }
+
+        let mut root_goto = Box::new([0u32; 256]);
+        for &(b, nxt) in &temp_edges[0] {
+            root_goto[b as usize] = nxt;
+        }
+
+        let total_edges: usize = temp_edges.iter().map(Vec::len).sum();
+        let mut edges = Vec::with_capacity(total_edges);
+        let mut nodes = Vec::with_capacity(temp_edges.len());
+        for (s, mut state_edges) in temp_edges.into_iter().enumerate() {
+            state_edges.sort_unstable_by_key(|&(b, _)| b);
+            let start = edges.len() as u32;
+            let len = state_edges.len() as u16;
+            edges.extend_from_slice(&state_edges);
+            nodes.push(AcNode {
+                edges_start: start,
+                edges_len: len,
+                term_pat: term_pats[s],
+                fail: 0,
+                dict_link: 0,
+            });
+        }
+
+        let mut queue = VecDeque::new();
+        let root_start = nodes[0].edges_start as usize;
+        let root_end = root_start + nodes[0].edges_len as usize;
+        for &(_, child) in &edges[root_start..root_end] {
+            queue.push_back(child);
+        }
+        while let Some(u) = queue.pop_front() {
+            let u_start = nodes[u as usize].edges_start as usize;
+            let u_end = u_start + nodes[u as usize].edges_len as usize;
+            let u_fail = nodes[u as usize].fail;
+            for i in u_start..u_end {
+                let (ch, v) = edges[i];
+                let mut f = u_fail;
+                let fail_target = loop {
+                    if f == 0 {
+                        break root_goto[ch as usize];
+                    }
+                    if let Some(nxt) = find_ac_edge(&nodes, &edges, f, ch) {
+                        break nxt;
+                    }
+                    f = nodes[f as usize].fail;
+                };
+                let dict_link = if nodes[fail_target as usize].term_pat != u16::MAX {
+                    fail_target
+                } else {
+                    nodes[fail_target as usize].dict_link
+                };
+                nodes[v as usize].fail = fail_target;
+                nodes[v as usize].dict_link = dict_link;
+                queue.push_back(v);
+            }
+        }
+
+        Self {
+            protect_literals: glossary.protect_literals,
+            source_count: glossary.entries.len(),
+            has_unicode_cased_terms,
+            patterns,
+            root_goto,
+            nodes,
+            edges,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.patterns.is_empty()
+    }
+
+    #[inline]
+    fn step(&self, mut state: u32, lb: u8) -> u32 {
+        loop {
+            if state == 0 {
+                return self.root_goto[lb as usize];
+            }
+            if let Some(nxt) = find_ac_edge(&self.nodes, &self.edges, state, lb) {
+                return nxt;
+            }
+            state = self.nodes[state as usize].fail;
+        }
     }
 }
 
@@ -135,11 +417,74 @@ fn is_token_next_blocked(text: &str, byte_end: usize) -> bool {
     false
 }
 
-/// Find non-overlapping matches of `term` (case-insensitive, ASCII whole-word boundary),
-/// reusing a caller-provided pre-lowercased `lower_text` buffer.
-fn find_term_matches(
+#[inline]
+fn is_known_file_ext(ext: &str) -> bool {
+    if ext.is_empty() || ext.len() > 16 || !ext.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 16];
+    for (dst, &src) in buf.iter_mut().zip(ext.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..ext.len()]).unwrap_or("");
+    FILE_EXTS.binary_search(&lower).is_ok()
+}
+
+#[inline]
+fn is_cli_stopword(token: &str) -> bool {
+    if token.is_empty() || token.len() > 8 || !token.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 8];
+    for (dst, &src) in buf.iter_mut().zip(token.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..token.len()]).unwrap_or("");
+    CLI_STOPWORDS.binary_search(&lower).is_ok()
+}
+
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first_lo = n[0].to_ascii_lowercase();
+    let first_hi = n[0].to_ascii_uppercase();
+    for i in 0..=(h.len() - n.len()) {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if `text` contains any of the 3 Unicode UTF-8 sequences whose lowercase
+/// expansion produces an ASCII byte or changes UTF-8 byte length (`İ` C4 B0, `ſ` C5 BF, `K` E2 84 AA).
+#[inline]
+fn has_exotic_ascii_casefold(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if (b == 0xC4 && bytes[i + 1] == 0xB0)
+            || (b == 0xC5 && bytes[i + 1] == 0xBF)
+            || (b == 0xE2 && i + 2 < bytes.len() && bytes[i + 1] == 0x84 && bytes[i + 2] == 0xAA)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Char-by-char fallback when Unicode case-folding alters UTF-8 byte length (e.g. `İ` -> `i\u{307}`).
+fn find_term_matches_char_fallback(
     text: &str,
-    lower_text: &str,
     term: &str,
     text_ci_cache: &mut Option<Vec<(usize, char)>>,
 ) -> Vec<(usize, usize)> {
@@ -147,102 +492,148 @@ fn find_term_matches(
     if term.is_empty() {
         return out;
     }
-    let lower_term = term.to_lowercase();
-    // Safe fallback if case-folding alters byte length (non-ASCII exotic chars): scan char-by-char
-    if lower_text.len() != text.len() {
-        let t_chars: Vec<char> = term.chars().flat_map(|c| c.to_lowercase()).collect();
-        let text_ci = text_ci_cache.get_or_insert_with(|| text.char_indices().collect());
-        let mut i = 0;
-        while i + t_chars.len() <= text_ci.len() {
-            let mut matched = true;
-            for (k, &tc) in t_chars.iter().enumerate() {
-                let c = text_ci[i + k].1;
-                if c.to_lowercase().next() != Some(tc) {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
-                let s = text_ci[i].0;
-                let e = if i + t_chars.len() < text_ci.len() {
-                    text_ci[i + t_chars.len()].0
-                } else {
-                    text.len()
-                };
-                out.push((s, e));
-                i += t_chars.len();
-            } else {
-                i += 1;
-            }
-        }
-        return out;
-    }
-
-    let term_first = term.as_bytes()[0];
-    let term_last = *term.as_bytes().last().unwrap();
-    let check_left = term_first.is_ascii() && is_ascii_word(term_first);
-    let check_right = term_last.is_ascii() && is_ascii_word(term_last);
-
-    let mut search_from = 0;
-    while let Some(rel) = lower_text[search_from..].find(&lower_term) {
-        let start = search_from + rel;
-        let end = start + lower_term.len();
-        let valid_bounds = text.is_char_boundary(start) && text.is_char_boundary(end);
-        let left_ok = !check_left || start == 0 || !is_ascii_word(text.as_bytes()[start - 1]);
-        let right_ok = !check_right || end == text.len() || !is_ascii_word(text.as_bytes()[end]);
-        if valid_bounds && left_ok && right_ok {
-            out.push((start, end));
-            search_from = end;
-        } else {
-            search_from = start + 1;
-            while search_from < lower_text.len() && !lower_text.is_char_boundary(search_from) {
-                search_from += 1;
-            }
-        }
-    }
-    out
-}
-
-fn scan_inline_code(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
+    let t_chars: Vec<char> = term.chars().flat_map(|c| c.to_lowercase()).collect();
+    let text_ci = text_ci_cache.get_or_insert_with(|| text.char_indices().collect());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' && (i == 0 || bytes[i - 1] != b'`') {
-            let start = i;
-            let mut ticks = 0;
-            while i < bytes.len() && bytes[i] == b'`' {
-                ticks += 1;
-                i += 1;
+    while i + t_chars.len() <= text_ci.len() {
+        let mut matched = true;
+        for (k, &tc) in t_chars.iter().enumerate() {
+            let c = text_ci[i + k].1;
+            if c.to_lowercase().next() != Some(tc) {
+                matched = false;
+                break;
             }
-            let content_start = i;
-            let mut j = i;
-            let mut found = None;
-            while j < bytes.len() && bytes[j] != b'\r' && bytes[j] != b'\n' {
-                if bytes[j] == b'`' {
-                    let close_start = j;
-                    let mut close_ticks = 0;
-                    while j < bytes.len() && bytes[j] == b'`' {
-                        close_ticks += 1;
-                        j += 1;
-                    }
-                    if close_ticks == ticks && close_start > content_start {
-                        found = Some(j);
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            if let Some(end) = found {
-                out.push((start, end));
-                i = end;
-            }
+        }
+        if matched {
+            let s = text_ci[i].0;
+            let e = if i + t_chars.len() < text_ci.len() {
+                text_ci[i + t_chars.len()].0
+            } else {
+                text.len()
+            };
+            out.push((s, e));
+            i += t_chars.len();
         } else {
             i += 1;
         }
     }
     out
+}
+
+// 256-byte first-byte dispatch table for single-pass literal scanning.
+const DISP_ASS: u8 = 1 << 0;  // 0xE2 ('⟦' = E2 9F A6)
+const DISP_CODE: u8 = 1 << 1; // '`'
+const DISP_MATH: u8 = 1 << 2; // '$', '\\'
+const DISP_NL: u8 = 1 << 3;   // '\n'
+const DISP_CMD: u8 = 1 << 4;  // 'd', 'g', 'n', 'p', 'u'
+const DISP_TOK: u8 = 1 << 5;  // [0-9A-Za-z_.-]
+
+const DISPATCH_TABLE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[0xE2] |= DISP_ASS;
+    table[b'`' as usize] |= DISP_CODE;
+    table[b'$' as usize] |= DISP_MATH;
+    table[b'\\' as usize] |= DISP_MATH;
+    table[b'\n' as usize] |= DISP_NL;
+    table[b'd' as usize] |= DISP_CMD;
+    table[b'g' as usize] |= DISP_CMD;
+    table[b'n' as usize] |= DISP_CMD;
+    table[b'p' as usize] |= DISP_CMD;
+    table[b'u' as usize] |= DISP_CMD;
+
+    let mut b = b'0';
+    while b <= b'9' {
+        table[b as usize] |= DISP_TOK;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'Z' {
+        table[b as usize] |= DISP_TOK;
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'z' {
+        table[b as usize] |= DISP_TOK;
+        b += 1;
+    }
+    table[b'_' as usize] |= DISP_TOK;
+    table[b'-' as usize] |= DISP_TOK;
+    table[b'.' as usize] |= DISP_TOK;
+    table
+};
+
+#[inline]
+fn try_match_ass_at(text: &str, i: usize) -> (Option<usize>, usize) {
+    const OPEN: &str = "⟦ASS";
+    if !text.as_bytes()[i..].starts_with(OPEN.as_bytes()) {
+        return (None, i + 1);
+    }
+    let digits_start = i + OPEN.len();
+    let rest = &text[digits_start..];
+    if let Some(close_rel) = rest.find('⟧') {
+        let digits = &rest[..close_rel];
+        if !digits.is_empty()
+            && digits.len() <= 3
+            && !digits.starts_with('0')
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            let end = digits_start + close_rel + '⟧'.len_utf8();
+            return (Some(end), end);
+        }
+    }
+    (None, digits_start)
+}
+
+#[inline]
+fn try_match_inline_code_at(
+    bytes: &[u8],
+    i: usize,
+    line_eol: &mut usize,
+    unclosed_ticks_mask: &mut u32,
+) -> (Option<usize>, usize) {
+    if i > 0 && bytes[i - 1] == b'`' {
+        return (None, i + 1);
+    }
+    if i >= *line_eol {
+        *unclosed_ticks_mask = 0;
+    }
+    let mut cur = i;
+    let mut ticks = 0usize;
+    while cur < bytes.len() && bytes[cur] == b'`' {
+        ticks += 1;
+        cur += 1;
+    }
+    if ticks < 32 && (*unclosed_ticks_mask & (1u32 << ticks)) != 0 && cur <= *line_eol {
+        return (None, cur);
+    }
+    let content_start = cur;
+    let mut j = cur;
+    let mut found = None;
+    while j < bytes.len() && bytes[j] != b'\r' && bytes[j] != b'\n' {
+        if bytes[j] == b'`' {
+            let close_start = j;
+            let mut close_ticks = 0usize;
+            while j < bytes.len() && bytes[j] == b'`' {
+                close_ticks += 1;
+                j += 1;
+            }
+            if close_ticks == ticks && close_start > content_start {
+                found = Some(j);
+                break;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    if let Some(end) = found {
+        (Some(end), end)
+    } else {
+        if ticks < 32 {
+            *line_eol = j;
+            *unclosed_ticks_mask |= 1u32 << ticks;
+        }
+        (None, cur)
+    }
 }
 
 fn looks_like_inline_math(inner: &str) -> bool {
@@ -287,125 +678,130 @@ fn looks_like_inline_math(inner: &str) -> bool {
     word_count <= 2
 }
 
+#[inline]
+fn try_match_latex_math_at(text: &str, i: usize) -> (Option<usize>, usize) {
+    let bytes = text.as_bytes();
+    // 1. Display math: $$...$$
+    if bytes[i] == b'$'
+        && i + 1 < bytes.len()
+        && bytes[i + 1] == b'$'
+        && (i == 0 || bytes[i - 1] != b'\\')
+    {
+        let content_start = i + 2;
+        let mut j = content_start;
+        let mut found = None;
+        while j + 1 < bytes.len() {
+            if bytes[j] == b'$' && bytes[j + 1] == b'$' && bytes[j - 1] != b'\\' {
+                if !text[content_start..j].trim().is_empty() {
+                    found = Some(j + 2);
+                }
+                break;
+            }
+            j += 1;
+        }
+        return match found {
+            Some(end) => (Some(end), end),
+            None => (None, i + 2),
+        };
+    }
+    // 2. Display math: \[...\]
+    if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+        let content_start = i + 2;
+        if let Some(rel) = text[content_start..].find("\\]") {
+            let end = content_start + rel + 2;
+            if !text[content_start..content_start + rel].trim().is_empty() {
+                return (Some(end), end);
+            }
+        }
+    }
+    // 3. Inline math: \(...\)
+    if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+        let content_start = i + 2;
+        if let Some(rel) = text[content_start..].find("\\)") {
+            let inner = &text[content_start..content_start + rel];
+            if !inner.trim().is_empty() && !inner.contains('\n') {
+                let end = content_start + rel + 2;
+                return (Some(end), end);
+            }
+        }
+    }
+    // 4. Inline math: $...$
+    if bytes[i] == b'$'
+        && (i == 0 || bytes[i - 1] != b'\\' && !bytes[i - 1].is_ascii_alphanumeric())
+        && (i + 1 < bytes.len() && bytes[i + 1] != b'$')
+    {
+        let content_start = i + 1;
+        let mut j = content_start;
+        let mut found = None;
+        while j < bytes.len() && bytes[j] != b'\r' && bytes[j] != b'\n' {
+            if bytes[j] == b'$' && bytes[j - 1] != b'\\' {
+                let next_is_digit = j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit();
+                let next_is_dollar = j + 1 < bytes.len() && bytes[j + 1] == b'$';
+                if !next_is_digit
+                    && !next_is_dollar
+                    && text.is_char_boundary(j)
+                    && looks_like_inline_math(&text[content_start..j])
+                {
+                    found = Some(j + 1);
+                }
+                break;
+            }
+            j += 1;
+        }
+        if let Some(end) = found {
+            return (Some(end), end);
+        }
+    }
+    (None, i + 1)
+}
+
 /// Scan LaTeX mathematical expressions (`$$...$$`, `\[...\]`, `\(...\)`, and unambiguous
 /// inline `$...$`) so translation engines preserve formulas untouched.
-pub(crate) fn scan_latex_math(text: &str) -> Vec<(usize, usize)> {
+#[cfg(test)]
+fn scan_latex_math(text: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
-    let mut i = 0;
+    let mut i = 0usize;
     while i < bytes.len() {
-        if !text.is_char_boundary(i) {
+        if bytes[i] == b'$' || bytes[i] == b'\\' {
+            let (matched, next_i) = try_match_latex_math_at(text, i);
+            if let Some(end) = matched {
+                out.push((i, end));
+            }
+            i = next_i;
+        } else {
             i += 1;
-            continue;
         }
-        // 1. Display math: $$...$$
-        if bytes[i] == b'$'
-            && i + 1 < bytes.len()
-            && bytes[i + 1] == b'$'
-            && (i == 0 || bytes[i - 1] != b'\\')
-        {
-            let content_start = i + 2;
-            let mut j = content_start;
-            let mut found = None;
-            while j + 1 < bytes.len() {
-                if bytes[j] == b'$' && bytes[j + 1] == b'$' && bytes[j - 1] != b'\\' {
-                    if !text[content_start..j].trim().is_empty() {
-                        found = Some(j + 2);
-                    }
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = found {
-                out.push((i, end));
-                i = end;
-                continue;
-            }
-            i += 2;
-            continue;
-        }
-        // 2. Display math: \[...\]
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            let content_start = i + 2;
-            if let Some(rel) = text[content_start..].find("\\]") {
-                let end = content_start + rel + 2;
-                if !text[content_start..content_start + rel].trim().is_empty() {
-                    out.push((i, end));
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        // 3. Inline math: \(...\)
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-            let content_start = i + 2;
-            if let Some(rel) = text[content_start..].find("\\)") {
-                let inner = &text[content_start..content_start + rel];
-                if !inner.trim().is_empty() && !inner.contains('\n') {
-                    let end = content_start + rel + 2;
-                    out.push((i, end));
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        // 4. Inline math: $...$
-        if bytes[i] == b'$'
-            && (i == 0 || bytes[i - 1] != b'\\' && !bytes[i - 1].is_ascii_alphanumeric())
-            && (i + 1 < bytes.len() && bytes[i + 1] != b'$')
-        {
-            let content_start = i + 1;
-            let mut j = content_start;
-            let mut found = None;
-            while j < bytes.len() && bytes[j] != b'\r' && bytes[j] != b'\n' {
-                if bytes[j] == b'$' && bytes[j - 1] != b'\\' {
-                    let next_is_digit = j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit();
-                    let next_is_dollar = j + 1 < bytes.len() && bytes[j + 1] == b'$';
-                    if !next_is_digit
-                        && !next_is_dollar
-                        && text.is_char_boundary(j)
-                        && looks_like_inline_math(&text[content_start..j])
-                    {
-                        found = Some(j + 1);
-                    }
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = found {
-                out.push((i, end));
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
     }
     out
 }
 
-fn scan_shell_commands(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut line_start = 0;
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        let b = line.as_bytes();
-        let mut i = 0;
-        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-            i += 1;
-        }
-        if i < b.len() && b[i] == b'$' {
-            i += 1;
-            let sp = i;
-            while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-                i += 1;
-            }
-            if i > sp && i < b.len() && b[i].is_ascii_alphabetic() {
-                out.push((line_start, line_start + line.len()));
-            }
-        }
-        line_start += raw.len() + 1;
+#[inline]
+fn try_match_shell_line_at(bytes: &[u8], line_start: usize) -> Option<usize> {
+    let mut i = line_start;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
     }
-    out
+    if i < bytes.len() && bytes[i] == b'$' {
+        i += 1;
+        let sp = i;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i > sp && i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            let mut eol = i;
+            while eol < bytes.len() && bytes[eol] != b'\n' {
+                eol += 1;
+            }
+            if eol > line_start && bytes[eol - 1] == b'\r' {
+                eol -= 1;
+            }
+            if eol > line_start {
+                return Some(eol);
+            }
+        }
+    }
+    None
 }
 
 fn scan_cli_operand(text: &str, pos: usize) -> Option<usize> {
@@ -425,386 +821,540 @@ fn scan_cli_operand(text: &str, pos: usize) -> Option<usize> {
         i += 1;
     }
     let token = &text[word_start..i];
-    if CLI_STOPWORDS.contains(&token.to_ascii_lowercase().as_str()) {
+    if is_cli_stopword(token) {
         return None;
     }
     Some(i)
 }
 
-fn scan_commands(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if !text.is_char_boundary(i) {
-            i += 1;
-            continue;
-        }
-        if !b[i].is_ascii_alphabetic() || is_token_prev_blocked(text, i) {
-            i += 1;
-            continue;
-        }
-        let rest = &text[i..];
-        let matched_end = (|| -> Option<usize> {
-            // Helper to parse `prefix + spaces + subcommand`
-            let parse_sub = |prefix_len: usize, with_op: &[&str], no_op: &[&str]| -> Option<usize> {
-                let mut j = i + prefix_len;
-                while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
-                    j += 1;
-                }
-                if j == i + prefix_len {
-                    return None;
-                }
-                let sub_start = j;
-                while j < b.len() && b[j].is_ascii_alphabetic() {
-                    j += 1;
-                }
-                let sub = &text[sub_start..j];
-                if with_op.contains(&sub) {
-                    if let Some(op_end) = scan_cli_operand(text, j) {
-                        if !is_token_next_blocked(text, op_end) {
-                            return Some(op_end);
-                        }
-                    }
-                    if !is_token_next_blocked(text, j) {
-                        return Some(j);
-                    }
-                } else if no_op.contains(&sub) && !is_token_next_blocked(text, j) {
-                    return Some(j);
-                }
-                None
-            };
-
-            if rest.starts_with("git") {
-                return parse_sub(
-                    3,
-                    &["checkout", "clone", "merge", "switch"],
-                    &[
-                        "add", "branch", "commit", "diff", "fetch", "log", "pull", "push",
-                        "rebase", "reset", "status",
-                    ],
-                );
-            }
-            if rest.starts_with("pip3") {
-                return parse_sub(4, &["install", "uninstall", "show"], &["list", "freeze"]);
-            }
-            if rest.starts_with("pip") {
-                return parse_sub(3, &["install", "uninstall", "show"], &["list", "freeze"]);
-            }
-            if rest.starts_with("uv pip") {
-                return parse_sub(6, &["install", "uninstall", "show"], &["list", "freeze"]);
-            }
-            if rest.starts_with("npm") {
-                return parse_sub(3, &["install", "run", "uninstall"], &["test", "update"]);
-            }
-            if rest.starts_with("docker") {
-                return parse_sub(
-                    6,
-                    &["exec", "logs", "pull", "run", "stop"],
-                    &["build", "compose", "images", "ps"],
-                );
-            }
-            if rest.starts_with("python") {
-                let mut j = i + 6;
-                if j < b.len() && b[j] == b'3' {
-                    j += 1;
-                    if j + 1 < b.len() && b[j] == b'.' && b[j + 1].is_ascii_digit() {
-                        j += 1;
-                        while j < b.len() && b[j].is_ascii_digit() {
-                            j += 1;
-                        }
-                    }
-                }
-                let sp1 = j;
-                while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
-                    j += 1;
-                }
-                if j > sp1 && b[j..].starts_with(b"-m") {
-                    j += 2;
-                    let sp2 = j;
-                    while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
-                        j += 1;
-                    }
-                    if j > sp2 && j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'_') {
-                        while j < b.len()
-                            && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.')
-                        {
-                            j += 1;
-                        }
-                        if !is_token_next_blocked(text, j) {
-                            return Some(j);
-                        }
-                    }
-                }
-            }
-            None
-        })();
-
-        if let Some(end) = matched_end {
-            out.push((i, end));
-            i = end;
-        } else {
-            i += 1;
-            while i < b.len() && !text.is_char_boundary(i) {
-                i += 1;
-            }
-        }
+#[inline]
+fn try_match_command_at(text: &str, i: usize) -> Option<usize> {
+    if is_token_prev_blocked(text, i) {
+        return None;
     }
-    out
-}
-
-fn scan_tokens(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
     let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if !text.is_char_boundary(i) {
-            i += 1;
-            continue;
+    let rest = &text[i..];
+
+    let parse_sub = |prefix_len: usize, with_op: &[&str], no_op: &[&str]| -> Option<usize> {
+        let mut j = i + prefix_len;
+        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+            j += 1;
         }
-        if is_token_prev_blocked(text, i) {
-            i += 1;
-            continue;
+        if j == i + prefix_len {
+            return None;
         }
-        let rest = &text[i..];
-        let matched = (|| -> Option<usize> {
-            // 1. URLs (use pure byte slices so non-ASCII UTF-8 text never slices mid-char)
-            let rest_b = rest.as_bytes();
-            if rest_b.len() >= 8
-                && (rest_b[..7].eq_ignore_ascii_case(b"http://")
-                    || rest_b[..8].eq_ignore_ascii_case(b"https://"))
-            {
-                let mut j = i;
-                for (off, ch) in rest.char_indices() {
-                    if ch.is_whitespace()
-                        || matches!(
-                            ch,
-                            '<' | '>' | '"' | '`' | '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】'
-                        )
-                    {
-                        break;
-                    }
-                    j = i + off + ch.len_utf8();
-                }
-                if j > i + 8 {
-                    return Some(j);
+        let sub_start = j;
+        while j < b.len() && b[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let sub = &text[sub_start..j];
+        if with_op.contains(&sub) {
+            if let Some(op_end) = scan_cli_operand(text, j) {
+                if !is_token_next_blocked(text, op_end) {
+                    return Some(op_end);
                 }
             }
-
-            // 2. CLI --flag[=value]
-            if rest.starts_with("--") && rest.len() >= 3 && b[i + 2].is_ascii_alphabetic() {
-                let mut j = i + 3;
-                while j < b.len()
-                    && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-')
-                {
-                    j += 1;
-                }
-                if j < b.len() && b[j] == b'=' {
-                    let eq = j + 1;
-                    let mut k = eq;
-                    while k < b.len()
-                        && (b[k].is_ascii_alphanumeric()
-                            || matches!(b[k], b'_' | b'.' | b':' | b'/' | b'\\' | b'-'))
-                    {
-                        k += 1;
-                    }
-                    if k > eq {
-                        j = k;
-                    }
-                }
+            if !is_token_next_blocked(text, j) {
                 return Some(j);
             }
+        } else if no_op.contains(&sub) && !is_token_next_blocked(text, j) {
+            return Some(j);
+        }
+        None
+    };
 
-            // 3. Drive or relative paths: C:\foo\bar, ./foo/bar, ../foo
-            let path_prefix = if rest.len() >= 3
-                && b[i].is_ascii_alphabetic()
-                && b[i + 1] == b':'
-                && (b[i + 2] == b'\\' || b[i + 2] == b'/')
-            {
-                Some(3)
-            } else if rest.starts_with("./") || rest.starts_with(".\\") {
-                Some(2)
-            } else if rest.starts_with("../") || rest.starts_with("..\\") {
-                Some(3)
-            } else {
-                None
-            };
-            if let Some(plen) = path_prefix {
-                let mut j = i + plen;
-                let mut seg_start = j;
-                while j < b.len()
-                    && (b[j].is_ascii_alphanumeric()
-                        || matches!(b[j], b'_' | b'.' | b'-' | b'/' | b'\\'))
-                {
-                    if b[j] == b'/' || b[j] == b'\\' {
-                        seg_start = j + 1;
-                    }
+    if rest.starts_with("git") {
+        return parse_sub(
+            3,
+            &["checkout", "clone", "merge", "switch"],
+            &[
+                "add", "branch", "commit", "diff", "fetch", "log", "pull", "push",
+                "rebase", "reset", "status",
+            ],
+        );
+    }
+    if rest.starts_with("pip3") {
+        return parse_sub(4, &["install", "uninstall", "show"], &["list", "freeze"]);
+    }
+    if rest.starts_with("pip") {
+        return parse_sub(3, &["install", "uninstall", "show"], &["list", "freeze"]);
+    }
+    if rest.starts_with("uv pip") {
+        return parse_sub(6, &["install", "uninstall", "show"], &["list", "freeze"]);
+    }
+    if rest.starts_with("npm") {
+        return parse_sub(3, &["install", "run", "uninstall"], &["test", "update"]);
+    }
+    if rest.starts_with("docker") {
+        return parse_sub(
+            6,
+            &["exec", "logs", "pull", "run", "stop"],
+            &["build", "compose", "images", "ps"],
+        );
+    }
+    if rest.starts_with("python") {
+        let mut j = i + 6;
+        if j < b.len() && b[j] == b'3' {
+            j += 1;
+            if j + 1 < b.len() && b[j] == b'.' && b[j + 1].is_ascii_digit() {
+                j += 1;
+                while j < b.len() && b[j].is_ascii_digit() {
                     j += 1;
                 }
-                if j > seg_start
-                    && (b[seg_start].is_ascii_alphanumeric()
-                        || b[seg_start] == b'_'
-                        || b[seg_start] == b'-')
+            }
+        }
+        let sp1 = j;
+        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+            j += 1;
+        }
+        if j > sp1 && b[j..].starts_with(b"-m") {
+            j += 2;
+            let sp2 = j;
+            while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+                j += 1;
+            }
+            if j > sp2 && j < b.len() && (b[j].is_ascii_alphabetic() || b[j] == b'_') {
+                while j < b.len()
+                    && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'.')
                 {
+                    j += 1;
+                }
+                if !is_token_next_blocked(text, j) {
                     return Some(j);
                 }
             }
-
-            // 4. Filenames with known extensions or snake_case identifiers
-            if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-' {
-                let mut j = i;
-                while j < b.len()
-                    && (b[j].is_ascii_alphanumeric()
-                        || matches!(b[j], b'_' | b'.' | b'-' | b'/' | b'\\'))
-                {
-                    j += 1;
-                }
-                let candidate = text[i..j].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
-                let cand_end = i + candidate.len();
-                if let Some(dot) = candidate.rfind('.') {
-                    let ext = &candidate[dot + 1..];
-                    if FILE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
-                        && dot > 0
-                        && !is_token_next_blocked(text, cand_end)
-                    {
-                        let base_start = candidate[..dot]
-                            .rfind(['/', '\\'])
-                            .map_or(0, |p| p + 1);
-                        let first_b = candidate.as_bytes()[base_start];
-                        if first_b.is_ascii_alphanumeric() || first_b == b'_' || first_b == b'-' {
-                            return Some(cand_end);
-                        }
-                    }
-                }
-                // snake_case identifier: [A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+
-                if b[i].is_ascii_alphabetic() {
-                    let mut k = i + 1;
-                    while k < b.len() && b[k].is_ascii_alphanumeric() {
-                        k += 1;
-                    }
-                    if k < b.len() && b[k] == b'_' {
-                        let after_us = k + 1;
-                        let mut m = after_us;
-                        while m < b.len() && is_ascii_word(b[m]) {
-                            m += 1;
-                        }
-                        if m > after_us {
-                            return Some(m);
-                        }
-                    }
-                }
-            }
-            None
-        })();
-
-        if let Some(raw_end) = matched {
-            let trimmed = text[i..raw_end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
-            let end = i + trimmed.len();
-            if end > i {
-                out.push((i, end));
-                i = end;
-                continue;
-            }
         }
-        i += 1;
     }
-    out
+    None
 }
 
-fn reserve_range(
-    occupied: &mut [bool],
-    ranges: &mut Vec<(usize, usize, String)>,
+#[inline]
+fn try_match_token_at(text: &str, i: usize) -> Option<usize> {
+    if is_token_prev_blocked(text, i) {
+        return None;
+    }
+    let b = text.as_bytes();
+    let rest = &text[i..];
+    let raw_end = (|| -> Option<usize> {
+        // 1. URLs
+        let rest_b = rest.as_bytes();
+        if rest_b.len() >= 8
+            && (rest_b[..7].eq_ignore_ascii_case(b"http://")
+                || rest_b[..8].eq_ignore_ascii_case(b"https://"))
+        {
+            let mut j = i;
+            for (off, ch) in rest.char_indices() {
+                if ch.is_whitespace()
+                    || matches!(
+                        ch,
+                        '<' | '>' | '"' | '`' | '，' | '。' | '！' | '？' | '；' | '：' | '、' | '）' | '】'
+                    )
+                {
+                    break;
+                }
+                j = i + off + ch.len_utf8();
+            }
+            if j > i + 8 {
+                return Some(j);
+            }
+        }
+
+        // 2. CLI --flag[=value]
+        if rest.starts_with("--") && rest.len() >= 3 && b[i + 2].is_ascii_alphabetic() {
+            let mut j = i + 3;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-') {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'=' {
+                let eq = j + 1;
+                let mut k = eq;
+                while k < b.len()
+                    && (b[k].is_ascii_alphanumeric()
+                        || matches!(b[k], b'_' | b'.' | b':' | b'/' | b'\\' | b'-'))
+                {
+                    k += 1;
+                }
+                if k > eq {
+                    j = k;
+                }
+            }
+            return Some(j);
+        }
+
+        // 3. Drive or relative paths: C:\foo\bar, ./foo/bar, ../foo
+        let path_prefix = if rest.len() >= 3
+            && b[i].is_ascii_alphabetic()
+            && b[i + 1] == b':'
+            && (b[i + 2] == b'\\' || b[i + 2] == b'/')
+        {
+            Some(3)
+        } else if rest.starts_with("./") || rest.starts_with(".\\") {
+            Some(2)
+        } else if rest.starts_with("../") || rest.starts_with("..\\") {
+            Some(3)
+        } else {
+            None
+        };
+        if let Some(plen) = path_prefix {
+            let mut j = i + plen;
+            let mut seg_start = j;
+            while j < b.len()
+                && (b[j].is_ascii_alphanumeric()
+                    || matches!(b[j], b'_' | b'.' | b'-' | b'/' | b'\\'))
+            {
+                if b[j] == b'/' || b[j] == b'\\' {
+                    seg_start = j + 1;
+                }
+                j += 1;
+            }
+            if j > seg_start
+                && (b[seg_start].is_ascii_alphanumeric()
+                    || b[seg_start] == b'_'
+                    || b[seg_start] == b'-')
+            {
+                return Some(j);
+            }
+        }
+
+        // 4. Filenames with known extensions or snake_case identifiers
+        if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'-' {
+            let mut j = i;
+            while j < b.len()
+                && (b[j].is_ascii_alphanumeric()
+                    || matches!(b[j], b'_' | b'.' | b'-' | b'/' | b'\\'))
+            {
+                j += 1;
+            }
+            let candidate =
+                text[i..j].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+            let cand_end = i + candidate.len();
+            if let Some(dot) = candidate.rfind('.') {
+                let ext = &candidate[dot + 1..];
+                if is_known_file_ext(ext) && dot > 0 && !is_token_next_blocked(text, cand_end) {
+                    let base_start = candidate[..dot].rfind(['/', '\\']).map_or(0, |p| p + 1);
+                    let first_b = candidate.as_bytes()[base_start];
+                    if first_b.is_ascii_alphanumeric() || first_b == b'_' || first_b == b'-' {
+                        return Some(cand_end);
+                    }
+                }
+            }
+            // snake_case identifier: [A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+
+            if b[i].is_ascii_alphabetic() {
+                let mut k = i + 1;
+                while k < b.len() && b[k].is_ascii_alphanumeric() {
+                    k += 1;
+                }
+                if k < b.len() && b[k] == b'_' {
+                    let after_us = k + 1;
+                    let mut m = after_us;
+                    while m < b.len() && is_ascii_word(b[m]) {
+                        m += 1;
+                    }
+                    if m > after_us {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        None
+    })()?;
+
+    let trimmed = text[i..raw_end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+    let end = i + trimmed.len();
+    (end > i).then_some(end)
+}
+
+#[allow(clippy::large_enum_variant)]
+enum BitsetStorage {
+    Stack([u64; 64], usize),
+    Heap(Vec<u64>, usize),
+}
+
+impl BitsetStorage {
+    fn new(byte_len: usize) -> Self {
+        let words = byte_len.div_ceil(64);
+        if words <= 64 {
+            Self::Stack([0u64; 64], byte_len)
+        } else {
+            Self::Heap(vec![0u64; words], byte_len)
+        }
+    }
+
+    fn words_and_len(&mut self) -> (&mut [u64], usize) {
+        match self {
+            Self::Stack(arr, len) => (&mut arr[..], *len),
+            Self::Heap(vec, len) => (vec.as_mut_slice(), *len),
+        }
+    }
+
+    fn try_occupy(&mut self, start: usize, end: usize) -> bool {
+        let (words, total_len) = self.words_and_len();
+        if start >= end || end > total_len {
+            return false;
+        }
+        let w_start = start >> 6;
+        let w_end = (end - 1) >> 6;
+        let b_start = start & 63;
+        let b_end = (end - 1) & 63;
+
+        if w_start == w_end {
+            let mask = ((!0u64) << b_start) & ((!0u64) >> (63 - b_end));
+            if (words[w_start] & mask) != 0 {
+                return false;
+            }
+            words[w_start] |= mask;
+            return true;
+        }
+
+        let first_mask = (!0u64) << b_start;
+        let last_mask = (!0u64) >> (63 - b_end);
+        if (words[w_start] & first_mask) != 0 || (words[w_end] & last_mask) != 0 {
+            return false;
+        }
+        for &w in &words[(w_start + 1)..w_end] {
+            if w != 0 {
+                return false;
+            }
+        }
+        words[w_start] |= first_mask;
+        for w in &mut words[(w_start + 1)..w_end] {
+            *w = !0u64;
+        }
+        words[w_end] |= last_mask;
+        true
+    }
+}
+
+struct CandidateHit {
+    tier: u8,
+    pat_id: u16,
     start: usize,
     end: usize,
-    translation: Option<String>,
-) {
-    if start < end && end <= occupied.len() && !occupied[start..end].iter().any(|&x| x) {
-        if let Some(tr) = translation {
-            ranges.push((start, end, tr));
-        }
-        for slot in &mut occupied[start..end] {
-            *slot = true;
-        }
-    }
 }
 
-/// Scan internal pre-masked ASS/SSA override placeholders (`⟦ASS1⟧`..`⟦ASS999⟧`) so both
-/// batched subtitle translation and single-cue `translate_rich` fallback keep inline `{\...}`
-/// tags and `\N` escapes 100% protected even when no user glossary is configured.
-fn scan_premasked_ass_tokens(text: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let open = "⟦ASS";
-    let close = '⟧';
-    let mut search = 0usize;
-    while let Some(rel) = text[search..].find(open) {
-        let start = search + rel;
-        let digits_start = start + open.len();
-        let rest = &text[digits_start..];
-        if let Some(close_rel) = rest.find(close) {
-            let digits = &rest[..close_rel];
-            if !digits.is_empty()
-                && digits.len() <= 3
-                && !digits.starts_with('0')
-                && digits.bytes().all(|b| b.is_ascii_digit())
-            {
-                let end = digits_start + close_rel + close.len_utf8();
-                out.push((start, end));
-                search = end;
-                continue;
-            }
-        }
-        search = start + open.len();
-    }
-    out
-}
-
-fn select_ranges(
+fn select_ranges_compiled(
     text: &str,
-    lower_text: &str,
-    glossary: Option<&Glossary>,
-    target: &str,
+    compiled: Option<&CompiledGlossary>,
     include_translations: bool,
 ) -> Vec<(usize, usize, String)> {
-    let mut ranges: Vec<(usize, usize, String)> = Vec::new();
-    let mut occupied = vec![false; text.len()];
-
-    for (s, e) in scan_premasked_ass_tokens(text) {
-        reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return Vec::new();
     }
 
-    let protect = glossary.is_some_and(|g| g.protect_literals);
+    let protect = compiled.is_some_and(|c| c.protect_literals);
+    let has_terms = compiled.is_some_and(|c| !c.patterns.is_empty());
+
+    if !protect && !has_terms && !text.contains("⟦ASS") {
+        return Vec::new();
+    }
+
+    let mut hits: Vec<CandidateHit> = Vec::new();
+
+    // Determine whether single-pass byte AC suffices or Unicode case-folding buffer is needed.
+    let mut unicode_lower_buf: Option<String> = None;
+    let mut use_char_fallback = false;
+    if let Some(comp) = compiled.filter(|c| !c.patterns.is_empty()) {
+        if !text.is_ascii()
+            && (comp.has_unicode_cased_terms || has_exotic_ascii_casefold(bytes))
+        {
+            let lowered = text.to_lowercase();
+            if lowered.len() == text.len() {
+                unicode_lower_buf = Some(lowered);
+            } else {
+                use_char_fallback = true;
+            }
+        }
+    }
+
+    // Single-pass 256-byte dispatch + Aho-Corasick byte stream
+    let mut cursor_ass = 0usize;
+    let mut cursor_code = 0usize;
+    let mut cursor_math = 0usize;
+    let mut cursor_cmd = 0usize;
+    let mut cursor_tok = 0usize;
+    let mut code_line_eol = 0usize;
+    let mut unclosed_ticks_mask = 0u32;
+
     if protect {
-        for (s, e) in scan_inline_code(text) {
-            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
-        }
-        for (s, e) in scan_latex_math(text) {
-            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
-        }
-        for (s, e) in scan_shell_commands(text) {
-            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+        if let Some(end) = try_match_shell_line_at(bytes, 0) {
+            hits.push(CandidateHit {
+                tier: 3,
+                pat_id: 0,
+                start: 0,
+                end,
+            });
         }
     }
-    if let Some(g) = glossary {
-        let mut text_ci_cache: Option<Vec<(usize, char)>> = None;
-        for entry in g.active_entries(target) {
-            for (s, e) in find_term_matches(text, lower_text, &entry.source, &mut text_ci_cache) {
-                if include_translations || entry.translation.is_empty() {
-                    reserve_range(&mut occupied, &mut ranges, s, e, Some(entry.translation.clone()));
+
+    let run_byte_ac = has_terms && !use_char_fallback;
+    let mut ac_state = 0u32;
+    let mut last_match_end: Vec<usize> = if let Some(comp) = compiled.filter(|_| run_byte_ac) {
+        vec![0usize; comp.patterns.len()]
+    } else {
+        Vec::new()
+    };
+    let ac_input = unicode_lower_buf.as_deref().map_or(bytes, str::as_bytes);
+    let active_mask = if protect {
+        DISP_ASS | DISP_CODE | DISP_MATH | DISP_NL | DISP_CMD | DISP_TOK
+    } else {
+        DISP_ASS
+    };
+
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        let flags = DISPATCH_TABLE[b as usize] & active_mask;
+
+        if flags != 0 {
+            if (flags & DISP_ASS) != 0 && i >= cursor_ass {
+                let (matched, next_c) = try_match_ass_at(text, i);
+                if let Some(end) = matched {
+                    hits.push(CandidateHit {
+                        tier: 0,
+                        pat_id: 0,
+                        start: i,
+                        end,
+                    });
+                }
+                cursor_ass = next_c;
+            }
+            if protect {
+                if (flags & DISP_CODE) != 0 && i >= cursor_code {
+                    let (matched, next_c) = try_match_inline_code_at(
+                        bytes,
+                        i,
+                        &mut code_line_eol,
+                        &mut unclosed_ticks_mask,
+                    );
+                    if let Some(end) = matched {
+                        hits.push(CandidateHit {
+                            tier: 1,
+                            pat_id: 0,
+                            start: i,
+                            end,
+                        });
+                    }
+                    cursor_code = next_c;
+                }
+                if (flags & DISP_MATH) != 0 && i >= cursor_math {
+                    let (matched, next_c) = try_match_latex_math_at(text, i);
+                    if let Some(end) = matched {
+                        hits.push(CandidateHit {
+                            tier: 2,
+                            pat_id: 0,
+                            start: i,
+                            end,
+                        });
+                    }
+                    cursor_math = next_c;
+                }
+                if (flags & DISP_NL) != 0 && i + 1 < bytes.len() {
+                    if let Some(end) = try_match_shell_line_at(bytes, i + 1) {
+                        hits.push(CandidateHit {
+                            tier: 3,
+                            pat_id: 0,
+                            start: i + 1,
+                            end,
+                        });
+                    }
+                }
+                if (flags & DISP_CMD) != 0 && i >= cursor_cmd {
+                    if let Some(end) = try_match_command_at(text, i) {
+                        hits.push(CandidateHit {
+                            tier: 5,
+                            pat_id: 0,
+                            start: i,
+                            end,
+                        });
+                        cursor_cmd = end;
+                    }
+                }
+                if (flags & DISP_TOK) != 0 && i >= cursor_tok {
+                    if let Some(end) = try_match_token_at(text, i) {
+                        hits.push(CandidateHit {
+                            tier: 6,
+                            pat_id: 0,
+                            start: i,
+                            end,
+                        });
+                        cursor_tok = end;
+                    }
+                }
+            }
+        }
+
+        if run_byte_ac {
+            let comp = compiled.unwrap();
+            let lb = ac_input[i].to_ascii_lowercase();
+            ac_state = comp.step(ac_state, lb);
+            if ac_state != 0 {
+                let node = &comp.nodes[ac_state as usize];
+                let mut m_state = if node.term_pat != u16::MAX {
+                    ac_state
                 } else {
-                    reserve_range(&mut occupied, &mut ranges, s, e, None);
+                    node.dict_link
+                };
+                let end = i + 1;
+                while m_state != 0 {
+                    let pat_id = comp.nodes[m_state as usize].term_pat as usize;
+                    let pat = &comp.patterns[pat_id];
+                    let start = end - pat.lower_bytes.len();
+                    let valid_bounds = text.is_char_boundary(start) && text.is_char_boundary(end);
+                    let left_ok =
+                        !pat.check_left || start == 0 || !is_ascii_word(bytes[start - 1]);
+                    let right_ok =
+                        !pat.check_right || end == bytes.len() || !is_ascii_word(bytes[end]);
+                    if valid_bounds && left_ok && right_ok && start >= last_match_end[pat_id] {
+                        last_match_end[pat_id] = end;
+                        hits.push(CandidateHit {
+                            tier: 4,
+                            pat_id: pat_id as u16,
+                            start,
+                            end,
+                        });
+                    }
+                    m_state = comp.nodes[m_state as usize].dict_link;
                 }
             }
         }
     }
-    if protect {
-        for (s, e) in scan_commands(text) {
-            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
-        }
-        for (s, e) in scan_tokens(text) {
-            reserve_range(&mut occupied, &mut ranges, s, e, Some(String::new()));
+
+    if use_char_fallback {
+        let comp = compiled.unwrap();
+        let mut text_ci_cache: Option<Vec<(usize, char)>> = None;
+        for (pat_id, pat) in comp.patterns.iter().enumerate() {
+            for (s, e) in find_term_matches_char_fallback(text, &pat.source, &mut text_ci_cache) {
+                hits.push(CandidateHit {
+                    tier: 4,
+                    pat_id: pat_id as u16,
+                    start: s,
+                    end: e,
+                });
+            }
         }
     }
-    ranges.sort_by_key(|r| r.0);
+
+    if hits.is_empty() {
+        return Vec::new();
+    }
+
+    hits.sort_unstable_by_key(|h| (h.tier, h.pat_id, h.start));
+
+    let mut occupied = BitsetStorage::new(bytes.len());
+    let mut ranges: Vec<(usize, usize, String)> = Vec::with_capacity(hits.len());
+    for h in hits {
+        if occupied.try_occupy(h.start, h.end) {
+            if h.tier == 4 {
+                let pat = &compiled.unwrap().patterns[h.pat_id as usize];
+                if include_translations || pat.translation.is_empty() {
+                    ranges.push((h.start, h.end, pat.translation.clone()));
+                }
+            } else {
+                ranges.push((h.start, h.end, String::new()));
+            }
+        }
+    }
+    ranges.sort_unstable_by_key(|r| r.0);
     ranges
 }
 
@@ -952,46 +1502,75 @@ impl ProtectedText {
         hint
     }
 
+    #[inline]
+    fn lookup_marker_index(&self, digits: &str, token: &str) -> Option<(usize, &Literal)> {
+        if digits.is_empty() || digits.len() > 5 || digits.starts_with('0') {
+            return None;
+        }
+        let mut n = 0usize;
+        for &b in digits.as_bytes() {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+        }
+        let idx = n.checked_sub(1)?;
+        let lit = self.literals.get(idx)?;
+        if lit.marker == token {
+            Some((idx, lit))
+        } else {
+            self.literals
+                .iter()
+                .enumerate()
+                .find(|(_, l)| l.marker == token)
+        }
+    }
+
     pub fn restore(&self, translated: &RichText) -> Option<RichText> {
         if self.literals.is_empty() {
             return Some(translated.clone());
         }
-        let by_marker: HashMap<&str, &Literal> = self
-            .literals
-            .iter()
-            .map(|l| (l.marker.as_str(), l))
-            .collect();
-        let open_prefix = format!("⟦{}", self.prefix);
-        let prefix_lower = self.prefix.to_lowercase();
-
-        let mut parts: Vec<RichText> = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut parts: Vec<RichText> = Vec::with_capacity(self.literals.len() * 2 + 1);
+        let mut seen_bits: u64 = 0;
+        let mut seen_vec: Vec<bool> = if self.literals.len() > 64 {
+            vec![false; self.literals.len()]
+        } else {
+            Vec::new()
+        };
+        let mut seen_count = 0usize;
         let mut end = 0usize;
         let mut previous: Option<&Literal> = None;
 
         let text = &translated.text;
         let mut search = 0usize;
-        while let Some(rel) = text[search..].find(&open_prefix) {
+        while let Some(rel) = text[search..].find('⟦') {
             let m_start = search + rel;
-            let num_start = m_start + open_prefix.len();
-            let rest = &text[num_start..];
+            let after_open = &text[m_start + '⟦'.len_utf8()..];
+            let Some(rest) = after_open.strip_prefix(&self.prefix) else {
+                search = m_start + '⟦'.len_utf8();
+                continue;
+            };
             let close_rel = rest.find('⟧')?;
             let digits = &rest[..close_rel];
-            if digits.is_empty()
-                || digits.len() > 5
-                || digits.starts_with('0')
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            let m_end = num_start + close_rel + '⟧'.len_utf8();
+            let m_end = m_start + '⟦'.len_utf8() + self.prefix.len() + close_rel + '⟧'.len_utf8();
             let token = &text[m_start..m_end];
-            let lit = *by_marker.get(token)?;
-            if !seen.insert(token) {
-                return None;
+            let (idx, lit) = self.lookup_marker_index(digits, token)?;
+            if idx < 64 {
+                let bit = 1u64 << idx;
+                if (seen_bits & bit) != 0 {
+                    return None;
+                }
+                seen_bits |= bit;
+            } else {
+                if seen_vec[idx] {
+                    return None;
+                }
+                seen_vec[idx] = true;
             }
+            seen_count += 1;
+
             let before = translated.slice_bytes(end, m_start);
-            if before.text.to_lowercase().contains(&prefix_lower) {
+            if contains_ascii_icase(&before.text, &self.prefix) {
                 return None;
             }
             parts.push(compact_term_spaces(&before, previous, Some(lit)));
@@ -1010,7 +1589,7 @@ impl ProtectedText {
         }
 
         let tail = translated.slice_bytes(end, text.len());
-        if seen.len() != by_marker.len() || tail.text.to_lowercase().contains(&prefix_lower) {
+        if seen_count != self.literals.len() || contains_ascii_icase(&tail.text, &self.prefix) {
             return None;
         }
         parts.push(compact_term_spaces(&tail, previous, None));
@@ -1018,18 +1597,12 @@ impl ProtectedText {
     }
 
     /// Incrementally restore closed `⟦{prefix}N⟧` placeholders in a streaming partial
-    /// translation while hiding any incomplete trailing `⟦...` prefix so raw markers
-    /// never flicker on screen during token-by-token streaming.
+    /// translation via direct O(1) integer index lookup (zero per-frame `HashMap` allocation),
+    /// while hiding any incomplete trailing `⟦...` prefix so raw markers never flicker.
     pub fn restore_streaming_partial(&self, partial: &RichText) -> RichText {
         if self.literals.is_empty() || partial.text.is_empty() {
             return partial.clone();
         }
-        let by_marker: HashMap<&str, &Literal> = self
-            .literals
-            .iter()
-            .map(|l| (l.marker.as_str(), l))
-            .collect();
-        let open_prefix = format!("⟦{}", self.prefix);
         let text = &partial.text;
 
         let mut parts: Vec<RichText> = Vec::new();
@@ -1037,39 +1610,43 @@ impl ProtectedText {
         let mut search = 0usize;
         let mut previous: Option<&Literal> = None;
 
-        while let Some(rel) = text[search..].find(&open_prefix) {
+        while let Some(rel) = text[search..].find('⟦') {
             let m_start = search + rel;
-            let num_start = m_start + open_prefix.len();
-            let rest = &text[num_start..];
+            let after_open = &text[m_start + '⟦'.len_utf8()..];
+            let Some(rest) = after_open.strip_prefix(&self.prefix) else {
+                // Either an incomplete trailing `⟦` / `⟦BF` prefix (handled after loop) or unrelated `⟦`
+                if !after_open.contains('⟧')
+                    && after_open.len() <= self.prefix.len()
+                    && self.prefix.starts_with(after_open)
+                {
+                    break;
+                }
+                search = m_start + '⟦'.len_utf8();
+                continue;
+            };
             let Some(close_rel) = rest.find('⟧') else {
                 // Unclosed `⟦{prefix}...` near the end of stream -> stop scanning and hide below
                 break;
             };
             let digits = &rest[..close_rel];
-            let m_end = num_start + close_rel + '⟧'.len_utf8();
+            let m_end = m_start + '⟦'.len_utf8() + self.prefix.len() + close_rel + '⟧'.len_utf8();
             let token = &text[m_start..m_end];
-            if !digits.is_empty()
-                && digits.len() <= 5
-                && !digits.starts_with('0')
-                && digits.bytes().all(|b| b.is_ascii_digit())
-            {
-                if let Some(&lit) = by_marker.get(token) {
-                    let before = partial.slice_bytes(end, m_start);
-                    parts.push(compact_term_spaces(&before, previous, Some(lit)));
-                    let styles = uniform_styles(&partial.slice_bytes(m_start, m_end));
-                    let mut output = lit.output.clone();
-                    if !styles.is_empty() {
-                        let len = output.char_len();
-                        let mut sp = output.spans;
-                        sp.push(StyleSpan::new(0, len, styles));
-                        output = RichText::new(output.text, sp);
-                    }
-                    parts.push(output);
-                    end = m_end;
-                    search = m_end;
-                    previous = Some(lit);
-                    continue;
+            if let Some((_, lit)) = self.lookup_marker_index(digits, token) {
+                let before = partial.slice_bytes(end, m_start);
+                parts.push(compact_term_spaces(&before, previous, Some(lit)));
+                let styles = uniform_styles(&partial.slice_bytes(m_start, m_end));
+                let mut output = lit.output.clone();
+                if !styles.is_empty() {
+                    let len = output.char_len();
+                    let mut sp = output.spans;
+                    sp.push(StyleSpan::new(0, len, styles));
+                    output = RichText::new(output.text, sp);
                 }
+                parts.push(output);
+                end = m_end;
+                search = m_end;
+                previous = Some(lit);
+                continue;
             }
             // Non-matching marker syntax: advance past the opening `⟦` to avoid infinite loop
             search = m_start + '⟦'.len_utf8();
@@ -1096,6 +1673,9 @@ impl ProtectedText {
             }
         }
 
+        if parts.is_empty() && end == 0 && tail_end == text.len() {
+            return partial.clone();
+        }
         let tail = partial.slice_bytes(end, tail_end);
         parts.push(compact_term_spaces(&tail, previous, None));
         RichText::join(&parts)
@@ -1161,8 +1741,24 @@ pub fn protect_literals_with_prefix(
     include_translations: bool,
     base_prefix: &str,
 ) -> ProtectedText {
-    let lowered = content.text.to_lowercase();
-    let ranges = select_ranges(&content.text, &lowered, glossary, target, include_translations);
+    let compiled = glossary.map(|g| g.compiled(target));
+    protect_literals_compiled_with_prefix(
+        content,
+        compiled.as_deref(),
+        include_translations,
+        base_prefix,
+    )
+}
+
+/// Fast batch-friendly literal protection using a precompiled [`CompiledGlossary`] automaton
+/// so 1,000-cue subtitle/document batches compile the 300-entry glossary at most once.
+pub fn protect_literals_compiled_with_prefix(
+    content: &RichText,
+    compiled: Option<&CompiledGlossary>,
+    include_translations: bool,
+    base_prefix: &str,
+) -> ProtectedText {
+    let ranges = select_ranges_compiled(&content.text, compiled, include_translations);
     let mut prefix = if !base_prefix.is_empty()
         && base_prefix
             .bytes()
@@ -1176,14 +1772,12 @@ pub fn protect_literals_with_prefix(
     } else {
         String::from("BFTL")
     };
-    let mut prefix_lower = prefix.to_lowercase();
-    while lowered.contains(&prefix_lower) {
+    while contains_ascii_icase(&content.text, &prefix) {
         if prefix.ends_with('_') {
             prefix.insert(prefix.len() - 1, 'X');
         } else {
             prefix.push('X');
         }
-        prefix_lower = prefix.to_lowercase();
     }
     if ranges.is_empty() {
         return ProtectedText {
@@ -1668,5 +2262,288 @@ mod tests {
                 .expect("restore identity should succeed");
             assert_eq!(restored.text, s);
         }
+    }
+
+    fn ref_reserve(
+        occupied: &mut [bool],
+        ranges: &mut Vec<(usize, usize, String)>,
+        start: usize,
+        end: usize,
+        tr: Option<String>,
+    ) {
+        if start < end && end <= occupied.len() && !occupied[start..end].iter().any(|&x| x) {
+            if let Some(t) = tr {
+                ranges.push((start, end, t));
+            }
+            for slot in &mut occupied[start..end] {
+                *slot = true;
+            }
+        }
+    }
+
+    fn ref_select_ranges_7pass(
+        text: &str,
+        glossary: Option<&Glossary>,
+        target: &str,
+        include_translations: bool,
+    ) -> Vec<(usize, usize, String)> {
+        let lower_text = text.to_lowercase();
+        let bytes = text.as_bytes();
+        let mut ranges = Vec::new();
+        let mut occupied = vec![false; text.len()];
+
+        // 0. ASS
+        let mut i = 0;
+        while i < bytes.len() {
+            let (m, nxt) = try_match_ass_at(text, i);
+            if let Some(e) = m {
+                ref_reserve(&mut occupied, &mut ranges, i, e, Some(String::new()));
+            }
+            i = nxt;
+        }
+
+        let protect = glossary.is_some_and(|g| g.protect_literals);
+        if protect {
+            // 1. Inline code
+            let mut ci = 0;
+            let mut eol = 0;
+            let mut mask = 0;
+            while ci < bytes.len() {
+                if bytes[ci] == b'`' {
+                    let (m, nxt) = try_match_inline_code_at(bytes, ci, &mut eol, &mut mask);
+                    if let Some(e) = m {
+                        ref_reserve(&mut occupied, &mut ranges, ci, e, Some(String::new()));
+                    }
+                    ci = nxt;
+                } else {
+                    ci += 1;
+                }
+            }
+            // 2. Latex math
+            for (s, e) in scan_latex_math(text) {
+                ref_reserve(&mut occupied, &mut ranges, s, e, Some(String::new()));
+            }
+            // 3. Shell commands
+            let mut line_start = 0;
+            for raw in text.split('\n') {
+                let line = raw.strip_suffix('\r').unwrap_or(raw);
+                if try_match_shell_line_at(bytes, line_start).is_some() {
+                    ref_reserve(
+                        &mut occupied,
+                        &mut ranges,
+                        line_start,
+                        line_start + line.len(),
+                        Some(String::new()),
+                    );
+                }
+                line_start += raw.len() + 1;
+            }
+        }
+
+        // 4. Glossary terms
+        if let Some(g) = glossary {
+            let mut ci_cache = None;
+            for entry in g.active_entries(target) {
+                let lower_term = entry.source.to_lowercase();
+                let hits = if lower_text.len() != text.len() {
+                    find_term_matches_char_fallback(text, &entry.source, &mut ci_cache)
+                } else {
+                    let mut v = Vec::new();
+                    let tf = entry.source.as_bytes()[0];
+                    let tl = *entry.source.as_bytes().last().unwrap();
+                    let cl = tf.is_ascii() && is_ascii_word(tf);
+                    let cr = tl.is_ascii() && is_ascii_word(tl);
+                    let mut from = 0;
+                    while let Some(rel) = lower_text[from..].find(&lower_term) {
+                        let s = from + rel;
+                        let e = s + lower_term.len();
+                        let vb = text.is_char_boundary(s) && text.is_char_boundary(e);
+                        let lo = !cl || s == 0 || !is_ascii_word(bytes[s - 1]);
+                        let ro = !cr || e == text.len() || !is_ascii_word(bytes[e]);
+                        if vb && lo && ro {
+                            v.push((s, e));
+                            from = e;
+                        } else {
+                            from = s + 1;
+                            while from < lower_text.len() && !lower_text.is_char_boundary(from) {
+                                from += 1;
+                            }
+                        }
+                    }
+                    v
+                };
+                for (s, e) in hits {
+                    if include_translations || entry.translation.is_empty() {
+                        ref_reserve(
+                            &mut occupied,
+                            &mut ranges,
+                            s,
+                            e,
+                            Some(entry.translation.clone()),
+                        );
+                    } else {
+                        ref_reserve(&mut occupied, &mut ranges, s, e, None);
+                    }
+                }
+            }
+        }
+
+        if protect {
+            // 5. Commands
+            let mut ci = 0;
+            while ci < bytes.len() {
+                if text.is_char_boundary(ci) && bytes[ci].is_ascii_alphabetic() {
+                    if let Some(e) = try_match_command_at(text, ci) {
+                        ref_reserve(&mut occupied, &mut ranges, ci, e, Some(String::new()));
+                        ci = e;
+                        continue;
+                    }
+                }
+                ci += 1;
+            }
+            // 6. Tokens
+            let mut ti = 0;
+            while ti < bytes.len() {
+                if text.is_char_boundary(ti) {
+                    if let Some(e) = try_match_token_at(text, ti) {
+                        ref_reserve(&mut occupied, &mut ranges, ti, e, Some(String::new()));
+                        ti = e;
+                        continue;
+                    }
+                }
+                ti += 1;
+            }
+        }
+        ranges.sort_by_key(|r| r.0);
+        ranges
+    }
+
+    #[test]
+    fn aho_corasick_300_entries_byte_identical_regression_and_o1_streaming_restore() {
+        assert!(FILE_EXTS.windows(2).all(|w| w[0] < w[1]), "FILE_EXTS must stay sorted");
+        assert!(
+            CLI_STOPWORDS.windows(2).all(|w| w[0] < w[1]),
+            "CLI_STOPWORDS must stay sorted"
+        );
+
+        let mut entries = vec![
+            GlossaryEntry {
+                source: "Rust".into(),
+                translation: "Rust语言".into(),
+                target: "zh".into(),
+            },
+            GlossaryEntry {
+                source: "Rust compiler".into(),
+                translation: "Rust编译器".into(),
+                target: "zh".into(),
+            },
+            GlossaryEntry {
+                source: "Bluefeather".into(),
+                translation: "蓝羽".into(),
+                target: String::new(),
+            },
+            GlossaryEntry {
+                source: "Bluefeather Translator".into(),
+                translation: "蓝羽翻译器".into(),
+                target: "zh".into(),
+            },
+            GlossaryEntry {
+                source: "人工智能".into(),
+                translation: "AI".into(),
+                target: "en".into(),
+            },
+            GlossaryEntry {
+                source: "智能模型".into(),
+                translation: "SmartModel".into(),
+                target: "en".into(),
+            },
+            GlossaryEntry {
+                source: "TensorCore".into(),
+                translation: String::new(), // keep untranslated literal
+                target: String::new(),
+            },
+            GlossaryEntry {
+                source: "Übersetzung".into(),
+                translation: "翻译".into(),
+                target: "zh".into(),
+            },
+        ];
+        let mut idx = 0usize;
+        while entries.len() < MAX_ENTRIES {
+            entries.push(GlossaryEntry {
+                source: format!("TechTerm{idx}"),
+                translation: format!("术语{idx}"),
+                target: if idx.is_multiple_of(3) {
+                    "zh".into()
+                } else {
+                    String::new()
+                },
+            });
+            idx += 1;
+        }
+        assert_eq!(entries.len(), MAX_ENTRIES);
+
+        let glos_protect = Glossary {
+            entries: entries.clone(),
+            protect_literals: true,
+        };
+        let glos_no_protect = Glossary {
+            entries,
+            protect_literals: false,
+        };
+
+        // Lazy compilation cache returns exact same Arc on repeated lookups
+        let arc1 = glos_protect.compiled("zh");
+        let arc2 = glos_protect.compiled("zh");
+        assert!(Arc::ptr_eq(&arc1, &arc2), "CompiledGlossary must hit lazy Arc cache");
+
+        let corpus = [
+            "⟦ASS1⟧Welcome to BLUEFEATHER TRANSLATOR and bluefeather! Rustic vs RUST vs rust compiler.",
+            "Inline `$a + `b` + c$` code-over-math priority, plus $$E = mc^2$$ and \\(x_i + y_i\\).",
+            "$ git checkout main\nRun python3.11 -m pytest --max-fail=2 on C:\\repo\\src\\main.rs or ../cfg/app.toml.",
+            "Check https://bluefeather.app/docs.html, foo_bar_baz, TechTerm0, TECHTERM150, TechTerm299, TensorCore!",
+            "人工智能模型与智能模型协同：ÜBERSETZUNG und übersetzung in BFTL1_ collision text ⟦ASS42⟧.",
+            "Unclosed ``backticks ``on ``one `line should scan in O(N) with TechTerm42 and uv pip install numpy.",
+        ];
+
+        for target in ["zh", "en"] {
+            for glos in [&glos_protect, &glos_no_protect] {
+                let comp = glos.compiled(target);
+                for include_tr in [true, false] {
+                    for sample in corpus {
+                        let expected = ref_select_ranges_7pass(sample, Some(glos), target, include_tr);
+                        let actual = select_ranges_compiled(sample, Some(&comp), include_tr);
+                        assert_eq!(
+                            actual, expected,
+                            "Aho-Corasick + 256B dispatch diverged for target={target}, protect={}, include_tr={include_tr}, sample={sample:?}",
+                            glos.protect_literals
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify O(1) index-based streaming partial restoration hides partial markers & restores styles
+        let styled_src = RichText::new(
+            "Use Bluefeather and `cargo test` with TechTerm7.",
+            vec![StyleSpan::new(4, 15, InlineStyle::BOLD)],
+        );
+        let prot = protect_literals_with_prefix(&styled_src, Some(&glos_protect), "zh", true, "BFTL2_");
+        assert_eq!(prot.literals.len(), 3);
+        let full_stream = "请使用 ⟦BFTL2_1⟧ 运行 ⟦BFTL2_2⟧ 并开启 ⟦BFTL2_3⟧。";
+        let mut char_acc = String::new();
+        for ch in full_stream.chars() {
+            char_acc.push(ch);
+            let partial = prot.restore_streaming_partial(&RichText::plain(&char_acc));
+            assert!(
+                !partial.text.contains("⟦BFTL"),
+                "partial marker leaked during streaming at {char_acc:?} -> {:?}",
+                partial.text
+            );
+        }
+        let final_rt = prot
+            .restore(&RichText::plain(full_stream))
+            .expect("full restore must succeed");
+        assert_eq!(final_rt.text, "请使用蓝羽运行 `cargo test` 并开启术语7。");
     }
 }
