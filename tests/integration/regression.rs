@@ -1552,7 +1552,8 @@ fn selection_popup_first_show_and_cross_dpi_badge_size_stays_exact() {
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ,
     };
     use windows::Win32::UI::HiDpi::{
-        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, DispatchMessageW, GetClientRect, GetWindowRect, PeekMessageW, SendMessageW,
@@ -1563,9 +1564,19 @@ fn selection_popup_first_show_and_cross_dpi_badge_size_stays_exact() {
         fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
     }
 
-    unsafe {
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    struct ThreadDpiGuard(DPI_AWARENESS_CONTEXT);
+    impl Drop for ThreadDpiGuard {
+        fn drop(&mut self) {
+            if !self.0 .0.is_null() {
+                unsafe {
+                    let _ = SetThreadDpiAwarenessContext(self.0);
+                }
+            }
+        }
     }
+    let _dpi_guard = ThreadDpiGuard(unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    });
 
     let pump_messages = || unsafe {
         let mut msg = MSG::default();

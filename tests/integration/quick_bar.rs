@@ -408,6 +408,7 @@ fn detect_snap_edge_enforces_hysteresis_outer_only_and_dpi() {
 
 #[test]
 fn live_quick_bar_lifecycle_styles_actions_hide_restore_theme_and_destroy() {
+    let _ui_guard = crate::lock_win32_ui();
     let events: Rc<RefCell<Vec<QuickBarEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let events_cb = Rc::clone(&events);
 
@@ -560,6 +561,7 @@ fn live_quick_bar_lifecycle_styles_actions_hide_restore_theme_and_destroy() {
 
 #[test]
 fn live_quick_bar_starts_hidden_when_disabled_and_handles_reentrant_capture_hide() {
+    let _ui_guard = crate::lock_win32_ui();
     // 1. Created with enabled=false stays hidden until enabled
     let bar = QuickBar::create(DARK_PALETTE, QuickBarPlacement::default(), false, |_| {})
         .expect("create disabled QuickBar");

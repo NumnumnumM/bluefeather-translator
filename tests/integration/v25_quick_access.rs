@@ -248,6 +248,7 @@ fn quick_bar_placement_preferences_roundtrip_and_live_capture_hide_restore() {
     assert!((bad_pref.quick_bar_ratio_y - 1.0).abs() < 1e-6);
 
     // Live Win32 QuickBar lifecycle: create -> capture_hidden(true) -> restore(false) -> theme -> reset -> destroy
+    let _ui_guard = crate::lock_win32_ui();
     let init_pref = Preferences::default();
     let init_placement = quick_bar_placement_from_preferences(&init_pref);
     let qb = QuickBar::create(
@@ -295,6 +296,7 @@ fn quick_bar_placement_preferences_roundtrip_and_live_capture_hide_restore() {
 
 #[test]
 fn overlay_formula_and_pin_confirm_cancel_and_live_escape_restores_quick_bar() {
+    let _ui_guard = crate::lock_win32_ui();
     let _guard = OVERLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Primary buttons & guide hints
     assert_eq!(
@@ -391,6 +393,7 @@ fn overlay_formula_and_pin_confirm_cancel_and_live_escape_restores_quick_bar() {
 
 #[test]
 fn overlay_wm_close_alt_f4_invokes_cancel_clears_active_and_restores_quick_bar() {
+    let _ui_guard = crate::lock_win32_ui();
     let _guard = OVERLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let qb = QuickBar::create(
         Palette::for_dark(false),

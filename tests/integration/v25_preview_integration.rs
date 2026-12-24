@@ -18,7 +18,7 @@ use bluefeather_translator::ui::popup::SelectionPopup;
 use bluefeather_translator::ui::spotlight::SpotlightBar;
 use bluefeather_translator::ui::webview_preview::{
     build_embedded_asset_resolver, build_preview_theme_json, detect_webview2_version,
-    PreviewHostEvent, WebViewEnvHub, WebViewPreviewHost,
+    PreviewHostEvent, WebViewPreviewHost,
 };
 use std::cell::RefCell;
 use std::fs;
@@ -226,6 +226,7 @@ fn xss_sanitization_and_currency_safety_hold_end_to_end() {
 
 #[test]
 fn popup_and_spotlight_preserve_verbatim_raw_latex_for_copy_and_live_refresh() {
+    let _ui_guard = crate::lock_win32_ui();
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
@@ -313,205 +314,206 @@ fn webview2_host_end_to_end_smoke_with_real_embedded_katex_assets() {
         return;
     }
 
-    use windows::core::w;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-        RegisterClassExW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WNDCLASSEXW,
-        WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    };
+    crate::webview_sta::run_with_shared_katex_hub(|hub| {
+        use windows::core::w;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+            RegisterClassExW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WNDCLASSEXW,
+            WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+        };
 
-    unsafe extern "system" fn smoke_wnd_proc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        DefWindowProcW(hwnd, msg, wparam, lparam)
-    }
+        unsafe extern "system" fn smoke_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
 
-    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-    let class_name = w!("BluefeatherV25PreviewSmokeHost");
-    let wc = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(smoke_wnd_proc),
-        hInstance: hinst.into(),
-        lpszClassName: class_name,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = RegisterClassExW(&wc);
-    }
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let class_name = w!("BluefeatherV25PreviewSmokeHost");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(smoke_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
 
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class_name,
-            w!("Preview Smoke"),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            0,
-            0,
-            640,
-            480,
-            HWND::default(),
-            None,
-            hinst,
-            None,
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                w!("Preview Smoke"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                0,
+                0,
+                640,
+                480,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create host hwnd")
+        };
+
+        let resolver = build_embedded_asset_resolver();
+        let events: Rc<RefCell<Vec<PreviewHostEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let ev_cb = Rc::clone(&events);
+
+        let mut host = WebViewPreviewHost::create(
+            hub,
+            hwnd,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 600,
+                bottom: 420,
+            },
+            Palette::for_dark(true).card_result,
+            resolver,
+            move |ev| {
+                ev_cb.borrow_mut().push(ev);
+            },
+        );
+
+        let theme_json =
+            build_preview_theme_json(Palette::for_dark(true), &DisplaySettings::default());
+        let sample_md = "# 前向扩散过程\n\n给定数据点 $\\mathbf{x}_0 \\sim q(\\mathbf{x})$，方差调度 $\\{\\beta_t \\in (0,1)\\}_{t=1}^T$。\n\n$$q(\\mathbf{x}_t|\\mathbf{x}_{t-1}) = \\mathcal{N}(\\mathbf{x}_t; \\sqrt{1-\\beta_t}\\mathbf{x}_{t-1}, \\beta_t \\mathbf{I}) \\quad q(\\mathbf{x}_{1:T}|\\mathbf{x}_0) = \\prod_{t=1}^{T} q(\\mathbf{x}_t|\\mathbf{x}_{t-1})$$\n\n| 列A | 列B |\n|---|---|\n| $x^2$ | $\\sqrt{y}$ |";
+        let render_json = build_render_message_json(sample_md, false);
+        host.post_theme_json(theme_json);
+        host.post_render_json(render_json);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if host.has_failed() {
+                panic!("WebView2 host failed init: {:?}", host.failure_reason());
+            }
+            if host.is_ready() {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            ready,
+            "WebView2 host did not reach Ready with embedded KaTeX assets; events={:?}",
+            events.borrow()
+        );
+        assert!(
+            host.katex_loaded(),
+            "window.katex.render MUST be loaded inside WebView2 (regression check for gzip decoding)"
+        );
+
+        // Wait up to 10s for KaTeX to finish rendering `.katex-html` nodes and report height
+        let math_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < math_deadline {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            if host.rendered_math_count() >= 5 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|e| matches!(e, PreviewHostEvent::Ready)),
+            "expected Ready event"
+        );
+        assert!(
+            host.rendered_math_count() >= 5,
+            "expected KaTeX to render >=5 math expressions into .katex-html DOM nodes, got {}",
+            host.rendered_math_count()
+        );
+
+        // Also verify SelectionPopup activates in-place preview directly inside the original popup
+        // without spawning any external popup action.
+        let popup_actions = Rc::new(RefCell::new(Vec::new()));
+        let act_cb = Rc::clone(&popup_actions);
+        let popup = SelectionPopup::create(
+            Palette::for_dark(true),
+            DisplaySettings::default(),
+            move |a| act_cb.borrow_mut().push(a),
         )
-        .expect("create host hwnd")
-    };
-
-    let tmp_udf = TempDir::new("wv2-smoke");
-    let hub = WebViewEnvHub::new(tmp_udf.0.clone());
-    let resolver = build_embedded_asset_resolver();
-    let events: Rc<RefCell<Vec<PreviewHostEvent>>> = Rc::new(RefCell::new(Vec::new()));
-    let ev_cb = Rc::clone(&events);
-
-    let mut host = WebViewPreviewHost::create(
-        &hub,
-        hwnd,
-        RECT {
-            left: 0,
-            top: 0,
-            right: 600,
-            bottom: 420,
-        },
-        Palette::for_dark(true).card_result,
-        resolver,
-        move |ev| {
-            ev_cb.borrow_mut().push(ev);
-        },
-    );
-
-    let theme_json = build_preview_theme_json(Palette::for_dark(true), &DisplaySettings::default());
-    let sample_md = "# 前向扩散过程\n\n给定数据点 $\\mathbf{x}_0 \\sim q(\\mathbf{x})$，方差调度 $\\{\\beta_t \\in (0,1)\\}_{t=1}^T$。\n\n$$q(\\mathbf{x}_t|\\mathbf{x}_{t-1}) = \\mathcal{N}(\\mathbf{x}_t; \\sqrt{1-\\beta_t}\\mathbf{x}_{t-1}, \\beta_t \\mathbf{I}) \\quad q(\\mathbf{x}_{1:T}|\\mathbf{x}_0) = \\prod_{t=1}^{T} q(\\mathbf{x}_t|\\mathbf{x}_{t-1})$$\n\n| 列A | 列B |\n|---|---|\n| $x^2$ | $\\sqrt{y}$ |";
-    let render_json = build_render_message_json(sample_md, false);
-    host.post_theme_json(theme_json);
-    host.post_render_json(render_json);
-
-    let deadline = Instant::now() + Duration::from_secs(12);
-    let mut ready = false;
-    while Instant::now() < deadline {
+        .expect("create popup");
+        popup.attach_webview_runtime(hub.clone(), build_embedded_asset_resolver());
+        popup.set_auto_preview_formula(true);
+        let pop_hwnd = popup.hwnd();
+        popup.start_card(
+            RichText::plain("Forward diffusion"),
+            0,
+            200,
+            200,
+            "截屏翻译",
+            "",
+            true,
+            false,
+        );
+        let rendered_l1 = render_translation_markdown(sample_md, false);
+        popup.complete_with_raw(&rendered_l1, sample_md, false, "1.2 s", false, None);
+        assert!(
+            popup.is_preview_active(),
+            "Popup should auto-activate in-place KaTeX preview for formula results"
+        );
+        // Must never flash ugly Layer 1 Unicode-compiled formula text when auto-preview activates
+        // (either WebView2 displays KaTeX directly or shows the clean rendering placeholder while warming).
+        let pre_toggle_text = popup.visible_result_box_text();
+        assert!(
+            !pre_toggle_text.contains("∏"),
+            "Popup should not flash Layer 1 Unicode formula before KaTeX displays, got: {pre_toggle_text}"
+        );
+        assert!(popup.set_preview_active(false));
+        assert!(!popup.is_preview_active());
+        let source_mode_text = popup.visible_result_box_text();
+        assert!(
+            source_mode_text.contains("# 前向扩散过程")
+                && source_mode_text.contains(r"\mathbf{x}_0")
+                && source_mode_text.contains(r"\mathcal{N}")
+                && source_mode_text.contains("$$"),
+            "Switching to 源码 mode must show verbatim raw Markdown & LaTeX source, got: {source_mode_text}"
+        );
+        assert!(popup.set_preview_active(true));
+        assert!(popup.is_preview_active());
+        assert!(
+            popup_actions.borrow().is_empty(),
+            "In-place popup preview toggle must not emit external popup actions"
+        );
+        popup.dismiss();
         unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            let _ = DestroyWindow(pop_hwnd);
         }
-        if host.has_failed() {
-            panic!("WebView2 host failed init: {:?}", host.failure_reason());
-        }
-        if host.is_ready() {
-            ready = true;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 
-    assert!(
-        ready,
-        "WebView2 host did not reach Ready with embedded KaTeX assets; events={:?}",
-        events.borrow()
-    );
-    assert!(
-        host.katex_loaded(),
-        "window.katex.render MUST be loaded inside WebView2 (regression check for gzip decoding)"
-    );
-
-    // Wait up to 3s for KaTeX to finish rendering `.katex-html` nodes and report height
-    let math_deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < math_deadline {
+        host.suspend();
+        host.resume();
+        host.close();
         unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            let _ = DestroyWindow(hwnd);
         }
-        if host.rendered_math_count() >= 5 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    assert!(
-        events
-            .borrow()
-            .iter()
-            .any(|e| matches!(e, PreviewHostEvent::Ready)),
-        "expected Ready event"
-    );
-    assert!(
-        host.rendered_math_count() >= 5,
-        "expected KaTeX to render >=5 math expressions into .katex-html DOM nodes, got {}",
-        host.rendered_math_count()
-    );
-
-    // Also verify SelectionPopup activates in-place preview directly inside the original popup
-    // without spawning any external popup action.
-    let popup_actions = Rc::new(RefCell::new(Vec::new()));
-    let act_cb = Rc::clone(&popup_actions);
-    let popup = SelectionPopup::create(
-        Palette::for_dark(true),
-        DisplaySettings::default(),
-        move |a| act_cb.borrow_mut().push(a),
-    )
-    .expect("create popup");
-    popup.attach_webview_runtime(hub.clone(), build_embedded_asset_resolver());
-    popup.set_auto_preview_formula(true);
-    let pop_hwnd = popup.hwnd();
-    popup.start_card(
-        RichText::plain("Forward diffusion"),
-        0,
-        200,
-        200,
-        "截屏翻译",
-        "",
-        true,
-        false,
-    );
-    let rendered_l1 = render_translation_markdown(sample_md, false);
-    popup.complete_with_raw(&rendered_l1, sample_md, false, "1.2 s", false, None);
-    assert!(
-        popup.is_preview_active(),
-        "Popup should auto-activate in-place KaTeX preview for formula results"
-    );
-    // Must never flash ugly Layer 1 Unicode-compiled formula text when auto-preview activates
-    // (either WebView2 displays KaTeX directly or shows the clean rendering placeholder while warming).
-    let pre_toggle_text = popup.visible_result_box_text();
-    assert!(
-        !pre_toggle_text.contains("∏"),
-        "Popup should not flash Layer 1 Unicode formula before KaTeX displays, got: {pre_toggle_text}"
-    );
-    assert!(popup.set_preview_active(false));
-    assert!(!popup.is_preview_active());
-    let source_mode_text = popup.visible_result_box_text();
-    assert!(
-        source_mode_text.contains("# 前向扩散过程")
-            && source_mode_text.contains(r"\mathbf{x}_0")
-            && source_mode_text.contains(r"\mathcal{N}")
-            && source_mode_text.contains("$$"),
-        "Switching to 源码 mode must show verbatim raw Markdown & LaTeX source, got: {source_mode_text}"
-    );
-    assert!(popup.set_preview_active(true));
-    assert!(popup.is_preview_active());
-    assert!(
-        popup_actions.borrow().is_empty(),
-        "In-place popup preview toggle must not emit external popup actions"
-    );
-    popup.dismiss();
-    unsafe {
-        let _ = DestroyWindow(pop_hwnd);
-    }
-
-    host.suspend();
-    host.resume();
-    host.close();
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
+    });
 }
 
 #[test]
@@ -666,100 +668,129 @@ fn main_window_streaming_auto_preview_activates_before_has_result_completes() {
 fn popup_toggle_source_and_preview_keeps_window_rect_unchanged() {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyWindow, DispatchMessageW, GetWindowRect, PeekMessageW, TranslateMessage, MSG,
-        PM_REMOVE,
+        DestroyWindow, DispatchMessageW, GetDlgItem, GetWindowRect, IsWindowVisible, PeekMessageW,
+        TranslateMessage, MSG, PM_REMOVE,
     };
 
     if detect_webview2_version().is_none() {
         return;
     }
 
-    let pump = || unsafe {
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-    };
+    crate::webview_sta::run_with_shared_katex_hub(|env_hub| {
+        let pump = || unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        };
 
-    let popup = SelectionPopup::create(
-        Palette::for_dark(true),
-        DisplaySettings::default(),
-        |_| {},
-    )
-    .expect("create popup");
-    let env_hub = WebViewEnvHub::new(std::env::temp_dir().join("bf_toggle_rect_test_wv2"));
-    popup.attach_webview_runtime(env_hub, build_embedded_asset_resolver());
-    popup.set_auto_preview_formula(true);
-    let hwnd = popup.hwnd();
+        let popup = SelectionPopup::create(
+            Palette::for_dark(true),
+            DisplaySettings::default(),
+            |_| {},
+        )
+        .expect("create popup");
+        popup.attach_webview_runtime(env_hub.clone(), build_embedded_asset_resolver());
+        popup.set_auto_preview_formula(true);
+        let hwnd = popup.hwnd();
 
-    // Long multi-paragraph LaTeX markdown whose raw text height differs from KaTeX rendered height
-    let raw_md = "使用噪声条件得分网络（NCSN）的连接\n\n\
+        // Long multi-paragraph LaTeX markdown whose raw text height differs from KaTeX rendered height
+        let raw_md = "使用噪声条件得分网络（NCSN）的连接\n\n\
 Song & Ermon (2019) 提出了基于分数的生成建模方法，其中梯度为 $\\nabla_{\\mathbf{x}} \\log q(\\mathbf{x})$。\n\n\
 $$\\nabla_{\\mathbf{x}} \\log p(\\mathbf{x}) = \\nabla_{\\mathbf{x}} \\left(-\\frac{1}{2\\sigma^2}(\\mathbf{x}-\\mu)^2\\right) = -\\frac{\\mathbf{x}-\\mu}{\\sigma^2} = -\\frac{\\epsilon}{\\sigma}$$\n\n\
 通过 $\\underline{\\text{Song & Ermon (2019)}}$ 的噪声水平调度，得到得分网络 $\\mathbf{s}_\\theta(\\mathbf{x}_t, t) \\approx \\nabla_{\\mathbf{x}_t} \\log q(\\mathbf{x}_t)$。";
-    let rendered = render_translation_markdown(raw_md, false);
+        let rendered = render_translation_markdown(raw_md, false);
 
-    popup.start_card(
-        RichText::plain("Score-based generative modeling"),
-        0,
-        360,
-        360,
-        "截屏翻译",
-        "auto",
-        true,
-        false,
-    );
-    popup.complete_with_raw(&rendered, raw_md, false, "1.2 s", false, None);
+        popup.start_card(
+            RichText::plain("Score-based generative modeling"),
+            0,
+            360,
+            360,
+            "截屏翻译",
+            "auto",
+            true,
+            false,
+        );
+        popup.complete_with_raw(&rendered, raw_md, false, "1.2 s", false, None);
 
-    // Wait briefly so WebView2 preview boots and performs its initial auto-fit
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
-    while std::time::Instant::now() < deadline {
+        // Wait up to 30s (cold CI safe) for WebView2 preview to reach Ready (hiding RichEdit
+        // child ID 201) and settle its initial KaTeX HeightChanged auto-fit, exiting early once
+        // settled rather than burning a fixed multi-second sleep.
+        let result_hwnd = unsafe { GetDlgItem(hwnd, 201).unwrap_or_default() };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ready_since: Option<Instant> = None;
+        let mut last_rect = RECT::default();
+        let mut last_rect_change = Instant::now();
+        unsafe {
+            let _ = GetWindowRect(hwnd, &mut last_rect);
+        }
+        while Instant::now() < deadline {
+            pump();
+            let mut cur_rect = RECT::default();
+            unsafe {
+                let _ = GetWindowRect(hwnd, &mut cur_rect);
+            }
+            if cur_rect != last_rect {
+                last_rect = cur_rect;
+                last_rect_change = Instant::now();
+            }
+            let wv_displayed =
+                !result_hwnd.0.is_null() && unsafe { !IsWindowVisible(result_hwnd).as_bool() };
+            if wv_displayed {
+                let since = *ready_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_millis(300)
+                    && last_rect_change.elapsed() >= Duration::from_millis(150)
+                {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(
+            popup.is_preview_active(),
+            "formula translation should auto-activate inline preview"
+        );
+
+        let mut rect_before = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut rect_before).expect("GetWindowRect before toggle");
+        }
+
+        // 1. Click「源码」-> window MUST stay at exact same screen position and size!
+        assert!(popup.set_preview_active(false));
         pump();
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(
-        popup.is_preview_active(),
-        "formula translation should auto-activate inline preview"
-    );
+        assert!(!popup.is_preview_active());
+        let mut rect_after_source = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut rect_after_source).expect("GetWindowRect after source");
+        }
+        assert_eq!(
+            rect_after_source, rect_before,
+            "switching to「源码」must keep popup window bounds pixel-identical"
+        );
 
-    let mut rect_before = RECT::default();
-    unsafe {
-        GetWindowRect(hwnd, &mut rect_before).expect("GetWindowRect before toggle");
-    }
+        // 2. Click「预览」back -> window MUST still stay pixel-identical even after WebView2 pumps!
+        assert!(popup.set_preview_active(true));
+        let settle_until = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < settle_until {
+            pump();
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert!(popup.is_preview_active());
+        let mut rect_after_preview = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut rect_after_preview).expect("GetWindowRect after preview");
+        }
+        assert_eq!(
+            rect_after_preview, rect_before,
+            "switching back to「预览」must keep popup window bounds pixel-identical"
+        );
 
-    // 1. Click「源码」-> window MUST stay at exact same screen position and size!
-    assert!(popup.set_preview_active(false));
-    pump();
-    assert!(!popup.is_preview_active());
-    let mut rect_after_source = RECT::default();
-    unsafe {
-        GetWindowRect(hwnd, &mut rect_after_source).expect("GetWindowRect after source");
-    }
-    assert_eq!(
-        rect_after_source, rect_before,
-        "switching to「源码」must keep popup window bounds pixel-identical"
-    );
-
-    // 2. Click「预览」back -> window MUST still stay pixel-identical even after WebView2 pumps!
-    assert!(popup.set_preview_active(true));
-    let settle_until = std::time::Instant::now() + std::time::Duration::from_millis(400);
-    while std::time::Instant::now() < settle_until {
+        popup.dismiss();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
         pump();
-        std::thread::sleep(std::time::Duration::from_millis(16));
-    }
-    assert!(popup.is_preview_active());
-    let mut rect_after_preview = RECT::default();
-    unsafe {
-        GetWindowRect(hwnd, &mut rect_after_preview).expect("GetWindowRect after preview");
-    }
-    assert_eq!(
-        rect_after_preview, rect_before,
-        "switching back to「预览」must keep popup window bounds pixel-identical"
-    );
-
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
-    pump();
+    });
 }

@@ -317,6 +317,7 @@ fn spotlight_layout_geometry_across_96_144_192_dpi_and_multimonitor_clamping() {
 
 #[test]
 fn live_win32_spotlight_bar_smoke_streaming_expansion_palette_and_clean_drop() {
+    let _ui_guard = crate::lock_win32_ui();
     let events: Rc<RefCell<Vec<SpotlightEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let events_cb = Rc::clone(&events);
 

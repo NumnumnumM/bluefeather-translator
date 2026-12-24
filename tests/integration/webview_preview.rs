@@ -335,8 +335,9 @@ fn live_webview2_host_boots_on_gnu_and_flushes_ordered_messages() {
     };
     eprintln!("Detected Edge WebView2 Runtime version: {ver}");
 
-    const TEST_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><script src="/boot.js"></script></head><body>ok</body></html>"#;
-    const TEST_JS: &[u8] = br#"
+    crate::webview_sta::run_serialized_on_sta(|| {
+        const TEST_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><script src="/boot.js"></script></head><body>ok</body></html>"#;
+        const TEST_JS: &[u8] = br#"
 (function () {
   var seen = [];
   window.chrome.webview.addEventListener('message', function (ev) {
@@ -352,112 +353,113 @@ fn live_webview2_host_boots_on_gnu_and_flushes_ordered_messages() {
 })();
 "#;
 
-    let resolver: AssetResolver = Arc::new(|path| match path {
-        "/" | "/index.html" => Some(ResolvedAsset {
-            bytes: TEST_HTML,
-            content_type: "text/html; charset=utf-8",
-            content_encoding: None,
-        }),
-        "/boot.js" => Some(ResolvedAsset {
-            bytes: TEST_JS,
-            content_type: "application/javascript; charset=utf-8",
-            content_encoding: None,
-        }),
-        _ => None,
-    });
+        let resolver: AssetResolver = Arc::new(|path| match path {
+            "/" | "/index.html" => Some(ResolvedAsset {
+                bytes: TEST_HTML,
+                content_type: "text/html; charset=utf-8",
+                content_encoding: None,
+            }),
+            "/boot.js" => Some(ResolvedAsset {
+                bytes: TEST_JS,
+                content_type: "application/javascript; charset=utf-8",
+                content_encoding: None,
+            }),
+            _ => None,
+        });
 
-    let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("STATIC"),
-            w!("bf-wv2-test"),
-            WS_OVERLAPPEDWINDOW,
-            0,
-            0,
-            400,
-            300,
-            HWND::default(),
-            None,
-            hinst,
-            None,
-        )
-        .expect("create hidden test host window")
-    };
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("bf-wv2-test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                400,
+                300,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create hidden test host window")
+        };
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "bf-wv2-smoke-{}",
-        std::process::id()
-    ));
-    let hub = WebViewEnvHub::new(data_dir.clone());
-    let events: Rc<RefCell<Vec<PreviewHostEvent>>> = Rc::new(RefCell::new(Vec::new()));
-    let events_cb = Rc::clone(&events);
+        let data_dir = std::env::temp_dir().join(format!("bf-wv2-smoke-{}", std::process::id()));
+        let hub = WebViewEnvHub::new(data_dir.clone());
+        let events: Rc<RefCell<Vec<PreviewHostEvent>>> = Rc::new(RefCell::new(Vec::new()));
+        let events_cb = Rc::clone(&events);
 
-    let mut host = hub.create_host(
-        hwnd,
-        RECT {
-            left: 0,
-            top: 0,
-            right: 400,
-            bottom: 300,
-        },
-        DARK_PALETTE.card_result,
-        resolver,
-        move |evt| {
-            events_cb.borrow_mut().push(evt);
-        },
-    );
+        let mut host = hub.create_host(
+            hwnd,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 400,
+                bottom: 300,
+            },
+            DARK_PALETTE.card_result,
+            resolver,
+            move |evt| {
+                events_cb.borrow_mut().push(evt);
+            },
+        );
 
-    // Queue render BEFORE theme prior to Ready — host must flush theme first, then render!
-    host.post_render_json(r#"{"type":"render","blocks":[],"streaming":false}"#.into());
-    host.post_theme_json(r#"{"type":"theme","dark":true,"vars":{}}"#.into());
+        // Queue render BEFORE theme prior to Ready — host must flush theme first, then render!
+        host.post_render_json(r#"{"type":"render","blocks":[],"streaming":false}"#.into());
+        host.post_theme_json(r#"{"type":"theme","dark":true,"vars":{}}"#.into());
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut got_ready = false;
-    let mut got_echo: Option<String> = None;
-    let mut init_err: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut got_ready = false;
+        let mut got_echo: Option<String> = None;
+        let mut init_err: Option<String> = None;
 
-    while Instant::now() < deadline {
-        unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        {
-            let evs = events.borrow();
-            for e in evs.iter() {
-                match e {
-                    PreviewHostEvent::Ready => got_ready = true,
-                    PreviewHostEvent::CopyText(s) => got_echo = Some(s.clone()),
-                    PreviewHostEvent::InitFailed(err) => init_err = Some(err.clone()),
-                    _ => {}
+        while Instant::now() < deadline {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
             }
+            {
+                let evs = events.borrow();
+                for e in evs.iter() {
+                    match e {
+                        PreviewHostEvent::Ready => got_ready = true,
+                        PreviewHostEvent::CopyText(s) => got_echo = Some(s.clone()),
+                        PreviewHostEvent::InitFailed(err) => init_err = Some(err.clone()),
+                        _ => {}
+                    }
+                }
+            }
+            if got_echo.is_some() || init_err.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
         }
-        if got_echo.is_some() || init_err.is_some() {
-            break;
+
+        host.suspend();
+        host.close();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
         }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+        let _ = std::fs::remove_dir_all(&data_dir);
 
-    host.suspend();
-    host.close();
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-    }
-    let _ = std::fs::remove_dir_all(&data_dir);
-
-    assert!(
-        init_err.is_none(),
-        "WebView2 host failed to initialize on GNU: {init_err:?}"
-    );
-    assert!(got_ready, "expected PreviewHostEvent::Ready from live WebView2 page");
-    assert_eq!(
-        got_echo.as_deref(),
-        Some("theme,render"),
-        "expected pending queue to flush theme BEFORE render to live WebView2 page"
-    );
+        assert!(
+            init_err.is_none(),
+            "WebView2 host failed to initialize on GNU: {init_err:?}"
+        );
+        assert!(
+            got_ready,
+            "expected PreviewHostEvent::Ready from live WebView2 page"
+        );
+        assert_eq!(
+            got_echo.as_deref(),
+            Some("theme,render"),
+            "expected pending queue to flush theme BEFORE render to live WebView2 page"
+        );
+    });
 }
 

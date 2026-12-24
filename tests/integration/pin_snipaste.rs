@@ -94,6 +94,7 @@ fn popup_cascade_avoid_overlap_shifts_and_clamps_inside_work_area() {
 
 #[test]
 fn selection_popup_pin_and_fork_lifecycle_esc_theme_cap_and_cleanup() {
+    let _ui_guard = crate::lock_win32_ui();
     let actions: Rc<RefCell<Vec<PopupAction>>> = Rc::new(RefCell::new(Vec::new()));
     let actions_cb = Rc::clone(&actions);
 
@@ -406,6 +407,7 @@ fn snip_pin_zoom_opacity_aspect_and_crop_math() {
 
 #[test]
 fn snip_pin_manager_live_win32_zoom_opacity_close_and_cap() {
+    let _ui_guard = crate::lock_win32_ui();
     let events: Rc<RefCell<Vec<SnipPinEvent>>> = Rc::new(RefCell::new(Vec::new()));
     let events_cb = Rc::clone(&events);
 
