@@ -106,116 +106,10 @@ impl WordCardData {
 // Text & Markdown cleaning helpers
 // ---------------------------------------------------------------------------
 
-/// Strip inline Markdown markers (`**`, `__`, `*`, `` ` ``) into plain clean text.
+/// Strip inline Markdown markers (`**`, `__`, `*`, `` ` ``) into plain clean text
+/// via the unified `core::markdown` (`pulldown-cmark`) pipeline.
 pub fn strip_inline_markdown(raw: &str) -> String {
-    let mut b = RichBuilder::new();
-    append_inline_markdown(&mut b, raw, InlineStyle::NONE, false);
-    b.into_text()
-}
-
-fn append_inline_markdown(
-    b: &mut RichBuilder,
-    line: &str,
-    base_style: InlineStyle,
-    streaming: bool,
-) {
-    let chars: Vec<char> = line.chars().collect();
-    let n = chars.len();
-    let mut i = 0usize;
-    let mut buf = String::new();
-
-    let flush = |b: &mut RichBuilder, buf: &mut String, st: InlineStyle| {
-        if !buf.is_empty() {
-            b.push(buf, st);
-            buf.clear();
-        }
-    };
-
-    while i < n {
-        // Bold `**...**` or `__...__`
-        if i + 1 < n && ((chars[i] == '*' && chars[i + 1] == '*') || (chars[i] == '_' && chars[i + 1] == '_')) {
-            let delim = chars[i];
-            if let Some(close) = find_double_delim(&chars, i + 2, delim) {
-                flush(b, &mut buf, base_style);
-                let inner: String = chars[i + 2..close].iter().collect();
-                append_inline_markdown(b, &inner, base_style.union(InlineStyle::BOLD), streaming);
-                i = close + 2;
-                continue;
-            } else if streaming {
-                // Mid-stream unclosed `**word` -> hide dangling `**` cleanly
-                flush(b, &mut buf, base_style);
-                let rest: String = chars[i + 2..].iter().collect();
-                if !rest.is_empty() {
-                    b.push(&rest, base_style.union(InlineStyle::BOLD));
-                }
-                return;
-            } else {
-                // Stray unbalanced `**` -> strip marker
-                i += 2;
-                continue;
-            }
-        }
-
-        // Inline code `` `...` ``
-        if chars[i] == '`' {
-            if let Some(close) = find_single_delim(&chars, i + 1, '`') {
-                flush(b, &mut buf, base_style);
-                let inner: String = chars[i + 1..close].iter().collect();
-                b.push(
-                    &inner,
-                    base_style.union(InlineStyle::CODE).union(InlineStyle::ACCENT),
-                );
-                i = close + 1;
-                continue;
-            } else if streaming {
-                i += 1;
-                continue;
-            }
-        }
-
-        // Italic `*...*` (only when not followed by whitespace)
-        if chars[i] == '*' && i + 1 < n && !chars[i + 1].is_whitespace() {
-            if let Some(close) = find_single_delim(&chars, i + 1, '*') {
-                if close > i + 1 && !chars[close - 1].is_whitespace() {
-                    flush(b, &mut buf, base_style);
-                    let inner: String = chars[i + 1..close].iter().collect();
-                    append_inline_markdown(b, &inner, base_style.union(InlineStyle::ITALIC), streaming);
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // Hide trailing dangling `*` at end of line during streaming
-        if streaming && chars[i] == '*' && i + 1 == n {
-            break;
-        }
-
-        buf.push(chars[i]);
-        i += 1;
-    }
-    flush(b, &mut buf, base_style);
-}
-
-fn find_double_delim(chars: &[char], from: usize, delim: char) -> Option<usize> {
-    let mut j = from;
-    while j + 1 < chars.len() {
-        if chars[j] == delim && chars[j + 1] == delim
-            && j > from {
-                return Some(j);
-            }
-        j += 1;
-    }
-    None
-}
-
-fn find_single_delim(chars: &[char], from: usize, delim: char) -> Option<usize> {
-    for (offset, &ch) in chars[from..].iter().enumerate() {
-        if ch == delim {
-            return Some(from + offset);
-        }
-    }
-    None
+    crate::core::markdown::inline::strip_inline_markdown_plain(raw)
 }
 
 /// Normalize POS text (Chinese or English) into concise dictionary abbreviations.
@@ -291,84 +185,9 @@ fn is_empty_placeholder(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Render Markdown or free-form dictionary output into clean, compact styled `RichText`
-/// with zero raw `**`, `###`, or `- ` markers.
+/// with zero raw `**`, `###`, or `- ` markers, delegated to the unified `core::markdown` emitter.
 pub fn render_markdown_rich(raw: &str, streaming: bool) -> RichText {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut b = RichBuilder::new();
-    let mut prev_blank = false;
-    let mut in_fence = false;
-
-    for raw_line in normalized.split('\n') {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if trimmed.is_empty() {
-            if !b.is_empty() && !prev_blank {
-                // Keep at most one light gap, never stacked blank lines
-                prev_blank = true;
-            }
-            continue;
-        }
-        if !b.is_empty() {
-            b.push_newline();
-            if prev_blank {
-                // Compact visual separation without giant empty gaps
-                prev_blank = false;
-            }
-        }
-
-        if in_fence {
-            b.push(raw_line, InlineStyle::CODE);
-            continue;
-        }
-
-        // Skip pure horizontal rules (`---`, `***`)
-        if trimmed.len() >= 3
-            && (trimmed.chars().all(|c| c == '-')
-                || trimmed.chars().all(|c| c == '*')
-                || trimmed.chars().all(|c| c == '_'))
-        {
-            continue;
-        }
-
-        // Headings `# ...`
-        if let Some(rest) = strip_heading_prefix(trimmed) {
-            append_inline_markdown(
-                &mut b,
-                rest,
-                InlineStyle::HEADING.union(InlineStyle::BOLD),
-                streaming,
-            );
-            continue;
-        }
-
-        // Blockquote `> ...`
-        let line_no_quote = trimmed.strip_prefix('>').map(str::trim_start).unwrap_or(trimmed);
-
-        // Unordered bullet `- `, `* `, `+ `
-        let (is_bullet, content) = strip_bullet_prefix(line_no_quote);
-        if is_bullet {
-            b.push("• ", InlineStyle::ACCENT);
-        }
-
-        // Highlight common dictionary labels (`词性：`, `常见释义：`, `例句：`, `翻译：`, etc.)
-        if let Some((label, value, is_muted_val)) = split_known_label(content) {
-            b.push(&label, InlineStyle::BOLD.union(InlineStyle::ACCENT));
-            b.push(" ", InlineStyle::NONE);
-            let val_style = if is_muted_val {
-                InlineStyle::MUTED
-            } else {
-                InlineStyle::NONE
-            };
-            append_inline_markdown(&mut b, value.trim_start(), val_style, streaming);
-        } else {
-            append_inline_markdown(&mut b, content, InlineStyle::NONE, streaming);
-        }
-    }
-
-    b.build()
+    crate::core::markdown::inline::render_word_card_markdown(raw, streaming, split_known_label)
 }
 
 fn strip_heading_prefix(trimmed: &str) -> Option<&str> {
@@ -383,17 +202,7 @@ fn strip_heading_prefix(trimmed: &str) -> Option<&str> {
 }
 
 fn strip_bullet_prefix(line: &str) -> (bool, &str) {
-    let bytes = line.as_bytes();
-    if bytes.len() >= 2
-        && matches!(bytes[0], b'-' | b'*' | b'+')
-        && (bytes[1] == b' ' || bytes[1] == b'\t')
-    {
-        return (true, line[2..].trim_start());
-    }
-    if let Some(rest) = line.strip_prefix("• ") {
-        return (true, rest.trim_start());
-    }
-    (false, line)
+    crate::core::markdown::inline::strip_wc_bullet(line)
 }
 
 fn split_known_label(line: &str) -> Option<(String, &str, bool)> {

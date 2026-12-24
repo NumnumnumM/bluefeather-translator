@@ -21,10 +21,12 @@ pub mod preprocess;
 pub use edge_tts::{is_edge_offline_circuit_open, reset_edge_offline_breaker};
 pub use preprocess::detect_speech_lang;
 
-use audio_player::{decode_audio_to_pcm, play_pcm_cancellable, DecodedPcm};
+use crate::core::cancel::CancelToken;
+use crate::platform::winhttp::ProxyMode;
+use audio_player::{DecodedPcm, StreamingMp3Decoder, WaveOutStream};
+use cloud_tts::CloudAudioFormat;
 use local_sapi::LocalSapiSession;
 use preprocess::{plan_speech_segments, SpeechSegment};
-use crate::platform::winhttp::ProxyMode;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -168,9 +170,11 @@ pub fn voice_display_label<'a>(voices: &'a [(&'a str, &'a str)], id: &'a str) ->
         .unwrap_or(id)
 }
 
-/// Per-job thread-safe cancellation signal combining an `AtomicBool` with a manual-reset
-/// Win32 event `HANDLE` so `waveOut`, pause waits, WinHTTP requests, and SAPI5 all abort in `<10ms`.
+/// Per-job thread-safe cancellation signal combining [`CancelToken`] (`<0.05ms` synchronous
+/// abort hooks for Edge WebSocket & Cloud WinHTTP handles), an `AtomicBool` flag, and a
+/// manual-reset Win32 event `HANDLE` so `WaveOutStream` and SAPI5 wake in `<1ms`.
 struct CancelSignal {
+    token: CancelToken,
     flag: Arc<AtomicBool>,
     event: HANDLE,
 }
@@ -182,6 +186,7 @@ impl CancelSignal {
     fn new() -> Self {
         let event = unsafe { CreateEventW(None, true, false, None) }.unwrap_or(HANDLE::default());
         Self {
+            token: CancelToken::new(),
             flag: Arc::new(AtomicBool::new(false)),
             event,
         }
@@ -189,6 +194,7 @@ impl CancelSignal {
 
     fn trigger(&self) {
         self.flag.store(true, Ordering::Release);
+        self.token.cancel();
         if !self.event.is_invalid() && !self.event.0.is_null() {
             unsafe {
                 let _ = SetEvent(self.event);
@@ -197,7 +203,7 @@ impl CancelSignal {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire)
+        self.flag.load(Ordering::Acquire) || self.token.is_cancelled()
     }
 }
 
@@ -238,8 +244,17 @@ struct SpeechState {
 }
 
 enum PipelineItem {
-    Audio {
+    CachedAudio {
         pcm: Arc<DecodedPcm>,
+        pause_after_ms: u32,
+    },
+    PcmChunk {
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        data: Vec<u8>,
+    },
+    SegmentPause {
         pause_after_ms: u32,
     },
     Error {
@@ -348,8 +363,9 @@ fn synthesize_and_play_pipelined(
     let cfg_owned = config.clone();
     let cancel_prod = Arc::clone(cancel);
 
-    // Bounded 2-slot prefetch queue: synthesizes & decodes segment[i+1..=i+2] while segment[i] plays
-    let (tx, rx) = mpsc::sync_channel::<PipelineItem>(2);
+    // Bounded 24-slot chunk channel (~1.4s of 60ms streaming PCM frames) keeps decoding/network
+    // ahead of playback while streaming the very first frame immediately into `WaveOutStream`.
+    let (tx, rx) = mpsc::sync_channel::<PipelineItem>(24);
 
     let producer = thread::Builder::new()
         .name("tts-prefetch".into())
@@ -377,7 +393,7 @@ fn synthesize_and_play_pipelined(
                 // <5ms instant playback when re-speaking recent text/words!
                 if let Some(cached_pcm) = pcm_cache_get(&cache_key) {
                     if tx
-                        .send(PipelineItem::Audio {
+                        .send(PipelineItem::CachedAudio {
                             pcm: cached_pcm,
                             pause_after_ms: seg.pause_after_ms,
                         })
@@ -388,8 +404,33 @@ fn synthesize_and_play_pipelined(
                     continue;
                 }
 
-                let raw_audio = if is_cloud {
-                    cloud_tts::synthesize_cloud_audio(
+                let mut cache_accum = Vec::<u8>::with_capacity(32 * 1024);
+                let mut cache_fmt: Option<(u32, u16, u16)> = None;
+                let mut stream_res: Result<(), String> = Ok(());
+
+                let mut emit_pcm = |sr: u32, ch: u16, bps: u16, pcm: &[u8]| -> Result<(), String> {
+                    if cancel_prod.is_cancelled() {
+                        return Err("cancelled".into());
+                    }
+                    if pcm.is_empty() {
+                        return Ok(());
+                    }
+                    cache_fmt = Some((sr, ch, bps));
+                    if cache_accum.len() + pcm.len() <= PCM_CACHE_MAX_BYTES / 2 {
+                        cache_accum.extend_from_slice(pcm);
+                    }
+                    tx.send(PipelineItem::PcmChunk {
+                        sample_rate: sr,
+                        channels: ch,
+                        bits_per_sample: bps,
+                        data: pcm.to_vec(),
+                    })
+                    .map_err(|_| "cancelled".to_string())
+                };
+
+                if is_cloud {
+                    let mut mp3_dec: Option<StreamingMp3Decoder> = None;
+                    let cloud_res = cloud_tts::synthesize_cloud_streaming(
                         &cfg_owned.cloud_base_url,
                         &cfg_owned.cloud_api_key,
                         &cfg_owned.cloud_model,
@@ -397,39 +438,73 @@ fn synthesize_and_play_pipelined(
                         &seg.text,
                         &cfg_owned.rate_code,
                         cfg_owned.proxy_mode,
-                        &cancel_prod.flag,
-                    )
+                        &cancel_prod.token,
+                        |fmt, chunk| match fmt {
+                            CloudAudioFormat::Pcm24kMono16 => emit_pcm(24_000, 1, 16, chunk),
+                            CloudAudioFormat::Compressed => {
+                                let dec = mp3_dec.get_or_insert_with(StreamingMp3Decoder::new);
+                                dec.push_chunk(chunk, &mut emit_pcm)
+                            }
+                        },
+                    );
+                    match cloud_res {
+                        Ok(CloudAudioFormat::Pcm24kMono16) => {}
+                        Ok(CloudAudioFormat::Compressed) => {
+                            if let Some(ref mut dec) = mp3_dec {
+                                stream_res = dec.finish(&mut emit_pcm);
+                            }
+                        }
+                        Err(e) => stream_res = Err(e),
+                    }
                 } else {
-                    edge_tts::synthesize_edge_mp3(
+                    let mut mp3_dec = StreamingMp3Decoder::new();
+                    let edge_res = edge_tts::synthesize_edge_mp3_streaming(
                         &seg.text,
                         &voice_key,
                         &cfg_owned.rate_code,
                         cfg_owned.proxy_mode,
-                        &cancel_prod.flag,
-                    )
-                };
+                        &cancel_prod.token,
+                        |mp3_chunk| mp3_dec.push_chunk(mp3_chunk, &mut emit_pcm),
+                    );
+                    match edge_res {
+                        Ok(()) => {
+                            stream_res = mp3_dec.finish(&mut emit_pcm);
+                        }
+                        Err(e) => stream_res = Err(e),
+                    }
+                }
 
                 if cancel_prod.is_cancelled() {
                     return;
                 }
 
-                let pcm_res = raw_audio.and_then(|bytes| decode_audio_to_pcm(&bytes));
-                match pcm_res {
-                    Ok(pcm) => {
-                        let shared = Arc::new(pcm);
-                        pcm_cache_put(cache_key, Arc::clone(&shared));
-                        if tx
-                            .send(PipelineItem::Audio {
-                                pcm: shared,
-                                pause_after_ms: seg.pause_after_ms,
-                            })
-                            .is_err()
+                match stream_res {
+                    Ok(()) => {
+                        if let Some((sr, ch, bps)) = cache_fmt {
+                            if !cache_accum.is_empty() {
+                                pcm_cache_put(
+                                    cache_key,
+                                    Arc::new(DecodedPcm {
+                                        sample_rate: sr,
+                                        channels: ch,
+                                        bits_per_sample: bps,
+                                        data: cache_accum,
+                                    }),
+                                );
+                            }
+                        }
+                        if seg.pause_after_ms > 0
+                            && tx
+                                .send(PipelineItem::SegmentPause {
+                                    pause_after_ms: seg.pause_after_ms,
+                                })
+                                .is_err()
                         {
                             return;
                         }
                     }
                     Err(message) => {
-                        if !cancel_prod.is_cancelled() {
+                        if !cancel_prod.is_cancelled() && message != "cancelled" {
                             let _ = tx.send(PipelineItem::Error { seg_idx, message });
                         }
                         return;
@@ -456,18 +531,63 @@ fn synthesize_and_play_pipelined(
 
     let mut fallback_from: Option<usize> = None;
     let mut hard_error: Option<String> = None;
+    // Single persistent HWAVEOUT stream reused across all sentences in this utterance.
+    let mut wave_stream = WaveOutStream::new();
 
     for item in rx {
         if cancel.is_cancelled() {
+            wave_stream.reset_and_clear();
             break;
         }
         match item {
-            PipelineItem::Audio {
+            PipelineItem::CachedAudio {
                 pcm,
                 pause_after_ms,
             } => {
+                if let Err(e) = wave_stream.write_pcm(
+                    pcm.sample_rate,
+                    pcm.channels,
+                    pcm.bits_per_sample,
+                    &pcm.data,
+                    &cancel.flag,
+                    cancel.event,
+                ) {
+                    hard_error = Some(e);
+                    cancel.trigger();
+                    break;
+                }
+                if pause_after_ms > 0 && !cancel.is_cancelled() {
+                    if let Err(e) =
+                        wave_stream.write_silence_ms(pause_after_ms, &cancel.flag, cancel.event)
+                    {
+                        hard_error = Some(e);
+                        cancel.trigger();
+                        break;
+                    }
+                }
+            }
+            PipelineItem::PcmChunk {
+                sample_rate,
+                channels,
+                bits_per_sample,
+                data,
+            } => {
+                if let Err(e) = wave_stream.write_pcm(
+                    sample_rate,
+                    channels,
+                    bits_per_sample,
+                    &data,
+                    &cancel.flag,
+                    cancel.event,
+                ) {
+                    hard_error = Some(e);
+                    cancel.trigger();
+                    break;
+                }
+            }
+            PipelineItem::SegmentPause { pause_after_ms } => {
                 if let Err(e) =
-                    play_pcm_cancellable(&pcm, pause_after_ms, &cancel.flag, cancel.event)
+                    wave_stream.write_silence_ms(pause_after_ms, &cancel.flag, cancel.event)
                 {
                     hard_error = Some(e);
                     cancel.trigger();
@@ -485,6 +605,15 @@ fn synthesize_and_play_pipelined(
             }
         }
     }
+
+    if !cancel.is_cancelled() && hard_error.is_none() {
+        if let Err(e) = wave_stream.finish(&cancel.flag, cancel.event) {
+            hard_error = Some(e);
+        }
+    } else {
+        wave_stream.reset_and_clear();
+    }
+    drop(wave_stream);
 
     let _ = producer_handle.join();
 

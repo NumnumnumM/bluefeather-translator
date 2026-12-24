@@ -1,7 +1,21 @@
 //! Speech-oriented text preprocessing, multi-language detection, natural sentence/clause
 //! chunking, and XML-safe SSML generation for neural & local TTS engines.
+//!
+//! Markdown/HTML stripping is unified on `pulldown-cmark` + `core::markdown::math_scan`
+//! (`SpeechPlainEmitter`) with single-pass UTF-8 byte scanning (zero per-char `Vec<char>`
+//! or per-`'h'` heap allocations).
 
 use crate::core::languages::{is_han, is_hangul, is_kana};
+use crate::core::markdown::inline::{choose_pad_ws, normalize_cjk_emphasis_boundaries};
+use crate::core::markdown::math_scan::{
+    find_unescaped_marker, is_fence_close, is_unescaped_byte, looks_like_inline_math,
+    parse_begin_math_env_prefix, parse_fence_open,
+};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use std::borrow::Cow;
+
+const PH_OPEN: char = '\u{E000}';
+const PH_CLOSE: char = '\u{E001}';
 
 /// A single natural spoken unit scheduled into the pipelined TTS player.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,139 +25,130 @@ pub struct SpeechSegment {
     /// Detected language code (`"zh"`, `"en"`, `"ja"`, `"ko"`, `"es"`, `"fr"`, `"de"`,
     /// `"ru"`, `"it"`, `"pt"`, `"ar"`, `"th"`, `"vi"`).
     pub lang: &'static str,
-    /// Natural breath pause in milliseconds after this segment (`180ms` sentence, `360ms` paragraph, `90ms` clause).
+    /// Natural breath pause in milliseconds after this segment (`190ms` sentence, `360ms` paragraph, `95ms` clause).
     pub pause_after_ms: u32,
 }
 
+#[inline]
 fn is_latin(c: char) -> bool {
     c.is_ascii_alphabetic() || (('\u{00C0}'..='\u{024F}').contains(&c) && c.is_alphabetic())
 }
 
+#[inline]
 fn is_cyrillic(c: char) -> bool {
     ('\u{0400}'..='\u{04FF}').contains(&c)
 }
 
+#[inline]
 fn is_arabic(c: char) -> bool {
     ('\u{0600}'..='\u{06FF}').contains(&c) || ('\u{0750}'..='\u{077F}').contains(&c)
 }
 
+#[inline]
 fn is_thai(c: char) -> bool {
     ('\u{0E00}'..='\u{0E7F}').contains(&c)
 }
 
+#[inline]
 fn is_vietnamese_diacritic(c: char) -> bool {
-    ('\u{1EA0}'..='\u{1EF9}').contains(&c) || matches!(c, 'ă' | 'Ă' | 'đ' | 'Đ' | 'ơ' | 'Ơ' | 'ư' | 'Ư')
+    ('\u{1EA0}'..='\u{1EF9}').contains(&c)
+        || matches!(c, 'ă' | 'Ă' | 'đ' | 'Đ' | 'ơ' | 'Ơ' | 'ư' | 'Ư')
+}
+
+#[derive(Default)]
+struct ScriptCounts {
+    han: usize,
+    kana: usize,
+    hangul: usize,
+    cyrillic: usize,
+    arabic: usize,
+    thai: usize,
+    viet: usize,
+    latin: usize,
+}
+
+impl ScriptCounts {
+    fn scan(text: &str) -> Self {
+        let mut c = Self::default();
+        for ch in text.chars() {
+            if is_han(ch) {
+                c.han += 1;
+            } else if is_kana(ch) {
+                c.kana += 1;
+            } else if is_hangul(ch) {
+                c.hangul += 1;
+            } else if is_cyrillic(ch) {
+                c.cyrillic += 1;
+            } else if is_arabic(ch) {
+                c.arabic += 1;
+            } else if is_thai(ch) {
+                c.thai += 1;
+            } else if is_latin(ch) {
+                c.latin += 1;
+                if is_vietnamese_diacritic(ch) {
+                    c.viet += 1;
+                }
+            }
+        }
+        c
+    }
+
+    fn dominant_cjk(&self) -> Option<&'static str> {
+        let cjk = self.han + self.kana + self.hangul;
+        if cjk == 0 || self.latin > cjk.saturating_mul(3) {
+            return None;
+        }
+        if self.hangul > 0
+            && self.hangul >= self.kana
+            && (self.han == 0 || self.hangul.saturating_mul(4) >= self.han)
+        {
+            return Some("ko");
+        }
+        if self.kana > 0
+            && self.kana >= self.hangul
+            && (self.han == 0 || self.kana.saturating_mul(5) >= self.han)
+        {
+            return Some("ja");
+        }
+        if self.han > 0 {
+            return Some("zh");
+        }
+        if self.hangul > 0 {
+            return Some("ko");
+        }
+        if self.kana > 0 {
+            return Some("ja");
+        }
+        None
+    }
 }
 
 /// Backward-compatible dominant speech language detector returning `"zh"`, `"ja"`, `"ko"`, or `"en"`.
 pub fn detect_speech_lang(text: &str) -> &'static str {
-    let mut han = 0usize;
-    let mut kana = 0usize;
-    let mut hangul = 0usize;
-    let mut latin = 0usize;
-
-    for ch in text.chars() {
-        if is_han(ch) {
-            han += 1;
-        } else if is_kana(ch) {
-            kana += 1;
-        } else if is_hangul(ch) {
-            hangul += 1;
-        } else if is_latin(ch) {
-            latin += 1;
-        }
-    }
-
-    let cjk = han + kana + hangul;
-    if cjk == 0 || latin > cjk.saturating_mul(3) {
-        return "en";
-    }
-    if hangul > 0 && hangul >= kana && (han == 0 || hangul.saturating_mul(4) >= han) {
-        return "ko";
-    }
-    if kana > 0 && kana >= hangul && (han == 0 || kana.saturating_mul(5) >= han) {
-        return "ja";
-    }
-    if han > 0 {
-        return "zh";
-    }
-    if hangul > 0 {
-        return "ko";
-    }
-    if kana > 0 {
-        return "ja";
-    }
-    "en"
+    ScriptCounts::scan(text).dominant_cjk().unwrap_or("en")
 }
 
 /// Extended multi-language detector for neural TTS voice routing:
 /// distinguishes `"zh"`, `"ja"`, `"ko"`, `"ru"`, `"ar"`, `"th"`, `"vi"`, `"es"`, `"fr"`,
 /// `"de"`, `"pt"`, `"it"`, and `"en"`.
 pub fn detect_segment_lang(text: &str) -> &'static str {
-    let mut han = 0usize;
-    let mut kana = 0usize;
-    let mut hangul = 0usize;
-    let mut cyrillic = 0usize;
-    let mut arabic = 0usize;
-    let mut thai = 0usize;
-    let mut viet = 0usize;
-    let mut latin = 0usize;
-
-    for ch in text.chars() {
-        if is_han(ch) {
-            han += 1;
-        } else if is_kana(ch) {
-            kana += 1;
-        } else if is_hangul(ch) {
-            hangul += 1;
-        } else if is_cyrillic(ch) {
-            cyrillic += 1;
-        } else if is_arabic(ch) {
-            arabic += 1;
-        } else if is_thai(ch) {
-            thai += 1;
-        } else if is_latin(ch) {
-            latin += 1;
-            if is_vietnamese_diacritic(ch) {
-                viet += 1;
-            }
-        }
+    let counts = ScriptCounts::scan(text);
+    if let Some(cjk) = counts.dominant_cjk() {
+        return cjk;
     }
-
-    let cjk = han + kana + hangul;
-    if cjk > 0 && latin <= cjk.saturating_mul(3) {
-        if hangul > 0 && hangul >= kana && (han == 0 || hangul.saturating_mul(4) >= han) {
-            return "ko";
-        }
-        if kana > 0 && kana >= hangul && (han == 0 || kana.saturating_mul(5) >= han) {
-            return "ja";
-        }
-        if han > 0 {
-            return "zh";
-        }
-        if hangul > 0 {
-            return "ko";
-        }
-        if kana > 0 {
-            return "ja";
-        }
-    }
-
-    if cyrillic > 0 && cyrillic >= latin / 2 {
+    if counts.cyrillic > 0 && counts.cyrillic >= counts.latin / 2 {
         return "ru";
     }
-    if arabic > 0 && arabic >= latin / 2 {
+    if counts.arabic > 0 && counts.arabic >= counts.latin / 2 {
         return "ar";
     }
-    if thai > 0 && thai >= latin / 2 {
+    if counts.thai > 0 && counts.thai >= counts.latin / 2 {
         return "th";
     }
-    if viet >= 2 || (viet >= 1 && latin <= 24) {
+    if counts.viet >= 2 || (counts.viet >= 1 && counts.latin <= 24) {
         return "vi";
     }
 
-    // Distinguish major European Latin-script languages via unmistakable punctuation/diacritics
-    // and high-signal function-word scoring (conservative: defaults to `"en"` unless clearly matched).
     let lower = text.to_lowercase();
     let mut es_score = 0i32;
     let mut fr_score = 0i32;
@@ -152,23 +157,23 @@ pub fn detect_segment_lang(text: &str) -> &'static str {
     let mut it_score = 0i32;
     let mut en_score = 0i32;
 
-    if lower.contains('¿') || lower.contains('¡') || lower.contains('ñ') {
+    if lower.contains(['¿', '¡', 'ñ']) {
         es_score += 5;
     }
-    if lower.contains('ß') || lower.contains('ä') || lower.contains('ö') || lower.contains('ü') {
+    if lower.contains(['ß', 'ä', 'ö', 'ü']) {
         de_score += 4;
     }
-    if lower.contains('ã') || lower.contains('õ') {
+    if lower.contains(['ã', 'õ']) {
         pt_score += 5;
     }
-    if lower.contains('œ') || lower.contains('ê') || lower.contains('è') || lower.contains('à') {
+    if lower.contains(['œ', 'ê', 'è', 'à']) {
         fr_score += 3;
     }
     if lower.contains('ç') {
         fr_score += 2;
         pt_score += 2;
     }
-    if lower.contains('«') || lower.contains('»') {
+    if lower.contains(['«', '»']) {
         es_score += 2;
         fr_score += 2;
         it_score += 1;
@@ -261,360 +266,219 @@ pub fn detect_segment_lang(text: &str) -> &'static str {
     "en"
 }
 
-/// Strip Markdown syntax, raw URLs, fenced code blocks, dense LaTeX formulas, and box-drawing
-/// table borders so TTS reads clean natural prose instead of spelling out markup symbols.
-pub fn clean_text_for_speech(raw: &str) -> String {
-    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut paragraphs: Vec<String> = Vec::new();
-    let mut current_lines: Vec<String> = Vec::new();
-    let mut in_fence = false;
+// ---------------------------------------------------------------------------
+// SpeechPlainEmitter: pulldown-cmark + math_scan + single-pass UTF-8 scanner
+// ---------------------------------------------------------------------------
+
+/// Pre-extract display & inline LaTeX math (using `math_scan`) and skip fenced code blocks
+/// on a single UTF-8 byte pass before feeding to `pulldown-cmark`.
+fn prepare_speech_markdown(raw: &str) -> (String, Vec<String>, Option<char>) {
+    let normalized: Cow<'_, str> = if raw.contains('\r') {
+        Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let pad_ws = choose_pad_ws(&normalized);
+    let mut used_pad_ws = false;
+    let mut out = String::with_capacity(normalized.len());
+    let mut math_spans: Vec<String> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
     let mut in_display_math = false;
 
-    let flush_para = |lines: &mut Vec<String>, out: &mut Vec<String>| {
-        if lines.is_empty() {
-            return;
-        }
-        let merged = merge_soft_wrapped_lines(lines);
-        lines.clear();
-        let trimmed = merged.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_string());
-        }
-    };
-
-    for raw_line in normalized.lines() {
+    for raw_line in normalized.split('\n') {
         let trimmed = raw_line.trim();
 
-        // 1. Toggle fenced code blocks (``` / ~~~) — skip code body entirely for speech
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            flush_para(&mut current_lines, &mut paragraphs);
-            in_fence = !in_fence;
+        if let Some((fch, flen)) = in_fence {
+            if is_fence_close(trimmed, fch, flen) {
+                in_fence = None;
+                out.push_str("\n\n");
+            }
             continue;
         }
-        if in_fence {
+        if let Some((fch, flen, _)) = parse_fence_open(trimmed) {
+            in_fence = Some((fch, flen));
+            out.push_str("\n\n");
             continue;
         }
 
-        // 2. Skip standalone display LaTeX blocks (`$$ ... $$` or `\[ ... \]`)
         if in_display_math {
             if trimmed.contains("$$") || trimmed.contains("\\]") || trimmed.contains("\\end{") {
                 in_display_math = false;
+                out.push_str("\n\n");
             }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("$$") {
-            flush_para(&mut current_lines, &mut paragraphs);
-            if !rest.contains("$$") {
+            out.push_str("\n\n");
+            if find_unescaped_marker(rest, "$$").is_none() {
                 in_display_math = true;
             }
             continue;
         }
-        if trimmed.starts_with("\\[") {
-            flush_para(&mut current_lines, &mut paragraphs);
-            if !trimmed.contains("\\]") {
+        if let Some(rest) = trimmed.strip_prefix("\\[") {
+            out.push_str("\n\n");
+            if find_unescaped_marker(rest, "\\]").is_none() {
                 in_display_math = true;
             }
             continue;
         }
-        if trimmed.starts_with("\\begin{") {
-            flush_para(&mut current_lines, &mut paragraphs);
-            if !trimmed.contains("\\end{") {
+        if let Some((env, rest)) = parse_begin_math_env_prefix(trimmed) {
+            out.push_str("\n\n");
+            let end_tag = format!("\\end{{{env}}}");
+            if !rest.contains(&end_tag) {
                 in_display_math = true;
             }
             continue;
         }
 
-        // 3. Blank line -> paragraph break
-        if trimmed.is_empty() {
-            flush_para(&mut current_lines, &mut paragraphs);
-            continue;
-        }
-
-        // 4. Skip horizontal rules & Markdown table separator / box-drawing lines
-        if is_decorative_or_rule_line(trimmed) {
-            flush_para(&mut current_lines, &mut paragraphs);
-            continue;
-        }
-
-        // 5. Headings & list items force clean paragraph/item boundaries
-        let (is_structural_break, body_line) = strip_line_markdown_prefix(trimmed);
-        if is_structural_break {
-            flush_para(&mut current_lines, &mut paragraphs);
-        }
-
-        let cleaned = clean_inline_markdown_and_math(body_line);
-        let cleaned = cleaned.trim();
-        if cleaned.is_empty() {
-            continue;
-        }
-
-        if is_structural_break {
-            // Keep headings and bullet items as their own spoken unit so they pause cleanly
-            paragraphs.push(cleaned.to_string());
-        } else {
-            current_lines.push(cleaned.to_string());
-        }
-    }
-    flush_para(&mut current_lines, &mut paragraphs);
-
-    paragraphs.join("\n\n")
-}
-
-fn is_decorative_or_rule_line(line: &str) -> bool {
-    line.len() >= 3
-        && line.chars().all(|c| {
-            matches!(
-                c,
-                '-' | '_'
-                    | '*'
-                    | '='
-                    | '|'
-                    | ':'
-                    | ' '
-                    | '─'
-                    | '━'
-                    | '═'
-                    | '┼'
-                    | '┬'
-                    | '┴'
-                    | '├'
-                    | '┤'
-                    | '┌'
-                    | '┐'
-                    | '└'
-                    | '┘'
-            )
-        })
-}
-
-fn strip_line_markdown_prefix(line: &str) -> (bool, &str) {
-    let mut s = line.trim_start();
-    let mut structural = false;
-
-    // Strip blockquote `> `
-    while let Some(rest) = s.strip_prefix('>') {
-        s = rest.trim_start();
-    }
-
-    // Strip ATX headings `# `, `## `, ...
-    let hashes = s.bytes().take_while(|&b| b == b'#').count();
-    if hashes > 0 && hashes <= 6 && s.as_bytes().get(hashes).is_some_and(|&b| b == b' ' || b == b'\t') {
-        s = s[hashes..].trim_start();
-        s = s.trim_end_matches('#').trim_end();
-        return (true, s);
-    }
-
-    // Strip bullet list markers (`- `, `* `, `+ `, `• `, `▪ `)
-    for prefix in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "• ", "· ", "▪ "] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            return (true, rest.trim_start());
-        }
-    }
-
-    // Strip ordered list markers (`1. `, `2) `)
-    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0 && digits <= 3 {
-        let rest = &s[digits..];
-        if let Some(after) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
-            structural = true;
-            s = after.trim_start();
-        }
-    }
-
-    (structural, s)
-}
-
-fn clean_inline_markdown_and_math(line: &str) -> String {
-    // 1. Replace Markdown tables `| a | b |` with comma-separated cells
-    let work = if line.starts_with('|') && line.ends_with('|') && line.len() > 2 {
-        line.trim_matches('|')
-            .split('|')
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .collect::<Vec<_>>()
-            .join("，")
-    } else {
-        line.to_string()
-    };
-
-    // 2. Strip HTML tags `<...>` (e.g. `<br>`, `<sup>2</sup>`)
-    let mut no_html = String::with_capacity(work.len());
-    let chars: Vec<char> = work.chars().collect();
-    let n = chars.len();
-    let mut i = 0usize;
-    while i < n {
-        if chars[i] == '<' {
-            if let Some(close) = (i + 1..n.min(i + 48)).find(|&k| chars[k] == '>') {
-                let inner: String = chars[i + 1..close].iter().collect();
-                let tag_like = inner
-                    .trim_start_matches('/')
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic());
-                if tag_like {
-                    if inner.trim().eq_ignore_ascii_case("br")
-                        || inner.trim().eq_ignore_ascii_case("br/")
-                    {
-                        no_html.push(' ');
-                    }
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-        no_html.push(chars[i]);
-        i += 1;
-    }
-
-    // 3. Process Markdown images/links, inline code, inline LaTeX math, and URLs
-    let chars: Vec<char> = no_html.chars().collect();
-    let n = chars.len();
-    let mut out = String::with_capacity(no_html.len());
-    i = 0;
-
-    while i < n {
-        // Inline display math `$$...$$`
-        if chars[i] == '$' && i + 1 < n && chars[i + 1] == '$' && (i == 0 || chars[i - 1] != '\\') {
-            if let Some(close) = find_double_char(&chars, i + 2, '$') {
-                let inner: String = chars[i + 2..close].iter().collect();
-                push_readable_math(&mut out, &inner);
-                i = close + 2;
-                continue;
-            }
-        }
-        // Inline LaTeX `\(...\)` or `\[...\]`
-        if chars[i] == '\\' && i + 1 < n && (chars[i + 1] == '(' || chars[i + 1] == '[') {
-            let close_ch = if chars[i + 1] == '(' { ')' } else { ']' };
-            if let Some(close) = find_escaped_close(&chars, i + 2, close_ch) {
-                let inner: String = chars[i + 2..close].iter().collect();
-                push_readable_math(&mut out, &inner);
-                i = close + 2;
-                continue;
-            }
-        }
-        // Inline math `$...$` (skip currency like `$100`)
-        if chars[i] == '$'
-            && (i == 0 || chars[i - 1] != '\\')
-            && i + 1 < n
-            && chars[i + 1] != '$'
-            && !chars[i + 1].is_whitespace()
+        // Convert Unicode bullet leaders (`• `, `· `, `▪ `) into `- ` so pulldown-cmark treats
+        // them as distinct spoken list items.
+        let line_for_cmark = if let Some(rest) = trimmed
+            .strip_prefix("• ")
+            .or_else(|| trimmed.strip_prefix("· "))
+            .or_else(|| trimmed.strip_prefix("▪ "))
         {
-            if let Some(close) = find_single_dollar_close(&chars, i + 1) {
-                let inner: String = chars[i + 1..close].iter().collect();
-                if is_likely_math_expr(&inner) {
-                    push_readable_math(&mut out, &inner);
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
+            out.push_str("- ");
+            rest
+        } else {
+            raw_line
+        };
 
-        // Markdown image `![alt](url)` -> skip completely
-        if chars[i] == '!' && i + 1 < n && chars[i + 1] == '[' {
-            if let Some((_, end_idx)) = parse_md_link(&chars, i + 1) {
-                i = end_idx;
-                continue;
-            }
+        let (norm_line, padded) = normalize_cjk_emphasis_boundaries(line_for_cmark, pad_ws);
+        if padded {
+            used_pad_ws = true;
         }
-        // Markdown link `[label](url)` -> read `label` only
-        if chars[i] == '[' {
-            if let Some((label, end_idx)) = parse_md_link(&chars, i) {
-                if !label.trim().is_empty() {
-                    out.push_str(label.trim());
-                }
-                i = end_idx;
-                continue;
-            }
-        }
+        extract_inline_math_bytes(&norm_line, &mut out, &mut math_spans);
+        out.push('\n');
+    }
 
-        // Inline code `` `code` `` -> unwrap backticks, skip raw URLs inside backticks
-        if chars[i] == '`' {
-            let mut ticks = 0usize;
-            while i + ticks < n && chars[i + ticks] == '`' {
+    (out, math_spans, if used_pad_ws { Some(pad_ws) } else { None })
+}
+
+/// Single-pass UTF-8 byte scanner extracting inline LaTeX math (`$$...$$`, `\[...\]`,
+/// `\(...\)`, currency-safe `$...$`) into `\u{E000}<idx>\u{E001}` placeholders while skipping
+/// inline code spans. Zero `Vec<char>` allocations.
+fn extract_inline_math_bytes(line: &str, out: &mut String, math_spans: &mut Vec<String>) {
+    if !line.as_bytes().iter().any(|&b| b == b'$' || b == b'\\') {
+        out.push_str(line);
+        return;
+    }
+
+    let bytes = line.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut last_copy = 0usize;
+
+    while i < n {
+        // Skip inline code spans `` `...` ``
+        if bytes[i] == b'`' {
+            let mut ticks = 1usize;
+            while i + ticks < n && bytes[i + ticks] == b'`' {
                 ticks += 1;
             }
-            if let Some(close_start) = find_backtick_run(&chars, i + ticks, ticks) {
-                let code: String = chars[i + ticks..close_start].iter().collect();
-                let trimmed_code = code.trim();
-                if !trimmed_code.is_empty()
-                    && !trimmed_code.contains("://")
-                    && trimmed_code.chars().count() <= 48
-                {
-                    out.push_str(trimmed_code);
-                }
-                i = close_start + ticks;
+            if let Some(close) = find_byte_backtick_close(bytes, i + ticks, ticks) {
+                i = close + ticks;
                 continue;
             }
             i += ticks;
             continue;
         }
 
-        // Raw URLs `http://...` / `https://...` -> skip noisy URL string
-        if chars[i] == 'h' && starts_with_url(&chars, i) {
-            while i < n
-                && !chars[i].is_whitespace()
-                && !matches!(chars[i], ')' | ']' | '>' | '，' | '。' | '；' | '）' | '」')
-            {
-                i += 1;
+        // Inline `$$...$$`
+        if bytes[i] == b'$' && i + 1 < n && bytes[i + 1] == b'$' && is_unescaped_byte(bytes, i) {
+            if let Some(rel) = find_unescaped_marker(&line[i + 2..], "$$") {
+                let inner = &line[i + 2..i + 2 + rel];
+                out.push_str(&line[last_copy..i]);
+                push_math_placeholder(out, math_spans, inner);
+                i = i + 2 + rel + 2;
+                last_copy = i;
+                continue;
             }
-            continue;
         }
 
-        // Strip emphasis / strikethrough markers (`**`, `__`, `~~`, standalone `*`)
-        if (chars[i] == '*' || chars[i] == '_' || chars[i] == '~')
+        // Inline `\(...\)` or `\[...\]`
+        if bytes[i] == b'\\'
             && i + 1 < n
-            && chars[i + 1] == chars[i]
+            && (bytes[i + 1] == b'(' || bytes[i + 1] == b'[')
+            && is_unescaped_byte(bytes, i)
         {
-            i += 2;
-            continue;
-        }
-        if chars[i] == '*' && (i == 0 || chars[i - 1] != '\\') {
-            i += 1;
-            continue;
-        }
-
-        // Skip box-drawing / decorative dividers
-        if matches!(chars[i], '│' | '─' | '━' | '═' | '•' | '▪' | '▍') {
-            out.push(' ');
-            i += 1;
-            continue;
+            let close_marker = if bytes[i + 1] == b'(' { "\\)" } else { "\\]" };
+            if let Some(rel) = find_unescaped_marker(&line[i + 2..], close_marker) {
+                let inner = &line[i + 2..i + 2 + rel];
+                out.push_str(&line[last_copy..i]);
+                push_math_placeholder(out, math_spans, inner);
+                i = i + 2 + rel + 2;
+                last_copy = i;
+                continue;
+            }
         }
 
-        out.push(chars[i]);
+        // Inline `$...$` (currency-safe via `math_scan::looks_like_inline_math`)
+        if bytes[i] == b'$'
+            && is_unescaped_byte(bytes, i)
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+            && i + 1 < n
+            && bytes[i + 1] != b'$'
+            && !bytes[i + 1].is_ascii_whitespace()
+        {
+            if let Some(close) = find_single_dollar_byte_close(bytes, i + 1) {
+                let inner = &line[i + 1..close];
+                if looks_like_inline_math(inner) {
+                    out.push_str(&line[last_copy..i]);
+                    push_math_placeholder(out, math_spans, inner);
+                    i = close + 1;
+                    last_copy = i;
+                    continue;
+                }
+            }
+        }
+
         i += 1;
     }
 
-    collapse_spaces(&out)
+    if last_copy < n {
+        out.push_str(&line[last_copy..]);
+    }
 }
 
-fn find_double_char(chars: &[char], from: usize, ch: char) -> Option<usize> {
+fn push_math_placeholder(out: &mut String, math_spans: &mut Vec<String>, inner: &str) {
+    let idx = math_spans.len();
+    math_spans.push(inner.to_string());
+    out.push(PH_OPEN);
+    out.push_str(&idx.to_string());
+    out.push(PH_CLOSE);
+}
+
+fn find_byte_backtick_close(bytes: &[u8], from: usize, ticks: usize) -> Option<usize> {
+    let n = bytes.len();
     let mut j = from;
-    while j + 1 < chars.len() {
-        if chars[j] == ch && chars[j + 1] == ch && (j == 0 || chars[j - 1] != '\\') {
-            return Some(j);
+    while j < n {
+        if bytes[j] == b'`' {
+            let start = j;
+            while j < n && bytes[j] == b'`' {
+                j += 1;
+            }
+            if j - start == ticks && start > from {
+                return Some(start);
+            }
+        } else {
+            j += 1;
         }
-        j += 1;
     }
     None
 }
 
-fn find_escaped_close(chars: &[char], from: usize, close_ch: char) -> Option<usize> {
-    let mut j = from;
-    while j + 1 < chars.len() {
-        if chars[j] == '\\' && chars[j + 1] == close_ch {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
-}
-
-fn find_single_dollar_close(chars: &[char], from: usize) -> Option<usize> {
-    for j in from..chars.len() {
-        if chars[j] == '$' && (j == 0 || chars[j - 1] != '\\') {
-            let next_is_dollar = j + 1 < chars.len() && chars[j + 1] == '$';
-            let next_is_digit = j + 1 < chars.len() && chars[j + 1].is_ascii_digit();
-            if !next_is_dollar && !next_is_digit && j > from && !chars[j - 1].is_whitespace() {
+fn find_single_dollar_byte_close(bytes: &[u8], from: usize) -> Option<usize> {
+    let n = bytes.len();
+    for j in from..n {
+        if bytes[j] == b'$' && is_unescaped_byte(bytes, j) {
+            let next_is_dollar = j + 1 < n && bytes[j + 1] == b'$';
+            let next_is_digit = j + 1 < n && bytes[j + 1].is_ascii_digit();
+            if !next_is_dollar
+                && !next_is_digit
+                && j > from
+                && !bytes[j - 1].is_ascii_whitespace()
+            {
                 return Some(j);
             }
             return None;
@@ -623,22 +487,69 @@ fn find_single_dollar_close(chars: &[char], from: usize) -> Option<usize> {
     None
 }
 
-fn is_likely_math_expr(inner: &str) -> bool {
-    let t = inner.trim();
-    if t.is_empty() {
-        return false;
+/// Strip raw `http://` / `https://` URLs, decorative box-drawing chars, and expand math
+/// placeholders in a single zero-allocation byte pass (ZERO heap allocation per `'h'`).
+fn append_clean_speech_text(
+    dst: &mut String,
+    text: &str,
+    math_spans: &[String],
+    pad_ws: Option<char>,
+) {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+
+    while i < n {
+        // Zero-allocation raw URL stripping (no `String` allocation on `'h'`!)
+        if bytes[i] == b'h' {
+            let rest = &text[i..];
+            if rest.starts_with("https://") || rest.starts_with("http://") {
+                i += if rest.starts_with("https://") { 8 } else { 7 };
+                while i < n {
+                    let ch = text[i..].chars().next().unwrap();
+                    if ch.is_whitespace()
+                        || matches!(ch, ')' | ']' | '>' | '，' | '。' | '；' | '）' | '」')
+                    {
+                        break;
+                    }
+                    i += ch.len_utf8();
+                }
+                continue;
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+
+        if pad_ws == Some(ch) {
+            i += ch_len;
+            continue;
+        }
+
+        // Expand math placeholder `\u{E000}<idx>\u{E001}`
+        if ch == PH_OPEN {
+            let after_open = &text[i + ch_len..];
+            if let Some(close_rel) = after_open.find(PH_CLOSE) {
+                if let Ok(idx) = after_open[..close_rel].parse::<usize>() {
+                    if let Some(tex) = math_spans.get(idx) {
+                        push_readable_math(dst, tex);
+                        i += ch_len + close_rel + PH_CLOSE.len_utf8();
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Replace box-drawing / decorative symbols with space
+        if matches!(ch, '│' | '─' | '━' | '═' | '•' | '▪' | '▍') {
+            dst.push(' ');
+            i += ch_len;
+            continue;
+        }
+
+        dst.push(ch);
+        i += ch_len;
     }
-    if t.chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '–' | '—'))
-    {
-        return false;
-    }
-    t.contains('\\')
-        || t.contains('_')
-        || t.contains('^')
-        || t.contains('{')
-        || t.contains('=')
-        || (t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic())
 }
 
 /// Convert inline LaTeX math into speakable text if it is a `\text{...}` wrapper or short
@@ -648,30 +559,30 @@ fn push_readable_math(out: &mut String, tex: &str) {
     if t.is_empty() {
         return;
     }
-    // Extract human text inside `\underline{\text{...}}` / `\text{...}` (common in OCR hyperlinks!)
     if let Some(human) = extract_pure_text_command(t) {
         if !human.trim().is_empty() {
-            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with(|c: char| is_han(c)) {
+            if !out.is_empty() && !out.ends_with(' ') && !out.ends_with(is_han) {
                 out.push(' ');
             }
             out.push_str(human.trim());
             return;
         }
     }
-    // Simple 1-token variable (`x`, `T`, `x_0`, `t`) -> read cleanly
     if t.len() <= 6
         && !t.contains('\\')
-        && t.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '^' | '+' | '-' | '='))
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'^' | b'+' | b'-' | b'='))
     {
-        let clean: String = t.chars().filter(|&c| c != '_' && c != '^').collect();
         if !out.is_empty() && !out.ends_with(' ') {
             out.push(' ');
         }
-        out.push_str(&clean);
+        for b in t.bytes() {
+            if b != b'_' && b != b'^' {
+                out.push(b as char);
+            }
+        }
         return;
     }
-    // Dense multi-command LaTeX formula -> insert clean space instead of reading `\nabla \mathbf`
     if !out.is_empty() && !out.ends_with(' ') {
         out.push(' ');
     }
@@ -698,62 +609,8 @@ fn extract_pure_text_command(tex: &str) -> Option<String> {
     }
 }
 
-fn parse_md_link(chars: &[char], open_bracket: usize) -> Option<(String, usize)> {
-    let mut j = open_bracket + 1;
-    let mut depth = 1usize;
-    while j < chars.len() && depth > 0 {
-        match chars[j] {
-            '[' => depth += 1,
-            ']' => depth -= 1,
-            _ => {}
-        }
-        j += 1;
-    }
-    if depth != 0 || j >= chars.len() || chars[j] != '(' {
-        return None;
-    }
-    let label: String = chars[open_bracket + 1..j - 1].iter().collect();
-    let mut k = j + 1;
-    let mut pdepth = 1usize;
-    while k < chars.len() && pdepth > 0 {
-        match chars[k] {
-            '(' => pdepth += 1,
-            ')' => pdepth -= 1,
-            _ => {}
-        }
-        k += 1;
-    }
-    if pdepth != 0 {
-        return None;
-    }
-    Some((label, k))
-}
-
-fn find_backtick_run(chars: &[char], from: usize, ticks: usize) -> Option<usize> {
-    let mut j = from;
-    while j < chars.len() {
-        if chars[j] == '`' {
-            let start = j;
-            let mut run = 0usize;
-            while j < chars.len() && chars[j] == '`' {
-                run += 1;
-                j += 1;
-            }
-            if run == ticks {
-                return Some(start);
-            }
-        } else {
-            j += 1;
-        }
-    }
-    None
-}
-
-fn starts_with_url(chars: &[char], idx: usize) -> bool {
-    let slice: String = chars[idx..(idx + 8).min(chars.len())].iter().collect();
-    slice.starts_with("https://") || slice.starts_with("http://")
-}
-
+/// Merge soft-wrapped lines inside a paragraph, dehyphenating `soft-\nwrapped` -> `softwrapped`
+/// and joining CJK without spurious ASCII spaces.
 fn merge_soft_wrapped_lines(lines: &[String]) -> String {
     let mut out = String::new();
     for line in lines {
@@ -767,7 +624,6 @@ fn merge_soft_wrapped_lines(lines: &[String]) -> String {
         }
         let last = out.chars().next_back().unwrap_or(' ');
         let first = t.chars().next().unwrap_or(' ');
-        // Dehyphenate soft-wrapped English words (`trans-\nlation` -> `translation`)
         if last == '-' && first.is_ascii_lowercase() && out.len() >= 2 {
             let before_hyphen = out[..out.len() - 1].chars().next_back();
             if before_hyphen.is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -780,7 +636,10 @@ fn merge_soft_wrapped_lines(lines: &[String]) -> String {
             || is_kana(last)
             || is_han(first)
             || is_kana(first)
-            || matches!(last, '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '「' | '“');
+            || matches!(
+                last,
+                '，' | '。' | '！' | '？' | '；' | '：' | '、' | '（' | '「' | '“'
+            );
         if !cjk_join && !last.is_whitespace() && !first.is_whitespace() {
             out.push(' ');
         }
@@ -804,6 +663,163 @@ fn collapse_spaces(s: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+/// Strip Markdown syntax, raw URLs, fenced code blocks, dense LaTeX formulas, HTML tags,
+/// and table borders via `pulldown-cmark` + `math_scan` so TTS reads clean natural prose.
+pub fn clean_text_for_speech(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let (prepared, math_spans, pad_ws) = prepare_speech_markdown(raw);
+    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut cur_lines: Vec<String> = Vec::new();
+    let mut cur_line = String::new();
+
+    let mut skip_code_depth = 0usize;
+    let mut skip_image_depth = 0usize;
+    let mut in_table = false;
+    let mut table_row_cells: Vec<String> = Vec::new();
+    let mut cur_cell = String::new();
+
+    let flush_line = |line: &mut String, lines: &mut Vec<String>| {
+        let collapsed = collapse_spaces(line);
+        line.clear();
+        if !collapsed.is_empty() {
+            lines.push(collapsed);
+        }
+    };
+
+    let flush_para = |line: &mut String, lines: &mut Vec<String>, paras: &mut Vec<String>| {
+        flush_line(line, lines);
+        if lines.is_empty() {
+            return;
+        }
+        let merged = merge_soft_wrapped_lines(lines);
+        lines.clear();
+        let trimmed = merged.trim();
+        if !trimmed.is_empty() && has_speakable_char(trimmed) {
+            paras.push(trimmed.to_string());
+        }
+    };
+
+    for event in Parser::new_ext(&prepared, opts) {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::CodeBlock(_) => {
+                    flush_para(&mut cur_line, &mut cur_lines, &mut paragraphs);
+                    skip_code_depth += 1;
+                }
+                Tag::Image { .. } => {
+                    skip_image_depth += 1;
+                }
+                Tag::Heading { .. } | Tag::Paragraph | Tag::Item => {
+                    flush_para(&mut cur_line, &mut cur_lines, &mut paragraphs);
+                }
+                Tag::Table(_) => {
+                    flush_para(&mut cur_line, &mut cur_lines, &mut paragraphs);
+                    in_table = true;
+                }
+                Tag::TableHead | Tag::TableRow => {
+                    table_row_cells.clear();
+                }
+                Tag::TableCell => {
+                    cur_cell.clear();
+                }
+                _ => {}
+            },
+            Event::End(tag_end) => match tag_end {
+                TagEnd::CodeBlock => {
+                    skip_code_depth = skip_code_depth.saturating_sub(1);
+                }
+                TagEnd::Image => {
+                    skip_image_depth = skip_image_depth.saturating_sub(1);
+                }
+                TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item => {
+                    flush_para(&mut cur_line, &mut cur_lines, &mut paragraphs);
+                }
+                TagEnd::Table => {
+                    in_table = false;
+                }
+                TagEnd::TableHead | TagEnd::TableRow => {
+                    if !table_row_cells.is_empty() {
+                        let joined = table_row_cells.join("，");
+                        if has_speakable_char(&joined) {
+                            paragraphs.push(joined);
+                        }
+                        table_row_cells.clear();
+                    }
+                }
+                TagEnd::TableCell => {
+                    let collapsed = collapse_spaces(&cur_cell);
+                    cur_cell.clear();
+                    if !collapsed.is_empty() {
+                        table_row_cells.push(collapsed);
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(text) => {
+                if skip_code_depth > 0 || skip_image_depth > 0 {
+                    continue;
+                }
+                let target = if in_table { &mut cur_cell } else { &mut cur_line };
+                append_clean_speech_text(target, &text, &math_spans, pad_ws);
+            }
+            Event::Code(code) => {
+                if skip_code_depth > 0 || skip_image_depth > 0 {
+                    continue;
+                }
+                let trimmed = code.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.contains("://")
+                    && trimmed.chars().count() <= 48
+                {
+                    let target = if in_table { &mut cur_cell } else { &mut cur_line };
+                    target.push_str(trimmed);
+                }
+            }
+            Event::SoftBreak => {
+                if skip_code_depth == 0 && skip_image_depth == 0 {
+                    if in_table {
+                        cur_cell.push(' ');
+                    } else {
+                        flush_line(&mut cur_line, &mut cur_lines);
+                    }
+                }
+            }
+            Event::HardBreak => {
+                if skip_code_depth == 0 && skip_image_depth == 0 {
+                    if in_table {
+                        cur_cell.push(' ');
+                    } else {
+                        flush_para(&mut cur_line, &mut cur_lines, &mut paragraphs);
+                    }
+                }
+            }
+            Event::Rule => {
+                flush_para(&mut cur_line, &mut cur_lines, &mut paragraphs);
+            }
+            Event::Html(html) | Event::InlineHtml(html)
+                if skip_code_depth == 0 && skip_image_depth == 0 =>
+            {
+                let t = html.trim();
+                if t.eq_ignore_ascii_case("<br>")
+                    || t.eq_ignore_ascii_case("<br/>")
+                    || t.eq_ignore_ascii_case("<br />")
+                {
+                    let target = if in_table { &mut cur_cell } else { &mut cur_line };
+                    target.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    flush_para(&mut cur_line, &mut cur_lines, &mut paragraphs);
+    paragraphs.join("\n\n")
 }
 
 /// Clean `raw` text and plan natural spoken segments with accurate per-segment language
@@ -886,9 +902,7 @@ pub fn plan_speech_segments(raw: &str) -> Vec<SpeechSegment> {
     }
 
     // Fast time-to-first-audio lead-in split: if segment 0 is a multi-clause sentence,
-    // peel off its first natural punctuation clause (`6..=28` CJK / `16..=68` Latin) with
-    // `pause_after_ms = 0` so playback begins 3-4x faster (~350ms vs ~1900ms) while
-    // segment 1 prefetches seamlessly in parallel.
+    // peel off its first natural punctuation clause with `pause_after_ms = 0`.
     if let Some(first) = merged.first() {
         let (trigger_len, min_lead, max_lead) = match first.lang {
             "zh" | "ja" | "ko" | "th" => (22usize, 6usize, 28usize),
@@ -931,7 +945,6 @@ pub fn plan_speech_segments(raw: &str) -> Vec<SpeechSegment> {
                         SpeechSegment {
                             text: head,
                             lang,
-                            // Neural TTS already renders natural trailing comma prosody
                             pause_after_ms: 0,
                         },
                     );
@@ -944,11 +957,11 @@ pub fn plan_speech_segments(raw: &str) -> Vec<SpeechSegment> {
 }
 
 fn has_speakable_char(s: &str) -> bool {
-    s.chars().any(|c| c.is_alphanumeric() || is_han(c) || is_kana(c) || is_hangul(c))
+    s.chars()
+        .any(|c| c.is_alphanumeric() || is_han(c) || is_kana(c) || is_hangul(c))
 }
 
 fn split_natural_sentences(para: &str) -> Vec<String> {
-    // Reuse core TM's abbreviation-, decimal-, URL-, and multi-byte-safe sentence splitter!
     let base = crate::core::tm::split_sentences(para);
     if base.is_empty() && !para.trim().is_empty() {
         vec![para.trim().to_string()]
@@ -957,8 +970,7 @@ fn split_natural_sentences(para: &str) -> Vec<String> {
     }
 }
 
-/// Split an overly long sentence cleanly at natural clause punctuation (`;`, `；`, `：`, `，`, `, `, `—`, `——`)
-/// or word boundaries so phrasing stays breathable and first-audio latency stays low.
+/// Split an overly long sentence cleanly at natural clause punctuation or word boundaries.
 fn split_overlong_sentence(sentence: &str, max_chars: usize) -> Vec<String> {
     if sentence.chars().count() <= max_chars {
         return vec![sentence.to_string()];
@@ -972,17 +984,14 @@ fn split_overlong_sentence(sentence: &str, max_chars: usize) -> Vec<String> {
         let chars: Vec<(usize, char)> = remaining.char_indices().collect();
         let limit = max_chars.min(chars.len());
 
-        // Tier 1: strong clause boundary (`；`, `;`, `：`, `:`, `—`, `–`)
         let mut cut_char = find_best_clause_cut(&chars, min_chunk, limit, |c| {
             matches!(c, '；' | ';' | '：' | '—' | '–')
         });
-        // Tier 2: comma / pause (`，`, `,`, `、`)
         if cut_char.is_none() {
             cut_char = find_best_clause_cut(&chars, min_chunk, limit, |c| {
                 matches!(c, '，' | ',' | '、')
             });
         }
-        // Tier 3: ASCII/Unicode space
         if cut_char.is_none() {
             cut_char = find_best_clause_cut(&chars, min_chunk, limit, |c| c.is_whitespace());
         }
@@ -1020,7 +1029,6 @@ where
     for i in (min_idx..max_idx).rev() {
         let ch = chars[i].1;
         if pred(ch) {
-            // Avoid splitting decimal/thousands numbers like `1,000`
             if ch == ','
                 && i > 0
                 && i + 1 < chars.len()
@@ -1091,7 +1099,6 @@ pub fn build_sapi_ssml(segments: &[SpeechSegment]) -> String {
     let mut out = String::from("<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis'>");
     for seg in segments {
         let escaped = escape_ssml_text(&seg.text);
-        // Inject gentle clause pauses for SAPI5 / OneCore where concatenative voices tend to rush
         let with_breaks = escaped
             .replace('；', "；<break time='130ms'/>")
             .replace('：', "：<break time='110ms'/>")
@@ -1106,7 +1113,6 @@ pub fn build_sapi_ssml(segments: &[SpeechSegment]) -> String {
 }
 
 fn voice_locale_from_short_name(short_name: &str) -> &str {
-    // `zh-CN-XiaoxiaoNeural` -> `zh-CN`
     let mut dashes = short_name.match_indices('-');
     let _first = dashes.next();
     if let Some((second_idx, _)) = dashes.next() {
@@ -1140,6 +1146,37 @@ mod tests {
         assert!(!cleaned.contains("ignore code"), "fenced code skipped: {cleaned}");
         assert!(cleaned.contains("第一点：自然停顿"));
         assert!(cleaned.contains("第二点：流畅朗读"));
+    }
+
+    #[test]
+    fn speech_plain_emitter_strips_raw_urls_html_tables_and_cjk_bold_without_per_h_allocs() {
+        let heavy_h = "This is the high-throughput hypothesis that has healthy http://example.org/skip \
+                       and https://rust-lang.org/path?q=1，中文**（重点）**测试<br>下一句 \
+                       ![隐藏图](https://img.example/a.png) 价格 $100。";
+        let cleaned = clean_text_for_speech(heavy_h);
+        assert!(!cleaned.contains("http://"), "http URL leaked: {cleaned}");
+        assert!(!cleaned.contains("https://"), "https URL leaked: {cleaned}");
+        assert!(!cleaned.contains("**"), "CJK bold markers leaked: {cleaned}");
+        assert!(!cleaned.contains("<br>"), "HTML tag leaked: {cleaned}");
+        assert!(!cleaned.contains("隐藏图"), "image alt leaked: {cleaned}");
+        assert!(cleaned.contains("This is the high-throughput hypothesis"));
+        assert!(cleaned.contains("中文（重点）测试"));
+        assert!(cleaned.contains("$100"));
+
+        // GFM tables are read cleanly as comma-separated cells
+        let tbl = "| 项目 | 数值 |\n|---|---|\n| 延迟 | 2ms |";
+        let tbl_clean = clean_text_for_speech(tbl);
+        assert!(tbl_clean.contains("项目，数值"), "got: {tbl_clean}");
+        assert!(tbl_clean.contains("延迟，2ms"), "got: {tbl_clean}");
+
+        // Verify zero-allocation append_clean_speech_text leaves pre-reserved buffer capacity untouched
+        let mut dst = String::with_capacity(4096);
+        let cap_before = dst.capacity();
+        let sample = "the this that with have which high hope http://a.b/c https://d.e/f hello world ".repeat(20);
+        append_clean_speech_text(&mut dst, &sample, &[], None);
+        assert_eq!(dst.capacity(), cap_before, "dst should not reallocate");
+        assert!(!dst.contains("http"));
+        assert!(dst.contains("hello world"));
     }
 
     #[test]

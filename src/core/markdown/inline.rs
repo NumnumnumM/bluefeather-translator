@@ -1,966 +1,1315 @@
-//! Inline Markdown, links/images, math-safe emphasis detection, and streaming emitter.
+//! Unified `pulldown-cmark` + `math_scan` Markdown preprocessor and `RichText` emitter.
+//!
+//! Single source of truth for Layer 1 translation Markdown (`core::markdown`) and
+//! Word Card fallback / inline stripping (`core::word_card`).
 
-use super::blocks::is_streaming_dangling_line;
+use super::blocks::{
+    is_partial_fence_marker, is_streaming_dangling_line, match_unclosed_display_math,
+    parse_display_math_block,
+};
 use super::latex_unicode::{emit_display_math_block, emit_latex_math_trimmed};
 use super::math_scan::{
-    count_char_run, find_backtick_close, is_unclosed_math_opener_at, match_inline_math_chars,
+    count_char_run, find_backtick_close, is_fence_close, is_unclosed_math_opener_at,
+    match_inline_math_chars, parse_fence_open,
 };
-use super::RichBuilder;
-use crate::core::rich_text::InlineStyle;
+use super::tables::{emit_gfm_table_rows, TableAlign};
+use super::{DocFeatures, RichBuilder};
+use crate::core::rich_text::{InlineStyle, RichText};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::borrow::Cow;
+
+const PH_OPEN: char = '\u{E000}';
+const PH_CLOSE: char = '\u{E001}';
 
 const DUNDER_IDENTIFIERS: &[&str] = &[
-    "init",
-    "new",
-    "del",
-    "repr",
-    "str",
-    "bytes",
-    "format",
-    "lt",
-    "le",
-    "eq",
-    "ne",
-    "gt",
-    "ge",
-    "hash",
-    "bool",
-    "getattr",
-    "getattribute",
-    "setattr",
-    "delattr",
-    "dir",
-    "get",
-    "set",
-    "delete",
-    "slots",
-    "call",
-    "len",
-    "getitem",
-    "setitem",
-    "delitem",
-    "missing",
-    "iter",
-    "reversed",
-    "contains",
-    "add",
-    "sub",
-    "mul",
-    "matmul",
-    "truediv",
-    "floordiv",
-    "mod",
-    "divmod",
-    "pow",
-    "lshift",
-    "rshift",
-    "and",
-    "xor",
-    "or",
-    "enter",
-    "exit",
-    "await",
-    "aiter",
-    "anext",
-    "aenter",
-    "aexit",
-    "main",
-    "name",
-    "doc",
-    "dict",
-    "class",
-    "bases",
-    "mro",
-    "module",
-    "qualname",
-    "annotations",
-    "file",
-    "path",
-    "package",
-    "spec",
-    "loader",
-    "cached",
-    "all",
-    "version",
-    "author",
-    "future",
-    "debug",
-    "builtins",
-    "import",
-    "pycache",
-    "proto",
-    "FILE",
-    "LINE",
-    "DATE",
-    "TIME",
-    "STDC",
-    "VA_ARGS",
-    "FUNC",
-    "func",
-    "FUNCTION",
-    "PRETTY_FUNCTION",
-    "COUNTER",
-    "cplusplus",
-    "attribute",
-    "asm",
-    "inline",
-    "restrict",
-    "typeof",
-    "aligned",
-    "packed",
+    "init", "new", "del", "repr", "str", "bytes", "format", "lt", "le", "eq", "ne", "gt", "ge",
+    "hash", "bool", "getattr", "getattribute", "setattr", "delattr", "dir", "get", "set", "delete",
+    "slots", "call", "len", "getitem", "setitem", "delitem", "missing", "iter", "reversed",
+    "contains", "add", "sub", "mul", "matmul", "truediv", "floordiv", "mod", "divmod", "pow",
+    "lshift", "rshift", "and", "xor", "or", "enter", "exit", "await", "aiter", "anext", "aenter",
+    "aexit", "main", "name", "doc", "dict", "class", "bases", "mro", "module", "qualname",
+    "annotations", "file", "path", "package", "spec", "loader", "cached", "all", "version",
+    "author", "future", "debug", "builtins", "import", "pycache", "proto", "FILE", "LINE", "DATE",
+    "TIME", "STDC", "VA_ARGS", "FUNC", "func", "FUNCTION", "PRETTY_FUNCTION", "COUNTER",
+    "cplusplus", "attribute", "asm", "inline", "restrict", "typeof", "aligned", "packed",
 ];
 
-fn is_underscore_word_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
-}
-
+#[inline]
 fn is_dunder_identifier(inner: &str) -> bool {
-    if DUNDER_IDENTIFIERS.contains(&inner) {
-        return true;
-    }
-    // Any ASCII snake_case token like `__my_field__` or `__post_init__` is a code identifier
-    inner.contains('_')
-        && inner
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    DUNDER_IDENTIFIERS.contains(&inner)
+        || (inner.contains('_') && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
 }
 
-/// Match `[label](url)` or `![alt](url)` starting at `i` (at `!` for image, `[` for link).
-/// Returns `Some((is_image, label, full_end))`.
-fn match_link_or_image(chars: &[char], i: usize) -> Option<(bool, String, usize)> {
-    let n = chars.len();
-    let (is_image, bracket_start) = if i + 1 < n && chars[i] == '!' && chars[i + 1] == '[' {
-        (true, i + 1)
-    } else if i < n && chars[i] == '[' {
-        (false, i)
-    } else {
-        return None;
-    };
-
-    // Find matching `]` allowing balanced inner `[...]` and skipping inline code
-    let mut depth = 0usize;
-    let mut j = bracket_start;
-    let mut bracket_end = None;
-    while j < n {
-        if chars[j] == '\\' && j + 1 < n {
-            j += 2;
-            continue;
-        }
-        if chars[j] == '`' {
-            let ticks = count_char_run(chars, j, '`');
-            if ticks <= 2 {
-                if let Some(close) = find_backtick_close(chars, j + ticks, ticks) {
-                    j = close + ticks;
-                    continue;
-                }
-            }
-        }
-        if chars[j] == '[' {
-            depth += 1;
-        } else if chars[j] == ']' {
-            depth -= 1;
-            if depth == 0 {
-                bracket_end = Some(j);
-                break;
-            }
-        }
-        j += 1;
-    }
-
-    let close_bracket = bracket_end?;
-    if close_bracket + 1 >= n || chars[close_bracket + 1] != '(' {
-        return None;
-    }
-
-    let label: String = chars[bracket_start + 1..close_bracket].iter().collect();
-    if !is_image && label.trim().is_empty() {
-        return None;
-    }
-
-    // Parse destination `(...)` supporting balanced nested parens like `Wiki_(lang)`
-    let url_start = close_bracket + 2;
-    let mut p_depth = 1usize;
-    let mut k = url_start;
-    let mut paren_end = None;
-    while k < n {
-        if chars[k] == '\\' && k + 1 < n {
-            k += 2;
-            continue;
-        }
-        if chars[k] == '(' {
-            p_depth += 1;
-        } else if chars[k] == ')' {
-            p_depth -= 1;
-            if p_depth == 0 {
-                paren_end = Some(k);
-                break;
-            }
-        }
-        k += 1;
-    }
-    let close_paren = paren_end?;
-    let dest: String = chars[url_start..close_paren].iter().collect();
-    let trimmed_dest = dest.trim();
-    if trimmed_dest.is_empty() {
-        return None;
-    }
-    // CommonMark destination check: no unquoted whitespace unless followed by a quoted title
-    if let Some(ws_pos) = trimmed_dest.find(char::is_whitespace) {
-        let rest = trimmed_dest[ws_pos..].trim();
-        let valid_title = (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
-            || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2);
-        if !valid_title {
-            return None;
-        }
-    }
-
-    Some((is_image, label, close_paren + 1))
+#[inline]
+fn is_cjk_open_punct(ch: char) -> bool {
+    matches!(ch, '（' | '【' | '《' | '「' | '『' | '“' | '‘' | '(' | '[')
 }
 
-pub(super) fn line_has_inline_markdown(line: &str) -> bool {
-    line_inline_feature_mask(line) != 0
+#[inline]
+fn is_cjk_close_or_term_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '）' | '】'
+            | '》'
+            | '」'
+            | '』'
+            | '”'
+            | '’'
+            | '。'
+            | '，'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '—'
+            | '…'
+            | '·'
+            | ')'
+            | ']'
+            | '!'
+            | '?'
+            | '.'
+            | ','
+            | ';'
+            | ':'
+    )
 }
 
-pub(super) fn line_inline_feature_mask(line: &str) -> u32 {
-    if !line.contains(['`', '*', '~', '_', '$', '\\', '[']) {
-        return 0;
+#[inline]
+fn is_cjk_ideograph_or_kana(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+    )
+}
+
+/// Normalize CJK-punctuation-adjacent `**` / `***` / `~~` runs so CommonMark's flanking
+/// delimiter rules reliably open/close emphasis on e.g. `中文**（重点）**测试` or `**重点！**继续`.
+/// Inserts a sentinel Unicode `Zs` hair-space (`pad_ws`) that the emitter strips from output.
+pub(crate) fn normalize_cjk_emphasis_boundaries<'a>(
+    line: &'a str,
+    pad_ws: char,
+) -> (Cow<'a, str>, bool) {
+    if !line.contains("**") && !line.contains("~~") {
+        return (Cow::Borrowed(line), false);
     }
     let chars: Vec<char> = line.chars().collect();
     let n = chars.len();
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut changed = false;
+    let mut star_open = false;
+    let mut tilde_open = false;
     let mut i = 0usize;
-    let mut mask = 0u32;
-
     while i < n {
-        // 1. Inline code `` `...` ``
         if chars[i] == '`' {
             let ticks = count_char_run(&chars, i, '`');
             if ticks <= 2 {
                 if let Some(close) = find_backtick_close(&chars, i + ticks, ticks) {
-                    mask |= 1 << 8;
+                    for &c in &chars[i..close + ticks] {
+                        out.push(c);
+                    }
                     i = close + ticks;
                     continue;
                 }
             }
-            i += ticks;
+        }
+        if (chars[i] == '*' || chars[i] == '~') && i + 1 < n && chars[i + 1] == chars[i] {
+            let run = count_char_run(&chars, i, chars[i]);
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            let next = chars.get(i + run).copied();
+            let is_open = if chars[i] == '*' {
+                &mut star_open
+            } else {
+                &mut tilde_open
+            };
+            if !*is_open {
+                if prev.is_some_and(is_cjk_ideograph_or_kana) && next.is_some_and(is_cjk_open_punct)
+                {
+                    out.push(pad_ws);
+                    changed = true;
+                }
+                for _ in 0..run {
+                    out.push(chars[i]);
+                }
+                if next.is_some_and(|c| !c.is_whitespace()) {
+                    *is_open = true;
+                }
+            } else {
+                for _ in 0..run {
+                    out.push(chars[i]);
+                }
+                if prev.is_some_and(is_cjk_close_or_term_punct)
+                    && next.is_some_and(is_cjk_ideograph_or_kana)
+                {
+                    out.push(pad_ws);
+                    changed = true;
+                }
+                *is_open = false;
+            }
+            i += run;
             continue;
         }
-
-        // 2. Inline/embedded LaTeX math (protects `*` and `_` inside formulas!)
-        if let Some((_, _, full_end, _)) = match_inline_math_chars(&chars, i) {
-            mask |= 1 << 9;
-            i = full_end;
-            continue;
-        }
-        // Unclosed unambiguous math opener (`$$`, `\[`, `\(`, `\begin{env}`): stop scanning
-        // so `*` / `_` inside unclosed LaTeX don't false-trigger italic/bold
-        if is_unclosed_math_opener_at(&chars, i, false) {
-            break;
-        }
-
-        // 3. Links / images `[label](url)` / `![alt](url)`
-        if chars[i] == '[' || (chars[i] == '!' && i + 1 < n && chars[i + 1] == '[') {
-            if let Some((_, _, full_end)) = match_link_or_image(&chars, i) {
-                mask |= 1 << 10;
-                i = full_end;
-                continue;
-            }
-        }
-
-        // 4. Bold + Italic `***...***`
-        if i + 3 < n
-            && chars[i] == '*'
-            && chars[i + 1] == '*'
-            && chars[i + 2] == '*'
-            && !chars[i + 3].is_whitespace()
-        {
-            if let Some(close) = find_triple_close(&chars, i + 3, '*') {
-                mask |= (1 << 11) | (1 << 12);
-                i = close + 3;
-                continue;
-            }
-        }
-
-        // 5. Bold `**...**`
-        if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
-            if i + 2 < n && !chars[i + 2].is_whitespace() {
-                if let Some(close) = find_double_close(&chars, i + 2, '*') {
-                    mask |= 1 << 11;
-                    i = close + 2;
-                    continue;
-                }
-            }
-            i += 2;
-            continue;
-        }
-
-        // 6. Bold `__...__` (word-boundary safe + dunder safe)
-        if i + 1 < n && chars[i] == '_' && chars[i + 1] == '_' {
-            if is_valid_underscore_double_open(&chars, i) {
-                if let Some(close) = find_underscore_double_close(&chars, i + 2) {
-                    let inner: String = chars[i + 2..close].iter().collect();
-                    if !is_dunder_identifier(&inner) {
-                        mask |= 1 << 11;
-                        i = close + 2;
-                        continue;
-                    }
-                    i = close + 2;
-                    continue;
-                }
-            }
-            i += 2;
-            continue;
-        }
-
-        // 7. Strike `~~...~~`
-        if i + 1 < n && chars[i] == '~' && chars[i + 1] == '~' {
-            if i + 2 < n && !chars[i + 2].is_whitespace() {
-                if let Some(close) = find_double_close(&chars, i + 2, '~') {
-                    mask |= 1 << 13;
-                    i = close + 2;
-                    continue;
-                }
-            }
-            i += 2;
-            continue;
-        }
-
-        // 8. Italic `*...*`
-        if chars[i] == '*' && is_valid_italic_open(&chars, i) {
-            if let Some(close) = find_italic_close(&chars, i + 1) {
-                if !is_compact_math_mul(&chars, i, close) {
-                    mask |= 1 << 12;
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // 9. Italic `_..._` (word-boundary safe)
-        if chars[i] == '_' && is_valid_underscore_italic_open(&chars, i) {
-            if let Some(close) = find_underscore_italic_close(&chars, i + 1) {
-                let inner: String = chars[i + 1..close].iter().collect();
-                if !is_dunder_identifier(&inner) {
-                    mask |= 1 << 12;
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
+        out.push(chars[i]);
         i += 1;
     }
-
-    mask
+    if changed {
+        (Cow::Owned(out), true)
+    } else {
+        (Cow::Borrowed(line), false)
+    }
 }
 
-pub(super) fn has_streaming_dangling_syntax(text: &str) -> bool {
-    if !text
-        .as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'*' | b'`' | b'~' | b'#' | b'$' | b'\\'))
-    {
-        return false;
-    }
-    let raw_last = text.rsplit('\n').next().unwrap_or("");
-    let last_line = raw_last.strip_suffix('\r').unwrap_or(raw_last);
-    let trimmed = last_line.trim();
-    if is_streaming_dangling_line(trimmed) {
-        return true;
-    }
-    if last_line.ends_with('*') || last_line.ends_with('`') || last_line.ends_with("~~") {
-        return true;
-    }
-    if last_line.contains("**") || last_line.contains("~~") || last_line.contains('`') {
-        return true;
-    }
-    // Check unclosed math opener (block openers anywhere, or unclosed `$` on the last line)
-    if text.contains(['$', '\\']) {
-        let lines: Vec<&str> = text
-            .split('\n')
-            .map(|l| l.strip_suffix('\r').unwrap_or(l))
-            .collect();
-        let total = lines.len();
-        for (idx, &line) in lines.iter().enumerate() {
-            let is_last = idx + 1 == total;
-            let chars: Vec<char> = line.chars().collect();
-            let mut i = 0usize;
-            while i < chars.len() {
-                if chars[i] == '`' {
-                    let ticks = count_char_run(&chars, i, '`');
-                    if ticks <= 2 {
-                        if let Some(close) = find_backtick_close(&chars, i + ticks, ticks) {
-                            i = close + ticks;
-                            continue;
-                        }
-                    }
-                    i += ticks;
-                    continue;
-                }
-                if let Some((_, _, full_end, _)) = match_inline_math_chars(&chars, i) {
-                    i = full_end;
-                    continue;
-                }
-                if is_unclosed_math_opener_at(&chars, i, is_last) {
-                    return true;
-                }
-                i += 1;
-            }
+pub(crate) fn choose_pad_ws(text: &str) -> char {
+    for c in ['\u{200A}', '\u{2009}', '\u{2008}', '\u{2007}', '\u{205F}'] {
+        if !text.contains(c) {
+            return c;
         }
     }
-    if last_line.contains('*') {
-        let chars: Vec<char> = last_line.chars().collect();
-        for (i, &ch) in chars.iter().enumerate() {
-            if ch == '*' && is_streaming_italic_prefix(&chars, i) {
-                return true;
-            }
-        }
-    }
-    false
+    '\u{200A}'
 }
 
-fn find_triple_close(chars: &[char], from: usize, delim: char) -> Option<usize> {
-    let n = chars.len();
-    let mut j = from;
-    while j + 2 < n {
-        if chars[j] == '`' {
-            let ticks = count_char_run(chars, j, '`');
-            if ticks <= 2 {
-                if let Some(code_close) = find_backtick_close(chars, j + ticks, ticks) {
-                    j = code_close + ticks;
-                    continue;
-                }
-            }
-        }
-        if let Some((_, _, full_end, _)) = match_inline_math_chars(chars, j) {
-            j = full_end;
-            continue;
-        }
-        if chars[j] == delim
-            && chars[j + 1] == delim
-            && chars[j + 2] == delim
-            && j > from
-            && !chars[j - 1].is_whitespace()
-        {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
+#[derive(Debug, Clone)]
+pub(super) enum Placeholder {
+    DisplayMath(String),
+    InlineDisplayMath(String),
+    InlineMath(String),
+    UnclosedMath(String),
+    Literal(String),
 }
 
-fn find_double_close(chars: &[char], from: usize, delim: char) -> Option<usize> {
-    let n = chars.len();
-    let mut j = from;
-    while j + 1 < n {
-        // Skip over inline code spans so `**` inside backticks never prematurely closes bold
-        if chars[j] == '`' {
-            let ticks = count_char_run(chars, j, '`');
-            if ticks <= 2 {
-                if let Some(code_close) = find_backtick_close(chars, j + ticks, ticks) {
-                    j = code_close + ticks;
-                    continue;
-                }
-            }
-        }
-        // Skip over inline LaTeX math spans so `*` inside formulas never prematurely closes bold
-        if let Some((_, _, full_end, _)) = match_inline_math_chars(chars, j) {
-            j = full_end;
-            continue;
-        }
-        if chars[j] == delim
-            && chars[j + 1] == delim
-            && j > from
-            && !chars[j - 1].is_whitespace()
-        {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
+pub(super) struct PreprocessedDoc {
+    pub markdown: String,
+    pub placeholders: Vec<Placeholder>,
+    pub pad_ws: Option<char>,
+    pub has_math: bool,
+    pub has_html_table: bool,
+    pub has_streaming_dangling: bool,
 }
 
-fn is_valid_underscore_double_open(chars: &[char], i: usize) -> bool {
-    let n = chars.len();
-    if i + 2 >= n {
-        return false;
-    }
-    if i > 0 && is_underscore_word_char(chars[i - 1]) {
-        return false;
-    }
-    !chars[i + 2].is_whitespace() && chars[i + 2] != '_'
-}
-
-fn find_underscore_double_close(chars: &[char], from: usize) -> Option<usize> {
-    let n = chars.len();
-    let mut j = from;
-    while j + 1 < n {
-        if chars[j] == '`' {
-            let ticks = count_char_run(chars, j, '`');
-            if ticks <= 2 {
-                if let Some(code_close) = find_backtick_close(chars, j + ticks, ticks) {
-                    j = code_close + ticks;
-                    continue;
-                }
-            }
-        }
-        if let Some((_, _, full_end, _)) = match_inline_math_chars(chars, j) {
-            j = full_end;
-            continue;
-        }
-        if chars[j] == '_'
-            && chars[j + 1] == '_'
-            && j > from
-            && !chars[j - 1].is_whitespace()
-            && chars[j - 1] != '_'
-            && (j + 2 == n || !is_underscore_word_char(chars[j + 2]))
-        {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
-}
-
-fn is_valid_underscore_italic_open(chars: &[char], i: usize) -> bool {
-    let n = chars.len();
-    if i + 1 >= n {
-        return false;
-    }
-    if i > 0 && is_underscore_word_char(chars[i - 1]) {
-        return false;
-    }
-    !chars[i + 1].is_whitespace() && chars[i + 1] != '_'
-}
-
-fn find_underscore_italic_close(chars: &[char], from: usize) -> Option<usize> {
-    let n = chars.len();
-    let mut j = from;
-    while j < n {
-        if chars[j] == '`' {
-            let ticks = count_char_run(chars, j, '`');
-            if ticks <= 2 {
-                if let Some(code_close) = find_backtick_close(chars, j + ticks, ticks) {
-                    j = code_close + ticks;
-                    continue;
-                }
-            }
-        }
-        if let Some((_, _, full_end, _)) = match_inline_math_chars(chars, j) {
-            j = full_end;
-            continue;
-        }
-        if j + 1 < n && chars[j] == '_' && chars[j + 1] == '_' {
-            j += 2;
-            continue;
-        }
-        if chars[j] == '_'
-            && j > from
-            && !chars[j - 1].is_whitespace()
-            && chars[j - 1] != '_'
-            && (j + 1 == n || !is_underscore_word_char(chars[j + 1]))
-        {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
-}
-
-fn is_valid_italic_open(chars: &[char], i: usize) -> bool {
-    let n = chars.len();
-    if i + 1 >= n {
-        return false;
-    }
-    if chars[i + 1].is_whitespace() || chars[i + 1] == '*' {
-        return false;
-    }
-    if i > 0 && chars[i - 1] == '*' {
-        return false;
-    }
-    // Avoid `2*3*4` compact math multiplication
-    if i > 0 && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
-        return false;
-    }
-    true
-}
-
-fn is_compact_math_mul(chars: &[char], open: usize, close: usize) -> bool {
-    let prev_digit = open > 0 && chars[open - 1].is_ascii_digit();
-    let next_digit = close + 1 < chars.len() && chars[close + 1].is_ascii_digit();
-    let inner_numeric = chars[open + 1..close]
-        .iter()
-        .all(|c| c.is_ascii_digit() || *c == '.');
-    inner_numeric && (prev_digit || next_digit)
-}
-
-fn find_italic_close(chars: &[char], from: usize) -> Option<usize> {
-    let n = chars.len();
-    let mut j = from;
-    while j < n {
-        if chars[j] == '`' {
-            let ticks = count_char_run(chars, j, '`');
-            if ticks <= 2 {
-                if let Some(code_close) = find_backtick_close(chars, j + ticks, ticks) {
-                    j = code_close + ticks;
-                    continue;
-                }
-            }
-        }
-        if let Some((_, _, full_end, _)) = match_inline_math_chars(chars, j) {
-            j = full_end;
-            continue;
-        }
-        // Skip bold pairs `**` inside italic
-        if j + 1 < n && chars[j] == '*' && chars[j + 1] == '*' {
-            j += 2;
-            continue;
-        }
-        if chars[j] == '*' && j > from && !chars[j - 1].is_whitespace() {
-            return Some(j);
-        }
-        j += 1;
-    }
-    None
-}
-
-fn is_streaming_italic_prefix(chars: &[char], i: usize) -> bool {
-    if !is_valid_italic_open(chars, i) {
-        return false;
-    }
-    if chars[i + 1].is_ascii_digit() {
-        return false;
-    }
-    if i == 0 {
-        return true;
-    }
-    let prev = chars[i - 1];
-    prev.is_whitespace() || !prev.is_ascii_alphanumeric()
-}
-
-pub(super) fn append_inline_markdown(
-    b: &mut RichBuilder,
-    line: &str,
-    base_style: InlineStyle,
-    streaming_tail: bool,
+fn push_placeholder(
+    out: &mut String,
+    placeholders: &mut Vec<Placeholder>,
+    ph: Placeholder,
 ) {
-    let chars: Vec<char> = line.chars().collect();
+    let idx = placeholders.len();
+    placeholders.push(ph);
+    out.push(PH_OPEN);
+    out.push_str(&idx.to_string());
+    out.push(PH_CLOSE);
+}
+
+fn matches_html_table_open(chars: &[char], i: usize) -> bool {
+    const TAG: [char; 6] = ['<', 't', 'a', 'b', 'l', 'e'];
+    if i + TAG.len() >= chars.len() {
+        return false;
+    }
+    for (k, &expected) in TAG.iter().enumerate() {
+        if chars[i + k].to_ascii_lowercase() != expected {
+            return false;
+        }
+    }
+    matches!(chars[i + TAG.len()], '>' | '/' | ' ' | '\t')
+}
+
+/// Protect inline math, unclosed trailing math, dunder identifiers, compact `2*3*4`
+/// multiplication, and CJK-adjacent `**` on a single non-code line.
+#[allow(clippy::too_many_arguments)]
+fn preprocess_inline_line(
+    line: &str,
+    streaming_tail: bool,
+    pad_ws: char,
+    out: &mut String,
+    placeholders: &mut Vec<Placeholder>,
+    has_math: &mut bool,
+    has_html_table: &mut bool,
+    has_streaming_dangling: &mut bool,
+    used_pad_ws: &mut bool,
+) {
+    // Fast path when the line contains none of the inline protection triggers
+    let has_triggers = line.as_bytes().iter().any(|&b| {
+        matches!(b, b'$' | b'\\' | b'_' | b'*' | b'~' | b'`' | b'<')
+    });
+    if !has_triggers {
+        out.push_str(line);
+        return;
+    }
+
+    let (norm, padded) = normalize_cjk_emphasis_boundaries(line, pad_ws);
+    if padded {
+        *used_pad_ws = true;
+    }
+
+    let chars: Vec<char> = norm.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
-    let mut buf = String::new();
-
-    let flush = |b: &mut RichBuilder, buf: &mut String, st: InlineStyle| {
-        if !buf.is_empty() {
-            b.push(buf, st);
-            buf.clear();
-        }
-    };
+    let start_out_len = out.len();
 
     while i < n {
-        // 1. Inline code `` `...` `` or `` ``...`` `` (highest priority; protects everything)
+        // 1. Inline code `` `...` `` (pass through verbatim so code is untouched)
         if chars[i] == '`' {
             let ticks = count_char_run(&chars, i, '`');
             if ticks <= 2 {
                 if let Some(close) = find_backtick_close(&chars, i + ticks, ticks) {
-                    flush(b, &mut buf, base_style);
-                    let mut inner: String = chars[i + ticks..close].iter().collect();
-                    if ticks == 2
-                        && inner.len() >= 2
-                        && inner.starts_with(' ')
-                        && inner.ends_with(' ')
-                        && inner.chars().any(|c| c != ' ')
-                    {
-                        inner = inner[1..inner.len() - 1].to_string();
+                    for &c in &chars[i..close + ticks] {
+                        out.push(c);
                     }
-                    b.push(&inner, base_style.union(InlineStyle::CODE));
                     i = close + ticks;
                     continue;
                 } else if streaming_tail {
-                    flush(b, &mut buf, base_style);
+                    *has_streaming_dangling = true;
                     let mut rest: String = chars[i + ticks..].iter().collect();
                     while rest.ends_with('`') {
                         rest.pop();
                     }
                     if !rest.is_empty() {
-                        b.push(&rest, base_style.union(InlineStyle::CODE));
+                        for _ in 0..ticks {
+                            out.push('`');
+                        }
+                        out.push_str(&rest);
+                        for _ in 0..ticks {
+                            out.push('`');
+                        }
                     }
                     return;
                 }
             }
             for _ in 0..ticks {
-                buf.push('`');
+                out.push('`');
             }
             i += ticks;
             continue;
         }
 
-        // 2. LaTeX math protection & Layer 1 Unicode prettier (BEFORE links & emphasis!)
+        // 2. Inline / embedded display LaTeX math (protects `*` and `_` inside formulas!)
         if let Some((c_start, c_end, full_end, is_display)) = match_inline_math_chars(&chars, i) {
+            *has_math = true;
             let inner: String = chars[c_start..c_end].iter().collect();
-            if is_display {
-                let trimmed_before = buf.trim_end_matches(' ');
-                if !trimmed_before.is_empty() {
-                    b.push(trimmed_before, base_style);
-                    b.end_line();
-                }
-                buf.clear();
-                emit_display_math_block(b, &inner, base_style);
-                i = full_end;
-                while i < n && chars[i] == ' ' {
-                    i += 1;
-                }
-                continue;
+            let ph = if is_display {
+                Placeholder::InlineDisplayMath(inner)
             } else {
-                flush(b, &mut buf, base_style);
-                emit_latex_math_trimmed(b, &inner, base_style.union(InlineStyle::MATH));
-                i = full_end;
-                continue;
-            }
+                Placeholder::InlineMath(inner)
+            };
+            push_placeholder(out, placeholders, ph);
+            i = full_end;
+            continue;
         }
 
-        // 2b. Unclosed trailing math (`$$`, `\[`, `\(`, `\begin{env}`, or streaming `$`):
-        // leave cleanly intact/muted so `*` and `_` inside are never corrupted.
+        // 2b. Unclosed trailing math opener
         if is_unclosed_math_opener_at(&chars, i, streaming_tail) {
-            flush(b, &mut buf, base_style);
+            if streaming_tail {
+                *has_streaming_dangling = true;
+            }
             let rest: String = chars[i..].iter().collect();
-            let style = if streaming_tail {
-                base_style.union(InlineStyle::MUTED)
-            } else {
-                base_style
-            };
-            b.push(&rest, style);
+            push_placeholder(out, placeholders, Placeholder::UnclosedMath(rest));
             return;
         }
 
-        // 3. Markdown image `![alt](url)` and link `[label](url)`
-        if chars[i] == '[' || (chars[i] == '!' && i + 1 < n && chars[i + 1] == '[') {
-            if let Some((is_image, label, full_end)) = match_link_or_image(&chars, i) {
-                flush(b, &mut buf, base_style);
-                if is_image {
-                    let alt = label.trim();
-                    if !alt.is_empty() {
-                        let placeholder = format!("[{alt}]");
-                        b.push(&placeholder, base_style.union(InlineStyle::MUTED));
-                    }
-                } else {
-                    append_inline_markdown(
-                        b,
-                        &label,
-                        base_style.union(InlineStyle::LINK),
-                        false,
-                    );
-                }
-                i = full_end;
-                continue;
-            }
+        // 3. HTML `<table>` detection
+        if !*has_html_table && chars[i] == '<' && matches_html_table_open(&chars, i) {
+            *has_html_table = true;
         }
 
-        // 4. Bold + Italic `***...***`
-        if i + 2 < n && chars[i] == '*' && chars[i + 1] == '*' && chars[i + 2] == '*' {
-            if streaming_tail && i + 3 == n {
-                break;
+        // 4. Protect Python/C dunder identifiers (`__init__`, `__post_init__`) from `__bold__`
+        if i + 3 < n
+            && chars[i] == '_'
+            && chars[i + 1] == '_'
+            && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_'))
+            && !chars[i + 2].is_whitespace()
+            && chars[i + 2] != '_'
+        {
+            let mut j = i + 2;
+            while j + 1 < n
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_')
+                && !(chars[j] == '_' && chars[j + 1] == '_')
+            {
+                j += 1;
             }
-            if i + 3 < n && !chars[i + 3].is_whitespace() {
-                if let Some(close) = find_triple_close(&chars, i + 3, '*') {
-                    flush(b, &mut buf, base_style);
-                    let inner: String = chars[i + 3..close].iter().collect();
-                    append_inline_markdown(
-                        b,
-                        &inner,
-                        base_style
-                            .union(InlineStyle::BOLD)
-                            .union(InlineStyle::ITALIC),
-                        false,
-                    );
-                    i = close + 3;
+            if j > i + 2
+                && j + 1 < n
+                && chars[j] == '_'
+                && chars[j + 1] == '_'
+                && (j + 2 == n || !(chars[j + 2].is_ascii_alphanumeric() || chars[j + 2] == '_'))
+            {
+                let inner: String = chars[i + 2..j].iter().collect();
+                if is_dunder_identifier(&inner) {
+                    let full: String = chars[i..j + 2].iter().collect();
+                    push_placeholder(out, placeholders, Placeholder::Literal(full));
+                    i = j + 2;
                     continue;
-                } else if streaming_tail && find_double_close(&chars, i + 2, '*').is_none() {
-                    flush(b, &mut buf, base_style);
-                    let mut rest: String = chars[i + 3..].iter().collect();
-                    while rest.ends_with('*') {
-                        rest.pop();
-                    }
-                    if !rest.is_empty() {
-                        append_inline_markdown(
-                            b,
-                            &rest,
-                            base_style
-                                .union(InlineStyle::BOLD)
-                                .union(InlineStyle::ITALIC),
-                            true,
-                        );
-                    }
-                    return;
                 }
             }
         }
 
-        // 5. Bold `**...**`
-        if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
-            if streaming_tail && i + 2 == n {
-                // Dangling trailing `**`
-                break;
-            }
-            if i + 2 < n && !chars[i + 2].is_whitespace() {
-                if let Some(close) = find_double_close(&chars, i + 2, '*') {
-                    flush(b, &mut buf, base_style);
-                    let inner: String = chars[i + 2..close].iter().collect();
-                    append_inline_markdown(
-                        b,
-                        &inner,
-                        base_style.union(InlineStyle::BOLD),
-                        false,
-                    );
-                    i = close + 2;
-                    continue;
-                } else if streaming_tail {
-                    flush(b, &mut buf, base_style);
-                    let mut rest: String = chars[i + 2..].iter().collect();
-                    if rest.ends_with('*') {
-                        rest.pop();
-                    }
-                    if !rest.is_empty() {
-                        append_inline_markdown(
-                            b,
-                            &rest,
-                            base_style.union(InlineStyle::BOLD),
-                            true,
-                        );
-                    }
-                    return;
-                }
-            }
-            buf.push('*');
-            buf.push('*');
-            i += 2;
+        // 5. Protect compact numeric multiplication `2*3*4` from becoming italic `2<em>3</em>4`
+        if chars[i] == '*'
+            && i > 0
+            && i + 1 < n
+            && chars[i - 1].is_ascii_digit()
+            && chars[i + 1].is_ascii_digit()
+        {
+            push_placeholder(out, placeholders, Placeholder::Literal("*".into()));
+            i += 1;
             continue;
         }
 
-        // 6. Bold `__...__` (word-boundary safe + Python/C dunder safe)
-        if i + 1 < n && chars[i] == '_' && chars[i + 1] == '_' {
-            if is_valid_underscore_double_open(&chars, i) {
-                if let Some(close) = find_underscore_double_close(&chars, i + 2) {
-                    let inner: String = chars[i + 2..close].iter().collect();
-                    if !is_dunder_identifier(&inner) {
-                        flush(b, &mut buf, base_style);
-                        append_inline_markdown(
-                            b,
-                            &inner,
-                            base_style.union(InlineStyle::BOLD),
-                            false,
-                        );
-                        i = close + 2;
-                        continue;
-                    }
-                    // Preserve dunder identifiers verbatim (e.g. `__init__`)
-                    for &ch in &chars[i..close + 2] {
-                        buf.push(ch);
-                    }
-                    i = close + 2;
-                    continue;
-                }
-            }
-            buf.push('_');
-            buf.push('_');
-            i += 2;
-            continue;
-        }
-
-        // 7. Strikethrough `~~...~~`
-        if i + 1 < n && chars[i] == '~' && chars[i + 1] == '~' {
-            if streaming_tail && i + 2 == n {
-                break;
-            }
-            if i + 2 < n && !chars[i + 2].is_whitespace() {
-                if let Some(close) = find_double_close(&chars, i + 2, '~') {
-                    flush(b, &mut buf, base_style);
-                    let inner: String = chars[i + 2..close].iter().collect();
-                    append_inline_markdown(
-                        b,
-                        &inner,
-                        base_style.union(InlineStyle::STRIKE),
-                        false,
-                    );
-                    i = close + 2;
-                    continue;
-                } else if streaming_tail {
-                    flush(b, &mut buf, base_style);
-                    let mut rest: String = chars[i + 2..].iter().collect();
-                    if rest.ends_with('~') {
-                        rest.pop();
-                    }
-                    if !rest.is_empty() {
-                        append_inline_markdown(
-                            b,
-                            &rest,
-                            base_style.union(InlineStyle::STRIKE),
-                            true,
-                        );
-                    }
-                    return;
-                }
-            }
-            buf.push('~');
-            buf.push('~');
-            i += 2;
-            continue;
-        }
-
-        // 8. Italic `*...*`
-        if chars[i] == '*' {
-            if streaming_tail && i + 1 == n {
-                // Hide trailing lone `*` (may be half of an incoming `**`)
-                break;
-            }
-            if is_valid_italic_open(&chars, i) {
-                if let Some(close) = find_italic_close(&chars, i + 1) {
-                    if !is_compact_math_mul(&chars, i, close) {
-                        flush(b, &mut buf, base_style);
-                        let inner: String = chars[i + 1..close].iter().collect();
-                        append_inline_markdown(
-                            b,
-                            &inner,
-                            base_style.union(InlineStyle::ITALIC),
-                            false,
-                        );
-                        i = close + 1;
-                        continue;
-                    }
-                } else if streaming_tail && is_streaming_italic_prefix(&chars, i) {
-                    flush(b, &mut buf, base_style);
-                    let rest: String = chars[i + 1..].iter().collect();
-                    if !rest.is_empty() {
-                        append_inline_markdown(
-                            b,
-                            &rest,
-                            base_style.union(InlineStyle::ITALIC),
-                            true,
-                        );
-                    }
-                    return;
-                }
-            }
-        }
-
-        // 9. Italic `_..._` (word-boundary safe)
-        if chars[i] == '_' && is_valid_underscore_italic_open(&chars, i) {
-            if let Some(close) = find_underscore_italic_close(&chars, i + 1) {
-                let inner: String = chars[i + 1..close].iter().collect();
-                if !is_dunder_identifier(&inner) {
-                    flush(b, &mut buf, base_style);
-                    append_inline_markdown(
-                        b,
-                        &inner,
-                        base_style.union(InlineStyle::ITALIC),
-                        false,
-                    );
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        buf.push(chars[i]);
+        out.push(chars[i]);
         i += 1;
     }
 
-    flush(b, &mut buf, base_style);
+    // 6. Streaming tail normalization for unclosed inline markers (`**`, `***`, `~~`, `*`)
+    if streaming_tail {
+        let tail_slice = &out[start_out_len..];
+        if let Some(fixed) = fix_streaming_inline_tail(tail_slice) {
+            *has_streaming_dangling = true;
+            out.truncate(start_out_len);
+            if let Some(without_sp) = fixed.strip_suffix(' ') {
+                out.push_str(without_sp);
+                push_placeholder(out, placeholders, Placeholder::Literal(" ".into()));
+            } else {
+                out.push_str(&fixed);
+            }
+        }
+    }
+}
+
+/// Close or strip dangling inline emphasis/strikethrough markers on the active streaming line.
+fn fix_streaming_inline_tail(line: &str) -> Option<String> {
+    if !line.contains(['*', '~']) {
+        return None;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut stack: Vec<(&'static str, usize)> = Vec::new();
+    let mut i = 0usize;
+
+    while i < n {
+        if chars[i] == '`' {
+            let ticks = count_char_run(&chars, i, '`');
+            if ticks <= 2 {
+                if let Some(close) = find_backtick_close(&chars, i + ticks, ticks) {
+                    i = close + ticks;
+                    continue;
+                }
+            }
+            i += ticks;
+            continue;
+        }
+        if chars[i] == '\\' && i + 1 < n {
+            i += 2;
+            continue;
+        }
+        if i + 2 < n && chars[i] == '*' && chars[i + 1] == '*' && chars[i + 2] == '*' {
+            if stack.last().is_some_and(|&(k, _)| k == "***") {
+                stack.pop();
+            } else {
+                stack.push(("***", i));
+            }
+            i += 3;
+            continue;
+        }
+        if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
+            if stack.last().is_some_and(|&(k, _)| k == "**") {
+                stack.pop();
+            } else {
+                stack.push(("**", i));
+            }
+            i += 2;
+            continue;
+        }
+        if i + 1 < n && chars[i] == '~' && chars[i + 1] == '~' {
+            if stack.last().is_some_and(|&(k, _)| k == "~~") {
+                stack.pop();
+            } else {
+                stack.push(("~~", i));
+            }
+            i += 2;
+            continue;
+        }
+        if chars[i] == '*' {
+            if stack.last().is_some_and(|&(k, _)| k == "*") {
+                stack.pop();
+            } else if i + 1 == n
+                || (!chars[i + 1].is_whitespace()
+                    && !chars[i + 1].is_ascii_digit()
+                    && (i == 0 || chars[i - 1].is_whitespace() || !chars[i - 1].is_ascii_alphanumeric()))
+            {
+                stack.push(("*", i));
+            }
+        }
+        i += 1;
+    }
+
+    if stack.is_empty() {
+        return None;
+    }
+
+    let mut result = line.to_string();
+    // If trailing markers sit right at the very end with no content after them, strip them.
+    while let Some(&(tok, pos)) = stack.last() {
+        let after: String = chars[pos + tok.len()..].iter().collect();
+        if after.trim_matches(|c| c == '*' || c == '~').is_empty() {
+            let byte_pos: usize = chars[..pos].iter().map(|c| c.len_utf8()).sum();
+            result.truncate(byte_pos);
+            stack.pop();
+        } else {
+            break;
+        }
+    }
+    // Close any remaining unclosed inline emphasis markers cleanly at EOF.
+    for &(tok, _) in stack.iter().rev() {
+        if tok.starts_with('*') {
+            while result.ends_with('*') {
+                result.pop();
+            }
+        } else if tok == "~~" {
+            while result.ends_with('~') {
+                result.pop();
+            }
+        }
+        result.push_str(tok);
+    }
+    Some(result)
+}
+
+/// Preprocess normalized `\n` lines: extract display/inline math, protect code fences,
+/// protect dunders/compact math mul, normalize CJK `**`, and clean streaming dangling tails.
+pub(super) fn preprocess_lines_for_cmark(
+    lines: &[&str],
+    streaming: bool,
+    suppress_last_dangling: bool,
+) -> PreprocessedDoc {
+    let total_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+    let pad_ws = choose_pad_ws(&lines.join("\n"));
+    let mut out = String::with_capacity(total_bytes + 32);
+    let mut placeholders = Vec::new();
+    let mut has_math = false;
+    let mut has_html_table = false;
+    let mut has_streaming_dangling = false;
+    let mut used_pad_ws = false;
+
+    let total_lines = lines.len();
+    let mut in_fence: Option<(char, usize)> = None;
+    let mut idx = 0usize;
+
+    let push_line_sep = |out: &mut String, idx: usize| {
+        if idx > 0 {
+            out.push('\n');
+        }
+    };
+
+    while idx < total_lines {
+        let raw_line = lines[idx];
+        let is_last = !suppress_last_dangling && idx + 1 == total_lines;
+        let trimmed = raw_line.trim();
+
+        if let Some((fence_ch, fence_len)) = in_fence {
+            if is_fence_close(trimmed, fence_ch, fence_len) {
+                push_line_sep(&mut out, idx);
+                out.push_str(raw_line);
+                in_fence = None;
+                idx += 1;
+                continue;
+            }
+            if streaming && is_last && is_partial_fence_marker(trimmed, fence_ch, fence_len) {
+                has_streaming_dangling = true;
+                idx += 1;
+                continue;
+            }
+            push_line_sep(&mut out, idx);
+            out.push_str(raw_line);
+            idx += 1;
+            continue;
+        }
+
+        if let Some((fence_ch, fence_len, _)) = parse_fence_open(trimmed) {
+            push_line_sep(&mut out, idx);
+            out.push_str(raw_line);
+            in_fence = Some((fence_ch, fence_len));
+            idx += 1;
+            continue;
+        }
+
+        if let Some((math_body, next_idx)) = parse_display_math_block(lines, idx) {
+            has_math = true;
+            push_line_sep(&mut out, idx);
+            push_placeholder(&mut out, &mut placeholders, Placeholder::DisplayMath(math_body));
+            idx = next_idx;
+            continue;
+        }
+
+        if let Some((unclosed_body, next_idx)) = match_unclosed_display_math(lines, idx, streaming) {
+            if streaming {
+                has_streaming_dangling = true;
+            }
+            push_line_sep(&mut out, idx);
+            push_placeholder(
+                &mut out,
+                &mut placeholders,
+                Placeholder::UnclosedMath(unclosed_body),
+            );
+            idx = next_idx;
+            continue;
+        }
+
+        if streaming && is_last && is_streaming_dangling_line(trimmed) {
+            has_streaming_dangling = true;
+            idx += 1;
+            continue;
+        }
+
+        push_line_sep(&mut out, idx);
+        preprocess_inline_line(
+            raw_line,
+            streaming && is_last,
+            pad_ws,
+            &mut out,
+            &mut placeholders,
+            &mut has_math,
+            &mut has_html_table,
+            &mut has_streaming_dangling,
+            &mut used_pad_ws,
+        );
+        idx += 1;
+    }
+
+    PreprocessedDoc {
+        markdown: out,
+        placeholders,
+        pad_ws: if used_pad_ws { Some(pad_ws) } else { None },
+        has_math,
+        has_html_table,
+        has_streaming_dangling,
+    }
+}
+
+fn cmark_options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS
+}
+
+#[derive(Clone, Copy)]
+enum ListKind {
+    Unordered,
+    Ordered(u64),
+}
+
+/// Emit text containing optional `\u{E000}<idx>\u{E001}` placeholders and optional `pad_ws`.
+fn emit_text_with_placeholders(
+    b: &mut RichBuilder,
+    text: &str,
+    style: InlineStyle,
+    placeholders: &[Placeholder],
+    pad_ws: Option<char>,
+    streaming: bool,
+) {
+    let clean_cow: Cow<'_, str> = match pad_ws {
+        Some(ws) if text.contains(ws) => Cow::Owned(text.replace(ws, "")),
+        _ => Cow::Borrowed(text),
+    };
+    let s = clean_cow.as_ref();
+    if placeholders.is_empty() || !s.contains(PH_OPEN) {
+        if !s.is_empty() {
+            b.push(s, style);
+        }
+        return;
+    }
+
+    let mut rest = s;
+    let mut skip_leading_space = false;
+    while let Some(open_pos) = rest.find(PH_OPEN) {
+        let mut before = &rest[..open_pos];
+        if skip_leading_space {
+            before = before.trim_start_matches(' ');
+            skip_leading_space = false;
+        }
+        let after_open = &rest[open_pos + PH_OPEN.len_utf8()..];
+        let Some(close_pos) = after_open.find(PH_CLOSE) else {
+            b.push(before, style);
+            b.push(&rest[open_pos..], style);
+            return;
+        };
+        let idx_str = &after_open[..close_pos];
+        let after_close = &after_open[close_pos + PH_CLOSE.len_utf8()..];
+
+        if let Ok(idx) = idx_str.parse::<usize>() {
+            if let Some(ph) = placeholders.get(idx) {
+                match ph {
+                    Placeholder::DisplayMath(body) => {
+                        let trimmed = before.trim_end_matches(' ');
+                        if !trimmed.is_empty() {
+                            b.push(trimmed, style);
+                            b.end_line();
+                        }
+                        emit_display_math_block(b, body, style);
+                        skip_leading_space = true;
+                    }
+                    Placeholder::InlineDisplayMath(body) => {
+                        let trimmed = before.trim_end_matches(' ');
+                        if !trimmed.is_empty() {
+                            b.push(trimmed, style);
+                            b.end_line();
+                        }
+                        emit_display_math_block(b, body, style);
+                        skip_leading_space = true;
+                    }
+                    Placeholder::InlineMath(body) => {
+                        if !before.is_empty() {
+                            b.push(before, style);
+                        }
+                        emit_latex_math_trimmed(b, body, style.union(InlineStyle::MATH));
+                    }
+                    Placeholder::UnclosedMath(raw) => {
+                        if !before.is_empty() {
+                            b.push(before, style);
+                        }
+                        let st = if streaming {
+                            style.union(InlineStyle::MUTED)
+                        } else {
+                            style
+                        };
+                        for (li, line) in raw.split('\n').enumerate() {
+                            if li > 0 {
+                                b.end_line();
+                            }
+                            b.push(line, st);
+                        }
+                    }
+                    Placeholder::Literal(lit) => {
+                        if !before.is_empty() {
+                            b.push(before, style);
+                        }
+                        b.push(lit, style);
+                    }
+                }
+                rest = after_close;
+                continue;
+            }
+        }
+        b.push(before, style);
+        b.push(&rest[open_pos..open_pos + PH_OPEN.len_utf8() + close_pos + PH_CLOSE.len_utf8()], style);
+        rest = after_close;
+    }
+
+    if !rest.is_empty() {
+        let tail = if skip_leading_space {
+            rest.trim_start_matches(' ')
+        } else {
+            rest
+        };
+        if !tail.is_empty() {
+            b.push(tail, style);
+        }
+    }
+}
+
+/// Emit preprocessed Markdown into `RichBuilder` while accumulating `DocFeatures` in a single pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_cmark_to_rich(
+    b: &mut RichBuilder,
+    prep: &PreprocessedDoc,
+    streaming: bool,
+    features: &mut DocFeatures,
+    feature_mask: &mut u32,
+    list_items: &mut usize,
+    quote_lines: &mut usize,
+) {
+    if prep.has_math {
+        *features = features
+            .union(DocFeatures::HAS_COMPLEX_FORMULA)
+            .union(DocFeatures::HAS_MARKDOWN)
+            .union(DocFeatures::HAS_RICH_PREVIEW);
+    }
+    if prep.has_html_table {
+        *features = features
+            .union(DocFeatures::HAS_TABLE)
+            .union(DocFeatures::HAS_RICH_PREVIEW);
+    }
+
+    let parser = Parser::new_ext(&prep.markdown, cmark_options()).into_offset_iter();
+
+    let mut style_stack: Vec<InlineStyle> = vec![InlineStyle::NONE];
+    let mut list_stack: Vec<ListKind> = Vec::new();
+    let mut pending_item_prefix: Option<(usize, ListKind)> = None;
+    let mut quote_depth: usize = 0;
+
+    // Code block state
+    let mut in_code_block = false;
+    let mut code_buf = String::new();
+
+    // Image alt accumulator
+    let mut in_image = false;
+    let mut image_alt = String::new();
+
+    // Table accumulator
+    let mut in_table = false;
+    let mut table_aligns: Vec<TableAlign> = Vec::new();
+    let mut table_headers: Vec<String> = Vec::new();
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut current_row: Vec<String> = Vec::new();
+    let mut cell_builder: Option<RichBuilder> = None;
+
+    // Top-level block gap tracking so `\n\n` produces blank lines while adjacent lines stay tight
+    let mut top_depth: usize = 0;
+    let mut last_top_end: Option<usize> = None;
+
+    let current_style = |stack: &[InlineStyle]| -> InlineStyle {
+        stack.last().copied().unwrap_or(InlineStyle::NONE)
+    };
+
+    let flush_item_prefix = |b: &mut RichBuilder, pending: &mut Option<(usize, ListKind)>| {
+        if let Some((indent_level, kind)) = pending.take() {
+            for _ in 0..indent_level {
+                b.push("  ", InlineStyle::NONE);
+            }
+            match kind {
+                ListKind::Unordered => b.push("• ", InlineStyle::ACCENT),
+                ListKind::Ordered(num) => {
+                    b.push(&format!("{num}."), InlineStyle::ACCENT);
+                    b.push(" ", InlineStyle::NONE);
+                }
+            }
+        }
+    };
+
+    let push_quote_bar = |b: &mut RichBuilder, qd: usize| {
+        for _ in 0..qd {
+            b.push("│ ", InlineStyle::MUTED);
+        }
+    };
+
+    for (event, range) in parser {
+        // Detect blank lines between consecutive top-level blocks using source byte ranges
+        let is_top_start = top_depth == 0
+            && matches!(
+                event,
+                Event::Start(_) | Event::Rule | Event::Html(_)
+            );
+        if is_top_start {
+            if let Some(prev_end) = last_top_end {
+                if range.start >= prev_end {
+                    let gap = &prep.markdown[prev_end..range.start];
+                    let prev_ended_with_nl = prep.markdown[..prev_end].ends_with('\n');
+                    let has_blank = if prev_ended_with_nl {
+                        gap.as_bytes().contains(&b'\n')
+                    } else {
+                        gap.bytes().filter(|&c| c == b'\n').count() >= 2
+                    };
+                    if has_blank {
+                        b.push_blank_line();
+                    }
+                }
+            }
+        }
+
+        match event {
+            Event::Start(tag) => {
+                top_depth += 1;
+                match tag {
+                    Tag::Paragraph => {
+                        if !in_table {
+                            flush_item_prefix(b, &mut pending_item_prefix);
+                            if quote_depth > 0 {
+                                *quote_lines += 1;
+                                push_quote_bar(b, quote_depth);
+                            }
+                        }
+                    }
+                    Tag::Heading { .. } => {
+                        *features = features
+                            .union(DocFeatures::HAS_MARKDOWN)
+                            .union(DocFeatures::HAS_RICH_PREVIEW);
+                        let st = current_style(&style_stack)
+                            .union(InlineStyle::HEADING)
+                            .union(InlineStyle::BOLD);
+                        style_stack.push(st);
+                    }
+                    Tag::BlockQuote(_) => {
+                        *features = features.union(DocFeatures::HAS_MARKDOWN);
+                        *feature_mask |= 1 << 1;
+                        quote_depth += 1;
+                        let st = current_style(&style_stack)
+                            .union(InlineStyle::MUTED)
+                            .union(InlineStyle::ITALIC);
+                        style_stack.push(st);
+                    }
+                    Tag::CodeBlock(kind) => {
+                        *features = features
+                            .union(DocFeatures::HAS_CODE_BLOCK)
+                            .union(DocFeatures::HAS_MARKDOWN)
+                            .union(DocFeatures::HAS_RICH_PREVIEW);
+                        in_code_block = true;
+                        code_buf.clear();
+                        if let CodeBlockKind::Fenced(info) = kind {
+                            let lang = info.split_whitespace().next().unwrap_or("");
+                            if !lang.is_empty() {
+                                b.push(lang, InlineStyle::MUTED);
+                                b.end_line();
+                            }
+                        }
+                    }
+                    Tag::List(start_num) => {
+                        // Flush parent item line before starting nested list
+                        if !list_stack.is_empty() {
+                            flush_item_prefix(b, &mut pending_item_prefix);
+                            b.end_line();
+                        }
+                        let kind = match start_num {
+                            Some(n) => ListKind::Ordered(n),
+                            None => ListKind::Unordered,
+                        };
+                        list_stack.push(kind);
+                    }
+                    Tag::Item => {
+                        *features = features.union(DocFeatures::HAS_MARKDOWN);
+                        *feature_mask |= 1 << 2;
+                        *list_items += 1;
+                        let depth = list_stack.len().saturating_sub(1);
+                        let marker = match list_stack.last_mut() {
+                            Some(ListKind::Ordered(n)) => {
+                                let cur = *n;
+                                *n += 1;
+                                ListKind::Ordered(cur)
+                            }
+                            _ => ListKind::Unordered,
+                        };
+                        pending_item_prefix = Some((depth, marker));
+                    }
+                    Tag::Table(aligns) => {
+                        *features = features
+                            .union(DocFeatures::HAS_TABLE)
+                            .union(DocFeatures::HAS_MARKDOWN)
+                            .union(DocFeatures::HAS_RICH_PREVIEW);
+                        in_table = true;
+                        table_aligns = aligns.into_iter().map(TableAlign::from).collect();
+                        table_headers.clear();
+                        table_rows.clear();
+                    }
+                    Tag::TableHead | Tag::TableRow => {
+                        current_row.clear();
+                    }
+                    Tag::TableCell => {
+                        cell_builder = Some(RichBuilder::new());
+                    }
+                    Tag::Strong => {
+                        *features = features.union(DocFeatures::HAS_MARKDOWN);
+                        *feature_mask |= 1 << 11;
+                        let st = current_style(&style_stack).union(InlineStyle::BOLD);
+                        style_stack.push(st);
+                    }
+                    Tag::Emphasis => {
+                        *features = features.union(DocFeatures::HAS_MARKDOWN);
+                        *feature_mask |= 1 << 12;
+                        let st = current_style(&style_stack).union(InlineStyle::ITALIC);
+                        style_stack.push(st);
+                    }
+                    Tag::Strikethrough => {
+                        *features = features.union(DocFeatures::HAS_MARKDOWN);
+                        *feature_mask |= 1 << 13;
+                        let st = current_style(&style_stack).union(InlineStyle::STRIKE);
+                        style_stack.push(st);
+                    }
+                    Tag::Link { .. } => {
+                        *features = features.union(DocFeatures::HAS_MARKDOWN);
+                        *feature_mask |= 1 << 10;
+                        let st = current_style(&style_stack).union(InlineStyle::LINK);
+                        style_stack.push(st);
+                    }
+                    Tag::Image { .. } => {
+                        *features = features.union(DocFeatures::HAS_MARKDOWN);
+                        *feature_mask |= 1 << 10;
+                        in_image = true;
+                        image_alt.clear();
+                    }
+                    _ => {}
+                }
+            }
+            Event::End(tag_end) => {
+                match tag_end {
+                    TagEnd::Paragraph => {
+                        if !in_table {
+                            b.end_line();
+                        }
+                    }
+                    TagEnd::Heading(_) => {
+                        style_stack.pop();
+                        b.end_line();
+                    }
+                    TagEnd::BlockQuote(_) => {
+                        quote_depth = quote_depth.saturating_sub(1);
+                        style_stack.pop();
+                    }
+                    TagEnd::CodeBlock => {
+                        in_code_block = false;
+                        let body = code_buf.strip_suffix('\n').unwrap_or(&code_buf);
+                        if !body.is_empty() || !code_buf.is_empty() {
+                            for line in body.split('\n') {
+                                if line.is_empty() {
+                                    b.push_blank_line();
+                                } else {
+                                    let mut code_line = String::with_capacity(line.len() + 2);
+                                    code_line.push_str("  ");
+                                    code_line.push_str(line);
+                                    b.push(&code_line, InlineStyle::CODE_BLOCK);
+                                    b.end_line();
+                                }
+                            }
+                        }
+                        code_buf.clear();
+                    }
+                    TagEnd::List(_) => {
+                        list_stack.pop();
+                    }
+                    TagEnd::Item => {
+                        pending_item_prefix = None;
+                        b.end_line();
+                    }
+                    TagEnd::Table => {
+                        in_table = false;
+                        emit_gfm_table_rows(b, &table_headers, &table_aligns, &table_rows);
+                        table_headers.clear();
+                        table_rows.clear();
+                    }
+                    TagEnd::TableHead => {
+                        table_headers = std::mem::take(&mut current_row);
+                    }
+                    TagEnd::TableRow => {
+                        table_rows.push(std::mem::take(&mut current_row));
+                    }
+                    TagEnd::TableCell => {
+                        let cell_text = cell_builder
+                            .take()
+                            .map(|cb| cb.into_text().replace('\n', " "))
+                            .unwrap_or_default();
+                        current_row.push(cell_text.trim().to_string());
+                    }
+                    TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link => {
+                        style_stack.pop();
+                    }
+                    TagEnd::Image => {
+                        in_image = false;
+                        let alt = image_alt.trim();
+                        if !alt.is_empty() {
+                            let target = cell_builder.as_mut().unwrap_or(b);
+                            target.push(
+                                &format!("[{alt}]"),
+                                current_style(&style_stack).union(InlineStyle::MUTED),
+                            );
+                        }
+                        image_alt.clear();
+                    }
+                    _ => {}
+                }
+                top_depth = top_depth.saturating_sub(1);
+                if top_depth == 0 {
+                    last_top_end = Some(range.end);
+                }
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some((indent_level, _)) = pending_item_prefix.take() {
+                    for _ in 0..indent_level {
+                        b.push("  ", InlineStyle::NONE);
+                    }
+                }
+                b.push(if checked { "☑ " } else { "☐ " }, InlineStyle::ACCENT);
+            }
+            Event::Code(code) => {
+                *features = features.union(DocFeatures::HAS_MARKDOWN);
+                *feature_mask |= 1 << 8;
+                if in_image {
+                    image_alt.push_str(&code);
+                } else if let Some(ref mut cb) = cell_builder {
+                    cb.push(&code, InlineStyle::CODE);
+                } else {
+                    flush_item_prefix(b, &mut pending_item_prefix);
+                    b.push(&code, current_style(&style_stack).union(InlineStyle::CODE));
+                }
+            }
+            Event::Text(text) => {
+                if in_code_block {
+                    code_buf.push_str(&text);
+                } else if in_image {
+                    image_alt.push_str(&text);
+                } else if let Some(ref mut cb) = cell_builder {
+                    emit_text_with_placeholders(
+                        cb,
+                        &text,
+                        InlineStyle::NONE,
+                        &prep.placeholders,
+                        prep.pad_ws,
+                        false,
+                    );
+                } else {
+                    flush_item_prefix(b, &mut pending_item_prefix);
+                    emit_text_with_placeholders(
+                        b,
+                        &text,
+                        current_style(&style_stack),
+                        &prep.placeholders,
+                        prep.pad_ws,
+                        streaming,
+                    );
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if in_image {
+                    image_alt.push(' ');
+                } else if let Some(ref mut cb) = cell_builder {
+                    cb.push(" ", InlineStyle::NONE);
+                } else {
+                    b.end_line();
+                    if quote_depth > 0 {
+                        *quote_lines += 1;
+                        push_quote_bar(b, quote_depth);
+                    }
+                }
+            }
+            Event::Rule => {
+                *features = features.union(DocFeatures::HAS_MARKDOWN);
+                *feature_mask |= 1 << 0;
+                b.push("────────", InlineStyle::MUTED);
+                b.end_line();
+                if top_depth == 0 {
+                    last_top_end = Some(range.end);
+                }
+            }
+            Event::Html(html) | Event::InlineHtml(html) => {
+                if !in_image {
+                    let trimmed = html.trim_end_matches('\n');
+                    if !trimmed.is_empty() {
+                        let target = cell_builder.as_mut().unwrap_or(b);
+                        emit_text_with_placeholders(
+                            target,
+                            trimmed,
+                            current_style(&style_stack),
+                            &prep.placeholders,
+                            prep.pad_ws,
+                            streaming,
+                        );
+                        if top_depth == 0 {
+                            b.end_line();
+                        }
+                    }
+                }
+                if top_depth == 0 {
+                    last_top_end = Some(range.end);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if feature_mask.count_ones() >= 2 || *list_items >= 2 || *quote_lines >= 2 {
+        *features = features.union(DocFeatures::HAS_RICH_PREVIEW);
+    }
+}
+
+/// Strip inline Markdown markers (`**`, `__`, `*`, `` ` ``, `~~`, links) into clean plain text.
+/// Shared by `core::word_card` (replacing its duplicate hand-written inline parser).
+pub(crate) fn strip_inline_markdown_plain(raw: &str) -> String {
+    if !raw
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b'*' | b'_' | b'`' | b'~' | b'['))
+    {
+        return raw.to_string();
+    }
+    let pad_ws = choose_pad_ws(raw);
+    let (norm, used_pad) = normalize_cjk_emphasis_boundaries(raw, pad_ws);
+    // Normalize unbalanced stray `**` / `__` by running through pulldown-cmark then stripping any leftover double markers
+    let mut out = String::with_capacity(norm.len());
+    for ev in Parser::new_ext(&norm, cmark_options()) {
+        match ev {
+            Event::Text(t) | Event::Code(t) => out.push_str(&t),
+            Event::SoftBreak | Event::HardBreak => out.push('\n'),
+            _ => {}
+        }
+    }
+    if used_pad {
+        out = out.replace(pad_ws, "");
+    }
+    // Clean any stray unbalanced `**` or `__` (preserves word_card contract on malformed LLM text)
+    if out.contains("**") {
+        out = out.replace("**", "");
+    }
+    if out.contains("__") {
+        out = out.replace("__", "");
+    }
+    out
+}
+
+/// Render inline Markdown on a single line into `RichBuilder` using `pulldown-cmark`
+/// (with `streaming` support for unclosed trailing markers and `ACCENT` styling for inline code
+/// in Word Card mode).
+fn append_word_card_inline(
+    b: &mut RichBuilder,
+    line: &str,
+    base_style: InlineStyle,
+    streaming: bool,
+) {
+    let pad_ws = choose_pad_ws(line);
+    let (norm, used_pad) = normalize_cjk_emphasis_boundaries(line, pad_ws);
+    let mut fixed = if streaming {
+        let mut s = norm.into_owned();
+        if let Some(f) = fix_streaming_inline_tail(&s) {
+            s = f;
+        }
+        // Handle unclosed backtick on streaming tail
+        let bt_count = s.bytes().filter(|&b| b == b'`').count();
+        if bt_count % 2 == 1 {
+            if let Some(pos) = s.rfind('`') {
+                s.remove(pos);
+            }
+        }
+        s
+    } else {
+        norm.into_owned()
+    };
+    if !streaming {
+        // Match word_card contract: strip unbalanced stray `**` if odd count
+        if fixed.matches("**").count() % 2 == 1 {
+            fixed = fixed.replace("**", "");
+        }
+    }
+
+    let mut style_stack = vec![base_style];
+    for ev in Parser::new_ext(&fixed, cmark_options()) {
+        match ev {
+            Event::Start(Tag::Strong) => {
+                let st = style_stack.last().copied().unwrap_or(base_style).union(InlineStyle::BOLD);
+                style_stack.push(st);
+            }
+            Event::Start(Tag::Emphasis) => {
+                let st = style_stack.last().copied().unwrap_or(base_style).union(InlineStyle::ITALIC);
+                style_stack.push(st);
+            }
+            Event::Start(Tag::Strikethrough) => {
+                let st = style_stack.last().copied().unwrap_or(base_style).union(InlineStyle::STRIKE);
+                style_stack.push(st);
+            }
+            Event::Start(Tag::Link { .. }) => {
+                let st = style_stack.last().copied().unwrap_or(base_style).union(InlineStyle::LINK);
+                style_stack.push(st);
+            }
+            Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough | TagEnd::Link) => {
+                if style_stack.len() > 1 {
+                    style_stack.pop();
+                }
+            }
+            Event::Code(c) => {
+                let st = style_stack
+                    .last()
+                    .copied()
+                    .unwrap_or(base_style)
+                    .union(InlineStyle::CODE)
+                    .union(InlineStyle::ACCENT);
+                b.push(&c, st);
+            }
+            Event::Text(t) => {
+                let st = style_stack.last().copied().unwrap_or(base_style);
+                if used_pad && t.contains(pad_ws) {
+                    b.push(&t.replace(pad_ws, ""), st);
+                } else {
+                    b.push(&t, st);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Compact Word Card & release-notes Markdown -> `RichText` renderer powered by `pulldown-cmark`.
+/// Delegates to `split_label` for highlighting known dictionary labels (`词性：`, `例句：`, `翻译：`).
+pub(crate) fn render_word_card_markdown<F>(
+    raw: &str,
+    streaming: bool,
+    split_label: F,
+) -> RichText
+where
+    F: Fn(&str) -> Option<(String, &str, bool)>,
+{
+    let normalized = if raw.contains('\r') {
+        Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let mut b = RichBuilder::with_capacity(normalized.len());
+    let mut in_fence = false;
+
+    for raw_line in normalized.split('\n') {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !b.is_empty() {
+            b.push_newline();
+        }
+        if in_fence {
+            b.push(raw_line, InlineStyle::CODE);
+            continue;
+        }
+        if trimmed.len() >= 3
+            && (trimmed.chars().all(|c| c == '-')
+                || trimmed.chars().all(|c| c == '*')
+                || trimmed.chars().all(|c| c == '_'))
+        {
+            continue;
+        }
+
+        // Heading prefix (`# `..`###### `)
+        let hashes = trimmed.bytes().take_while(|&c| c == b'#').count();
+        if (1..=6).contains(&hashes)
+            && trimmed
+                .as_bytes()
+                .get(hashes)
+                .is_some_and(|&c| c == b' ' || c == b'\t')
+        {
+            let rest = trimmed[hashes..].trim().trim_end_matches('#').trim_end();
+            append_word_card_inline(
+                &mut b,
+                rest,
+                InlineStyle::HEADING.union(InlineStyle::BOLD),
+                streaming,
+            );
+            continue;
+        }
+
+        let line_no_quote = trimmed.strip_prefix('>').map(str::trim_start).unwrap_or(trimmed);
+        let (is_bullet, content) = strip_wc_bullet(line_no_quote);
+        if is_bullet {
+            b.push("• ", InlineStyle::ACCENT);
+        }
+
+        if let Some((label, value, is_muted_val)) = split_label(content) {
+            b.push(&label, InlineStyle::BOLD.union(InlineStyle::ACCENT));
+            b.push(" ", InlineStyle::NONE);
+            let val_style = if is_muted_val {
+                InlineStyle::MUTED
+            } else {
+                InlineStyle::NONE
+            };
+            append_word_card_inline(&mut b, value.trim_start(), val_style, streaming);
+        } else {
+            append_word_card_inline(&mut b, content, InlineStyle::NONE, streaming);
+        }
+    }
+
+    b.build()
+}
+
+pub(crate) fn strip_wc_bullet(line: &str) -> (bool, &str) {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'*' | b'+')
+        && (bytes[1] == b' ' || bytes[1] == b'\t')
+    {
+        return (true, line[2..].trim_start());
+    }
+    if let Some(rest) = line.strip_prefix("• ") {
+        return (true, rest.trim_start());
+    }
+    (false, line)
 }
