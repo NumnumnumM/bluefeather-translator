@@ -11,7 +11,7 @@ use crate::core::languages::{
     is_spaceless_language, is_word_char, language_label, resolve_target,
 };
 use crate::core::prompt::{build_instruction, normalize_prompt_template};
-use crate::core::rich_text::{char_range_to_bytes, InlineStyle, RichText, StyleSpan};
+use crate::core::rich_text::{char_range_to_bytes, InlineStyle, RichBuilder, RichText, StyleSpan};
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -93,21 +93,42 @@ impl<'a> PartialThrottler<'a> {
         {
             return;
         }
-        let mut visible = visible_partial(full_text);
+        let visible = visible_partial(full_text);
+        self.emit_visible(&visible, final_frame, now);
+    }
+
+    /// Push pre-filtered visible text (e.g. from [`ThinkAnswerFilter::visible`])
+    /// without re-scanning the raw accumulated stream for `<think>`/`<answer>` tags.
+    pub fn push_visible(&mut self, visible: &str, final_frame: bool) {
+        if self.callback.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if !final_frame
+            && self
+                .last_update
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(50))
+        {
+            return;
+        }
+        self.emit_visible(visible, final_frame, now);
+    }
+
+    fn emit_visible(&mut self, raw_visible: &str, final_frame: bool, now: Instant) {
+        let visible = if final_frame {
+            raw_visible.trim_end()
+        } else {
+            raw_visible
+        };
         if visible.is_empty() {
             return;
         }
-        if final_frame {
-            visible = visible.trim_end().to_string();
-            if visible.is_empty() {
-                return;
-            }
-        }
         if visible != self.previous {
             if let Some(cb) = self.callback.as_mut() {
-                cb(&visible);
+                cb(visible);
             }
-            self.previous = visible;
+            self.previous.clear();
+            self.previous.push_str(visible);
             self.last_update = Some(now);
         }
     }
@@ -239,6 +260,380 @@ pub fn visible_partial(raw: &str) -> String {
     strip_trailing_partial_tag(text, &["<answer>", "</answer>"]).to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnswerStage {
+    Leading,
+    InAnswer,
+    AfterAnswer,
+    Plain,
+}
+
+/// Incremental $O(N)$ streaming state machine stripping `<think>...</think>` and
+/// `<answer>...</answer>` wrappers across arbitrary token boundaries with zero
+/// heap allocation during reasoning bursts.
+///
+/// Supports backtracking via [`Self::reset`] + [`Self::push_delta`] when a cumulative
+/// snapshot provider (e.g. Qwen-MT) revises an earlier prefix.
+#[derive(Debug, Clone)]
+pub struct ThinkAnswerFilter {
+    in_think: bool,
+    saw_open_think: bool,
+    handled_orphan_close: bool,
+    s1_pending: String,
+    answer_stage: AnswerStage,
+    s2_pending: String,
+    visible_out: String,
+}
+
+impl Default for ThinkAnswerFilter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ThinkAnswerFilter {
+    pub fn new() -> Self {
+        Self {
+            in_think: false,
+            saw_open_think: false,
+            handled_orphan_close: false,
+            s1_pending: String::new(),
+            answer_stage: AnswerStage::Leading,
+            s2_pending: String::new(),
+            visible_out: String::new(),
+        }
+    }
+
+    /// Reset all state (used when a cumulative stream revises an earlier prefix).
+    pub fn reset(&mut self) {
+        self.in_think = false;
+        self.saw_open_think = false;
+        self.handled_orphan_close = false;
+        self.s1_pending.clear();
+        self.answer_stage = AnswerStage::Leading;
+        self.s2_pending.clear();
+        self.visible_out.clear();
+    }
+
+    fn reset_stage2(&mut self) {
+        self.answer_stage = AnswerStage::Leading;
+        self.s2_pending.clear();
+        self.visible_out.clear();
+    }
+
+    /// Feed an incremental UTF-8 delta in $O(|\text{delta}|)$ time.
+    pub fn push_delta(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        // Fast path: inside `<think>` with no pending `<` prefix and no `<` in `delta`
+        // -> discard the entire reasoning token with zero allocation.
+        if self.in_think && self.s1_pending.is_empty() && !delta.as_bytes().contains(&b'<') {
+            return;
+        }
+        // Fast path: in normal state with no pending partial tag and no `<` in `delta`
+        // -> push directly to Stage 2.
+        if !self.in_think && self.s1_pending.is_empty() && !delta.as_bytes().contains(&b'<') {
+            self.push_stage2(delta);
+            return;
+        }
+
+        let mut rest = delta;
+        // If we already have a small partial `<...` buffer, feed bytes until it resolves or stalls.
+        while !self.s1_pending.is_empty() && !rest.is_empty() {
+            let take = rest.len().min(8usize.saturating_sub(self.s1_pending.len()).max(1));
+            let mut end = take;
+            while end < rest.len() && !rest.is_char_boundary(end) {
+                end += 1;
+            }
+            self.s1_pending.push_str(&rest[..end]);
+            rest = &rest[end..];
+            self.drain_stage1_pending();
+        }
+
+        // Process remaining `rest` without copying non-tag spans into `s1_pending`.
+        while !rest.is_empty() {
+            if self.in_think {
+                match rest.as_bytes().iter().position(|&b| b == b'<') {
+                    None => break,
+                    Some(lt) => {
+                        let tail = &rest[lt..];
+                        if tail.len() >= "</think>".len() {
+                            if tail.as_bytes()[.."</think>".len()]
+                                .eq_ignore_ascii_case(b"</think>")
+                            {
+                                self.in_think = false;
+                                rest = &tail["</think>".len()..];
+                            } else {
+                                rest = &tail[1..];
+                            }
+                        } else if "</think>".as_bytes()[..tail.len()]
+                            .eq_ignore_ascii_case(tail.as_bytes())
+                        {
+                            self.s1_pending.push_str(tail);
+                            break;
+                        } else {
+                            rest = &tail[1..];
+                        }
+                    }
+                }
+            } else {
+                match rest.as_bytes().iter().position(|&b| b == b'<') {
+                    None => {
+                        self.push_stage2(rest);
+                        break;
+                    }
+                    Some(lt) => {
+                        if lt > 0 {
+                            self.push_stage2(&rest[..lt]);
+                        }
+                        let tail = &rest[lt..];
+                        if tail.len() >= "<think>".len()
+                            && tail.as_bytes()[.."<think>".len()]
+                                .eq_ignore_ascii_case(b"<think>")
+                        {
+                            self.in_think = true;
+                            self.saw_open_think = true;
+                            rest = &tail["<think>".len()..];
+                        } else if tail.len() >= "</think>".len()
+                            && tail.as_bytes()[.."</think>".len()]
+                                .eq_ignore_ascii_case(b"</think>")
+                        {
+                            if !self.saw_open_think && !self.handled_orphan_close {
+                                self.handled_orphan_close = true;
+                                self.reset_stage2();
+                            } else {
+                                self.push_stage2(&tail[.."</think>".len()]);
+                            }
+                            rest = &tail["</think>".len()..];
+                        } else if Self::is_think_tag_prefix(tail) {
+                            self.s1_pending.push_str(tail);
+                            break;
+                        } else {
+                            self.push_stage2("<");
+                            rest = &tail[1..];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn is_think_tag_prefix(s: &str) -> bool {
+        let b = s.as_bytes();
+        (!b.is_empty()
+            && b.len() < "<think>".len()
+            && "<think>".as_bytes()[..b.len()].eq_ignore_ascii_case(b))
+            || (!b.is_empty()
+                && b.len() < "</think>".len()
+                && "</think>".as_bytes()[..b.len()].eq_ignore_ascii_case(b))
+    }
+
+    fn drain_stage1_pending(&mut self) {
+        let buf = std::mem::take(&mut self.s1_pending);
+        let mut idx = 0usize;
+        while idx < buf.len() {
+            let tail = &buf[idx..];
+            if self.in_think {
+                let Some(lt) = tail.as_bytes().iter().position(|&b| b == b'<') else {
+                    break;
+                };
+                idx += lt;
+                let tail = &buf[idx..];
+                if tail.len() >= "</think>".len() {
+                    if tail.as_bytes()[.."</think>".len()].eq_ignore_ascii_case(b"</think>") {
+                        self.in_think = false;
+                        idx += "</think>".len();
+                    } else {
+                        idx += 1;
+                    }
+                } else if "</think>".as_bytes()[..tail.len()]
+                    .eq_ignore_ascii_case(tail.as_bytes())
+                {
+                    self.s1_pending.push_str(tail);
+                    break;
+                } else {
+                    idx += 1;
+                }
+            } else {
+                let Some(lt) = tail.as_bytes().iter().position(|&b| b == b'<') else {
+                    self.push_stage2(tail);
+                    break;
+                };
+                if lt > 0 {
+                    self.push_stage2(&tail[..lt]);
+                    idx += lt;
+                }
+                let tail = &buf[idx..];
+                if tail.len() >= "<think>".len()
+                    && tail.as_bytes()[.."<think>".len()].eq_ignore_ascii_case(b"<think>")
+                {
+                    self.in_think = true;
+                    self.saw_open_think = true;
+                    idx += "<think>".len();
+                } else if tail.len() >= "</think>".len()
+                    && tail.as_bytes()[.."</think>".len()].eq_ignore_ascii_case(b"</think>")
+                {
+                    if !self.saw_open_think && !self.handled_orphan_close {
+                        self.handled_orphan_close = true;
+                        self.reset_stage2();
+                    } else {
+                        self.push_stage2(&tail[.."</think>".len()]);
+                    }
+                    idx += "</think>".len();
+                } else if Self::is_think_tag_prefix(tail) {
+                    self.s1_pending.push_str(tail);
+                    break;
+                } else {
+                    self.push_stage2("<");
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    fn push_stage2(&mut self, mut chunk: &str) {
+        while !chunk.is_empty() {
+            match self.answer_stage {
+                AnswerStage::AfterAnswer => return,
+                AnswerStage::Plain => {
+                    self.visible_out.push_str(chunk);
+                    return;
+                }
+                AnswerStage::Leading => {
+                    if self.s2_pending.is_empty() {
+                        chunk = chunk.trim_start();
+                        if chunk.is_empty() {
+                            return;
+                        }
+                    }
+                    let need = "<answer>".len().saturating_sub(self.s2_pending.len());
+                    let mut take = chunk.len().min(need);
+                    while take < chunk.len() && !chunk.is_char_boundary(take) {
+                        take += 1;
+                    }
+                    self.s2_pending.push_str(&chunk[..take]);
+                    chunk = &chunk[take..];
+
+                    let pb = self.s2_pending.as_bytes();
+                    if pb.len() == "<answer>".len() && pb.eq_ignore_ascii_case(b"<answer>") {
+                        self.s2_pending.clear();
+                        self.answer_stage = AnswerStage::InAnswer;
+                    } else if pb.len() < "<answer>".len()
+                        && "<answer>".as_bytes()[..pb.len()].eq_ignore_ascii_case(pb)
+                    {
+                        // Wait for more bytes to decide if this starts with `<answer>`.
+                    } else {
+                        self.visible_out.push_str(&self.s2_pending);
+                        self.s2_pending.clear();
+                        self.answer_stage = AnswerStage::Plain;
+                    }
+                }
+                AnswerStage::InAnswer => {
+                    if !self.s2_pending.is_empty() {
+                        let need = "</answer>".len().saturating_sub(self.s2_pending.len()).max(1);
+                        let mut take = chunk.len().min(need);
+                        while take < chunk.len() && !chunk.is_char_boundary(take) {
+                            take += 1;
+                        }
+                        self.s2_pending.push_str(&chunk[..take]);
+                        chunk = &chunk[take..];
+                        self.drain_stage2_answer_pending();
+                        continue;
+                    }
+                    match chunk.as_bytes().iter().position(|&b| b == b'<') {
+                        None => {
+                            self.visible_out.push_str(chunk);
+                            return;
+                        }
+                        Some(lt) => {
+                            if lt > 0 {
+                                self.visible_out.push_str(&chunk[..lt]);
+                            }
+                            let tail = &chunk[lt..];
+                            if tail.len() >= "</answer>".len()
+                                && tail.as_bytes()[.."</answer>".len()]
+                                    .eq_ignore_ascii_case(b"</answer>")
+                            {
+                                self.answer_stage = AnswerStage::AfterAnswer;
+                                return;
+                            } else if tail.len() < "</answer>".len()
+                                && "</answer>".as_bytes()[..tail.len()]
+                                    .eq_ignore_ascii_case(tail.as_bytes())
+                            {
+                                self.s2_pending.push_str(tail);
+                                return;
+                            } else {
+                                self.visible_out.push('<');
+                                chunk = &tail[1..];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_stage2_answer_pending(&mut self) {
+        let buf = std::mem::take(&mut self.s2_pending);
+        let mut idx = 0usize;
+        while idx < buf.len() {
+            let tail = &buf[idx..];
+            let Some(lt) = tail.as_bytes().iter().position(|&b| b == b'<') else {
+                self.visible_out.push_str(tail);
+                break;
+            };
+            if lt > 0 {
+                self.visible_out.push_str(&tail[..lt]);
+                idx += lt;
+            }
+            let tail = &buf[idx..];
+            if tail.len() >= "</answer>".len()
+                && tail.as_bytes()[.."</answer>".len()].eq_ignore_ascii_case(b"</answer>")
+            {
+                self.answer_stage = AnswerStage::AfterAnswer;
+                break;
+            } else if tail.len() < "</answer>".len()
+                && "</answer>".as_bytes()[..tail.len()].eq_ignore_ascii_case(tail.as_bytes())
+            {
+                self.s2_pending.push_str(tail);
+                break;
+            } else {
+                self.visible_out.push('<');
+                idx += 1;
+            }
+        }
+    }
+
+    /// Return the current streaming-safe visible slice with zero allocation ($O(1)$).
+    pub fn visible(&self) -> &str {
+        match self.answer_stage {
+            AnswerStage::Leading => "",
+            AnswerStage::InAnswer | AnswerStage::AfterAnswer => &self.visible_out,
+            AnswerStage::Plain => {
+                strip_trailing_partial_tag(&self.visible_out, &["<answer>", "</answer>"])
+            }
+        }
+    }
+
+    /// Returns `true` when currently inside an unclosed `<think>` block or buffering an
+    /// initial partial `<think` opening prefix before any visible output.
+    pub fn is_inside_think(&self) -> bool {
+        if self.in_think {
+            return true;
+        }
+        !self.saw_open_think
+            && !self.handled_orphan_close
+            && self.answer_stage == AnswerStage::Leading
+            && self.s2_pending.is_empty()
+            && !self.s1_pending.is_empty()
+            && self.s1_pending.len() < "<think>".len()
+            && "<think>".as_bytes()[..self.s1_pending.len()]
+                .eq_ignore_ascii_case(self.s1_pending.as_bytes())
+    }
+}
+
 pub fn clean_translation_text(content: &str) -> Result<String, TranslationError> {
     let no_think = strip_think_blocks(content, false);
     let mut translation = no_think.trim();
@@ -277,6 +672,12 @@ pub trait TranslationEngine {
         cancel: Option<&AtomicBool>,
         on_partial: Option<&mut dyn FnMut(&str)>,
     ) -> Result<String, TranslationError>;
+
+    /// Returns `true` when this engine is backed by a cloud HTTP API capable of
+    /// concurrent batch requests (used by document/subtitle batch pipelines).
+    fn is_cloud_concurrent(&self) -> bool {
+        false
+    }
 
     /// Returns `true` when this engine supports direct multimodal Vision-LLM screenshot
     /// translation under `mode`. Defaults to `false` (e.g. local GGUF text-only engine).
@@ -534,11 +935,27 @@ pub trait TranslationEngine {
         let mut total = pending.len();
         let mut completed = 0usize;
         let mut cursor = 0usize;
-        let mut fragments: Vec<RichText> = Vec::new();
+        let mut slice_cursor_byte = 0usize;
+        let mut slice_cursor_char = 0usize;
+        let mut committed = RichBuilder::with_capacity(text.len());
 
         while let Some((start, end)) = pending.pop_front() {
             check_cancelled(cancel)?;
-            let slice = content.slice_bytes(start, end);
+            // Pre-slice gap (if any) and active segment once per segment rather than on every 50ms frame.
+            let gap = (cursor < start).then(|| {
+                content.slice_bytes_with_cursor(
+                    cursor,
+                    start,
+                    &mut slice_cursor_byte,
+                    &mut slice_cursor_char,
+                )
+            });
+            let slice = content.slice_bytes_with_cursor(
+                start,
+                end,
+                &mut slice_cursor_byte,
+                &mut slice_cursor_char,
+            );
 
             let result = {
                 let has_partial = cb.on_partial.is_some();
@@ -547,16 +964,10 @@ pub trait TranslationEngine {
                         return;
                     }
                     if let Some(ref mut on_p) = cb.on_partial {
-                        let mut parts = fragments.clone();
-                        if cursor < start {
-                            parts.push(content.slice_bytes(cursor, start));
-                        } else if let Some(last) = fragments.last() {
-                            if split_needs_space(&last.text, &piece.text, &target_code) {
-                                parts.push(RichText::plain(" "));
-                            }
-                        }
-                        parts.push(piece);
-                        on_p(RichText::join(&parts));
+                        let insert_space = gap.is_none()
+                            && !committed.is_empty()
+                            && split_needs_space(committed.text(), &piece.text, &target_code);
+                        on_p(committed.compose_with_tail(gap.as_ref(), insert_space, &piece));
                     }
                 };
                 let partial_opt: Option<&mut dyn FnMut(RichText)> = if has_partial {
@@ -582,7 +993,7 @@ pub trait TranslationEngine {
                         pending.push_front(left);
                         total += 1;
                         if let Some(ref mut on_p) = cb.on_partial {
-                            on_p(RichText::join(&fragments));
+                            on_p(committed.snapshot());
                         }
                         continue;
                     }
@@ -592,14 +1003,14 @@ pub trait TranslationEngine {
             };
 
             check_cancelled(cancel)?;
-            if cursor < start {
-                fragments.push(content.slice_bytes(cursor, start));
-            } else if let Some(last) = fragments.last() {
-                if split_needs_space(&last.text, &translated.text, &target_code) {
-                    fragments.push(RichText::plain(" "));
-                }
+            if let Some(ref g) = gap {
+                committed.push_rich(g);
+            } else if !committed.is_empty()
+                && split_needs_space(committed.text(), &translated.text, &target_code)
+            {
+                committed.push(" ", InlineStyle::NONE);
             }
-            fragments.push(translated.clone());
+            committed.push_rich(&translated);
             cursor = end;
             completed += 1;
 
@@ -607,16 +1018,22 @@ pub trait TranslationEngine {
                 on_seg(slice, translated);
             }
             if pending.is_empty() && cursor < text.len() {
-                fragments.push(content.slice_bytes(cursor, text.len()));
+                let tail = content.slice_bytes_with_cursor(
+                    cursor,
+                    text.len(),
+                    &mut slice_cursor_byte,
+                    &mut slice_cursor_char,
+                );
+                committed.push_rich(&tail);
             }
             if total > 1 {
                 if let Some(ref mut on_prog) = cb.on_progress {
-                    on_prog(RichText::join(&fragments), completed, total);
+                    on_prog(committed.snapshot(), completed, total);
                 }
             }
         }
         check_cancelled(cancel)?;
-        Ok(RichText::join(&fragments))
+        Ok(committed.build_monotonic())
     }
 }
 
@@ -1048,6 +1465,7 @@ pub fn parse_marked_streaming_partial(
     let b = s.as_bytes();
     let mut out_text = String::with_capacity(s.len());
     let mut out_spans: Vec<StyleSpan> = Vec::new();
+    let mut out_char_len = 0usize;
     let mut active_style = InlineStyle::NONE;
     let mut pos = 0usize;
     let mut i = 0usize;
@@ -1055,7 +1473,8 @@ pub fn parse_marked_streaming_partial(
     let push_segment = |seg: &str,
                         style: InlineStyle,
                         out_text: &mut String,
-                        out_spans: &mut Vec<StyleSpan>| {
+                        out_spans: &mut Vec<StyleSpan>,
+                        out_char_len: &mut usize| {
         if seg.is_empty() {
             return;
         }
@@ -1063,12 +1482,13 @@ pub fn parse_marked_streaming_partial(
         if decoded.is_empty() {
             return;
         }
-        let start_char = out_text.chars().count();
+        let start_char = *out_char_len;
         let added_chars = decoded.chars().count();
         out_text.push_str(&decoded);
+        *out_char_len += added_chars;
         let merged = style.union(shared);
         if !merged.is_empty() && added_chars > 0 {
-            out_spans.push(StyleSpan::new(start_char, start_char + added_chars, merged));
+            out_spans.push(StyleSpan::new(start_char, *out_char_len, merged));
         }
     };
 
@@ -1095,7 +1515,13 @@ pub fn parse_marked_streaming_partial(
                 {
                     if let Some(idx) = s[num_start..j].parse::<usize>().ok().and_then(|n| n.checked_sub(1)) {
                         if idx < spans.len() {
-                            push_segment(&s[pos..i], active_style, &mut out_text, &mut out_spans);
+                            push_segment(
+                                &s[pos..i],
+                                active_style,
+                                &mut out_text,
+                                &mut out_spans,
+                                &mut out_char_len,
+                            );
                             active_style = if closing {
                                 InlineStyle::NONE
                             } else {
@@ -1139,8 +1565,14 @@ pub fn parse_marked_streaming_partial(
         }
     }
 
-    push_segment(tail, active_style, &mut out_text, &mut out_spans);
-    RichText::new(out_text, out_spans)
+    push_segment(
+        tail,
+        active_style,
+        &mut out_text,
+        &mut out_spans,
+        &mut out_char_len,
+    );
+    RichText::from_monotonic_spans(out_text, out_spans)
 }
 
 fn split_needs_space(left: &str, right: &str, target: &str) -> bool {
@@ -1376,5 +1808,62 @@ mod tests {
             clean_translation_text("准确译文<think>dangling thought").unwrap(),
             "准确译文"
         );
+    }
+
+    #[test]
+    fn think_answer_filter_matches_visible_partial_char_by_char_and_hides_reasoning() {
+        let samples = [
+            "<think>推理过程第一段\n第二段</think>最终译文",
+            "   <THINK>a</THINK>你好<think>思考中</think>世界",
+            "<think>step1</think><answer>你好世界</answer>.",
+            "step1\nstep2</think>\n最终译文",
+            "<think>unclosed reasoning without closing tag",
+            "<answer>hello <x> world</answer>",
+            "  <th",
+        ];
+
+        for sample in samples {
+            let mut filter = ThinkAnswerFilter::new();
+            let mut prefix = String::new();
+            for ch in sample.chars() {
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                prefix.push_str(s);
+                filter.push_delta(s);
+                assert_eq!(
+                    filter.visible(),
+                    visible_partial(&prefix),
+                    "mismatch on sample {sample:?} at prefix {prefix:?}"
+                );
+                assert_eq!(
+                    filter.is_inside_think(),
+                    is_inside_think_block(&prefix),
+                    "is_inside_think mismatch on sample {sample:?} at prefix {prefix:?}"
+                );
+            }
+        }
+
+        // Overlapping `<t<think>` prefix stays monotonic (never leaks reasoning) and matches at end
+        let overlapping = "普通译文<t<think>内部思考</think>后续<a<answer>保留";
+        let mut ov_filter = ThinkAnswerFilter::new();
+        for ch in overlapping.chars() {
+            let mut buf = [0u8; 4];
+            ov_filter.push_delta(ch.encode_utf8(&mut buf));
+            assert!(!ov_filter.visible().contains("内部思考"));
+            assert!(!ov_filter.visible().contains("<think>"));
+        }
+        assert_eq!(ov_filter.visible(), visible_partial(overlapping));
+
+        // Large reasoning burst must leak zero characters and stay empty while inside `<think>`
+        let mut burst = ThinkAnswerFilter::new();
+        burst.push_delta("<think>");
+        for _ in 0..2000 {
+            burst.push_delta("reasoning token step ");
+            assert!(burst.is_inside_think());
+            assert!(burst.visible().is_empty());
+        }
+        burst.push_delta("</think>正式译文");
+        assert!(!burst.is_inside_think());
+        assert_eq!(burst.visible(), "正式译文");
     }
 }

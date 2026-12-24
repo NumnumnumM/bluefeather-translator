@@ -2,12 +2,13 @@
 //! system proxy awareness (with automatic loopback bypass), system TLS certificate
 //! validation, zero bundled OpenSSL, and instant `<1ms` request cancellation.
 
+use crate::core::cancel::{CancelToken, HookGuard};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{self, BufRead, Read};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::GetLastError;
@@ -17,8 +18,10 @@ use windows::Win32::Networking::WinHttp::{
     WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE,
-    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
-    WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE,
+    WINHTTP_DECOMPRESSION_FLAG_DEFLATE, WINHTTP_DECOMPRESSION_FLAG_GZIP, WINHTTP_DISABLE_REDIRECTS,
+    WINHTTP_FLAG_SECURE,
+    WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_OPTION_DECOMPRESSION, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_OPTION_MAX_CONNS_PER_SERVER, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CONTENT_RANGE,
     WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RETRY_AFTER, WINHTTP_QUERY_STATUS_CODE,
 };
@@ -277,6 +280,8 @@ impl AbortHandle {
 
 /// Upper bound for JSON responses read by `HttpClient::get_json` (4 MiB).
 const MAX_JSON_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum concurrent HTTP/1.1 keep-alive connections per server (supports 8+ parallel doc batches).
+const MAX_CONNS_PER_SERVER: u32 = 16;
 
 fn open_winhttp_session(access_type: WINHTTP_ACCESS_TYPE) -> Option<WinHttpHandle> {
     let handle = unsafe {
@@ -289,10 +294,33 @@ fn open_winhttp_session(access_type: WINHTTP_ACCESS_TYPE) -> Option<WinHttpHandl
         )
     };
     if handle.is_null() {
-        None
-    } else {
-        Some(WinHttpHandle(handle))
+        return None;
     }
+    unsafe {
+        // Enable transparent gzip/deflate decompression for JSON/metadata responses;
+        // SSE streaming requests explicitly send `Accept-Encoding: identity`.
+        let decompression: u32 = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+        let _ = WinHttpSetOption(
+            Some(handle),
+            WINHTTP_OPTION_DECOMPRESSION,
+            Some(std::slice::from_raw_parts(
+                &decompression as *const u32 as *const u8,
+                std::mem::size_of::<u32>(),
+            )),
+        );
+        // Raise HTTP/1.1 connection pool concurrency per origin (avoid forcing HTTP/2
+        // which can trigger RST_STREAM on third-party SSE relay proxies).
+        let max_conns: u32 = MAX_CONNS_PER_SERVER;
+        let _ = WinHttpSetOption(
+            Some(handle),
+            WINHTTP_OPTION_MAX_CONNS_PER_SERVER,
+            Some(std::slice::from_raw_parts(
+                &max_conns as *const u32 as *const u8,
+                std::mem::size_of::<u32>(),
+            )),
+        );
+    }
+    Some(WinHttpHandle(handle))
 }
 
 unsafe fn query_header_string(req: *mut c_void, query_flag: u32) -> Option<String> {
@@ -344,100 +372,28 @@ unsafe fn query_custom_header(req: *mut c_void, name: &str) -> Option<String> {
     None
 }
 
-struct WatchEntry {
-    id: u64,
-    slot: Arc<RequestSlot>,
-    // Safety: valid while this entry remains in `CancelWatcher::entries`;
-    // `WatchGuard::drop` always acquires `entries` and removes it before the
-    // caller's stack frame exits (including on unwind).
-    cancel_a: *const AtomicBool,
-    cancel_b: *const AtomicBool,
+/// Register a direct `<0.05ms` synchronous WinHTTP handle abort hook on `token`
+/// (zero background threads, zero polling, zero `unsafe` pointers).
+fn register_slot_abort_hook(slot: &Arc<RequestSlot>, token: &CancelToken) -> HookGuard {
+    let slot_cb = Arc::clone(slot);
+    token.register_abort_hook(Arc::new(move || {
+        slot_cb.abort();
+    }))
 }
 
-unsafe impl Send for WatchEntry {}
+struct CancelOnDrop(CancelToken);
 
-struct CancelWatcher {
-    next_id: AtomicU64,
-    entries: Mutex<Vec<WatchEntry>>,
-    cvar: Condvar,
-}
-
-impl CancelWatcher {
-    fn global() -> Option<&'static Arc<Self>> {
-        static INSTANCE: OnceLock<Option<Arc<CancelWatcher>>> = OnceLock::new();
-        INSTANCE
-            .get_or_init(|| {
-                let state = Arc::new(Self {
-                    next_id: AtomicU64::new(1),
-                    entries: Mutex::new(Vec::new()),
-                    cvar: Condvar::new(),
-                });
-                let bg = Arc::clone(&state);
-                std::thread::Builder::new()
-                    .name("winhttp-cancel-watcher".into())
-                    .spawn(move || loop {
-                        let to_abort = {
-                            let mut guard = bg.entries.lock().unwrap_or_else(|e| e.into_inner());
-                            while guard.is_empty() {
-                                guard = bg.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            }
-                            let mut aborted = Vec::new();
-                            let mut i = 0;
-                            while i < guard.len() {
-                                let cancelled = unsafe {
-                                    (!guard[i].cancel_a.is_null()
-                                        && (*guard[i].cancel_a).load(Ordering::Relaxed))
-                                        || (!guard[i].cancel_b.is_null()
-                                            && (*guard[i].cancel_b).load(Ordering::Relaxed))
-                                };
-                                if cancelled {
-                                    aborted.push(guard.swap_remove(i).slot);
-                                } else {
-                                    i += 1;
-                                }
-                            }
-                            if aborted.is_empty() && !guard.is_empty() {
-                                let _ = bg
-                                    .cvar
-                                    .wait_timeout(guard, Duration::from_millis(10))
-                                    .unwrap_or_else(|e| e.into_inner());
-                            }
-                            aborted
-                        };
-                        // Abort outside the registry lock so `WatchGuard::drop` can never block
-                        // behind `WinHttpCloseHandle`.
-                        for slot in to_abort {
-                            slot.abort();
-                        }
-                    })
-                    .ok()?;
-                Some(state)
-            })
-            .as_ref()
-    }
-}
-
-struct WatchGuard<'a> {
-    watcher: &'a CancelWatcher,
-    id: u64,
-}
-
-impl Drop for WatchGuard<'_> {
+impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        let mut guard = self
-            .watcher
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.retain(|e| e.id != self.id);
+        self.0.cancel();
     }
 }
 
-/// Run `op` while monitoring up to two `AtomicBool` cancel flags on a single lazily-spawned
-/// shared cancel watcher (0% idle CPU, zero per-request thread spawns); if either flag becomes
-/// `true`, `slot.abort()` closes the WinHTTP request handle within `<=10ms`.
-fn with_cancel_watcher<T, F>(
+/// Run `op` with event-driven `CancelToken` hook registration (zero threads, `<0.05ms` abort)
+/// and safe, zero-`unsafe` scoped bridging for legacy `Option<&AtomicBool>` cancel flags.
+fn with_cancel_scope<T, F>(
     slot: &Arc<RequestSlot>,
+    token: Option<&CancelToken>,
     cancel_a: Option<&AtomicBool>,
     cancel_b: Option<&AtomicBool>,
     op: F,
@@ -445,6 +401,11 @@ fn with_cancel_watcher<T, F>(
 where
     F: FnOnce() -> T,
 {
+    let _token_hook = token.map(|t| register_slot_abort_hook(slot, t));
+    if token.is_some_and(CancelToken::is_cancelled) {
+        slot.abort();
+        return op();
+    }
     if cancel_a.is_none() && cancel_b.is_none() {
         return op();
     }
@@ -454,30 +415,43 @@ where
         slot.abort();
         return op();
     }
-    let Some(watcher) = CancelWatcher::global() else {
-        return op();
-    };
-    let ptr_a = cancel_a.map_or(std::ptr::null(), |c| c as *const AtomicBool);
-    let ptr_b = match cancel_b {
-        Some(c) if !std::ptr::eq(c as *const AtomicBool, ptr_a) => c as *const AtomicBool,
-        _ => std::ptr::null(),
-    };
-    let id = watcher.next_id.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut guard = watcher.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = guard.is_empty();
-        guard.push(WatchEntry {
-            id,
-            slot: Arc::clone(slot),
-            cancel_a: ptr_a,
-            cancel_b: ptr_b,
+
+    // Legacy `Option<&AtomicBool>` bridge using `std::thread::scope` + `CancelToken`:
+    // zero `unsafe` raw pointers, zero permanent global polling thread, and unwind-safe
+    // immediate teardown via `CancelOnDrop` + `Condvar`.
+    let abort_token = CancelToken::new();
+    let _abort_hook = register_slot_abort_hook(slot, &abort_token);
+    let done_token = CancelToken::new();
+    std::thread::scope(|scope| {
+        let done_bg = done_token.clone();
+        let abort_bg = abort_token.clone();
+        scope.spawn(move || loop {
+            if cancel_a.is_some_and(|c| c.load(Ordering::Relaxed))
+                || cancel_b.is_some_and(|c| c.load(Ordering::Relaxed))
+            {
+                abort_bg.cancel();
+                break;
+            }
+            if done_bg.wait_timeout(Duration::from_millis(10)) {
+                break;
+            }
         });
-        if was_empty {
-            watcher.cvar.notify_one();
-        }
-    }
-    let _watch_guard = WatchGuard { watcher, id };
-    op()
+        let _finish = CancelOnDrop(done_token);
+        op()
+    })
+}
+
+/// Backward-compatible wrapper delegating to [`with_cancel_scope`].
+fn with_cancel_watcher<T, F>(
+    slot: &Arc<RequestSlot>,
+    cancel_a: Option<&AtomicBool>,
+    cancel_b: Option<&AtomicBool>,
+    op: F,
+) -> T
+where
+    F: FnOnce() -> T,
+{
+    with_cancel_scope(slot, None, cancel_a, cancel_b, op)
 }
 
 /// Thread-safe native WinHTTP session wrapper.
@@ -565,7 +539,7 @@ impl HttpClient {
         headers: &[(&str, String)],
         timeout_ms: u32,
     ) -> Result<HttpResponseStream<'_>, HttpError> {
-        self.send_request("GET", url, headers, None, timeout_ms, None, false)
+        self.send_request("GET", url, headers, None, timeout_ms, None, None, false)
     }
 
     /// Public unauthenticated download GET that follows HTTPS redirects (e.g. HuggingFace CDN)
@@ -577,7 +551,27 @@ impl HttpClient {
         timeout_ms: u32,
         cancel: Option<&'c AtomicBool>,
     ) -> Result<HttpResponseStream<'c>, HttpError> {
-        self.send_request("GET", url, headers, None, timeout_ms, cancel, true)
+        self.send_request("GET", url, headers, None, timeout_ms, cancel, None, true)
+    }
+
+    /// Zero-thread event-driven download GET cancelled via [`CancelToken`].
+    pub fn get_download_stream_with_token(
+        &self,
+        url: &ParsedUrl,
+        headers: &[(&str, String)],
+        timeout_ms: u32,
+        token: Option<&CancelToken>,
+    ) -> Result<HttpResponseStream<'static>, HttpError> {
+        self.send_request(
+            "GET",
+            url,
+            headers,
+            None,
+            timeout_ms,
+            None,
+            token.cloned(),
+            true,
+        )
     }
 
     /// Perform an HTTP/HTTPS GET with redirects disabled so callers can inspect `3xx` `Location`
@@ -589,7 +583,7 @@ impl HttpClient {
         timeout_ms: u32,
         cancel: Option<&'c AtomicBool>,
     ) -> Result<HttpResponseStream<'c>, HttpError> {
-        self.send_request("GET", url, headers, None, timeout_ms, cancel, false)
+        self.send_request("GET", url, headers, None, timeout_ms, cancel, None, false)
     }
 
     pub fn post_stream<'c>(
@@ -600,7 +594,28 @@ impl HttpClient {
         timeout_ms: u32,
         cancel: Option<&'c AtomicBool>,
     ) -> Result<HttpResponseStream<'c>, HttpError> {
-        self.send_request("POST", url, headers, Some(body), timeout_ms, cancel, false)
+        self.send_request("POST", url, headers, Some(body), timeout_ms, cancel, None, false)
+    }
+
+    /// Zero-thread event-driven HTTP/HTTPS POST cancelled synchronously via [`CancelToken`].
+    pub fn post_stream_with_token(
+        &self,
+        url: &ParsedUrl,
+        headers: &[(&str, String)],
+        body: &[u8],
+        timeout_ms: u32,
+        token: Option<&CancelToken>,
+    ) -> Result<HttpResponseStream<'static>, HttpError> {
+        self.send_request(
+            "POST",
+            url,
+            headers,
+            Some(body),
+            timeout_ms,
+            None,
+            token.cloned(),
+            false,
+        )
     }
 
     /// Perform an HTTP/HTTPS GET expecting a JSON payload (bounded to 4 MiB).
@@ -616,6 +631,28 @@ impl HttpClient {
         headers: &[(&str, String)],
         timeout_ms: u32,
         cancel: Option<&AtomicBool>,
+    ) -> Result<(u16, Vec<u8>), HttpError> {
+        self.get_json_inner(url, headers, timeout_ms, cancel, None)
+    }
+
+    /// Zero-thread event-driven JSON GET cancelled synchronously via [`CancelToken`].
+    pub fn get_json_with_token(
+        &self,
+        url: &ParsedUrl,
+        headers: &[(&str, String)],
+        timeout_ms: u32,
+        token: Option<&CancelToken>,
+    ) -> Result<(u16, Vec<u8>), HttpError> {
+        self.get_json_inner(url, headers, timeout_ms, None, token.cloned())
+    }
+
+    fn get_json_inner(
+        &self,
+        url: &ParsedUrl,
+        headers: &[(&str, String)],
+        timeout_ms: u32,
+        cancel: Option<&AtomicBool>,
+        token: Option<CancelToken>,
     ) -> Result<(u16, Vec<u8>), HttpError> {
         let mut req_headers: Vec<(&str, String)> = headers.to_vec();
         if !req_headers
@@ -640,6 +677,7 @@ impl HttpClient {
             None,
             timeout_ms,
             cancel,
+            token,
             !has_auth,
         )?;
         let body = resp.read_bounded(MAX_JSON_RESPONSE_BYTES, cancel)?;
@@ -655,9 +693,12 @@ impl HttpClient {
         body: Option<&[u8]>,
         timeout_ms: u32,
         cancel: Option<&'c AtomicBool>,
+        cancel_token: Option<CancelToken>,
         allow_redirects: bool,
     ) -> Result<HttpResponseStream<'c>, HttpError> {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+        {
             return Err(HttpError::Cancelled);
         }
         let session = self.session_for_host(&url.host);
@@ -690,12 +731,19 @@ impl HttpClient {
             return Err(classify_winhttp_error());
         }
         let req = self.active_requests.register(req_raw);
+        let cancel_hook = cancel_token
+            .as_ref()
+            .map(|t| register_slot_abort_hook(&req.slot, t));
 
         // Configure timeouts (connect capped at 10s, send/recv per caller)
         let connect_ms = timeout_ms.min(10_000) as i32;
         let rw_ms = timeout_ms as i32;
         let req_h = req.raw();
-        if req_h.is_null() || req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if req_h.is_null()
+            || req.is_aborted()
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+        {
             return Err(HttpError::Cancelled);
         }
         unsafe {
@@ -716,12 +764,36 @@ impl HttpClient {
 
         // Add headers individually so WINHTTP_ADDREQ_FLAG_REPLACE reliably
         // overrides defaults such as the session User-Agent.
+        let mut wants_sse = false;
+        let mut has_accept_encoding = false;
         for (k, v) in headers {
             if k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']) {
                 return Err(HttpError::Network(87));
             }
+            if k.eq_ignore_ascii_case("accept") && v.to_ascii_lowercase().contains("text/event-stream")
+            {
+                wants_sse = true;
+            } else if k.eq_ignore_ascii_case("accept-encoding") {
+                has_accept_encoding = true;
+            }
             let line = format!("{k}: {v}\r\n");
             let hdr_w: Vec<u16> = line.encode_utf16().collect();
+            let h = req.raw();
+            if h.is_null() || req.is_aborted() {
+                return Err(HttpError::Cancelled);
+            }
+            unsafe {
+                let _ = WinHttpAddRequestHeaders(
+                    h,
+                    &hdr_w,
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                );
+            }
+        }
+        // SSE streams must explicitly request `identity` encoding when session decompression
+        // is enabled so intermediaries never buffer gzip frames and stall real-time tokens.
+        if wants_sse && !has_accept_encoding {
+            let hdr_w: Vec<u16> = "Accept-Encoding: identity\r\n".encode_utf16().collect();
             let h = req.raw();
             if h.is_null() || req.is_aborted() {
                 return Err(HttpError::Cancelled);
@@ -740,35 +812,58 @@ impl HttpClient {
             _ => (None, 0),
         };
 
-        let send_recv_res = with_cancel_watcher(&req.slot, cancel, None, || -> Result<(), HttpError> {
-            let h = req.raw();
-            if h.is_null() || req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-            {
-                return Err(HttpError::Cancelled);
-            }
-            if unsafe { WinHttpSendRequest(h, None, body_ptr, body_len, body_len, 0) }.is_err() {
-                if req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        let send_recv_res = with_cancel_scope(
+            &req.slot,
+            None,
+            cancel,
+            None,
+            || -> Result<(), HttpError> {
+                let h = req.raw();
+                if h.is_null()
+                    || req.is_aborted()
+                    || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+                {
                     return Err(HttpError::Cancelled);
                 }
-                return Err(classify_winhttp_error());
-            }
-            let h = req.raw();
-            if h.is_null() || req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-            {
-                return Err(HttpError::Cancelled);
-            }
-            if unsafe { WinHttpReceiveResponse(h, std::ptr::null_mut()) }.is_err() {
-                if req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                if unsafe { WinHttpSendRequest(h, None, body_ptr, body_len, body_len, 0) }.is_err()
+                {
+                    if req.is_aborted()
+                        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+                    {
+                        return Err(HttpError::Cancelled);
+                    }
+                    return Err(classify_winhttp_error());
+                }
+                let h = req.raw();
+                if h.is_null()
+                    || req.is_aborted()
+                    || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+                {
                     return Err(HttpError::Cancelled);
                 }
-                return Err(classify_winhttp_error());
-            }
-            Ok(())
-        });
+                if unsafe { WinHttpReceiveResponse(h, std::ptr::null_mut()) }.is_err() {
+                    if req.is_aborted()
+                        || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                        || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+                    {
+                        return Err(HttpError::Cancelled);
+                    }
+                    return Err(classify_winhttp_error());
+                }
+                Ok(())
+            },
+        );
         send_recv_res?;
 
         let h = req.raw();
-        if h.is_null() || req.is_aborted() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        if h.is_null()
+            || req.is_aborted()
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || cancel_token.as_ref().is_some_and(CancelToken::is_cancelled)
+        {
             return Err(HttpError::Cancelled);
         }
 
@@ -817,6 +912,7 @@ impl HttpClient {
         };
 
         Ok(HttpResponseStream {
+            _cancel_hook: cancel_hook,
             req,
             _conn: conn,
             status: status_u16,
@@ -828,6 +924,7 @@ impl HttpClient {
             etag,
             linked_etag,
             cancel,
+            cancel_token,
             buf: [0u8; 4096],
             pos: 0,
             cap: 0,
@@ -836,7 +933,9 @@ impl HttpClient {
 }
 
 pub struct HttpResponseStream<'c> {
-    // Declared BEFORE `_conn` so the request handle always closes before its parent connection handle.
+    // Declared BEFORE `req` so the cancel hook unregisters before `req` drops, and `req`
+    // is declared BEFORE `_conn` so the request handle always closes before its parent connection.
+    _cancel_hook: Option<HookGuard>,
     req: ActiveRequestGuard,
     _conn: WinHttpHandle,
     pub status: u16,
@@ -848,9 +947,84 @@ pub struct HttpResponseStream<'c> {
     pub etag: Option<String>,
     pub linked_etag: Option<String>,
     cancel: Option<&'c AtomicBool>,
+    cancel_token: Option<CancelToken>,
     buf: [u8; 4096],
     pos: usize,
     cap: usize,
+}
+
+/// Read immediately available bytes via `WinHttpQueryDataAvailable` + `WinHttpReadData`
+/// directly into `dst`, avoiding intermediate stack buffers and secondary copies.
+fn read_chunk_into(
+    req: &ActiveRequestGuard,
+    cancel: Option<&AtomicBool>,
+    cancel_token: Option<&CancelToken>,
+    dst: &mut [u8],
+) -> io::Result<usize> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    let is_cancelled = || {
+        req.is_aborted()
+            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+            || cancel_token.is_some_and(CancelToken::is_cancelled)
+    };
+    if is_cancelled() {
+        req.abort();
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let h = req.raw();
+    if h.is_null() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let mut avail: u32 = 0;
+    let qok = unsafe { WinHttpQueryDataAvailable(h, &mut avail) };
+    if qok.is_err() {
+        if is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let code = unsafe { GetLastError().0 };
+        let kind = match code {
+            12017 => io::ErrorKind::Interrupted,
+            12002 => io::ErrorKind::TimedOut,
+            _ => io::ErrorKind::Other,
+        };
+        return Err(io::Error::new(kind, format!("WinHTTP query error {code}")));
+    }
+    if avail == 0 {
+        return Ok(0);
+    }
+    if is_cancelled() {
+        req.abort();
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let h = req.raw();
+    if h.is_null() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+    }
+    let to_read = (avail as usize).min(dst.len()) as u32;
+    let mut bytes_read: u32 = 0;
+    let ok = unsafe {
+        WinHttpReadData(
+            h,
+            dst.as_mut_ptr() as *mut c_void,
+            to_read,
+            &mut bytes_read,
+        )
+    };
+    if ok.is_err() {
+        if is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let code = unsafe { GetLastError().0 };
+        let kind = match code {
+            12017 => io::ErrorKind::Interrupted,
+            12002 => io::ErrorKind::TimedOut,
+            _ => io::ErrorKind::Other,
+        };
+        return Err(io::Error::new(kind, format!("WinHTTP read error {code}")));
+    }
+    Ok(bytes_read as usize)
 }
 
 impl<'c> HttpResponseStream<'c> {
@@ -859,8 +1033,17 @@ impl<'c> HttpResponseStream<'c> {
         self.req.abort();
     }
 
-    /// Run a streaming read loop under a single scoped cancel watcher monitoring `cancel`
-    /// (and the stream's own cancel flag), aborting the WinHTTP handle in `<=10ms` when set.
+    /// Run a streaming read loop with zero-thread event-driven [`CancelToken`] abort hook.
+    pub fn with_cancel_token<T, F>(&mut self, token: Option<&CancelToken>, op: F) -> T
+    where
+        F: FnOnce(&mut Self) -> T,
+    {
+        let _hook = token.map(|t| register_slot_abort_hook(&self.req.slot, t));
+        op(self)
+    }
+
+    /// Run a streaming read loop under a scoped cancel guard monitoring `cancel`
+    /// (and the stream's own cancel flag), aborting the WinHTTP handle promptly when set.
     pub fn with_cancel_watcher<T, F>(&mut self, cancel: Option<&AtomicBool>, op: F) -> T
     where
         F: FnOnce(&mut Self) -> T,
@@ -868,70 +1051,6 @@ impl<'c> HttpResponseStream<'c> {
         let slot = Arc::clone(&self.req.slot);
         let self_cancel = self.cancel;
         with_cancel_watcher(&slot, cancel, self_cancel, || op(self))
-    }
-
-    /// Read immediately available bytes via `WinHttpQueryDataAvailable` + `WinHttpReadData`
-    /// so SSE streaming tokens are delivered in real time without waiting to fill a 4KB buffer.
-    fn read_chunk_unbuffered(&mut self, dst: &mut [u8]) -> io::Result<usize> {
-        if dst.is_empty() {
-            return Ok(0);
-        }
-        if self.req.is_aborted() || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            self.req.abort();
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        let h = self.req.raw();
-        if h.is_null() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        let mut avail: u32 = 0;
-        let qok = unsafe { WinHttpQueryDataAvailable(h, &mut avail) };
-        if qok.is_err() {
-            if self.req.is_aborted() || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            let code = unsafe { GetLastError().0 };
-            let kind = match code {
-                12017 => io::ErrorKind::Interrupted,
-                12002 => io::ErrorKind::TimedOut,
-                _ => io::ErrorKind::Other,
-            };
-            return Err(io::Error::new(kind, format!("WinHTTP query error {code}")));
-        }
-        if avail == 0 {
-            return Ok(0);
-        }
-        if self.req.is_aborted() || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            self.req.abort();
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        let h = self.req.raw();
-        if h.is_null() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        let to_read = (avail as usize).min(dst.len()) as u32;
-        let mut bytes_read: u32 = 0;
-        let ok = unsafe {
-            WinHttpReadData(
-                h,
-                dst.as_mut_ptr() as *mut c_void,
-                to_read,
-                &mut bytes_read,
-            )
-        };
-        if ok.is_err() {
-            if self.req.is_aborted() || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            let code = unsafe { GetLastError().0 };
-            let kind = match code {
-                12017 => io::ErrorKind::Interrupted,
-                12002 => io::ErrorKind::TimedOut,
-                _ => io::ErrorKind::Other,
-            };
-            return Err(io::Error::new(kind, format!("WinHTTP read error {code}")));
-        }
-        Ok(bytes_read as usize)
     }
 
     pub fn read_bounded(
@@ -946,6 +1065,10 @@ impl<'c> HttpResponseStream<'c> {
                 if this.req.is_aborted()
                     || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
                     || this.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    || this
+                        .cancel_token
+                        .as_ref()
+                        .is_some_and(CancelToken::is_cancelled)
                 {
                     return Err(HttpError::Cancelled);
                 }
@@ -974,18 +1097,23 @@ impl Read for HttpResponseStream<'_> {
             self.pos += n;
             return Ok(n);
         }
-        self.read_chunk_unbuffered(dst)
+        read_chunk_into(&self.req, self.cancel, self.cancel_token.as_ref(), dst)
     }
 }
 
 impl BufRead for HttpResponseStream<'_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.pos >= self.cap {
-            let mut local = [0u8; 4096];
-            let n = self.read_chunk_unbuffered(&mut local)?;
-            self.buf[..n].copy_from_slice(&local[..n]);
             self.pos = 0;
-            self.cap = n;
+            self.cap = 0;
+            // Read directly into `self.buf`'s trailing free capacity (zero stack zeroing, zero extra copy).
+            let n = read_chunk_into(
+                &self.req,
+                self.cancel,
+                self.cancel_token.as_ref(),
+                &mut self.buf[self.cap..],
+            )?;
+            self.cap += n;
         }
         Ok(&self.buf[self.pos..self.cap])
     }
@@ -1230,7 +1358,8 @@ mod tests {
         let _ = TcpStream::connect(("127.0.0.1", port));
         let _ = server.join();
 
-        assert!(matches!(res, Err(HttpError::Cancelled)), "got {res:?}");
+        let res_unit = res.map(|_| ());
+        assert!(matches!(res_unit, Err(HttpError::Cancelled)), "got {res_unit:?}");
         assert!(elapsed < Duration::from_millis(500), "cancel took {elapsed:?}");
         assert_eq!(client.active_request_count(), 0);
     }
@@ -1456,6 +1585,70 @@ mod tests {
         let (st_b, body_b) = res_b.expect("request B must succeed unaffected by A's cancel");
         assert_eq!(st_b, 200);
         assert_eq!(body_b, b"{}");
+        assert_eq!(client.active_request_count(), 0);
+    }
+
+    #[test]
+    fn cancel_token_aborts_stalled_request_and_sse_forces_identity_encoding() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_server);
+        let (acc_tx, acc_rx) = mpsc::channel::<String>();
+        let server = std::thread::spawn(move || {
+            // Request 1: stalled SSE request -> capture headers and hang until cancelled
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                let n = s.read(&mut buf).unwrap_or(0);
+                let _ = acc_tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+                while !stop_bg.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+
+        let client = HttpClient::new().unwrap();
+        let token = CancelToken::new();
+        let token_bg = token.clone();
+        let url = ParsedUrl::parse(&format!("http://127.0.0.1:{port}/sse-stall")).unwrap();
+
+        let trigger = std::thread::spawn(move || {
+            let req_headers = acc_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("server did not receive SSE request");
+            std::thread::sleep(Duration::from_millis(10));
+            let cancelled_at = Instant::now();
+            token_bg.cancel();
+            (req_headers, cancelled_at)
+        });
+
+        let res = client.post_stream_with_token(
+            &url,
+            &[("Accept", "text/event-stream".to_string())],
+            b"{}",
+            30_000,
+            Some(&token),
+        );
+        let (req_headers, cancelled_at) = trigger.join().unwrap();
+        let elapsed = cancelled_at.elapsed();
+
+        stop_server.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+
+        let res_unit = res.map(|_| ());
+        assert!(matches!(res_unit, Err(HttpError::Cancelled)), "got {res_unit:?}");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "CancelToken abort took too long: {elapsed:?}"
+        );
+        assert!(
+            req_headers
+                .to_ascii_lowercase()
+                .contains("accept-encoding: identity"),
+            "SSE request must enforce Accept-Encoding: identity, got:\n{req_headers}"
+        );
         assert_eq!(client.active_request_count(), 0);
     }
 }

@@ -163,6 +163,43 @@ impl RichText {
             return Self { text, spans: Vec::new() };
         }
         let char_len = text.chars().count();
+
+        // Fast path: when raw spans are already monotonically non-overlapping (the 99% case
+        // for incremental builders, streaming parsers, and joins), coalesce adjacent identical
+        // styles linearly and skip the `BTreeMap` allocation completely.
+        let mut prev_end = 0usize;
+        let mut monotonic = true;
+        for sp in &raw_spans {
+            let start = sp.start.min(char_len);
+            let end = sp.end.min(char_len);
+            if start >= end || sp.styles.is_empty() {
+                continue;
+            }
+            if start < prev_end {
+                monotonic = false;
+                break;
+            }
+            prev_end = end;
+        }
+        if monotonic {
+            let mut spans: Vec<StyleSpan> = Vec::with_capacity(raw_spans.len());
+            for sp in raw_spans {
+                let start = sp.start.min(char_len);
+                let end = sp.end.min(char_len);
+                if start >= end || sp.styles.is_empty() {
+                    continue;
+                }
+                if let Some(last) = spans.last_mut() {
+                    if last.end == start && last.styles == sp.styles {
+                        last.end = end;
+                        continue;
+                    }
+                }
+                spans.push(StyleSpan::new(start, end, sp.styles));
+            }
+            return Self { text, spans };
+        }
+
         const NUM_BITS: usize = 15;
         const ALL_BITS: [(usize, InlineStyle); NUM_BITS] = [
             (0, InlineStyle::BOLD),
@@ -225,6 +262,37 @@ impl RichText {
         Self { text, spans }
     }
 
+    /// Construct a `RichText` from pre-validated, monotonically non-overlapping spans
+    /// whose char bounds are already within `text`, coalescing adjacent identical styles
+    /// linearly without `BTreeMap` sorting or recounting `text.chars().count()`.
+    pub fn from_monotonic_spans(text: impl Into<String>, raw_spans: Vec<StyleSpan>) -> Self {
+        let text = text.into();
+        if raw_spans.is_empty() {
+            return Self {
+                text,
+                spans: Vec::new(),
+            };
+        }
+        let mut spans: Vec<StyleSpan> = Vec::with_capacity(raw_spans.len());
+        for sp in raw_spans {
+            if sp.start >= sp.end || sp.styles.is_empty() {
+                continue;
+            }
+            if let Some(last) = spans.last_mut() {
+                debug_assert!(
+                    sp.start >= last.end,
+                    "from_monotonic_spans requires non-overlapping monotonic spans"
+                );
+                if last.end == sp.start && last.styles == sp.styles {
+                    last.end = sp.end;
+                    continue;
+                }
+            }
+            spans.push(sp);
+        }
+        Self { text, spans }
+    }
+
     pub fn char_len(&self) -> usize {
         self.text.chars().count()
     }
@@ -233,7 +301,27 @@ impl RichText {
         self.text.is_empty()
     }
 
+    fn slice_spans_canonical(&self, char_start: usize, char_end: usize) -> Vec<StyleSpan> {
+        if self.spans.is_empty() || char_start >= char_end {
+            return Vec::new();
+        }
+        let first = self.spans.partition_point(|sp| sp.end <= char_start);
+        let mut out = Vec::new();
+        for sp in &self.spans[first..] {
+            if sp.start >= char_end {
+                break;
+            }
+            let s = sp.start.max(char_start) - char_start;
+            let e = sp.end.min(char_end) - char_start;
+            if s < e {
+                out.push(StyleSpan::new(s, e, sp.styles));
+            }
+        }
+        out
+    }
+
     /// Slice by UTF-8 byte offsets `[byte_start, byte_end)` (must lie on char boundaries).
+    /// Avoids redundant `char_range_to_bytes` re-scanning and `BTreeMap` reconstruction.
     pub fn slice_bytes(&self, byte_start: usize, byte_end: usize) -> Self {
         let byte_start = byte_start.min(self.text.len());
         let byte_end = byte_end.min(self.text.len()).max(byte_start);
@@ -242,7 +330,47 @@ impl RichText {
         }
         let char_start = self.text[..byte_start].chars().count();
         let char_end = char_start + self.text[byte_start..byte_end].chars().count();
-        self.slice_chars(char_start, char_end)
+        let spans = self.slice_spans_canonical(char_start, char_end);
+        Self {
+            text: self.text[byte_start..byte_end].to_string(),
+            spans,
+        }
+    }
+
+    /// Cursor-accelerated byte slicing for sequential forward passes over the same `RichText`.
+    /// Updates `(cursor_byte, cursor_char)` monotonically so repeated slices stay O(N) total.
+    pub fn slice_bytes_with_cursor(
+        &self,
+        byte_start: usize,
+        byte_end: usize,
+        cursor_byte: &mut usize,
+        cursor_char: &mut usize,
+    ) -> Self {
+        let byte_start = byte_start.min(self.text.len());
+        let byte_end = byte_end.min(self.text.len()).max(byte_start);
+        if self.spans.is_empty() {
+            return Self::plain(&self.text[byte_start..byte_end]);
+        }
+        let char_start = if byte_start >= *cursor_byte {
+            let delta = self.text[*cursor_byte..byte_start].chars().count();
+            *cursor_byte = byte_start;
+            *cursor_char += delta;
+            *cursor_char
+        } else {
+            let c = self.text[..byte_start].chars().count();
+            *cursor_byte = byte_start;
+            *cursor_char = c;
+            c
+        };
+        let slice_chars = self.text[byte_start..byte_end].chars().count();
+        let char_end = char_start + slice_chars;
+        *cursor_byte = byte_end;
+        *cursor_char = char_end;
+        let spans = self.slice_spans_canonical(char_start, char_end);
+        Self {
+            text: self.text[byte_start..byte_end].to_string(),
+            spans,
+        }
     }
 
     /// Slice by Unicode char offsets `[char_start, char_end)`.
@@ -252,17 +380,11 @@ impl RichText {
         if self.spans.is_empty() {
             return Self::plain(slice_text);
         }
-        let mut out = Vec::new();
-        for sp in &self.spans {
-            if sp.start < char_end && sp.end > char_start {
-                let s = sp.start.max(char_start) - char_start;
-                let e = sp.end.min(char_end) - char_start;
-                if s < e {
-                    out.push(StyleSpan::new(s, e, sp.styles));
-                }
-            }
+        let spans = self.slice_spans_canonical(char_start, char_end);
+        Self {
+            text: slice_text,
+            spans,
         }
-        Self::new(slice_text, out)
     }
 
     pub fn strip(&self) -> Self {
@@ -274,21 +396,27 @@ impl RichText {
     }
 
     pub fn join(parts: &[RichText]) -> Self {
-        let mut text = String::new();
-        let mut spans = Vec::new();
+        let total_bytes: usize = parts.iter().map(|p| p.text.len()).sum();
+        let total_spans: usize = parts.iter().map(|p| p.spans.len()).sum();
+        let mut text = String::with_capacity(total_bytes);
+        let mut spans: Vec<StyleSpan> = Vec::with_capacity(total_spans);
         let mut char_offset = 0usize;
         for part in parts {
             text.push_str(&part.text);
             for sp in &part.spans {
-                spans.push(StyleSpan::new(
-                    sp.start + char_offset,
-                    sp.end + char_offset,
-                    sp.styles,
-                ));
+                let s = sp.start + char_offset;
+                let e = sp.end + char_offset;
+                if let Some(last) = spans.last_mut() {
+                    if last.end == s && last.styles == sp.styles {
+                        last.end = e;
+                        continue;
+                    }
+                }
+                spans.push(StyleSpan::new(s, e, sp.styles));
             }
             char_offset += part.char_len();
         }
-        Self::new(text, spans)
+        Self { text, spans }
     }
 
     pub fn spans_to_json(&self) -> String {
@@ -358,6 +486,156 @@ pub struct ExportStyleSpan {
 pub struct ExportRichText {
     pub text: String,
     pub spans: Vec<ExportStyleSpan>,
+}
+
+/// Incremental monotonic `RichText` builder that tracks `char_len` and coalesces
+/// adjacent identical styles on append so [`Self::build_monotonic`] skips `BTreeMap`
+/// sorting completely.
+#[derive(Debug, Default, Clone)]
+pub struct RichBuilder {
+    text: String,
+    char_len: usize,
+    spans: Vec<StyleSpan>,
+}
+
+impl RichBuilder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_capacity(bytes: usize) -> Self {
+        Self {
+            text: String::with_capacity(bytes),
+            char_len: 0,
+            spans: Vec::new(),
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn spans(&self) -> &[StyleSpan] {
+        &self.spans
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.char_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn push(&mut self, s: &str, style: InlineStyle) {
+        if s.is_empty() {
+            return;
+        }
+        let start = self.char_len;
+        let added = s.chars().count();
+        self.text.push_str(s);
+        self.char_len += added;
+        if !style.is_empty() && added > 0 {
+            if let Some(last) = self.spans.last_mut() {
+                if last.end == start && last.styles == style {
+                    last.end = self.char_len;
+                    return;
+                }
+            }
+            self.spans.push(StyleSpan::new(start, self.char_len, style));
+        }
+    }
+
+    pub fn push_rich(&mut self, part: &RichText) {
+        if part.text.is_empty() {
+            return;
+        }
+        let offset = self.char_len;
+        self.text.push_str(&part.text);
+        self.char_len += part.char_len();
+        for sp in &part.spans {
+            let s = sp.start + offset;
+            let e = sp.end + offset;
+            if let Some(last) = self.spans.last_mut() {
+                if last.end == s && last.styles == sp.styles {
+                    last.end = e;
+                    continue;
+                }
+            }
+            self.spans.push(StyleSpan::new(s, e, sp.styles));
+        }
+    }
+
+    /// Snapshot the committed prefix combined with an optional gap, optional single space,
+    /// and the active streaming segment in one flat pass without `BTreeMap` reconstruction.
+    pub fn compose_with_tail(
+        &self,
+        gap: Option<&RichText>,
+        insert_space: bool,
+        tail: &RichText,
+    ) -> RichText {
+        let extra_bytes = gap.map_or(0, |g| g.text.len())
+            + usize::from(insert_space)
+            + tail.text.len();
+        let extra_spans = gap.map_or(0, |g| g.spans.len()) + tail.spans.len();
+        let mut text = String::with_capacity(self.text.len() + extra_bytes);
+        text.push_str(&self.text);
+        let mut spans = Vec::with_capacity(self.spans.len() + extra_spans);
+        spans.extend_from_slice(&self.spans);
+        let mut offset = self.char_len;
+
+        let push_part = |part: &RichText,
+                         text: &mut String,
+                         spans: &mut Vec<StyleSpan>,
+                         offset: &mut usize| {
+            if part.text.is_empty() {
+                return;
+            }
+            text.push_str(&part.text);
+            for sp in &part.spans {
+                let s = sp.start + *offset;
+                let e = sp.end + *offset;
+                if let Some(last) = spans.last_mut() {
+                    if last.end == s && last.styles == sp.styles {
+                        last.end = e;
+                        continue;
+                    }
+                }
+                spans.push(StyleSpan::new(s, e, sp.styles));
+            }
+            *offset += part.char_len();
+        };
+
+        if let Some(g) = gap {
+            push_part(g, &mut text, &mut spans, &mut offset);
+        } else if insert_space {
+            text.push(' ');
+            offset += 1;
+        }
+        push_part(tail, &mut text, &mut spans, &mut offset);
+        RichText { text, spans }
+    }
+
+    /// Clone the current accumulated state as a `RichText` without re-sorting spans.
+    pub fn snapshot(&self) -> RichText {
+        RichText {
+            text: self.text.clone(),
+            spans: self.spans.clone(),
+        }
+    }
+
+    /// Consume the builder and return a canonical `RichText` in O(1) without `BTreeMap` sorting.
+    pub fn build_monotonic(self) -> RichText {
+        RichText {
+            text: self.text,
+            spans: self.spans,
+        }
+    }
+
+    /// Alias for [`Self::build_monotonic`].
+    pub fn build(self) -> RichText {
+        self.build_monotonic()
+    }
 }
 
 pub fn char_range_to_bytes(text: &str, char_start: usize, char_end: usize) -> (usize, usize) {
@@ -480,5 +758,51 @@ mod tests {
         let json = rt.spans_to_json();
         let restored = RichText::from_db(rt.text.clone(), &json, 1000).unwrap();
         assert_eq!(restored, rt);
+    }
+
+    #[test]
+    fn rich_builder_build_monotonic_and_cursor_slice_match_canonical() {
+        let mut builder = RichBuilder::with_capacity(64);
+        builder.push("你好", InlineStyle::BOLD);
+        builder.push("世界", InlineStyle::BOLD); // adjacent identical style coalesces
+        builder.push(" ", InlineStyle::NONE);
+        builder.push("Rust", InlineStyle::ITALIC);
+        builder.push_rich(&RichText::new(
+            "!",
+            vec![StyleSpan::new(0, 1, InlineStyle::ITALIC)],
+        ));
+        let built = builder.build_monotonic();
+        let canonical = RichText::new(
+            "你好世界 Rust!",
+            vec![
+                StyleSpan::new(0, 2, InlineStyle::BOLD),
+                StyleSpan::new(2, 4, InlineStyle::BOLD),
+                StyleSpan::new(5, 9, InlineStyle::ITALIC),
+                StyleSpan::new(9, 10, InlineStyle::ITALIC),
+            ],
+        );
+        assert_eq!(built, canonical);
+        assert_eq!(built.spans.len(), 2);
+        assert_eq!(built.spans[0], StyleSpan::new(0, 4, InlineStyle::BOLD));
+        assert_eq!(built.spans[1], StyleSpan::new(5, 10, InlineStyle::ITALIC));
+
+        // Verify cursor-accelerated slice_bytes matches direct slice_bytes across UTF-8 segments
+        let mut cb = 0usize;
+        let mut cc = 0usize;
+        let b1 = "你好".len();
+        let b2 = "你好世界 ".len();
+        let b3 = built.text.len();
+        assert_eq!(
+            built.slice_bytes_with_cursor(0, b1, &mut cb, &mut cc),
+            built.slice_bytes(0, b1)
+        );
+        assert_eq!(
+            built.slice_bytes_with_cursor(b1, b2, &mut cb, &mut cc),
+            built.slice_bytes(b1, b2)
+        );
+        assert_eq!(
+            built.slice_bytes_with_cursor(b2, b3, &mut cb, &mut cc),
+            built.slice_bytes(b2, b3)
+        );
     }
 }

@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod cancel;
 pub mod cloud;
 pub mod config;
 pub mod crypto;

@@ -6,8 +6,9 @@
 //! - Ephemeral loopback port allocation, Vulkan offload log confirmation, readiness polling,
 //!   GPU -> CPU automatic fallback, and clean process teardown.
 
+use crate::core::cloud::CloudClientPool;
 use crate::core::crypto::sha256_hex;
-use crate::platform::winhttp::{HttpClient, ProxyMode};
+use crate::platform::winhttp::{HttpClient, ParsedUrl};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Read};
@@ -128,30 +129,64 @@ impl Drop for KillOnCloseJob {
 }
 
 // ---------------------------------------------------------------------------
-// Pooled Direct Loopback HttpClient
+// Shared Loopback HttpClient (reuses HttpClient's built-in loopback NO_PROXY routing)
 // ---------------------------------------------------------------------------
 
-/// Lazily initialized pooled WinHTTP client using `ProxyMode::Direct` for loopback
-/// `llama-server.exe` traffic (avoids per-call WinHTTP session creation and unused
-/// auto-proxy discovery).
-#[derive(Default)]
-pub(crate) struct DirectHttpPool {
-    client: Mutex<Option<Arc<HttpClient>>>,
+/// Acquire the process-wide shared `HttpClient`, which automatically routes loopback
+/// hosts (`127.0.0.1`, `localhost`, `::1`) via its direct `WINHTTP_ACCESS_TYPE_NO_PROXY`
+/// session without needing a separate pool wrapper.
+pub(crate) fn shared_local_http_client() -> Result<Arc<HttpClient>, String> {
+    CloudClientPool::shared().client()
 }
 
+/// Zero-sized compatibility shim preserved for callers outside this stage (e.g. `local_ocr_engine.rs`)
+/// that still reference `DirectHttpPool`; delegates directly to [`shared_local_http_client`].
+#[derive(Default, Clone, Copy)]
+pub(crate) struct DirectHttpPool;
+
 impl DirectHttpPool {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) const fn new() -> Self {
+        Self
     }
 
     pub(crate) fn get(&self) -> Result<Arc<HttpClient>, String> {
-        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.as_ref() {
-            return Ok(Arc::clone(existing));
-        }
-        let created = Arc::new(HttpClient::new_with_proxy(ProxyMode::Direct)?);
-        *guard = Some(Arc::clone(&created));
-        Ok(created)
+        shared_local_http_client()
+    }
+}
+
+/// Exponential backoff schedule for local `llama-server` `/health` readiness polling:
+/// `10ms -> 20ms -> 40ms -> 100ms` (capped at 100ms).
+#[inline]
+pub(crate) fn next_health_backoff_ms(current_ms: u64) -> u64 {
+    match current_ms {
+        0..=10 => 20,
+        11..=20 => 40,
+        _ => 100,
+    }
+}
+
+/// Lightweight `/health` readiness probe (~15 B response) avoiding repeated 2 MiB `/props`
+/// fetches while `llama-server` is still loading GGUF weights.
+pub(crate) fn probe_health(client: &HttpClient, port: u16, api_key: &str) -> bool {
+    let url = ParsedUrl {
+        https: false,
+        host: "127.0.0.1".into(),
+        port,
+        path: "/health".into(),
+    };
+    let headers = vec![("Authorization", format!("Bearer {api_key}"))];
+    let Ok(mut resp) = client.get_stream(&url, &headers, 400) else {
+        return false;
+    };
+    if resp.status != 200 {
+        return false;
+    }
+    let Ok(body) = resp.read_bounded(8192, None) else {
+        return false;
+    };
+    body.is_empty() || {
+        let text = String::from_utf8_lossy(&body);
+        text.contains("\"ok\"") || text.contains("\"status\":\"ok\"")
     }
 }
 
@@ -428,6 +463,9 @@ where
     };
     let deadline = Instant::now() + timeout;
     let mut offload_deadline: Option<Instant> = None;
+    let mut health_ok = false;
+    let mut ready_verified = false;
+    let mut poll_delay_ms = 10u64;
 
     while !closed.load(Ordering::SeqCst) && Instant::now() < deadline {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -438,7 +476,13 @@ where
         if let Ok(Some(status)) = process.try_wait() {
             return Err(format!("{}退出码 {:?}）。", spec.exit_err_prefix, status.code()));
         }
-        if is_ready(probe_client, port, &api_key) {
+        if !health_ok && probe_health(probe_client, port, &api_key) {
+            health_ok = true;
+        }
+        if health_ok && !ready_verified && is_ready(probe_client, port, &api_key) {
+            ready_verified = true;
+        }
+        if ready_verified {
             if !use_vulkan || confirmed.load(Ordering::Relaxed) {
                 return Ok(ManagedLlamaProcess {
                     process,
@@ -456,7 +500,8 @@ where
                 return Err(spec.offload_err.to_string());
             }
         }
-        std::thread::sleep(Duration::from_millis(120));
+        std::thread::sleep(Duration::from_millis(poll_delay_ms));
+        poll_delay_ms = next_health_backoff_ms(poll_delay_ms);
     }
 
     let _ = process.kill();
@@ -656,4 +701,42 @@ pub(crate) fn run_command_with_timeout(
         let _ = h.join();
     }
     Ok((status, stdout_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn health_backoff_schedule_and_probe_work() {
+        let mut d = 10u64;
+        let mut seq = vec![d];
+        for _ in 0..4 {
+            d = next_health_backoff_ms(d);
+            seq.push(d);
+        }
+        assert_eq!(seq, vec![10, 20, 40, 100, 100]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let resp = if idx == 0 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{\"status\":\"loading\"}"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}"
+                };
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = shared_local_http_client().unwrap();
+        assert!(!probe_health(&client, port, "k"));
+        assert!(probe_health(&client, port, "k"));
+        let _ = srv.join();
+    }
 }

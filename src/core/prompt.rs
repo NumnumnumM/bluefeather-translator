@@ -191,9 +191,33 @@ pub fn compose_effective_prompt(custom_template: Option<&str>, tone: &str) -> Op
     }
 }
 
-/// Safely prepend fuzzy Translation Memory reference hints to an effective prompt template,
-/// escaping any literal braces (`{` / `}`), stripping NUL bytes, and guaranteeing the
-/// resulting template stays within `MAX_PROMPT_TEMPLATE_CHARS` and passes validation.
+/// Find the byte index of the first unescaped `{text}` placeholder in `template`.
+fn find_text_placeholder(template: &str) -> Option<usize> {
+    let bytes = template.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                i += 2;
+                continue;
+            }
+            if template[i..].starts_with("{text}") {
+                return Some(i);
+            }
+        } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Safely inject fuzzy Translation Memory reference hints into an effective prompt template,
+/// placing them AFTER the static instruction prefix and immediately BEFORE `{text}` to
+/// maximize local and cloud KV Prefix Cache hit rates.
+/// Escapes any literal braces (`{` / `}`), strips NUL bytes, and guarantees the resulting
+/// template stays within `MAX_PROMPT_TEMPLATE_CHARS` and passes validation.
 pub fn compose_prompt_with_tm_hints(
     base_template: Option<&str>,
     tm_hints: &str,
@@ -205,9 +229,10 @@ pub fn compose_prompt_with_tm_hints(
     }
     let base = base_template.unwrap_or(DEFAULT_PROMPT_TEMPLATE);
     let base_chars = base.chars().count();
+    // Reserve up to 4 separator chars (`\n\n` before and/or after)
     let max_hint_chars = MAX_PROMPT_TEMPLATE_CHARS
         .saturating_sub(base_chars)
-        .saturating_sub(2);
+        .saturating_sub(4);
     if max_hint_chars < 24 {
         return base_template.map(str::to_string);
     }
@@ -230,7 +255,20 @@ pub fn compose_prompt_with_tm_hints(
     if escaped.trim().is_empty() {
         return base_template.map(str::to_string);
     }
-    let candidate = format!("{escaped}\n\n{base}");
+    let candidate = match find_text_placeholder(base) {
+        Some(pos) if pos > 0 => {
+            let before = &base[..pos];
+            let after = &base[pos..];
+            if before.ends_with("\n\n") {
+                format!("{before}{escaped}\n\n{after}")
+            } else if before.ends_with('\n') {
+                format!("{before}\n{escaped}\n\n{after}")
+            } else {
+                format!("{before}\n\n{escaped}\n\n{after}")
+            }
+        }
+        _ => format!("{base}\n\n{escaped}"),
+    };
     if validate_prompt_template(&candidate).is_ok() {
         Some(candidate)
     } else {
@@ -331,8 +369,9 @@ pub const WORD_DEEP_PROMPT: &str = "请用{target_language}对下面的词条做
 [搭配] 2-3个进阶学术或书面搭配，逗号分隔（可选）\n\
 仅输出上述标签行，不要重复基础释义，不要附加额外说明。\n\n{text}";
 
-/// Build a Word Card prompt template, optionally embedding a concise context sentence
-/// so the model prioritizes the context-exact meaning first.
+/// Build a Word Card prompt template, placing any per-request context sentence AFTER
+/// the static `WORD_PROMPT` instructions (immediately before `{text}`) to preserve
+/// KV Prefix Cache reuse across consecutive lookups.
 pub fn build_word_card_prompt_template(context: Option<&str>) -> String {
     let Some(cleaned) = context.map(|c| c.replace('\0', "")) else {
         return WORD_PROMPT.to_string();
@@ -343,12 +382,14 @@ pub fn build_word_card_prompt_template(context: Option<&str>) -> String {
     }
     let clipped: String = ctx.chars().take(240).collect();
     let escaped = clipped.replace('{', "{{").replace('}', "}}");
+    let head = WORD_PROMPT.strip_suffix("\n\n{text}").unwrap_or(WORD_PROMPT);
     format!(
-        "语境参考：「{escaped}」（请优先列出该语境下最贴切的释义并标注领域标签）。\n{WORD_PROMPT}"
+        "{head}\n语境参考：「{escaped}」（请优先列出该语境下最贴切的释义并标注领域标签）。\n\n{{text}}"
     )
 }
 
-/// Build an on-demand Deep Analysis prompt template for a Word Card.
+/// Build an on-demand Deep Analysis prompt template for a Word Card, placing the dynamic
+/// existing summary AFTER the static `WORD_DEEP_PROMPT` instructions to maximize KV cache hits.
 pub fn build_word_deep_prompt_template(existing_hint: Option<&str>) -> String {
     let Some(cleaned) = existing_hint.map(|c| c.replace('\0', "")) else {
         return WORD_DEEP_PROMPT.to_string();
@@ -359,7 +400,10 @@ pub fn build_word_deep_prompt_template(existing_hint: Option<&str>) -> String {
     }
     let clipped: String = hint.chars().take(180).collect();
     let escaped = clipped.replace('{', "{{").replace('}', "}}");
-    format!("已有基础释义摘要：「{escaped}」。\n{WORD_DEEP_PROMPT}")
+    let head = WORD_DEEP_PROMPT
+        .strip_suffix("\n\n{text}")
+        .unwrap_or(WORD_DEEP_PROMPT);
+    format!("{head}\n已有基础释义摘要：「{escaped}」。\n\n{{text}}")
 }
 
 const STYLE_INSTRUCTIONS: &str = "每对标签必须原样保留且只出现一次，并继续包裹对应的译文。\
@@ -465,12 +509,26 @@ pub fn build_instruction(
             rules.push_str(STYLE_INSTRUCTIONS);
         }
         rules.push_str(hints);
-        let instruction = render_prompt_template(tpl, source, target_name);
         if rules.is_empty() {
-            instruction
-        } else {
-            format!("{rules}\n\n{instruction}")
+            return render_prompt_template(tpl, source, target_name);
         }
+        // Keep the static template prefix at token 0 and place dynamic XML/glossary/placeholder
+        // hints immediately before `{text}` for KV Prefix Cache reuse.
+        if let Some(pos) = find_text_placeholder(tpl) {
+            if pos > 0 {
+                let prefix = render_prompt_template(&tpl[..pos], source, target_name);
+                let suffix = render_prompt_template(&tpl[pos..], source, target_name);
+                return if prefix.ends_with("\n\n") {
+                    format!("{prefix}{rules}\n\n{suffix}")
+                } else if prefix.ends_with('\n') {
+                    format!("{prefix}\n{rules}\n\n{suffix}")
+                } else {
+                    format!("{prefix}\n\n{rules}\n\n{suffix}")
+                };
+            }
+        }
+        let instruction = render_prompt_template(tpl, source, target_name);
+        format!("{instruction}\n\n{rules}")
     } else if styled {
         format!("将下方带 XML 标签的文字翻译为{target_name}。{STYLE_INSTRUCTIONS}{hints}\n\n{source}")
     } else {
@@ -533,5 +591,40 @@ mod tests {
         let deep = build_word_deep_prompt_template(Some("n. 对齐\0释义"));
         assert!(!deep.contains('\0'));
         assert!(validate_prompt_template(&deep).is_ok());
+    }
+
+    #[test]
+    fn static_prefix_precedes_dynamic_context_tm_and_glossary_hints() {
+        let static_word_head = WORD_PROMPT.strip_suffix("\n\n{text}").unwrap();
+        let wc_none = build_word_card_prompt_template(None);
+        let wc_ctx_a = build_word_card_prompt_template(Some("Sentence A context."));
+        let wc_ctx_b = build_word_card_prompt_template(Some("Sentence B context."));
+        assert!(wc_none.starts_with(static_word_head));
+        assert!(wc_ctx_a.starts_with(static_word_head));
+        assert!(wc_ctx_b.starts_with(static_word_head));
+        assert!(wc_ctx_a.ends_with("\n\n{text}"));
+
+        let static_deep_head = WORD_DEEP_PROMPT.strip_suffix("\n\n{text}").unwrap();
+        let deep_a = build_word_deep_prompt_template(Some("hint A"));
+        let deep_b = build_word_deep_prompt_template(Some("hint B"));
+        assert!(deep_a.starts_with(static_deep_head));
+        assert!(deep_b.starts_with(static_deep_head));
+
+        let static_default_head = DEFAULT_PROMPT_TEMPLATE.strip_suffix("\n\n{text}").unwrap();
+        let tm_a = compose_prompt_with_tm_hints(None, "参考翻译记忆：\n1. A -> 甲").unwrap();
+        let tm_b = compose_prompt_with_tm_hints(None, "参考翻译记忆：\n1. B -> 乙").unwrap();
+        assert!(tm_a.starts_with(static_default_head));
+        assert!(tm_b.starts_with(static_default_head));
+        assert!(tm_a.ends_with("\n\n{text}"));
+
+        // Custom template + dynamic glossary hints keeps static prefix at token 0
+        let custom = "请专业翻译以下内容为{target_language}：\n\n{text}";
+        let inst_a = build_instruction("Hello ⟦BFTL1⟧", "简体中文", Some(custom), "⟦BFTL1⟧=Rust", false);
+        let inst_b = build_instruction("World ⟦BFTL1⟧", "简体中文", Some(custom), "⟦BFTL1⟧=Go", false);
+        let expected_prefix = "请专业翻译以下内容为简体中文：\n\n";
+        assert!(inst_a.starts_with(expected_prefix));
+        assert!(inst_b.starts_with(expected_prefix));
+        assert!(inst_a.find("⟦BFTL1⟧=Rust").unwrap() > expected_prefix.len() - 1);
+        assert!(inst_a.ends_with("Hello ⟦BFTL1⟧"));
     }
 }

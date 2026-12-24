@@ -10,9 +10,11 @@ use crate::core::backend::{
 };
 use crate::core::cloud::read_line_bounded;
 use crate::core::llama_runtime::{
-    launch_with_fallback, DirectHttpPool, LlamaLaunchSpec, ManagedLlamaProcess,
+    launch_with_fallback, shared_local_http_client, LlamaLaunchSpec, ManagedLlamaProcess,
 };
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
+use serde::de::{Deserialize, Deserializer, IgnoredAny, MapAccess, Visitor};
+use std::borrow::Cow;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,13 +165,11 @@ impl LlamaCppBackend {
         &self.stop_markers
     }
 
-    fn post_local(
+    fn post_local_json(
         &self,
         path: &str,
         payload: &serde_json::Value,
-        stream: bool,
         cancel: Option<&AtomicBool>,
-        on_partial: Option<&mut dyn FnMut(&str)>,
     ) -> Result<serde_json::Value, TranslationError> {
         check_cancelled(cancel)?;
         let url = ParsedUrl {
@@ -177,6 +177,46 @@ impl LlamaCppBackend {
             host: self.host.clone(),
             port: self.port,
             path: path.to_string(),
+        };
+        let mut headers = vec![
+            ("Content-Type", "application/json".to_string()),
+            ("Accept", "application/json".to_string()),
+        ];
+        if let Some(ref key) = self.api_key {
+            headers.push(("Authorization", format!("Bearer {key}")));
+        }
+        let body = serde_json::to_vec(payload).unwrap();
+        let mut resp = self
+            .client
+            .post_stream(&url, &headers, &body, self.timeout_ms, cancel)
+            .map_err(map_local_http_error)?;
+        check_cancelled(cancel)?;
+        match resp.status {
+            503 => return Err(TranslationError::Other("本地模型正在加载或忙碌，请稍后再试。".into())),
+            401 | 403 => return Err(TranslationError::Other("本地模型服务验证失败。请重新启动软件。".into())),
+            200 => {}
+            s => return Err(TranslationError::Other(format!("本地模型请求失败（HTTP {s}）。请重试。"))),
+        }
+        let raw = resp
+            .read_bounded(MAX_RESPONSE_BYTES, cancel)
+            .map_err(map_local_http_error)?;
+        check_cancelled(cancel)?;
+        parse_local_json(&raw)
+    }
+
+    fn post_completion(
+        &self,
+        payload: &serde_json::Value,
+        stream: bool,
+        cancel: Option<&AtomicBool>,
+        on_partial: Option<&mut dyn FnMut(&str)>,
+    ) -> Result<LocalCompletionResult, TranslationError> {
+        check_cancelled(cancel)?;
+        let url = ParsedUrl {
+            https: false,
+            host: self.host.clone(),
+            port: self.port,
+            path: "/completion".to_string(),
         };
         let mut headers = vec![
             ("Content-Type", "application/json".to_string()),
@@ -189,6 +229,9 @@ impl LlamaCppBackend {
                 },
             ),
         ];
+        if stream {
+            headers.push(("Accept-Encoding", "identity".to_string()));
+        }
         if let Some(ref key) = self.api_key {
             headers.push(("Authorization", format!("Bearer {key}")));
         }
@@ -212,7 +255,21 @@ impl LlamaCppBackend {
             .read_bounded(MAX_RESPONSE_BYTES, cancel)
             .map_err(map_local_http_error)?;
         check_cancelled(cancel)?;
-        parse_local_json(&raw)
+        let data = parse_local_json(&raw)?;
+        let truncated = data.get("truncated").and_then(|v| v.as_bool()) == Some(true);
+        let stop_type_limit = data.get("stop_type").and_then(|v| v.as_str()) == Some("limit");
+        let content = data
+            .get("content")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                TranslationError::Content("本地模型返回了无效的译文。请重试。".into())
+            })?
+            .to_string();
+        Ok(LocalCompletionResult {
+            content,
+            truncated,
+            stop_type_limit,
+        })
     }
 
     fn tokenize(
@@ -224,16 +281,14 @@ impl LlamaCppBackend {
         if content.is_empty() {
             return Ok(Vec::new());
         }
-        let data = self.post_local(
+        let data = self.post_local_json(
             "/tokenize",
             &serde_json::json!({
                 "content": content,
                 "add_special": false,
                 "parse_special": parse_special,
             }),
-            false,
             cancel,
-            None,
         )?;
         let arr = data
             .get("tokens")
@@ -256,15 +311,13 @@ impl LlamaCppBackend {
             return Ok(pair);
         }
         let data = self
-            .post_local(
+            .post_local_json(
                 "/apply-template",
                 &serde_json::json!({
                     "messages": [{"role": "user", "content": TEMPLATE_BOUNDARY}],
                     "chat_template_kwargs": {"enable_thinking": false},
                 }),
-                false,
                 cancel,
-                None,
             )
             .map_err(|e| match e {
                 TranslationError::Cancelled => e,
@@ -315,8 +368,7 @@ impl TranslationEngine for LlamaCppBackend {
 
         let stream = cancel.is_some() || on_partial.is_some();
         let n_predict = 2048usize.min(tokens.len() * 2 + 128);
-        let completion = self.post_local(
-            "/completion",
+        let completion = self.post_completion(
             &serde_json::json!({
                 "prompt": prompt_tokens,
                 "n_predict": n_predict,
@@ -326,22 +378,76 @@ impl TranslationEngine for LlamaCppBackend {
                 "min_p": 0.0,
                 "repeat_penalty": 1.05,
                 "stop": self.stop_markers,
+                "cache_prompt": true,
+                "id_slot": 0,
                 "stream": stream,
             }),
             stream,
             cancel,
             on_partial,
         )?;
-        if completion.get("truncated").and_then(|v| v.as_bool()) == Some(true)
-            || completion.get("stop_type").and_then(|v| v.as_str()) == Some("limit")
-        {
+        if completion.truncated || completion.stop_type_limit {
             return Err(TranslationError::Limit("译文超出单次长度，请缩短选区后再试。".into()));
         }
-        let content = completion
-            .get("content")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| TranslationError::Content("本地模型返回了无效的译文。请重试。".into()))?;
-        clean_translation_text(content)
+        clean_translation_text(&completion.content)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LocalCompletionResult {
+    content: String,
+    truncated: bool,
+    stop_type_limit: bool,
+}
+
+#[derive(Default)]
+struct LocalSseChunk<'a> {
+    content: Option<Cow<'a, str>>,
+    invalid_content: bool,
+    stop: bool,
+    truncated: bool,
+    stop_type_limit: bool,
+    has_error: bool,
+}
+
+impl<'de> Deserialize<'de> for LocalSseChunk<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct LocalSseVisitor;
+        impl<'de> Visitor<'de> for LocalSseVisitor {
+            type Value = LocalSseChunk<'de>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("llama-server SSE JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = LocalSseChunk::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "content" => match map.next_value::<Option<Cow<'de, str>>>() {
+                            Ok(v) => out.content = v,
+                            Err(_) => out.invalid_content = true,
+                        },
+                        "stop" => out.stop = map.next_value::<Option<bool>>()?.unwrap_or(false),
+                        "truncated" => {
+                            out.truncated = map.next_value::<Option<bool>>()?.unwrap_or(false);
+                        }
+                        "stop_type" => {
+                            out.stop_type_limit = map
+                                .next_value::<Option<Cow<'de, str>>>()?
+                                .is_some_and(|s| s.as_ref() == "limit");
+                        }
+                        "error" => {
+                            let _: IgnoredAny = map.next_value()?;
+                            out.has_error = true;
+                        }
+                        _ => {
+                            let _: IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(LocalSseVisitor)
     }
 }
 
@@ -358,11 +464,11 @@ fn read_completion_stream<R: BufRead>(
     reader: &mut R,
     cancel: Option<&AtomicBool>,
     on_partial: Option<&mut dyn FnMut(&str)>,
-) -> Result<serde_json::Value, TranslationError> {
+) -> Result<LocalCompletionResult, TranslationError> {
     let mut accumulated = String::new();
     let mut throttler = PartialThrottler::new(on_partial);
     let mut remaining_wire = MAX_LOCAL_STREAM_WIRE_BYTES;
-    let mut line_buf = Vec::new();
+    let mut line_buf = Vec::with_capacity(512);
 
     loop {
         check_cancelled(cancel)?;
@@ -379,32 +485,29 @@ fn read_completion_stream<R: BufRead>(
             continue;
         };
         let trimmed = trim_ascii_bytes(rest);
-        let mut event = parse_local_json(trimmed)?;
-        let Some(obj) = event.as_object_mut() else {
-            return Err(TranslationError::Other("本地模型返回了无效的响应。请重试。".into()));
-        };
-        if obj.contains_key("error") {
+        let event: LocalSseChunk<'_> = serde_json::from_slice(trimmed)
+            .map_err(|_| TranslationError::Other("本地模型返回了无效的响应。请重试。".into()))?;
+        if event.has_error || event.invalid_content {
             return Err(TranslationError::Other("本地模型返回了无效的响应。请重试。".into()));
         }
-        let content = match obj.get("content") {
-            None => "",
-            Some(v) => v.as_str().ok_or_else(|| {
-                TranslationError::Other("本地模型返回了无效的响应。请重试。".into())
-            })?,
-        };
-        if !content.is_empty() {
-            if accumulated.len().saturating_add(content.len()) > MAX_RESPONSE_BYTES {
-                return Err(TranslationError::Other(
-                    "本地模型响应过长，请选择较短的文字后重试。".into(),
-                ));
+        if let Some(content) = event.content.as_deref() {
+            if !content.is_empty() {
+                if accumulated.len().saturating_add(content.len()) > MAX_RESPONSE_BYTES {
+                    return Err(TranslationError::Other(
+                        "本地模型响应过长，请选择较短的文字后重试。".into(),
+                    ));
+                }
+                accumulated.push_str(content);
+                throttler.push(&accumulated, false);
             }
-            accumulated.push_str(content);
-            throttler.push(&accumulated, false);
         }
-        if obj.get("stop").and_then(|v| v.as_bool()) == Some(true) {
+        if event.stop {
             throttler.push(&accumulated, true);
-            obj.insert("content".into(), serde_json::Value::String(accumulated));
-            return Ok(event);
+            return Ok(LocalCompletionResult {
+                content: accumulated,
+                truncated: event.truncated,
+                stop_type_limit: event.stop_type_limit,
+            });
         }
     }
     check_cancelled(cancel)?;
@@ -460,7 +563,6 @@ pub struct LocalEngine {
     config: Mutex<(PathBuf, String)>, // (model_path, preference)
     service: Mutex<Option<ActiveService>>,
     op_lock: Mutex<()>,
-    http_pool: DirectHttpPool,
 }
 
 impl LocalEngine {
@@ -473,7 +575,6 @@ impl LocalEngine {
             config: Mutex::new((bundled, "auto".into())),
             service: Mutex::new(None),
             op_lock: Mutex::new(()),
-            http_pool: DirectHttpPool::new(),
         }
     }
 
@@ -595,7 +696,7 @@ impl LocalEngine {
         }
         self.stop_locked();
         let size = Self::validate_model(&model)?;
-        let http_client = self.http_pool.get().map_err(TranslationError::Other)?;
+        let http_client = shared_local_http_client().map_err(TranslationError::Other)?;
         let exit_prefix = format!(
             "模型启动失败（{}，",
             model.file_name().unwrap_or_default().to_string_lossy()
@@ -865,6 +966,91 @@ mod tests {
         assert!(wire.len() > MAX_RESPONSE_BYTES);
         let mut cur = Cursor::new(wire);
         let res = read_completion_stream(&mut cur, None, None).unwrap();
-        assert_eq!(res["content"].as_str().unwrap().len(), 4000);
+        assert_eq!(res.content.len(), 4000);
+        assert!(!res.truncated && !res.stop_type_limit);
+    }
+
+    #[test]
+    fn typed_local_sse_visitor_handles_escapes_limits_and_errors() {
+        // 1. Escaped UTF-8/quotes + ignored heavy metadata + stop_type == "limit"
+        let sse = concat!(
+            "data: {\"content\":\"你好\\n\",\"stop\":false,\"timings\":{\"prompt_ms\":12.3}}\n\n",
+            "data: {\"content\":\"\\\"世界\\\"\",\"stop\":true,\"truncated\":true,\"stop_type\":\"limit\"}\n\n"
+        );
+        let mut cur = Cursor::new(sse.as_bytes());
+        let mut partials = Vec::new();
+        let res = read_completion_stream(&mut cur, None, Some(&mut |p| partials.push(p.to_string())))
+            .unwrap();
+        assert_eq!(res.content, "你好\n\"世界\"");
+        assert!(res.truncated);
+        assert!(res.stop_type_limit);
+        assert_eq!(partials.last().map(String::as_str), Some("你好\n\"世界\""));
+
+        // 2. Inline error payload fails cleanly
+        let err_sse = b"data: {\"error\":{\"message\":\"oom\"}}\n\n";
+        let mut cur_err = Cursor::new(err_sse.as_slice());
+        assert!(read_completion_stream(&mut cur_err, None, None).is_err());
+
+        // 3. Non-object JSON fails cleanly
+        let bad_sse = b"data: [1,2,3]\n\n";
+        let mut cur_bad = Cursor::new(bad_sse.as_slice());
+        assert!(read_completion_stream(&mut cur_bad, None, None).is_err());
+
+        // 4. Verify `/completion` sends `cache_prompt: true` and `id_slot: 0`
+        use std::io::{BufReader, Read as _, Write as _};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_payload = Arc::new(Mutex::new(serde_json::Value::Null));
+        let seen_bg = Arc::clone(&seen_payload);
+        let srv = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut cl = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            cl = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                reader.read_exact(&mut body).unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if idx == 0 {
+                    // /tokenize
+                    let resp = br#"{"tokens":[1,2,3]}"#;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp.len()
+                    );
+                    conn.write_all(hdr.as_bytes()).unwrap();
+                    conn.write_all(resp).unwrap();
+                } else {
+                    // /completion
+                    *seen_bg.lock().unwrap() = json;
+                    let resp = r#"{"content":"本地缓存译文","stop":true,"truncated":false}"#.as_bytes();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp.len()
+                    );
+                    conn.write_all(hdr.as_bytes()).unwrap();
+                    conn.write_all(resp).unwrap();
+                }
+                conn.flush().unwrap();
+            }
+        });
+        let backend = LlamaCppBackend::new(&format!("http://127.0.0.1:{port}"), None, true, 10).unwrap();
+        let out = backend.complete_instruction("Translate: hi", 0.0, None, None).unwrap();
+        assert_eq!(out, "本地缓存译文");
+        let _ = srv.join();
+        let payload = seen_payload.lock().unwrap();
+        assert_eq!(payload["cache_prompt"], serde_json::json!(true));
+        assert_eq!(payload["id_slot"], serde_json::json!(0));
     }
 }
