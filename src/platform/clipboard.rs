@@ -3,22 +3,26 @@
 
 use crate::core::backend::{unescape_xml_text, MAX_DOCUMENT_CHARS};
 use crate::core::rich_text::{char_range_to_bytes, InlineStyle, RichText, StyleSpan};
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{
-    GetLastError, GlobalFree, SetLastError, HANDLE, HGLOBAL, HWND, WIN32_ERROR,
+    GetLastError, GlobalFree, SetLastError, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WIN32_ERROR,
+    WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     CopyEnhMetaFileW, DeleteEnhMetaFile, DeleteMetaFile, DeleteObject, HENHMETAFILE, HGDIOBJ,
     HMETAFILE,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
+    GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener, SetClipboardData,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
@@ -35,17 +39,27 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetWindowThreadProcessId, MsgWaitForMultipleObjects, PeekMessageW, RegisterClassExW,
+    HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
+    WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSEXW,
+};
 
+const CF_TEXT: u32 = 1;
 const CF_BITMAP: u32 = 2;
 const CF_METAFILEPICT: u32 = 3;
+const CF_OEMTEXT: u32 = 7;
 const CF_DIB: u32 = 8;
 const CF_PALETTE: u32 = 9;
 const CF_UNICODETEXT: u32 = 13;
 const CF_ENHMETAFILE: u32 = 14;
+const CF_LOCALE: u32 = 16;
 const CF_DIBV5: u32 = 17;
 const CF_OWNERDISPLAY: u32 = 0x0080;
 const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SILENT_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ENCODED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_DIM: i32 = 8192;
 const BI_RGB_U32: u32 = 0;
 const BI_BITFIELDS_U32: u32 = 3;
@@ -53,9 +67,13 @@ const BI_ALPHABITFIELDS_U32: u32 = 6;
 
 static CF_HTML_ID: OnceLock<u32> = OnceLock::new();
 static CF_PNG_ID: OnceLock<u32> = OnceLock::new();
+static CF_IMAGE_PNG_ID: OnceLock<u32> = OnceLock::new();
+static CF_JFIF_ID: OnceLock<u32> = OnceLock::new();
+static CF_IMAGE_JPEG_ID: OnceLock<u32> = OnceLock::new();
 static CF_EXCLUDE_MONITOR_ID: OnceLock<u32> = OnceLock::new();
 static CF_CAN_INCLUDE_HISTORY_ID: OnceLock<u32> = OnceLock::new();
 static CF_CAN_UPLOAD_CLOUD_ID: OnceLock<u32> = OnceLock::new();
+static HELPER_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 
 fn cf_html() -> u32 {
     *CF_HTML_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("HTML Format")) })
@@ -63,6 +81,18 @@ fn cf_html() -> u32 {
 
 fn cf_png() -> u32 {
     *CF_PNG_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("PNG")) })
+}
+
+fn cf_image_png() -> u32 {
+    *CF_IMAGE_PNG_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("image/png")) })
+}
+
+fn cf_jfif() -> u32 {
+    *CF_JFIF_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("JFIF")) })
+}
+
+fn cf_image_jpeg() -> u32 {
+    *CF_IMAGE_JPEG_ID.get_or_init(|| unsafe { RegisterClipboardFormatW(w!("image/jpeg")) })
 }
 
 fn cf_exclude_monitor() -> u32 {
@@ -462,15 +492,267 @@ fn align_html_spans(parts: &[(String, InlineStyle)], plain_text: &str) -> Vec<St
 }
 
 // ---------------------------------------------------------------------------
+// Thread-local HWND_MESSAGE Clipboard Helper (WM_CLIPBOARDUPDATE + WM_RENDERFORMAT)
+// ---------------------------------------------------------------------------
+
+struct ClipboardHelperWindow {
+    hwnd: HWND,
+}
+
+impl Drop for ClipboardHelperWindow {
+    fn drop(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CLIPBOARD_HELPER_WINDOW: RefCell<Option<ClipboardHelperWindow>> = const { RefCell::new(None) };
+    static CLIPBOARD_UPDATED: Cell<bool> = const { Cell::new(false) };
+    static RENDER_CONSUMED: Cell<bool> = const { Cell::new(false) };
+    static PENDING_RENDER_UTF16: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn clipboard_helper_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CLIPBOARDUPDATE => {
+            CLIPBOARD_UPDATED.with(|flag| flag.set(true));
+            LRESULT(0)
+        }
+        WM_RENDERFORMAT => {
+            if wparam.0 as u32 == CF_UNICODETEXT {
+                PENDING_RENDER_UTF16.with(|slot| {
+                    if let Ok(guard) = slot.try_borrow() {
+                        if let Some(ref bytes) = *guard {
+                            if let Ok(h) = alloc_global(bytes) {
+                                if SetClipboardData(CF_UNICODETEXT, HANDLE(h.0)).is_err() {
+                                    let _ = GlobalFree(h);
+                                }
+                            }
+                        }
+                    }
+                });
+                RENDER_CONSUMED.with(|flag| flag.set(true));
+            }
+            LRESULT(0)
+        }
+        WM_RENDERALLFORMATS => {
+            let rendered_bytes = PENDING_RENDER_UTF16.with(|slot| {
+                slot.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().cloned())
+            });
+            if let Some(bytes) = rendered_bytes {
+                if OpenClipboard(hwnd).is_ok() {
+                    if let Ok(h) = alloc_global(&bytes) {
+                        if SetClipboardData(CF_UNICODETEXT, HANDLE(h.0)).is_err() {
+                            let _ = GlobalFree(h);
+                        }
+                    }
+                    let _ = CloseClipboard();
+                }
+                RENDER_CONSUMED.with(|flag| flag.set(true));
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_clipboard_helper_hwnd() -> HWND {
+    CLIPBOARD_HELPER_WINDOW.with(|cell| {
+        if let Ok(guard) = cell.try_borrow() {
+            if let Some(ref win) = *guard {
+                if !win.hwnd.0.is_null() {
+                    return win.hwnd;
+                }
+            }
+        }
+        let class_name = w!("BluefeatherClipboardHelper");
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let _ = HELPER_CLASS_REGISTERED.get_or_init(|| unsafe {
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(clipboard_helper_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassExW(&wc) != 0
+        });
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        if !hwnd.0.is_null() {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                *guard = Some(ClipboardHelperWindow { hwnd });
+            }
+        }
+        hwnd
+    })
+}
+
+/// Resolve a valid non-NULL Win32 owner HWND for `OpenClipboard` (using the thread-local
+/// `HWND_MESSAGE` helper window whenever callers pass `HWND::default()`).
+fn resolve_clipboard_owner(owner_hwnd: HWND) -> HWND {
+    if !owner_hwnd.0.is_null() {
+        owner_hwnd
+    } else {
+        ensure_clipboard_helper_hwnd()
+    }
+}
+
+struct ClipboardListenerGuard {
+    hwnd: HWND,
+    registered: bool,
+}
+
+impl ClipboardListenerGuard {
+    fn register(hwnd: HWND) -> Self {
+        CLIPBOARD_UPDATED.with(|f| f.set(false));
+        let registered = !hwnd.0.is_null()
+            && unsafe { AddClipboardFormatListener(hwnd) }.is_ok();
+        Self { hwnd, registered }
+    }
+}
+
+impl Drop for ClipboardListenerGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            unsafe {
+                let _ = RemoveClipboardFormatListener(self.hwnd);
+            }
+        }
+    }
+}
+
+struct DelayedRenderGuard;
+
+impl DelayedRenderGuard {
+    fn arm(utf16_bytes: Vec<u8>) -> Self {
+        RENDER_CONSUMED.with(|f| f.set(false));
+        PENDING_RENDER_UTF16.with(|slot| {
+            if let Ok(mut g) = slot.try_borrow_mut() {
+                *g = Some(utf16_bytes);
+            }
+        });
+        Self
+    }
+}
+
+impl Drop for DelayedRenderGuard {
+    fn drop(&mut self) {
+        PENDING_RENDER_UTF16.with(|slot| {
+            if let Ok(mut g) = slot.try_borrow_mut() {
+                *g = None;
+            }
+        });
+    }
+}
+
+/// Wait on the Win32 message queue up to `timeout_ms` and dispatch any queued messages for
+/// the thread-local helper window (`WM_CLIPBOARDUPDATE` / `WM_RENDERFORMAT`).
+fn wait_and_pump_helper_messages(helper_hwnd: HWND, timeout_ms: u32) {
+    unsafe {
+        let mut msg = MSG::default();
+        let mut pumped = false;
+        while PeekMessageW(&mut msg, helper_hwnd, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+            pumped = true;
+        }
+        if pumped || timeout_ms == 0 {
+            return;
+        }
+        let _ = MsgWaitForMultipleObjects(None, false, timeout_ms, QS_ALLINPUT);
+        while PeekMessageW(&mut msg, helper_hwnd, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Returns `true` when `fmt` is an OS auto-synthesized clipboard format that Windows
+/// transparently regenerates on paste from a higher-fidelity canonical format already
+/// present in `available_formats` (avoiding 3x ~100MB 4K DIB/BITMAP duplication).
+pub fn should_skip_synthesized_clipboard_format(fmt: u32, available_formats: &[u32]) -> bool {
+    let has_unicode = available_formats.contains(&CF_UNICODETEXT);
+    let has_dibv5 = available_formats.contains(&CF_DIBV5);
+    let has_dib = available_formats.contains(&CF_DIB);
+    match fmt {
+        CF_TEXT | CF_OEMTEXT | CF_LOCALE => has_unicode,
+        CF_DIB => has_dibv5,
+        CF_BITMAP | CF_PALETTE => has_dibv5 || has_dib,
+        _ => false,
+    }
+}
+
+/// Returns `true` when a registered clipboard format name belongs to heavy delayed-render
+/// Office / OLE formats (Excel, Word, PowerShell/Photoshop OLE objects) where calling
+/// `GetClipboardData` during silent hover capture could stall the source app for >500ms.
+pub fn is_heavy_ole_format_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "embed source"
+            | "embedded object"
+            | "object descriptor"
+            | "link source"
+            | "link source descriptor"
+            | "biff12"
+            | "biff8"
+            | "xml spreadsheet"
+            | "ole private data"
+    )
+}
+
+fn clipboard_format_name(fmt: u32) -> Option<String> {
+    if fmt < 0xC000 {
+        return None;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClipboardFormatNameW(fmt, &mut buf) };
+    if len <= 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+// ---------------------------------------------------------------------------
 // Win32 Clipboard Read / Write & Backup / Restore
 // ---------------------------------------------------------------------------
 
 fn open_clipboard_retry(hwnd: HWND) -> Result<(), String> {
-    for _ in 0..10 {
-        if unsafe { OpenClipboard(hwnd) }.is_ok() {
+    let effective = resolve_clipboard_owner(hwnd);
+    for attempt in 0..10 {
+        if unsafe { OpenClipboard(effective) }.is_ok() {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(12));
+        if attempt < 2 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_millis(if attempt < 5 { 4 } else { 10 }));
+        }
     }
     Err("剪贴板正被其他程序占用，请重试。".into())
 }
@@ -580,7 +862,12 @@ fn free_duplicate(fmt: u32, handle: HANDLE) {
 }
 
 fn backup_clipboard() -> Result<HashMap<u32, HANDLE>, String> {
-    let mut duplicates = HashMap::new();
+    backup_clipboard_internal(false)
+}
+
+fn backup_clipboard_internal(silent_guard: bool) -> Result<HashMap<u32, HANDLE>, String> {
+    // Pass 1: enumerate format IDs only (zero delayed rendering triggered).
+    let mut formats = Vec::new();
     let mut fmt = 0u32;
     loop {
         unsafe {
@@ -588,18 +875,36 @@ fn backup_clipboard() -> Result<HashMap<u32, HANDLE>, String> {
             fmt = EnumClipboardFormats(fmt);
             if fmt == 0 {
                 if GetLastError().0 != 0 {
-                    for (f, h) in duplicates {
-                        free_duplicate(f, h);
-                    }
                     return Err("无法读取原剪贴板内容，请再试一次。".into());
                 }
                 break;
             }
-            // Skip owner-display, private app formats, and transient history-exclusion markers
-            // individually instead of aborting the whole capture.
+            formats.push(fmt);
+        }
+    }
+
+    // In silent hover fallback mode, abort cleanly if heavy delayed-render OLE formats
+    // (e.g. Excel workbooks / embedded OLE objects) are on the clipboard so we never stall them.
+    if silent_guard {
+        for &f in &formats {
+            if let Some(name) = clipboard_format_name(f) {
+                if is_heavy_ole_format_name(&name) {
+                    return Err("剪贴板包含重型 OLE 对象，跳过静默复制。".into());
+                }
+            }
+        }
+    }
+
+    let mut duplicates = HashMap::new();
+    let mut total_silent_bytes: usize = 0;
+    for &fmt in &formats {
+        unsafe {
+            // Skip owner-display, private app formats, transient history-exclusion markers,
+            // and OS auto-synthesized formats (Windows regenerates them on paste).
             if fmt == CF_OWNERDISPLAY
                 || (0x0200..=0x03FF).contains(&fmt)
                 || is_exclusion_marker_format(fmt)
+                || should_skip_synthesized_clipboard_format(fmt, &formats)
             {
                 continue;
             }
@@ -613,6 +918,21 @@ fn backup_clipboard() -> Result<HashMap<u32, HANDLE>, String> {
                 continue;
             }
             let kind = display_format_kind(fmt);
+            if silent_guard
+                && !matches!(
+                    kind,
+                    CF_BITMAP | CF_PALETTE | CF_ENHMETAFILE | CF_METAFILEPICT
+                )
+            {
+                let sz = GlobalSize(HGLOBAL(data.0));
+                total_silent_bytes = total_silent_bytes.saturating_add(sz);
+                if sz > MAX_SILENT_BACKUP_BYTES || total_silent_bytes > MAX_SILENT_BACKUP_BYTES {
+                    for (f, h) in duplicates {
+                        free_duplicate(f, h);
+                    }
+                    return Err("剪贴板内容超过 16MB，跳过静默复制。".into());
+                }
+            }
             let dup = if kind == CF_ENHMETAFILE {
                 let h = CopyEnhMetaFileW(HENHMETAFILE(data.0), None);
                 HANDLE(h.0)
@@ -797,13 +1117,17 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
         );
     }
 
-    open_clipboard_retry(owner_hwnd)?;
+    let effective_owner = resolve_clipboard_owner(owner_hwnd);
+    open_clipboard_retry(effective_owner)?;
     let backup = backup_clipboard();
     unsafe {
         let _ = CloseClipboard();
     }
     let duplicates = backup?;
     let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+    let helper_hwnd = ensure_clipboard_helper_hwnd();
+    let listener = ClipboardListenerGuard::register(helper_hwnd);
 
     let events = [
         key_input(VK_CONTROL, false),
@@ -819,6 +1143,7 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
                 SendInput(&rel, std::mem::size_of::<INPUT>() as i32);
             }
         }
+        drop(listener);
         for (f, h) in duplicates {
             free_duplicate(f, h);
         }
@@ -831,17 +1156,18 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
     let mut last_seq_checked = seq_before;
 
     while Instant::now() < deadline {
+        let updated_evt = CLIPBOARD_UPDATED.with(|f| f.replace(false));
         let now_seq = unsafe { GetClipboardSequenceNumber() };
-        if now_seq != seq_before {
+        if updated_evt || now_seq != seq_before {
             seq_after = now_seq;
             // Wait for CF_UNICODETEXT to actually be populated rather than breaking right after
             // an app's EmptyClipboard() call bumps the sequence number.
             let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() };
-            if has_text && now_seq != last_seq_checked {
+            if has_text && (updated_evt || now_seq != last_seq_checked) {
                 let clip_owner_pid =
                     window_pid(unsafe { GetClipboardOwner().unwrap_or_default() });
                 if clip_owner_pid != std::process::id()
-                    && open_clipboard_retry(owner_hwnd).is_ok()
+                    && open_clipboard_retry(effective_owner).is_ok()
                 {
                     copied = read_clipboard_rich();
                     seq_after = unsafe { GetClipboardSequenceNumber() };
@@ -855,12 +1181,23 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(12));
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        if rem_ms == 0 {
+            break;
+        }
+        if listener.registered {
+            wait_and_pump_helper_messages(helper_hwnd, rem_ms.min(50));
+        } else {
+            std::thread::sleep(Duration::from_millis(rem_ms.min(10) as u64));
+        }
     }
+    drop(listener);
 
     // Restore original clipboard if no third-party modified it afterwards
     if unsafe { GetClipboardSequenceNumber() } == seq_after && seq_after != seq_before {
-        if open_clipboard_retry(owner_hwnd).is_ok() {
+        if open_clipboard_retry(effective_owner).is_ok() {
             restore_clipboard(duplicates);
             unsafe {
                 let _ = CloseClipboard();
@@ -883,8 +1220,9 @@ pub fn capture_foreground_selection_with_hwnd(owner_hwnd: HWND) -> Result<(RichT
 
 /// Non-intrusive silent clipboard fallback for mouse selection hover when UIA returns empty.
 /// Immediately aborts if any modifier key is currently pressed, if the foreground window changed
-/// away from `expected_hwnd`, or if the foreground process is a terminal emulator. Always backs up
-/// and restores the user's prior clipboard with `Win+V` / Cloud Clipboard exclusion markers.
+/// away from `expected_hwnd`, if heavy OLE / >16MB formats are present on the clipboard, or if
+/// the foreground process is a terminal emulator. Always backs up and restores the user's prior
+/// clipboard with `Win+V` / Cloud Clipboard exclusion markers using kernel `WM_CLIPBOARDUPDATE`.
 pub fn capture_foreground_selection_silent(
     owner_hwnd: HWND,
     expected_hwnd: HWND,
@@ -905,10 +1243,11 @@ pub fn capture_foreground_selection_silent(
         return None;
     }
 
-    if open_clipboard_retry(owner_hwnd).is_err() {
+    let effective_owner = resolve_clipboard_owner(owner_hwnd);
+    if open_clipboard_retry(effective_owner).is_err() {
         return None;
     }
-    let backup = backup_clipboard();
+    let backup = backup_clipboard_internal(true);
     unsafe {
         let _ = CloseClipboard();
     }
@@ -925,6 +1264,9 @@ pub fn capture_foreground_selection_silent(
     }
 
     let seq_before = unsafe { GetClipboardSequenceNumber() };
+    let helper_hwnd = ensure_clipboard_helper_hwnd();
+    let listener = ClipboardListenerGuard::register(helper_hwnd);
+
     let events = [
         key_input(VK_CONTROL, false),
         key_input(VIRTUAL_KEY(b'C' as u16), false),
@@ -939,6 +1281,7 @@ pub fn capture_foreground_selection_silent(
                 SendInput(&rel, std::mem::size_of::<INPUT>() as i32);
             }
         }
+        drop(listener);
         for (f, h) in duplicates {
             free_duplicate(f, h);
         }
@@ -954,15 +1297,16 @@ pub fn capture_foreground_selection_silent(
         if unsafe { GetForegroundWindow() } != target {
             break;
         }
+        let updated_evt = CLIPBOARD_UPDATED.with(|f| f.replace(false));
         let now_seq = unsafe { GetClipboardSequenceNumber() };
-        if now_seq != seq_before {
+        if updated_evt || now_seq != seq_before {
             seq_after = now_seq;
             let has_text = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() };
-            if has_text && now_seq != last_seq_checked {
+            if has_text && (updated_evt || now_seq != last_seq_checked) {
                 let clip_owner_pid =
                     window_pid(unsafe { GetClipboardOwner().unwrap_or_default() });
                 if clip_owner_pid != std::process::id()
-                    && open_clipboard_retry(owner_hwnd).is_ok()
+                    && open_clipboard_retry(effective_owner).is_ok()
                 {
                     copied = read_clipboard_rich();
                     seq_after = unsafe { GetClipboardSequenceNumber() };
@@ -976,12 +1320,23 @@ pub fn capture_foreground_selection_silent(
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        if rem_ms == 0 {
+            break;
+        }
+        if listener.registered {
+            wait_and_pump_helper_messages(helper_hwnd, rem_ms.min(25));
+        } else {
+            std::thread::sleep(Duration::from_millis(rem_ms.min(8) as u64));
+        }
     }
+    drop(listener);
 
     // Always restore original clipboard with Win+V exclusion markers if unchanged afterwards.
     if unsafe { GetClipboardSequenceNumber() } == seq_after && seq_after != seq_before {
-        if open_clipboard_retry(owner_hwnd).is_ok() {
+        if open_clipboard_retry(effective_owner).is_ok() {
             restore_clipboard(duplicates);
             unsafe {
                 let _ = CloseClipboard();
@@ -1004,8 +1359,9 @@ pub fn capture_foreground_selection_silent(
     }
 }
 
-/// Replace the active selection in `expected_hwnd` by temporarily placing `replacement`
-/// onto the clipboard, sending Ctrl+V via `SendInput`, and restoring the prior clipboard.
+/// Replace the active selection in `expected_hwnd` by placing delayed-rendered `CF_UNICODETEXT`
+/// onto the clipboard, sending Ctrl+V via `SendInput`, awaiting `WM_RENDERFORMAT` so we know
+/// the target app actually consumed the paste, and restoring the prior clipboard immediately.
 pub fn paste_replacement_to_foreground(
     owner_hwnd: HWND,
     expected_hwnd: HWND,
@@ -1021,19 +1377,67 @@ pub fn paste_replacement_to_foreground(
         return Err("焦点窗口已切换，已将译文写入剪贴板供手动粘贴。".into());
     }
 
-    open_clipboard_retry(owner_hwnd)?;
+    let helper_hwnd = ensure_clipboard_helper_hwnd();
+    let effective_owner = if !helper_hwnd.0.is_null() {
+        helper_hwnd
+    } else {
+        resolve_clipboard_owner(owner_hwnd)
+    };
+
+    open_clipboard_retry(effective_owner)?;
     let backup = backup_clipboard();
     unsafe {
         let _ = CloseClipboard();
     }
     let duplicates = backup?;
 
-    if let Err(e) = copy_formatted_text_ephemeral(owner_hwnd, &RichText::plain(replacement)) {
-        for (f, h) in duplicates {
-            free_duplicate(f, h);
+    let mut wide: Vec<u16> = replacement
+        .replace("\r\n", "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .collect();
+    wide.push(0);
+    let utf16_bytes: Vec<u8> = wide
+        .iter()
+        .flat_map(|&u| u.to_le_bytes())
+        .collect();
+
+    let use_delayed = !helper_hwnd.0.is_null();
+    let _render_guard = if use_delayed {
+        let guard = DelayedRenderGuard::arm(utf16_bytes);
+        if let Err(e) = (|| -> Result<(), String> {
+            open_clipboard_retry(helper_hwnd)?;
+            let put_res = unsafe {
+                EmptyClipboard().map_err(|_| "无法清空剪贴板。".to_string())?;
+                // Delayed rendering: Windows sends WM_RENDERFORMAT to helper_hwnd the instant
+                // the target app calls GetClipboardData(CF_UNICODETEXT).
+                let _ = SetClipboardData(CF_UNICODETEXT, HANDLE::default());
+                set_clipboard_exclusion_markers();
+                Ok(())
+            };
+            unsafe {
+                let _ = CloseClipboard();
+            }
+            put_res
+        })() {
+            for (f, h) in duplicates {
+                free_duplicate(f, h);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+        Some(guard)
+    } else {
+        if let Err(e) =
+            copy_formatted_text_ephemeral(effective_owner, &RichText::plain(replacement))
+        {
+            for (f, h) in duplicates {
+                free_duplicate(f, h);
+            }
+            return Err(e);
+        }
+        None
+    };
+
     let seq_after_copy = unsafe { GetClipboardSequenceNumber() };
 
     let events = [
@@ -1050,17 +1454,41 @@ pub fn paste_replacement_to_foreground(
                 SendInput(&rel, std::mem::size_of::<INPUT>() as i32);
             }
         }
+        // Materialize concrete text on clipboard so the user can manually paste if SendInput failed.
+        let _ = copy_formatted_text(effective_owner, &RichText::plain(replacement));
         for (f, h) in duplicates {
             free_duplicate(f, h);
         }
         return Err("无法向当前窗口发送粘贴快捷键，译文已保存在剪贴板。".into());
     }
 
-    // Give target app time to read CF_UNICODETEXT before restoring prior clipboard
-    std::thread::sleep(Duration::from_millis(160));
+    if use_delayed {
+        // Wait for WM_RENDERFORMAT (usually 2-15ms) with a 350ms safety fallback for slow apps.
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < deadline {
+            if RENDER_CONSUMED.with(|f| f.get()) {
+                // Target app just received the rendered HGLOBAL; give it a brief moment to
+                // finish GlobalUnlock/CloseClipboard before restoring the user's prior clipboard.
+                std::thread::sleep(Duration::from_millis(8));
+                break;
+            }
+            if unsafe { GetClipboardSequenceNumber() } != seq_after_copy {
+                break;
+            }
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u32;
+            if rem_ms == 0 {
+                break;
+            }
+            wait_and_pump_helper_messages(helper_hwnd, rem_ms.min(25));
+        }
+    } else {
+        std::thread::sleep(Duration::from_millis(160));
+    }
 
     if unsafe { GetClipboardSequenceNumber() } == seq_after_copy {
-        if open_clipboard_retry(owner_hwnd).is_ok() {
+        if open_clipboard_retry(effective_owner).is_ok() {
             restore_clipboard(duplicates);
             unsafe {
                 let _ = CloseClipboard();
@@ -1373,6 +1801,72 @@ pub fn dib_bytes_to_bgra(dib: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
     Ok((width, height, bgra))
 }
 
+/// Read raw encoded `PNG` or `JFIF`/`image/jpeg` bytes directly from the Windows clipboard
+/// without decoding to 32-bit BGRA, enabling zero-decode `ImageInput::Encoded` passthrough
+/// for Vision-LLM and PaddleOCR-VL.
+///
+/// Returns `Ok(None)` when the clipboard holds no raw encoded PNG/JPEG format.
+pub fn read_clipboard_encoded_image(
+    owner_hwnd: HWND,
+) -> Result<Option<(Vec<u8>, &'static str)>, String> {
+    let candidates: [(u32, &'static str, &[u8]); 4] = [
+        (cf_png(), "image/png", &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        (
+            cf_image_png(),
+            "image/png",
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+        ),
+        (cf_jfif(), "image/jpeg", &[0xFF, 0xD8, 0xFF]),
+        (cf_image_jpeg(), "image/jpeg", &[0xFF, 0xD8, 0xFF]),
+    ];
+
+    let any_avail = candidates
+        .iter()
+        .any(|&(fmt, _, _)| fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt).is_ok() });
+    if !any_avail {
+        return Ok(None);
+    }
+
+    open_clipboard_retry(owner_hwnd)?;
+    let res = (|| -> Result<Option<(Vec<u8>, &'static str)>, String> {
+        for (fmt, mime, magic) in candidates {
+            if fmt == 0 || unsafe { IsClipboardFormatAvailable(fmt).is_err() } {
+                continue;
+            }
+            let Ok(handle) = (unsafe { GetClipboardData(fmt) }) else {
+                continue;
+            };
+            let hg = HGLOBAL(handle.0);
+            let size = unsafe { GlobalSize(hg) };
+            if size < magic.len() || size > MAX_ENCODED_IMAGE_BYTES {
+                continue;
+            }
+            let ptr = unsafe { GlobalLock(hg) };
+            if ptr.is_null() {
+                continue;
+            }
+            let bytes = unsafe {
+                let slice = std::slice::from_raw_parts(ptr as *const u8, size);
+                let out = if slice.starts_with(magic) {
+                    Some(slice.to_vec())
+                } else {
+                    None
+                };
+                let _ = GlobalUnlock(hg);
+                out
+            };
+            if let Some(raw) = bytes {
+                return Ok(Some((raw, mime)));
+            }
+        }
+        Ok(None)
+    })();
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    res
+}
+
 /// Read an image (`PNG`, `CF_DIBV5`, or `CF_DIB`) from the Windows clipboard and decode it
 /// into opaque top-down 32-bit BGRA `(width, height, Vec<u8>)` suitable for Vision-LLM and OCR.
 ///
@@ -1610,5 +2104,87 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn synthesized_clipboard_format_filter_skips_os_derived_formats_only_when_canonical_present() {
+        // When CF_UNICODETEXT is present, CF_TEXT / CF_OEMTEXT / CF_LOCALE are skipped
+        let text_formats = [CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT, CF_LOCALE, cf_html()];
+        assert!(!should_skip_synthesized_clipboard_format(
+            CF_UNICODETEXT,
+            &text_formats
+        ));
+        assert!(should_skip_synthesized_clipboard_format(
+            CF_TEXT,
+            &text_formats
+        ));
+        assert!(should_skip_synthesized_clipboard_format(
+            CF_OEMTEXT,
+            &text_formats
+        ));
+        assert!(should_skip_synthesized_clipboard_format(
+            CF_LOCALE,
+            &text_formats
+        ));
+        assert!(!should_skip_synthesized_clipboard_format(
+            cf_html(),
+            &text_formats
+        ));
+
+        // Without CF_UNICODETEXT, CF_TEXT is preserved
+        let ansi_only = [CF_TEXT, CF_LOCALE];
+        assert!(!should_skip_synthesized_clipboard_format(CF_TEXT, &ansi_only));
+        assert!(!should_skip_synthesized_clipboard_format(
+            CF_LOCALE, &ansi_only
+        ));
+
+        // When CF_DIBV5 is present, CF_DIB / CF_BITMAP / CF_PALETTE are skipped (saves ~66MB on 4K)
+        let img_v5 = [CF_DIBV5, CF_DIB, CF_BITMAP, CF_PALETTE, cf_png()];
+        assert!(!should_skip_synthesized_clipboard_format(CF_DIBV5, &img_v5));
+        assert!(should_skip_synthesized_clipboard_format(CF_DIB, &img_v5));
+        assert!(should_skip_synthesized_clipboard_format(CF_BITMAP, &img_v5));
+        assert!(should_skip_synthesized_clipboard_format(
+            CF_PALETTE, &img_v5
+        ));
+        assert!(!should_skip_synthesized_clipboard_format(cf_png(), &img_v5));
+
+        // When only CF_DIB + CF_BITMAP are present, CF_DIB is kept and CF_BITMAP is skipped
+        let img_dib = [CF_DIB, CF_BITMAP];
+        assert!(!should_skip_synthesized_clipboard_format(CF_DIB, &img_dib));
+        assert!(should_skip_synthesized_clipboard_format(
+            CF_BITMAP, &img_dib
+        ));
+    }
+
+    #[test]
+    fn heavy_ole_format_detection_guards_excel_and_office_formats() {
+        for heavy in [
+            "Embed Source",
+            "Embedded Object",
+            "Object Descriptor",
+            "Biff12",
+            "XML Spreadsheet",
+            "Link Source",
+        ] {
+            assert!(
+                is_heavy_ole_format_name(heavy),
+                "expected `{heavy}` to be flagged as heavy OLE"
+            );
+        }
+        for light in ["HTML Format", "PNG", "JFIF", "Rich Text Format", ""] {
+            assert!(
+                !is_heavy_ole_format_name(light),
+                "did not expect `{light}` to be flagged as heavy OLE"
+            );
+        }
+    }
+
+    #[test]
+    fn helper_hwnd_message_window_resolves_non_null_for_null_owner() {
+        let resolved = resolve_clipboard_owner(HWND::default());
+        assert!(
+            !resolved.0.is_null(),
+            "thread-local HWND_MESSAGE helper must supply a valid non-NULL HWND"
+        );
     }
 }

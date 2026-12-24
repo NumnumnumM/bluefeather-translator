@@ -6,14 +6,70 @@ use crate::platform::speech::preprocess::{build_sapi_ssml, SpeechSegment};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Speech::{
     IEnumSpObjectTokens, ISpObjectToken, ISpObjectTokenCategory, ISpVoice, SpObjectTokenCategory,
     SpVoice, SPCAT_VOICES, SPF_ASYNC, SPF_IS_NOT_XML, SPF_IS_XML, SPF_PURGEBEFORESPEAK, SPRS_DONE,
     SPVOICESTATUS,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::{
+    WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SapiWaitOutcome {
+    Completed,
+    Cancelled,
+    FallbackPoll,
+}
+
+/// Zero-poll kernel wait on SAPI5's `ISpVoice::SpeakCompleteEvent()` + `cancel_event`.
+///
+/// **Ownership contract**: `complete_event` is owned by SAPI5 (`ISpVoice`) and MUST NEVER
+/// be passed to `CloseHandle`.
+unsafe fn wait_sapi_completion_handles(
+    complete_event: HANDLE,
+    cancel_event: HANDLE,
+    cancel: &AtomicBool,
+) -> SapiWaitOutcome {
+    if cancel.load(Ordering::Relaxed) {
+        return SapiWaitOutcome::Cancelled;
+    }
+    if complete_event.0.is_null() || complete_event.is_invalid() {
+        return SapiWaitOutcome::FallbackPoll;
+    }
+    let has_cancel_event = !cancel_event.0.is_null() && !cancel_event.is_invalid();
+    if has_cancel_event {
+        let handles = [complete_event, cancel_event];
+        let waited = WaitForMultipleObjects(&handles, false, INFINITE);
+        if waited == WAIT_OBJECT_0 {
+            return if cancel.load(Ordering::Relaxed) {
+                SapiWaitOutcome::Cancelled
+            } else {
+                SapiWaitOutcome::Completed
+            };
+        }
+        if waited.0 == WAIT_OBJECT_0.0 + 1 {
+            return if cancel.load(Ordering::Relaxed) {
+                SapiWaitOutcome::Cancelled
+            } else {
+                SapiWaitOutcome::FallbackPoll
+            };
+        }
+        return SapiWaitOutcome::FallbackPoll;
+    }
+    // Defensive fallback when caller passed no cancel_event handle: wait directly on
+    // SAPI's complete_event in short slices so AtomicBool cancellation still works.
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return SapiWaitOutcome::Cancelled;
+        }
+        if WaitForSingleObject(complete_event, 50) == WAIT_OBJECT_0 {
+            return SapiWaitOutcome::Completed;
+        }
+    }
+}
 
 const ONECORE_VOICES_CAT: PCWSTR =
     w!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech_OneCore\\Voices");
@@ -126,9 +182,12 @@ impl LocalSapiSession {
                     return Err("Windows 本地朗读失败，请检查系统语音包。".into());
                 }
 
-                // Wait for batch completion with <40ms instant cancellation
-                loop {
-                    if cancel.load(Ordering::Relaxed) {
+                // Zero-poll kernel event wait via ISpVoice::SpeakCompleteEvent().
+                // IMPORTANT: `complete_event` is owned by SAPI5 — NEVER call CloseHandle on it!
+                let complete_event = v.SpeakCompleteEvent();
+                match wait_sapi_completion_handles(complete_event, cancel_event, cancel) {
+                    SapiWaitOutcome::Completed => {}
+                    SapiWaitOutcome::Cancelled => {
                         let _ = v.Speak(
                             PCWSTR::null(),
                             (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32,
@@ -136,16 +195,26 @@ impl LocalSapiSession {
                         );
                         return Ok(());
                     }
-                    let mut st = SPVOICESTATUS::default();
-                    let done = if v.GetStatus(&mut st, std::ptr::null_mut()).is_ok() {
-                        st.dwRunningState == (SPRS_DONE.0 as u32)
-                    } else {
-                        true
-                    };
-                    if done {
-                        break;
-                    }
-                    let _ = WaitForSingleObject(cancel_event, 35);
+                    SapiWaitOutcome::FallbackPoll => loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = v.Speak(
+                                PCWSTR::null(),
+                                (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32,
+                                None,
+                            );
+                            return Ok(());
+                        }
+                        let mut st = SPVOICESTATUS::default();
+                        let done = if v.GetStatus(&mut st, std::ptr::null_mut()).is_ok() {
+                            st.dwRunningState == (SPRS_DONE.0 as u32)
+                        } else {
+                            true
+                        };
+                        if done {
+                            break;
+                        }
+                        let _ = WaitForSingleObject(cancel_event, 35);
+                    },
                 }
             }
         }
@@ -298,4 +367,87 @@ unsafe fn find_best_local_voice_for_lang(lang: &str) -> Option<ISpObjectToken> {
     scan_voice_category(ONECORE_VOICES_CAT, true, lang, preferred_lcids, &mut best);
     scan_voice_category(SPCAT_VOICES, false, lang, preferred_lcids, &mut best);
     best.map(|(_, tok)| tok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent};
+
+    #[test]
+    fn sapi_event_wait_wakes_immediately_on_completion_and_never_closes_handle() {
+        unsafe {
+            let complete = CreateEventW(None, true, false, None).expect("create complete event");
+            let cancel_ev = CreateEventW(None, true, false, None).expect("create cancel event");
+            let cancel = Arc::new(AtomicBool::new(false));
+
+            let complete_raw = complete.0 as usize;
+            let t0 = Instant::now();
+            let signaler = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                let _ = SetEvent(HANDLE(complete_raw as _));
+            });
+
+            let outcome = wait_sapi_completion_handles(complete, cancel_ev, &cancel);
+            let elapsed = t0.elapsed();
+            let _ = signaler.join();
+
+            assert_eq!(outcome, SapiWaitOutcome::Completed);
+            assert!(elapsed < Duration::from_millis(200), "waited too long: {elapsed:?}");
+            // Verify SAPI-owned complete handle was NOT closed (ResetEvent still succeeds)
+            assert!(
+                ResetEvent(complete).is_ok(),
+                "complete_event handle must remain open and owned by SAPI"
+            );
+
+            let _ = CloseHandle(complete);
+            let _ = CloseHandle(cancel_ev);
+        }
+    }
+
+    #[test]
+    fn sapi_event_wait_cancels_instantly_and_handles_edge_cases() {
+        unsafe {
+            let complete = CreateEventW(None, true, false, None).expect("create complete event");
+            let cancel_ev = CreateEventW(None, true, false, None).expect("create cancel event");
+
+            // 1. Pre-cancelled returns Cancelled immediately without blocking
+            let pre_cancel = AtomicBool::new(true);
+            let t0 = Instant::now();
+            assert_eq!(
+                wait_sapi_completion_handles(complete, cancel_ev, &pre_cancel),
+                SapiWaitOutcome::Cancelled
+            );
+            assert!(t0.elapsed() < Duration::from_millis(20));
+
+            // 2. Concurrent cancellation via cancel_event wakes immediately
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = Arc::clone(&cancel);
+            let cancel_raw = cancel_ev.0 as usize;
+            let t1 = Instant::now();
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                cancel_bg.store(true, Ordering::Release);
+                let _ = SetEvent(HANDLE(cancel_raw as _));
+            });
+            let outcome = wait_sapi_completion_handles(complete, cancel_ev, &cancel);
+            let elapsed = t1.elapsed();
+            let _ = killer.join();
+            assert_eq!(outcome, SapiWaitOutcome::Cancelled);
+            assert!(elapsed < Duration::from_millis(200), "cancel took too long: {elapsed:?}");
+
+            // 3. Invalid/null complete_event cleanly falls back to polling mode
+            let no_cancel = AtomicBool::new(false);
+            assert_eq!(
+                wait_sapi_completion_handles(HANDLE::default(), cancel_ev, &no_cancel),
+                SapiWaitOutcome::FallbackPoll
+            );
+
+            let _ = CloseHandle(complete);
+            let _ = CloseHandle(cancel_ev);
+        }
+    }
 }

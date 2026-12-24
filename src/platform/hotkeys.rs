@@ -10,6 +10,7 @@ use crate::core::rich_text::RichText;
 use crate::platform::clipboard::{
     capture_foreground_selection, capture_foreground_selection_with_hwnd,
 };
+use crate::platform::uia::UiaReader;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -23,9 +24,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PeekMessageW,
-    PostThreadMessageW, HWND_MESSAGE, MSG, PM_NOREMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_HOTKEY, WM_QUIT,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetCursorPos, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, HWND_MESSAGE, MSG,
+    PM_NOREMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_HOTKEY, WM_QUIT,
 };
 
 const ID_SELECTION: i32 = 1;
@@ -264,6 +265,8 @@ impl HotkeyManager {
                 let initial_report = register_independent(hwnd, &active);
                 *report_bg.lock().unwrap_or_else(|e| e.into_inner()) = initial_report.clone();
                 let _ = ready_tx.send(Ok((tid, initial_report)));
+                let mut uia_reader: Option<UiaReader> = None;
+                let mut uia_init_attempted = false;
 
                 while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                     if msg.message == WM_HOTKEY {
@@ -274,17 +277,53 @@ impl HotkeyManager {
                             ID_SELECTION => {
                                 let mut pt = POINT::default();
                                 let _ = GetCursorPos(&mut pt);
-                                match capture_foreground_selection(hwnd) {
-                                    Ok(text) => on_action(HotkeyAction::Selection {
-                                        text,
-                                        x: pt.x,
-                                        y: pt.y,
-                                    }),
-                                    Err(message) => on_action(HotkeyAction::SelectionError {
-                                        message,
-                                        x: pt.x,
-                                        y: pt.y,
-                                    }),
+                                let fg = GetForegroundWindow();
+                                let mut fg_pid = 0u32;
+                                if !fg.0.is_null() {
+                                    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                                }
+                                // UIA focus-first fast path (2-5ms, zero clipboard touch, works in
+                                // Windows Terminal without sending Ctrl+C SIGINT).
+                                let mut handled_by_uia = false;
+                                if !fg.0.is_null() && fg_pid != std::process::id() {
+                                    if !uia_init_attempted {
+                                        uia_init_attempted = true;
+                                        uia_reader = UiaReader::new().ok();
+                                    }
+                                    if let Some(ref reader) = uia_reader {
+                                        let outcome =
+                                            reader.read_focused_selection(fg.0 as isize, true, None);
+                                        if outcome.is_password {
+                                            on_action(HotkeyAction::SelectionError {
+                                                message: "当前焦点位于密码输入框，为保护隐私已跳过读取。"
+                                                    .into(),
+                                                x: pt.x,
+                                                y: pt.y,
+                                            });
+                                            handled_by_uia = true;
+                                        } else if let Some(text) = outcome.text {
+                                            on_action(HotkeyAction::Selection {
+                                                text,
+                                                x: pt.x,
+                                                y: pt.y,
+                                            });
+                                            handled_by_uia = true;
+                                        }
+                                    }
+                                }
+                                if !handled_by_uia {
+                                    match capture_foreground_selection(hwnd) {
+                                        Ok(text) => on_action(HotkeyAction::Selection {
+                                            text,
+                                            x: pt.x,
+                                            y: pt.y,
+                                        }),
+                                        Err(message) => on_action(HotkeyAction::SelectionError {
+                                            message,
+                                            x: pt.x,
+                                            y: pt.y,
+                                        }),
+                                    }
                                 }
                             }
                             ID_SCREENSHOT => {
@@ -296,20 +335,58 @@ impl HotkeyManager {
                             ID_REPLACE => {
                                 let mut pt = POINT::default();
                                 let _ = GetCursorPos(&mut pt);
-                                match capture_foreground_selection_with_hwnd(hwnd) {
-                                    Ok((text, target_hwnd)) => {
-                                        on_action(HotkeyAction::ReplaceSelection {
-                                            text,
-                                            target_hwnd: target_hwnd.0 as isize,
+                                let fg = GetForegroundWindow();
+                                let mut fg_pid = 0u32;
+                                if !fg.0.is_null() {
+                                    GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+                                }
+                                let mut handled_by_uia = false;
+                                if !fg.0.is_null() && fg_pid != std::process::id() {
+                                    if !uia_init_attempted {
+                                        uia_init_attempted = true;
+                                        uia_reader = UiaReader::new().ok();
+                                    }
+                                    if let Some(ref reader) = uia_reader {
+                                        let outcome = reader.read_focused_selection(
+                                            fg.0 as isize,
+                                            false,
+                                            None,
+                                        );
+                                        if outcome.is_password {
+                                            on_action(HotkeyAction::ReplaceError {
+                                                message: "当前焦点位于密码输入框，为保护隐私已跳过替换。"
+                                                    .into(),
+                                                x: pt.x,
+                                                y: pt.y,
+                                            });
+                                            handled_by_uia = true;
+                                        } else if let Some(text) = outcome.text {
+                                            on_action(HotkeyAction::ReplaceSelection {
+                                                text,
+                                                target_hwnd: fg.0 as isize,
+                                                x: pt.x,
+                                                y: pt.y,
+                                            });
+                                            handled_by_uia = true;
+                                        }
+                                    }
+                                }
+                                if !handled_by_uia {
+                                    match capture_foreground_selection_with_hwnd(hwnd) {
+                                        Ok((text, target_hwnd)) => {
+                                            on_action(HotkeyAction::ReplaceSelection {
+                                                text,
+                                                target_hwnd: target_hwnd.0 as isize,
+                                                x: pt.x,
+                                                y: pt.y,
+                                            })
+                                        }
+                                        Err(message) => on_action(HotkeyAction::ReplaceError {
+                                            message,
                                             x: pt.x,
                                             y: pt.y,
-                                        })
+                                        }),
                                     }
-                                    Err(message) => on_action(HotkeyAction::ReplaceError {
-                                        message,
-                                        x: pt.x,
-                                        y: pt.y,
-                                    }),
                                 }
                             }
                             ID_SPOTLIGHT => {
