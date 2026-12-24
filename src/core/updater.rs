@@ -20,9 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 pub const DEFAULT_GITHUB_REPO: &str = "NumnumnumM/bluefeather-translator";
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const UPDATE_CHECK_TIMEOUT_MS: u32 = 12_000;
+const DIRECT_SUMS_WITH_MIRROR_TIMEOUT_MS: u32 = 3_500;
 const UPDATE_DOWNLOAD_TIMEOUT_MS: u32 = 45_000;
 const MAX_CHECKSUM_BYTES: usize = 256 * 1024;
-const MAX_HTML_FRAGMENT_BYTES: usize = 512 * 1024;
 const MAX_UPDATE_BYTES: u64 = 256 * 1024 * 1024;
 
 pub const UPDATE_MIRROR_PRESETS: &[(&str, &str)] = &[
@@ -552,66 +552,8 @@ pub fn parse_github_web_latest_tag(raw: &[u8]) -> Option<String> {
     Some(tag.to_string())
 }
 
-/// Parse GitHub's `https://github.com/{slug}/releases/expanded_assets/{tag}` HTML fragment
-/// into a `ReleaseInfo` complete with asset download URLs, inline `sha256:` digests, and
-/// human-readable file sizes (exempt from the GitHub REST API rate limit).
-pub fn parse_github_expanded_assets_html(
-    slug: &str,
-    tag: &str,
-    html: &str,
-) -> Result<ReleaseInfo, String> {
-    let slug = validate_github_repo(slug)?;
-    let tag = tag.trim();
-    parse_semver(tag).ok_or_else(|| format!("发布标签不是有效的版本号：{tag}"))?;
-
-    let prefix_lower = format!(
-        "/{}/releases/download/{}/",
-        slug.to_ascii_lowercase(),
-        tag.to_ascii_lowercase()
-    );
-    let mut candidates = Vec::new();
-    for segment in html.split("<li").skip(1) {
-        let li_body = segment.split("</li>").next().unwrap_or(segment);
-        let Some(href) = find_release_download_href(li_body, &prefix_lower) else {
-            continue;
-        };
-        let full_url = if href.starts_with('/') {
-            format!("https://github.com{href}")
-        } else {
-            href.to_string()
-        };
-        let tail = href
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("");
-        let name = percent_decode_segment(tail);
-        if name.is_empty() {
-            continue;
-        }
-        let sha256 = find_inline_sha256(li_body);
-        let size = find_human_size_in_html(li_body);
-        candidates.push(AssetCandidate {
-            name,
-            url: full_url,
-            size,
-            sha256,
-        });
-    }
-
-    let html_url = format!("https://github.com/{slug}/releases/tag/{tag}");
-    let notes = format!(
-        "检测到新版本 {tag}，点击下方「立即更新」即可自动校验 SHA-256 并完成升级；如需浏览完整更新说明可点击「查看发布页」。"
-    );
-    build_release_info(tag, &html_url, notes, candidates, None)
-}
-
 /// Build a verified `ReleaseInfo` directly from a release tag and its `SHA256SUMS.txt`
-/// manifest (used as a last-resort fallback when GitHub REST API and `expanded_assets`
-/// are unreachable, e.g. mirror-only networks). Every discovered asset carries its exact
-/// expected SHA-256 hash.
+/// manifest. Every discovered asset carries its exact expected SHA-256 hash.
 pub fn parse_release_from_sha256_sums(
     slug: &str,
     tag: &str,
@@ -692,69 +634,95 @@ fn percent_decode_segment(input: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
-fn find_release_download_href<'a>(html: &'a str, prefix_lower: &str) -> Option<&'a str> {
-    let lower = html.to_ascii_lowercase();
-    let mut offset = 0usize;
-    while let Some(pos) = lower[offset..].find("href=\"") {
-        let start = offset + pos + 6;
-        let Some(end_rel) = html[start..].find('"') else {
-            break;
-        };
-        let end = start + end_rel;
-        let href = html[start..end].trim();
-        let href_lower = &lower[start..end];
-        if href_lower.contains(prefix_lower) {
-            return Some(href);
-        }
-        offset = end + 1;
-    }
-    None
+/// Unified `Auto -> Direct` proxy fallback executor shared across release probing,
+/// `SHA256SUMS.txt` verification, and streaming binary downloads.
+struct ProxyClientChain<'a> {
+    primary: &'a HttpClient,
+    explicit_direct: Option<&'a HttpClient>,
+    lazy_direct: Option<HttpClient>,
+    prefer_direct: bool,
 }
 
-fn find_inline_sha256(html: &str) -> Option<String> {
-    let lower = html.to_ascii_lowercase();
-    let mut offset = 0usize;
-    while let Some(pos) = lower[offset..].find("sha256:") {
-        let start = offset + pos + 7;
-        if let Some(hex) = lower.get(start..start + 64) {
-            if is_valid_sha256_hex(hex) {
-                return Some(hex.to_string());
+impl<'a> ProxyClientChain<'a> {
+    fn new(primary: &'a HttpClient, explicit_direct: Option<&'a HttpClient>) -> Self {
+        Self {
+            primary,
+            explicit_direct,
+            lazy_direct: None,
+            prefer_direct: false,
+        }
+    }
+
+    fn can_fallback_direct(&self, host: &str) -> bool {
+        self.explicit_direct.is_some()
+            || (self.primary.proxy_mode() == ProxyMode::Auto && !is_loopback_host(host))
+    }
+
+    fn ensure_direct(&mut self) -> Option<&HttpClient> {
+        if let Some(d) = self.explicit_direct {
+            return Some(d);
+        }
+        if self.lazy_direct.is_none() {
+            self.lazy_direct = HttpClient::new_with_proxy(ProxyMode::Direct).ok();
+        }
+        self.lazy_direct.as_ref()
+    }
+
+    /// Run `op` against the preferred client first; on a fallback-eligible error,
+    /// retry once on the alternate (`Direct` or `Auto`) client and remember whichever
+    /// client succeeded for subsequent requests in the same session.
+    /// Returns `Err((first_err, last_err))` when all eligible clients fail.
+    fn run<T, E>(
+        &mut self,
+        host: &str,
+        mut op: impl FnMut(&HttpClient) -> Result<T, E>,
+        mut should_fallback: impl FnMut(&E) -> bool,
+    ) -> Result<T, (E, Option<E>)> {
+        let allow_direct = self.can_fallback_direct(host);
+        let try_direct_first = self.prefer_direct && allow_direct;
+
+        if try_direct_first {
+            if let Some(dc) = self.ensure_direct() {
+                match op(dc) {
+                    Ok(v) => return Ok(v),
+                    Err(e1) => {
+                        if !should_fallback(&e1) {
+                            return Err((e1, None));
+                        }
+                        return match op(self.primary) {
+                            Ok(v) => {
+                                self.prefer_direct = false;
+                                Ok(v)
+                            }
+                            Err(e2) => Err((e1, Some(e2))),
+                        };
+                    }
+                }
             }
         }
-        offset = start;
-    }
-    None
-}
 
-fn find_human_size_in_html(html: &str) -> Option<u64> {
-    for chunk in html.split('>') {
-        let text = chunk.split('<').next().unwrap_or("").trim();
-        if text.is_empty() || text.len() > 24 {
-            continue;
-        }
-        let mut parts = text.split_whitespace();
-        let (Some(num_s), Some(unit), None) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let Ok(val) = num_s.parse::<f64>() else {
-            continue;
-        };
-        if !val.is_finite() || val <= 0.0 {
-            continue;
-        }
-        let mult: f64 = match unit.to_ascii_lowercase().as_str() {
-            "bytes" | "byte" | "b" => 1.0,
-            "kb" | "kib" => 1024.0,
-            "mb" | "mib" => 1024.0 * 1024.0,
-            "gb" | "gib" => 1024.0 * 1024.0 * 1024.0,
-            _ => continue,
-        };
-        let bytes = (val * mult).round() as u64;
-        if bytes > 0 {
-            return Some(bytes);
+        match op(self.primary) {
+            Ok(v) => {
+                self.prefer_direct = false;
+                Ok(v)
+            }
+            Err(e1) => {
+                if !allow_direct || !should_fallback(&e1) {
+                    return Err((e1, None));
+                }
+                let Some(dc) = self.ensure_direct() else {
+                    return Err((e1, None));
+                };
+                match op(dc) {
+                    Ok(v) => {
+                        self.prefer_direct = true;
+                        Ok(v)
+                    }
+                    Err(e2) => Err((e1, Some(e2))),
+                }
+            }
         }
     }
-    None
 }
 
 #[derive(Debug)]
@@ -807,55 +775,143 @@ fn fetch_api_release(endpoint_url: &str, client: &HttpClient) -> Result<ReleaseI
     }
 }
 
-fn fetch_web_latest_tag(latest_url: &str, slug: &str, client: &HttpClient) -> Option<String> {
-    let parsed = ParsedUrl::parse(latest_url).ok()?;
+enum TagProbeErr {
+    Retryable,
+    Terminal,
+}
+
+fn probe_web_latest_tag_once(
+    parsed: &ParsedUrl,
+    slug: &str,
+    client: &HttpClient,
+) -> Result<String, TagProbeErr> {
     let headers = [
         ("Accept", "application/json".to_string()),
         ("User-Agent", "Bluefeather-Translator".to_string()),
     ];
     let mut resp = client
-        .get_no_redirect(&parsed, &headers, UPDATE_CHECK_TIMEOUT_MS, None)
-        .ok()?;
+        .get_no_redirect(parsed, &headers, UPDATE_CHECK_TIMEOUT_MS, None)
+        .map_err(|e| match e {
+            HttpError::Timeout | HttpError::Network(_) => TagProbeErr::Retryable,
+            _ => TagProbeErr::Terminal,
+        })?;
     if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
         if let Some(ref loc) = resp.location {
             if let Some(tag) = parse_release_tag_from_location(loc, slug) {
-                return Some(tag);
+                return Ok(tag);
             }
         }
-        return None;
+        return Err(TagProbeErr::Terminal);
     }
     if resp.status == 200 {
-        let body = resp.read_bounded(MAX_CHECKSUM_BYTES, None).ok()?;
-        return parse_github_web_latest_tag(&body);
+        let body = resp
+            .read_bounded(MAX_CHECKSUM_BYTES, None)
+            .map_err(|_| TagProbeErr::Retryable)?;
+        return parse_github_web_latest_tag(&body).ok_or(TagProbeErr::Terminal);
     }
-    None
+    if matches!(resp.status, 403 | 429 | 500..=599) {
+        Err(TagProbeErr::Retryable)
+    } else {
+        Err(TagProbeErr::Terminal)
+    }
 }
 
-fn fetch_text_with_clients(url: &str, clients: &[&HttpClient], max_bytes: usize) -> Option<String> {
-    let parsed = ParsedUrl::parse(url).ok()?;
+fn fetch_web_latest_tag(
+    latest_url: &str,
+    slug: &str,
+    chain: &mut ProxyClientChain<'_>,
+) -> Option<String> {
+    let parsed = ParsedUrl::parse(latest_url).ok()?;
+    chain
+        .run(
+            &parsed.host,
+            |client| probe_web_latest_tag_once(&parsed, slug, client),
+            |err| matches!(err, TagProbeErr::Retryable),
+        )
+        .ok()
+}
+
+enum SumsFetchErr {
+    Retryable,
+    NonRetryable,
+    FailClosed(String),
+}
+
+fn fetch_sums_release_once(
+    parsed: &ParsedUrl,
+    slug: &str,
+    tag: &str,
+    timeout_ms: u32,
+    fail_closed_on_404: bool,
+    client: &HttpClient,
+) -> Result<ReleaseInfo, SumsFetchErr> {
     let headers = [("User-Agent", "Bluefeather-Translator".to_string())];
-    for client in clients {
-        let Ok(mut stream) =
-            client.get_download_stream(&parsed, &headers, UPDATE_CHECK_TIMEOUT_MS, None)
-        else {
-            continue;
-        };
-        if stream.status != 200 {
-            continue;
-        }
-        if let Ok(bytes) = stream.read_bounded(max_bytes, None) {
-            return Some(String::from_utf8_lossy(&bytes).into_owned());
-        }
+    let mut stream = client
+        .get_download_stream(parsed, &headers, timeout_ms, None)
+        .map_err(|e| match e {
+            HttpError::Timeout | HttpError::Network(_) => SumsFetchErr::Retryable,
+            _ => SumsFetchErr::NonRetryable,
+        })?;
+    if stream.status == 200 {
+        let bytes = stream
+            .read_bounded(MAX_CHECKSUM_BYTES, None)
+            .map_err(|_| SumsFetchErr::Retryable)?;
+        let text = String::from_utf8_lossy(&bytes);
+        return parse_release_from_sha256_sums(slug, tag, &text).map_err(SumsFetchErr::FailClosed);
     }
-    None
+    if stream.status == 404 && fail_closed_on_404 {
+        return Err(SumsFetchErr::FailClosed(format!(
+            "直连 GitHub 校验发现版本 {tag} 的 SHA256SUMS.txt 不存在（HTTP 404），为防镜像篡改已中止更新。"
+        )));
+    }
+    if matches!(stream.status, 403 | 429 | 500..=599) {
+        Err(SumsFetchErr::Retryable)
+    } else {
+        Err(SumsFetchErr::NonRetryable)
+    }
+}
+
+enum SumsOutcome {
+    Found(Box<ReleaseInfo>),
+    FailClosed(String),
+    Unreachable,
+}
+
+fn fetch_sums_release_with_chain(
+    sums_url: &str,
+    slug: &str,
+    tag: &str,
+    timeout_ms: u32,
+    fail_closed_on_404: bool,
+    chain: &mut ProxyClientChain<'_>,
+) -> SumsOutcome {
+    let Ok(parsed) = ParsedUrl::parse(sums_url) else {
+        return SumsOutcome::Unreachable;
+    };
+    match chain.run(
+        &parsed.host,
+        |client| {
+            fetch_sums_release_once(&parsed, slug, tag, timeout_ms, fail_closed_on_404, client)
+        },
+        |err| matches!(err, SumsFetchErr::Retryable),
+    ) {
+        Ok(info) => SumsOutcome::Found(Box::new(info)),
+        Err((SumsFetchErr::FailClosed(msg), _))
+        | Err((_, Some(SumsFetchErr::FailClosed(msg)))) => SumsOutcome::FailClosed(msg),
+        Err(_) => SumsOutcome::Unreachable,
+    }
 }
 
 /// Multi-path GitHub Release update check pipeline:
-/// 1. GitHub REST API (`{api_base}/repos/{slug}/releases/latest`) across `clients` (rich Markdown notes + digests).
-///    If primary `Auto` proxy hits `403/429` rate limit or transport error, automatically retries `Direct` client.
-/// 2. GitHub Web Releases (`{web_base}/{slug}/releases/latest` + `expanded_assets/{tag}`), exempt from the
-///    60 req/hr unauthenticated REST API rate limit and still providing exact GitHub `sha256:` digests.
-/// 3. Optional `SHA256SUMS.txt` / configured mirror redirect fallback so mirror-only networks can also check updates.
+/// 1. Mirror-first when `mirror` is configured (`GET {mirror}https://github.com/{slug}/releases/latest`
+///    302 redirect probe, avoiding 24~48s timeouts against unreachable direct GitHub), otherwise
+///    zero-rate-limit GitHub Web `GET {web_base}/{slug}/releases/latest` 302 redirect / JSON probe.
+///    Up-to-date versions short-circuit immediately in 1 RTT without touching the 60 req/hr REST API.
+/// 2. When a newer tag is detected, resolves verified assets from `SHA256SUMS.txt` **trying direct
+///    GitHub FIRST** (failing closed if direct GitHub returns 200 with missing/invalid entries or 404
+///    against a mirror-supplied tag, falling back to mirror `SHA256SUMS.txt` only on transport/5xx/403).
+/// 3. Falls back to GitHub REST API (`{api_base}/repos/{slug}/releases/latest`) when 302 tag probing
+///    is unavailable or a custom release omitted `SHA256SUMS.txt`.
 #[allow(clippy::too_many_arguments)]
 pub fn check_latest_release_pipeline(
     slug: &str,
@@ -869,17 +925,84 @@ pub fn check_latest_release_pipeline(
     let slug = validate_github_repo(slug)?;
     let api_base = api_base.trim_end_matches('/');
     let web_base = web_base.trim_end_matches('/');
-    let api_endpoint = format!("{api_base}/repos/{slug}/releases/latest");
+    let trimmed_mirror = mirror.trim();
+    let mut chain = ProxyClientChain::new(primary, direct_fallback);
 
-    let mut clients: Vec<&HttpClient> = vec![primary];
-    if let Some(fb) = direct_fallback {
-        clients.push(fb);
+    let web_latest_url = format!("{web_base}/{slug}/releases/latest");
+    let mut probe_urls = Vec::with_capacity(2);
+    if !trimmed_mirror.is_empty() {
+        let canonical_latest = format!("https://github.com/{slug}/releases/latest");
+        let mirrored_latest = apply_mirror_url(&canonical_latest, trimmed_mirror);
+        if mirrored_latest != canonical_latest {
+            probe_urls.push(mirrored_latest);
+        }
+    }
+    probe_urls.push(web_latest_url);
+
+    let mut resolved_tag: Option<String> = None;
+    for url in &probe_urls {
+        if let Some(tag) = fetch_web_latest_tag(url, slug, &mut chain) {
+            resolved_tag = Some(tag);
+            break;
+        }
     }
 
-    // Tier 1: GitHub REST API (try primary, then optional direct fallback on 403/429/transport)
-    let mut primary_err: Option<ApiCheckError> = None;
-    for (idx, client) in clients.iter().enumerate() {
-        match fetch_api_release(&api_endpoint, client) {
+    if let Some(tag) = resolved_tag {
+        if !is_newer_version(current_version, &tag) {
+            return Ok(None);
+        }
+
+        // Security invariant: ALWAYS attempt direct GitHub SHA256SUMS.txt first so a
+        // third-party mirror cannot poison both the binary and its checksum manifest.
+        let direct_sums_url = format!("{web_base}/{slug}/releases/download/{tag}/SHA256SUMS.txt");
+        let has_mirror = !trimmed_mirror.is_empty();
+        let direct_timeout = if has_mirror {
+            DIRECT_SUMS_WITH_MIRROR_TIMEOUT_MS
+        } else {
+            UPDATE_CHECK_TIMEOUT_MS
+        };
+        match fetch_sums_release_with_chain(
+            &direct_sums_url,
+            slug,
+            &tag,
+            direct_timeout,
+            has_mirror,
+            &mut chain,
+        ) {
+            SumsOutcome::Found(info) => return Ok(Some(*info)),
+            SumsOutcome::FailClosed(msg) => return Err(msg),
+            SumsOutcome::Unreachable => {}
+        }
+
+        if has_mirror {
+            let canonical_sums =
+                format!("https://github.com/{slug}/releases/download/{tag}/SHA256SUMS.txt");
+            let mirrored_sums = apply_mirror_url(&canonical_sums, trimmed_mirror);
+            if mirrored_sums != canonical_sums {
+                match fetch_sums_release_with_chain(
+                    &mirrored_sums,
+                    slug,
+                    &tag,
+                    UPDATE_CHECK_TIMEOUT_MS,
+                    false,
+                    &mut chain,
+                ) {
+                    SumsOutcome::Found(info) => return Ok(Some(*info)),
+                    SumsOutcome::FailClosed(msg) => return Err(msg),
+                    SumsOutcome::Unreachable => {}
+                }
+            }
+        }
+    }
+
+    // Fallback to GitHub REST API (supports API-only servers & releases without SHA256SUMS.txt)
+    let api_endpoint = format!("{api_base}/repos/{slug}/releases/latest");
+    if let Ok(parsed_api) = ParsedUrl::parse(&api_endpoint) {
+        match chain.run(
+            &parsed_api.host,
+            |client| fetch_api_release(&api_endpoint, client),
+            ApiCheckError::is_fallback_eligible,
+        ) {
             Ok(info) => {
                 return if is_newer_version(current_version, &info.tag) {
                     Ok(Some(info))
@@ -887,100 +1010,15 @@ pub fn check_latest_release_pipeline(
                     Ok(None)
                 };
             }
-            Err(err) => {
-                if matches!(err, ApiCheckError::NotFound) {
-                    return Err(err.to_user_message());
-                }
-                let can_fallback = err.is_fallback_eligible();
-                if idx == 0 {
-                    primary_err = Some(err);
-                }
-                if !can_fallback {
-                    break;
-                }
-            }
+            Err((primary_err, _)) => return Err(primary_err.to_user_message()),
         }
     }
 
-    // Tier 2: GitHub Web Releases (no 60/hr API rate limit)
-    let web_latest_url = format!("{web_base}/{slug}/releases/latest");
-    let mut resolved_tag: Option<(String, usize)> = None;
-    for (idx, client) in clients.iter().enumerate() {
-        if let Some(tag) = fetch_web_latest_tag(&web_latest_url, slug, client) {
-            resolved_tag = Some((tag, idx));
-            break;
-        }
-    }
-
-    // Tier 3: Configured mirror redirect check (when direct & proxy web endpoints were unreachable)
-    let trimmed_mirror = mirror.trim();
-    if resolved_tag.is_none() && !trimmed_mirror.is_empty() {
-        let canonical_latest = format!("https://github.com/{slug}/releases/latest");
-        let mirrored_latest = apply_mirror_url(&canonical_latest, trimmed_mirror);
-        if mirrored_latest != canonical_latest {
-            for (idx, client) in clients.iter().enumerate() {
-                if let Some(tag) = fetch_web_latest_tag(&mirrored_latest, slug, client) {
-                    resolved_tag = Some((tag, idx));
-                    break;
-                }
-            }
-        }
-    }
-
-    if let Some((tag, winning_idx)) = resolved_tag {
-        if !is_newer_version(current_version, &tag) {
-            return Ok(None);
-        }
-        // Prefer the client that already succeeded for the follow-up asset listing
-        let mut ordered_clients: Vec<&HttpClient> = Vec::with_capacity(clients.len());
-        ordered_clients.push(clients[winning_idx]);
-        for (i, c) in clients.iter().enumerate() {
-            if i != winning_idx {
-                ordered_clients.push(c);
-            }
-        }
-
-        // 2a. GitHub expanded_assets HTML fragment (includes asset URLs + inline sha256 digests)
-        let expanded_url = format!("{web_base}/{slug}/releases/expanded_assets/{tag}");
-        if let Some(html) =
-            fetch_text_with_clients(&expanded_url, &ordered_clients, MAX_HTML_FRAGMENT_BYTES)
-        {
-            if let Ok(info) = parse_github_expanded_assets_html(slug, &tag, &html) {
-                if info.hot_swap_url.is_some() || info.installer_url.is_some() {
-                    return Ok(Some(info));
-                }
-            }
-        }
-
-        // 2b. Fallback to SHA256SUMS.txt manifest (direct GitHub first, then optional mirror)
-        let sums_url = format!("{web_base}/{slug}/releases/download/{tag}/SHA256SUMS.txt");
-        let mut sums_candidates = vec![sums_url];
-        if !trimmed_mirror.is_empty() {
-            let canonical_sums =
-                format!("https://github.com/{slug}/releases/download/{tag}/SHA256SUMS.txt");
-            let mirrored_sums = apply_mirror_url(&canonical_sums, trimmed_mirror);
-            if mirrored_sums != canonical_sums {
-                sums_candidates.push(mirrored_sums);
-            }
-        }
-        for candidate in &sums_candidates {
-            if let Some(text) =
-                fetch_text_with_clients(candidate, &ordered_clients, MAX_CHECKSUM_BYTES)
-            {
-                if let Ok(info) = parse_release_from_sha256_sums(slug, &tag, &text) {
-                    return Ok(Some(info));
-                }
-            }
-        }
-    }
-
-    Err(primary_err
-        .map(|e| e.to_user_message())
-        .unwrap_or_else(|| "无法连接到更新服务器，请检查网络或尝试切换加速镜像。".into()))
+    Err("无法连接到更新服务器，请检查网络或尝试切换加速镜像。".into())
 }
 
 /// Check GitHub Releases for a newer version of `repo` with full resilience across
-/// system proxy, direct fallback, rate-limit-free GitHub web releases, and optional mirror.
+/// mirror-first 302 probing, system proxy, direct fallback, and `SHA256SUMS.txt` verification.
 pub fn check_latest_release_with_options(
     repo: &str,
     current_version: &str,
@@ -989,11 +1027,6 @@ pub fn check_latest_release_with_options(
 ) -> Result<Option<ReleaseInfo>, String> {
     let slug = validate_github_repo(repo)?;
     let primary = HttpClient::new_with_proxy(proxy_mode)?;
-    let direct_fallback = if proxy_mode == ProxyMode::Auto {
-        HttpClient::new_with_proxy(ProxyMode::Direct).ok()
-    } else {
-        None
-    };
     check_latest_release_pipeline(
         slug,
         current_version,
@@ -1001,7 +1034,7 @@ pub fn check_latest_release_with_options(
         "https://github.com",
         mirror,
         &primary,
-        direct_fallback.as_ref(),
+        None,
     )
 }
 
@@ -1052,7 +1085,7 @@ where
         candidate_urls.push(asset.url.clone());
     }
 
-    let mut direct_client: Option<HttpClient> = None;
+    let mut chain = ProxyClientChain::new(client, None);
     let mut first_err: Option<String> = None;
     let mut last_err: Option<String> = None;
     let mut downloaded_ok: Option<(u64, String)> = None;
@@ -1062,72 +1095,51 @@ where
             let _ = fs::remove_file(&part_path);
             return Err("已取消更新下载。".into());
         }
-        let _ = fs::remove_file(&part_path);
-        match stream_download_file(
-            candidate_url,
-            &part_path,
-            asset.size_bytes,
-            cancel,
-            client,
-            &mut on_progress,
-        ) {
+        let host = ParsedUrl::parse(candidate_url)
+            .map(|u| u.host)
+            .unwrap_or_default();
+        let attempt = chain.run(
+            &host,
+            |try_client| {
+                let _ = fs::remove_file(&part_path);
+                stream_download_file(
+                    candidate_url,
+                    &part_path,
+                    asset.size_bytes,
+                    cancel,
+                    try_client,
+                    &mut on_progress,
+                )
+            },
+            |err| {
+                matches!(err, DownloadAttemptErr::Transport(_))
+                    && !cancel.load(Ordering::Relaxed)
+            },
+        );
+        match attempt {
             Ok(ok) => {
                 downloaded_ok = Some(ok);
                 break;
             }
-            Err(DownloadAttemptErr::Cancelled) => {
+            Err((DownloadAttemptErr::Cancelled, _))
+            | Err((_, Some(DownloadAttemptErr::Cancelled))) => {
                 let _ = fs::remove_file(&part_path);
                 return Err("已取消更新下载。".into());
             }
-            Err(DownloadAttemptErr::Transport(msg)) => {
+            Err((e1, e2_opt)) => {
                 let _ = fs::remove_file(&part_path);
+                let msg1 = match e1 {
+                    DownloadAttemptErr::Transport(m) | DownloadAttemptErr::Fatal(m) => m,
+                    DownloadAttemptErr::Cancelled => return Err("已取消更新下载。".into()),
+                };
                 if first_err.is_none() {
-                    first_err = Some(msg.clone());
+                    first_err = Some(msg1.clone());
                 }
-                last_err = Some(msg);
-                // If `ProxyMode::Auto` hit a transport/timeout failure on a non-loopback host
-                // (e.g. broken/stale system proxy or domestic mirror slowed by overseas proxy),
-                // retry the exact same URL once via `ProxyMode::Direct`.
-                let allow_direct = client.proxy_mode() == ProxyMode::Auto
-                    && ParsedUrl::parse(candidate_url)
-                        .is_ok_and(|u| !is_loopback_host(&u.host));
-                if allow_direct && !cancel.load(Ordering::Relaxed) {
-                    if direct_client.is_none() {
-                        direct_client = HttpClient::new_with_proxy(ProxyMode::Direct).ok();
-                    }
-                    if let Some(ref dc) = direct_client {
-                        match stream_download_file(
-                            candidate_url,
-                            &part_path,
-                            asset.size_bytes,
-                            cancel,
-                            dc,
-                            &mut on_progress,
-                        ) {
-                            Ok(ok) => {
-                                downloaded_ok = Some(ok);
-                                break;
-                            }
-                            Err(DownloadAttemptErr::Cancelled) => {
-                                let _ = fs::remove_file(&part_path);
-                                return Err("已取消更新下载。".into());
-                            }
-                            Err(
-                                DownloadAttemptErr::Transport(e2) | DownloadAttemptErr::Fatal(e2),
-                            ) => {
-                                let _ = fs::remove_file(&part_path);
-                                last_err = Some(e2);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(DownloadAttemptErr::Fatal(msg)) => {
-                let _ = fs::remove_file(&part_path);
-                if first_err.is_none() {
-                    first_err = Some(msg.clone());
-                }
-                last_err = Some(msg);
+                last_err = Some(match e2_opt {
+                    Some(DownloadAttemptErr::Transport(m) | DownloadAttemptErr::Fatal(m)) => m,
+                    Some(DownloadAttemptErr::Cancelled) => return Err("已取消更新下载。".into()),
+                    None => msg1,
+                });
             }
         }
     }
@@ -1194,9 +1206,16 @@ fn fetch_expected_sha256(
     cancel: &AtomicBool,
     client: &HttpClient,
 ) -> Result<String, String> {
+    enum SumsLookupErr {
+        Cancelled,
+        RetryDirect,
+        NextUrl,
+        FailClosed(String),
+    }
+
     let urls = sha256_sums_candidate_urls(sums_url, mirror);
     let headers = [("User-Agent", "Bluefeather-Translator".to_string())];
-    let mut direct_client: Option<HttpClient> = None;
+    let mut chain = ProxyClientChain::new(client, None);
 
     for (idx, candidate) in urls.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -1205,61 +1224,64 @@ fn fetch_expected_sha256(
         let Ok(parsed) = ParsedUrl::parse(candidate) else {
             continue;
         };
-        let mut try_clients: Vec<&HttpClient> = vec![client];
-        let allow_direct =
-            client.proxy_mode() == ProxyMode::Auto && !is_loopback_host(&parsed.host);
-        if allow_direct && direct_client.is_none() {
-            direct_client = HttpClient::new_with_proxy(ProxyMode::Direct).ok();
-        }
-        if allow_direct {
-            if let Some(ref dc) = direct_client {
-                try_clients.push(dc);
-            }
-        }
-
-        for try_client in try_clients {
-            if cancel.load(Ordering::Relaxed) {
+        let res = chain.run(
+            &parsed.host,
+            |try_client| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(SumsLookupErr::Cancelled);
+                }
+                let mut stream = try_client
+                    .get_download_stream(&parsed, &headers, UPDATE_CHECK_TIMEOUT_MS, Some(cancel))
+                    .map_err(|e| match e {
+                        HttpError::Cancelled => SumsLookupErr::Cancelled,
+                        HttpError::Timeout | HttpError::Network(_) => {
+                            if cancel.load(Ordering::Relaxed) {
+                                SumsLookupErr::Cancelled
+                            } else {
+                                SumsLookupErr::RetryDirect
+                            }
+                        }
+                        _ => SumsLookupErr::NextUrl,
+                    })?;
+                if stream.status != 200 {
+                    return Err(SumsLookupErr::NextUrl);
+                }
+                let bytes = stream
+                    .read_bounded(MAX_CHECKSUM_BYTES, Some(cancel))
+                    .map_err(|_| {
+                        if cancel.load(Ordering::Relaxed) {
+                            SumsLookupErr::Cancelled
+                        } else {
+                            SumsLookupErr::RetryDirect
+                        }
+                    })?;
+                let text = String::from_utf8_lossy(&bytes);
+                if let Some(hex) = parse_sha256_sums(&text, asset_name) {
+                    return Ok(hex);
+                }
+                if idx == 0 {
+                    // Direct GitHub returned HTTP 200 for SHA256SUMS.txt without an entry for this asset:
+                    // fail closed immediately rather than trusting a third-party mirror to supply one.
+                    Err(SumsLookupErr::FailClosed(format!(
+                        "发布校验文件 SHA256SUMS.txt 中未找到 {asset_name} 的 SHA-256 哈希，已中止更新。"
+                    )))
+                } else {
+                    Err(SumsLookupErr::NextUrl)
+                }
+            },
+            |err| matches!(err, SumsLookupErr::RetryDirect),
+        );
+        match res {
+            Ok(hex) => return Ok(hex),
+            Err((SumsLookupErr::Cancelled, _))
+            | Err((_, Some(SumsLookupErr::Cancelled))) => {
                 return Err("已取消更新下载。".into());
             }
-            let stream_res = try_client.get_download_stream(
-                &parsed,
-                &headers,
-                UPDATE_CHECK_TIMEOUT_MS,
-                Some(cancel),
-            );
-            let mut stream = match stream_res {
-                Ok(s) => s,
-                Err(HttpError::Cancelled) => return Err("已取消更新下载。".into()),
-                Err(HttpError::Timeout | HttpError::Network(_)) => {
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err("已取消更新下载。".into());
-                    }
-                    continue;
-                }
-                Err(_) => break,
-            };
-            if stream.status != 200 {
-                // Server responded cleanly with non-200 HTTP status; no need to retry direct on same URL.
-                break;
+            Err((SumsLookupErr::FailClosed(msg), _))
+            | Err((_, Some(SumsLookupErr::FailClosed(msg)))) => {
+                return Err(msg);
             }
-            let Ok(bytes) = stream.read_bounded(MAX_CHECKSUM_BYTES, Some(cancel)) else {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("已取消更新下载。".into());
-                }
-                continue;
-            };
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(hex) = parse_sha256_sums(&text, asset_name) {
-                return Ok(hex);
-            }
-            if idx == 0 {
-                // Direct GitHub returned HTTP 200 for SHA256SUMS.txt without an entry for this asset:
-                // fail closed immediately rather than trusting a third-party mirror to supply one.
-                return Err(format!(
-                    "发布校验文件 SHA256SUMS.txt 中未找到 {asset_name} 的 SHA-256 哈希，已中止更新。"
-                ));
-            }
-            break;
+            Err(_) => continue,
         }
     }
     if cancel.load(Ordering::Relaxed) {
@@ -1815,62 +1837,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_github_expanded_assets_html_extracts_urls_digests_and_sizes() {
-        let h_setup = "771dcb21b38cb2295b4e8283838273bdaaaba4e724bc44aeadf7f1d94581755c";
-        let h_exe = "cce04dd3590257f0f485249f66d89c8d45c68ec1c53b3a54d5fd4a426c6c24cf";
-        let html = format!(
-            r#"<div class="Box"><ul>
-                <li class="Box-row">
-                    <a href="/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/Bluefeather-Translator-Setup-2.3.2.exe"><span>Bluefeather-Translator-Setup-2.3.2.exe</span></a>
-                    <span class="Truncate-text">sha256:{h_setup}</span>
-                    <span>28.9 MB</span>
-                </li>
-                <li class="Box-row">
-                    <a href="/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/Bluefeather-Translator.exe"><span>Bluefeather-Translator.exe</span></a>
-                    <span class="Truncate-text">sha256:{h_exe}</span>
-                    <span>1.49 MB</span>
-                </li>
-                <li class="Box-row">
-                    <a href="/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/SHA256SUMS.txt"><span>SHA256SUMS.txt</span></a>
-                    <span>198 Bytes</span>
-                </li>
-                <li class="Box-row">
-                    <a href="/NumnumnumM/bluefeather-translator/archive/refs/tags/v2.3.2.zip"><span>Source code</span> (zip)</a>
-                </li>
-            </ul></div>"#
-        );
-
-        let info = parse_github_expanded_assets_html(
-            "NumnumnumM/bluefeather-translator",
-            "v2.3.2",
-            &html,
-        )
-        .unwrap();
-        assert_eq!(info.version, "2.3.2");
-        assert_eq!(info.tag, "v2.3.2");
-        assert_eq!(
-            info.html_url,
-            "https://github.com/NumnumnumM/bluefeather-translator/releases/tag/v2.3.2"
-        );
-        assert_eq!(
-            info.hot_swap_url.as_deref(),
-            Some("https://github.com/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/Bluefeather-Translator.exe")
-        );
-        assert_eq!(info.hot_swap_sha256.as_deref(), Some(h_exe));
-        assert!(info.hot_swap_size.unwrap() > 1_400_000);
-        assert_eq!(
-            info.installer_url.as_deref(),
-            Some("https://github.com/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/Bluefeather-Translator-Setup-2.3.2.exe")
-        );
-        assert_eq!(info.installer_sha256.as_deref(), Some(h_setup));
-        assert!(info.installer_size.unwrap() > 28_000_000);
-        assert_eq!(
-            info.checksums_url.as_deref(),
-            Some("https://github.com/NumnumnumM/bluefeather-translator/releases/download/v2.3.2/SHA256SUMS.txt")
-        );
-    }
-
-    #[test]
     fn parse_release_from_sha256_sums_builds_verified_assets_and_rejects_empty() {
         let h_exe = "cce04dd3590257f0f485249f66d89c8d45c68ec1c53b3a54d5fd4a426c6c24cf";
         let h_setup = "771dcb21b38cb2295b4e8283838273bdaaaba4e724bc44aeadf7f1d94581755c";
@@ -1894,5 +1860,146 @@ mod tests {
             "# empty manifest\n"
         )
         .is_err());
+    }
+
+    #[test]
+    fn mirror_first_302_probe_skips_api_and_blocks_mirror_checksum_poisoning() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+        use std::thread;
+
+        let authentic_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let poisoned_sha = "9999999999999999999999999999999999999999999999999999999999999999";
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let hits = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let hits_bg = std::sync::Arc::clone(&hits);
+
+        // 4 requests across 3 assertions:
+        // 1) Up-to-date mirror check (1 req: mirror 302 -> Ok(None))
+        // 2) Update available with reachable direct GitHub (2 reqs: mirror 302 -> direct sums 200 -> authentic_sha, mirror sums never touched!)
+        // 3) Forged tag v9.9.9 from mirror where direct GitHub returns 404 (2 reqs: mirror-evil 302 -> direct sums 404 -> FailClosed Err!)
+        let srv = thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let path = req_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .to_string();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                hits_bg.lock().unwrap().push(path.clone());
+                let resp = match path.as_str() {
+                    "/mirror/https://github.com/NumnumnumM/bluefeather-translator/releases/latest" => {
+                        "HTTP/1.1 302 Found\r\nLocation: /mirror/https://github.com/NumnumnumM/bluefeather-translator/releases/tag/v2.8.0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    "/web/NumnumnumM/bluefeather-translator/releases/download/v2.8.0/SHA256SUMS.txt" => {
+                        let body = format!("{authentic_sha}  Bluefeather-Translator.exe\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/mirror/https://github.com/NumnumnumM/bluefeather-translator/releases/download/v2.8.0/SHA256SUMS.txt" => {
+                        let body = format!("{poisoned_sha}  Bluefeather-Translator.exe\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/evil/https://github.com/NumnumnumM/bluefeather-translator/releases/latest" => {
+                        "HTTP/1.1 302 Found\r\nLocation: https://github.com/NumnumnumM/bluefeather-translator/releases/tag/v9.9.9\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    }
+                    "/evil/https://github.com/NumnumnumM/bluefeather-translator/releases/download/v9.9.9/SHA256SUMS.txt" => {
+                        let body = format!("{poisoned_sha}  Bluefeather-Translator.exe\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = conn.write_all(resp.as_bytes());
+                let _ = conn.flush();
+            }
+        });
+
+        let client = HttpClient::new_with_proxy(ProxyMode::Direct).unwrap();
+        let api_base = format!("{base}/api");
+        let web_base = format!("{base}/web");
+        let mirror = format!("{base}/mirror/");
+
+        // 1) Up-to-date check via mirror takes 1 request and 0 API hits.
+        let none = check_latest_release_pipeline(
+            DEFAULT_GITHUB_REPO,
+            "2.8.0",
+            &api_base,
+            &web_base,
+            &mirror,
+            &client,
+            None,
+        )
+        .unwrap();
+        assert!(none.is_none());
+
+        // 2) Newer release via mirror verifies SHA256SUMS.txt from DIRECT GitHub first!
+        let info = check_latest_release_pipeline(
+            DEFAULT_GITHUB_REPO,
+            "2.7.1",
+            &api_base,
+            &web_base,
+            &mirror,
+            &client,
+            None,
+        )
+        .unwrap()
+        .expect("v2.8.0 update expected");
+        assert_eq!(info.hot_swap_sha256.as_deref(), Some(authentic_sha));
+
+        // 3) Evil mirror forging tag v9.9.9 fails closed when direct GitHub answers 404!
+        let evil_mirror = format!("{base}/evil/");
+        let err = check_latest_release_pipeline(
+            DEFAULT_GITHUB_REPO,
+            "2.7.1",
+            &api_base,
+            &web_base,
+            &evil_mirror,
+            &client,
+            None,
+        )
+        .expect_err("forged mirror tag rejected by direct GitHub 404 must fail closed");
+        assert!(err.contains("SHA256SUMS.txt"), "unexpected err: {err}");
+
+        let _ = srv.join();
+        let recorded = hits.lock().unwrap();
+        assert!(
+            !recorded.iter().any(|p| p.starts_with("/api/")),
+            "mirror-first 302 pipeline must not waste requests on REST API: {recorded:?}"
+        );
+        assert!(
+            !recorded.iter().any(|p| p.contains("/mirror/") && p.ends_with("SHA256SUMS.txt")),
+            "poisoned mirror SHA256SUMS.txt must never be fetched when direct GitHub succeeds"
+        );
+        assert!(
+            !recorded.iter().any(|p| p.contains("/evil/") && p.ends_with("SHA256SUMS.txt")),
+            "evil mirror SHA256SUMS.txt must never be trusted after direct GitHub 404"
+        );
     }
 }

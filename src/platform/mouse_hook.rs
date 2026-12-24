@@ -4,7 +4,7 @@
 use crate::platform::theme::{monitor_at, scale_px};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -19,10 +19,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetAncestor, GetClassNameW, GetForegroundWindow, GetMessageW, GetParent,
     GetWindowRect, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW, SetWindowsHookExW,
     UnhookWindowsHookEx, WindowFromPoint, GA_ROOT, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    SM_CXDOUBLECLK, SM_CXDRAG, SM_CYDOUBLECLK, SM_CYDRAG, WH_MOUSE_LL, WM_LBUTTONDOWN,
+    SM_CXDOUBLECLK, SM_CXDRAG, SM_CYDOUBLECLK, SM_CYDRAG, WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
     WM_RBUTTONDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
+
+const WM_MOUSE_HOOK_SYNC: u32 = WM_APP + 21;
+const HOOK_SYNC_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Monotonic counter incremented on every global mouse click or wheel event
 /// (`WM_LBUTTONDOWN`, `WM_RBUTTONDOWN`, `WM_MBUTTONDOWN`, `WM_MOUSEWHEEL`,
@@ -592,10 +595,32 @@ unsafe extern "system" fn low_level_mouse_proc(
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
+struct HookSyncNotify {
+    applied_gen: Mutex<u64>,
+    cvar: Condvar,
+}
+
+fn reset_transient_hook_state() {
+    PRESS_ACTIVE.store(false, Ordering::Relaxed);
+    HOOK_CTX.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            if let Some(ctx) = borrow.as_mut() {
+                ctx.press = None;
+                ctx.prev_click = None;
+                ctx.swallowed_xbuttons = 0;
+            }
+        }
+    });
+}
+
 pub struct MouseHook {
     thread_id: u32,
     side_btn_mask: Arc<AtomicU8>,
     side_btn_cb: Arc<Mutex<Option<SideButtonCallback>>>,
+    desired_active: Arc<AtomicBool>,
+    hook_installed: Arc<AtomicBool>,
+    sync_req_gen: Arc<AtomicU64>,
+    sync_notify: Arc<HookSyncNotify>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -604,10 +629,34 @@ impl MouseHook {
     where
         F: Fn(MouseEvent) + Send + 'static,
     {
+        Self::start_with_initial_state(true, callback)
+    }
+
+    /// Start the mouse hook thread with `WH_MOUSE_LL` either installed (`install_immediately = true`)
+    /// or initially suspended (`install_immediately = false`, zero 1000–8000Hz global hook tax
+    /// until `resume()` / `set_active(true)` is called).
+    pub fn start_with_initial_state<F>(
+        install_immediately: bool,
+        callback: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(MouseEvent) + Send + 'static,
+    {
         let side_btn_mask = Arc::new(AtomicU8::new(0));
         let side_btn_mask_bg = Arc::clone(&side_btn_mask);
         let side_btn_cb: Arc<Mutex<Option<SideButtonCallback>>> = Arc::new(Mutex::new(None));
         let side_btn_cb_bg = Arc::clone(&side_btn_cb);
+        let desired_active = Arc::new(AtomicBool::new(install_immediately));
+        let desired_bg = Arc::clone(&desired_active);
+        let hook_installed = Arc::new(AtomicBool::new(false));
+        let installed_bg = Arc::clone(&hook_installed);
+        let sync_req_gen = Arc::new(AtomicU64::new(0));
+        let req_gen_bg = Arc::clone(&sync_req_gen);
+        let sync_notify = Arc::new(HookSyncNotify {
+            applied_gen: Mutex::new(0),
+            cvar: Condvar::new(),
+        });
+        let notify_bg = Arc::clone(&sync_notify);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
         let worker = thread::Builder::new()
             .name("win32-mouse-hook".into())
@@ -639,25 +688,66 @@ impl MouseHook {
                 });
 
                 let hmod = GetModuleHandleW(None).unwrap_or_default();
-                let hook = match SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0)
-                {
-                    Ok(h) => h,
-                    Err(_) => {
-                        HOOK_CTX.with(|c| {
-                            if let Ok(mut g) = c.try_borrow_mut() {
-                                *g = None;
-                            }
-                        });
-                        let _ = ready_tx.send(Err("划词鼠标监听启动失败。".into()));
-                        return;
+                let mut active_hook: Option<HHOOK> = None;
+                if desired_bg.load(Ordering::Acquire) {
+                    match SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), hmod, 0) {
+                        Ok(h) => {
+                            active_hook = Some(h);
+                            installed_bg.store(true, Ordering::Release);
+                        }
+                        Err(_) => {
+                            HOOK_CTX.with(|c| {
+                                if let Ok(mut g) = c.try_borrow_mut() {
+                                    *g = None;
+                                }
+                            });
+                            let _ = ready_tx.send(Err("划词鼠标监听启动失败。".into()));
+                            return;
+                        }
                     }
-                };
+                }
                 let _ = ready_tx.send(Ok(tid));
 
-                while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {}
+                while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                    if msg.message == WM_MOUSE_HOOK_SYNC {
+                        let target_gen = req_gen_bg.load(Ordering::Acquire);
+                        let want = desired_bg.load(Ordering::Acquire);
+                        match (want, active_hook) {
+                            (true, None) => {
+                                if let Ok(h) = SetWindowsHookExW(
+                                    WH_MOUSE_LL,
+                                    Some(low_level_mouse_proc),
+                                    hmod,
+                                    0,
+                                ) {
+                                    active_hook = Some(h);
+                                    installed_bg.store(true, Ordering::Release);
+                                }
+                            }
+                            (false, Some(h)) => {
+                                let _ = UnhookWindowsHookEx(h);
+                                active_hook = None;
+                                installed_bg.store(false, Ordering::Release);
+                                reset_transient_hook_state();
+                            }
+                            _ => {}
+                        }
+                        let mut applied = notify_bg
+                            .applied_gen
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if target_gen > *applied {
+                            *applied = target_gen;
+                        }
+                        notify_bg.cvar.notify_all();
+                    }
+                }
 
-                let _ = UnhookWindowsHookEx(hook);
-                PRESS_ACTIVE.store(false, Ordering::Relaxed);
+                if let Some(h) = active_hook.take() {
+                    let _ = UnhookWindowsHookEx(h);
+                }
+                installed_bg.store(false, Ordering::Release);
+                reset_transient_hook_state();
                 HOOK_CTX.with(|c| {
                     if let Ok(mut g) = c.try_borrow_mut() {
                         *g = None;
@@ -673,8 +763,92 @@ impl MouseHook {
             thread_id,
             side_btn_mask,
             side_btn_cb,
+            desired_active,
+            hook_installed,
+            sync_req_gen,
+            sync_notify,
             worker: Some(worker),
         })
+    }
+
+    /// Return `true` when `WH_MOUSE_LL` is currently installed on the system hook chain.
+    pub fn is_hook_installed(&self) -> bool {
+        self.hook_installed.load(Ordering::Acquire)
+    }
+
+    /// Return `true` when the low-level mouse hook is currently suspended (unhooked).
+    pub fn is_suspended(&self) -> bool {
+        !self.is_hook_installed()
+    }
+
+    /// Non-blocking request to install (`active = true`) or unhook (`active = false`)
+    /// `WH_MOUSE_LL` from the UI thread without stalling the Win32 message pump.
+    /// Fast O(1) atomic no-op when already in the requested state.
+    pub fn request_active(&self, active: bool) {
+        if self.thread_id == 0 {
+            return;
+        }
+        if self.desired_active.load(Ordering::Acquire) == active
+            && self.hook_installed.load(Ordering::Acquire) == active
+        {
+            return;
+        }
+        self.desired_active.store(active, Ordering::Release);
+        self.sync_req_gen.fetch_add(1, Ordering::AcqRel);
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_MOUSE_HOOK_SYNC, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Synchronously set `WH_MOUSE_LL` active (`true`) or unhooked (`false`), waiting up to
+    /// 500ms for the hook thread to complete `SetWindowsHookExW` / `UnhookWindowsHookEx`.
+    pub fn set_active(&self, active: bool) -> bool {
+        if self.thread_id == 0 {
+            return false;
+        }
+        if self.desired_active.load(Ordering::Acquire) == active
+            && self.hook_installed.load(Ordering::Acquire) == active
+        {
+            return self.is_hook_installed() == active;
+        }
+        self.desired_active.store(active, Ordering::Release);
+        let gen = self.sync_req_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let posted = unsafe {
+            PostThreadMessageW(self.thread_id, WM_MOUSE_HOOK_SYNC, WPARAM(0), LPARAM(0))
+        };
+        if posted.is_err() {
+            return false;
+        }
+        let deadline = Instant::now() + HOOK_SYNC_TIMEOUT;
+        let mut applied = self
+            .sync_notify
+            .applied_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while *applied < gen {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (next, _) = self
+                .sync_notify
+                .cvar
+                .wait_timeout(applied, deadline.saturating_duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            applied = next;
+        }
+        self.is_hook_installed() == active
+    }
+
+    /// Unhook `WH_MOUSE_LL` on demand so idle desktops and 1000–8000Hz fullscreen games pay
+    /// zero kernel-to-user mouse hook overhead.
+    pub fn suspend(&self) -> bool {
+        self.set_active(false)
+    }
+
+    /// Re-install `WH_MOUSE_LL` immediately when any mouse-triggered capability is enabled.
+    pub fn resume(&self) -> bool {
+        self.set_active(true)
     }
 
     /// Install or update the optional mouse side-button (`XButton1` / `XButton2`) handler.
@@ -698,6 +872,11 @@ impl MouseHook {
             .store(encode_side_button_mask(xb1, xb2), Ordering::Release);
     }
 
+    /// Return `true` when at least one mouse side button (`XButton1` or `XButton2`) is enabled.
+    pub fn has_enabled_side_buttons(&self) -> bool {
+        self.side_btn_mask.load(Ordering::Acquire) != 0
+    }
+
     /// Remove the side-button handler and restore 100% passthrough for both side buttons.
     pub fn clear_side_button_handler(&self) {
         self.side_btn_mask.store(0, Ordering::Release);
@@ -705,6 +884,27 @@ impl MouseHook {
             *guard = None;
         }
     }
+}
+
+/// Pure predicate deciding whether `WH_MOUSE_LL` should be actively installed:
+/// - Always needed while a selection popup/badge is visible (for click-outside dismissal);
+/// - Otherwise unhooked when fullscreen OR when all three mouse consumers
+///   (`popup_enabled`, side buttons `xb1 || xb2`, and `double_tap_active` mouse cancellation)
+///   are disabled.
+pub const fn should_keep_mouse_hook_active(
+    popup_visible: bool,
+    popup_enabled: bool,
+    side_buttons_enabled: bool,
+    double_tap_active: bool,
+    foreground_fullscreen: bool,
+) -> bool {
+    if popup_visible {
+        return true;
+    }
+    if foreground_fullscreen {
+        return false;
+    }
+    popup_enabled || side_buttons_enabled || double_tap_active
 }
 
 impl Drop for MouseHook {
@@ -1194,5 +1394,37 @@ mod tests {
         assert!(!is_drag_ocr_excluded_window_class("SUMATRA_PDF_FRAME", "SUMATRA_PDF_CANVAS", "sumatrapdf.exe"));
         assert!(!is_drag_ocr_excluded_window_class("Chrome_WidgetWin_1", "Chrome_RenderWidgetHostHWND", "msedge.exe"));
         assert!(!is_drag_ocr_excluded_window_class("Qt5QWindowIcon", "Qt5QWindowIcon", "cajviewer.exe"));
+    }
+
+    #[test]
+    fn mouse_hook_supports_on_demand_suspend_resume_and_fullscreen_idle_policy() {
+        // Policy matrix:
+        // 1. All triggers disabled -> unhooked (zero 1000-8000Hz event tax).
+        assert!(!should_keep_mouse_hook_active(false, false, false, false, false));
+        // 2. Fullscreen game/video -> unhooked unless a popup/badge is currently visible.
+        assert!(!should_keep_mouse_hook_active(false, true, true, true, true));
+        assert!(should_keep_mouse_hook_active(true, false, false, false, true));
+        // 3. Any single active trigger on desktop keeps WH_MOUSE_LL active.
+        assert!(should_keep_mouse_hook_active(false, true, false, false, false));
+        assert!(should_keep_mouse_hook_active(false, false, true, false, false));
+        assert!(should_keep_mouse_hook_active(false, false, false, true, false));
+
+        // Live Win32 hook lifecycle: start initially suspended -> resume -> suspend -> resume -> drop.
+        let hook = MouseHook::start_with_initial_state(false, |_| {})
+            .expect("initially suspended MouseHook must start cleanly");
+        assert!(!hook.is_hook_installed());
+        assert!(hook.is_suspended());
+
+        assert!(hook.resume(), "resume() must install WH_MOUSE_LL");
+        assert!(hook.is_hook_installed());
+        assert!(!hook.is_suspended());
+
+        assert!(hook.suspend(), "suspend() must unhook WH_MOUSE_LL");
+        assert!(!hook.is_hook_installed());
+        assert!(hook.is_suspended());
+
+        assert!(hook.set_active(true));
+        assert!(hook.is_hook_installed());
+        drop(hook);
     }
 }

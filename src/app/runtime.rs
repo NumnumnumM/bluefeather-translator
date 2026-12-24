@@ -13,7 +13,8 @@ use crate::app::workers::{
 use crate::core::cloud::CloudClientPool;
 use crate::core::config::{
     app_data_dir, load_display_settings, load_glossary, load_interaction_settings,
-    load_legacy_model_settings, load_preferences, ModelProfilesStore,
+    load_legacy_model_settings, load_preferences, ConfigPersister, ModelProfilesStore,
+    ModelSettings,
 };
 use crate::core::history::HistoryStore;
 use crate::core::local_engine::{app_directory, LocalEngine};
@@ -26,7 +27,9 @@ use crate::platform::clipboard::{
 use crate::platform::double_tap::{DoubleTapHook, DoubleTapModifier};
 use crate::platform::hotkeys::HotkeyManager;
 use crate::platform::lifecycle::{SingleInstance, StartupRegistration};
-use crate::platform::mouse_hook::MouseHook;
+use crate::platform::mouse_hook::{
+    is_foreground_fullscreen_cached, should_keep_mouse_hook_active, MouseHook,
+};
 use crate::platform::speech::Speech;
 use crate::platform::theme::sync_app_theme_mode;
 use crate::platform::tray::TrayIcon;
@@ -142,6 +145,7 @@ impl App {
         self.cancel_spotlight_job();
         self.cloud_pool.abort_active_requests();
         self.flush_pending_geom();
+        ConfigPersister::global().flush();
         let hwnd = self.main_win.hwnd();
         unsafe {
             let _ = KillTimer(hwnd, TIMER_IDLE_UNLOAD);
@@ -181,6 +185,66 @@ impl App {
             PostQuitMessage(0);
         }
     }
+
+    fn ensure_lazy_quick_bar(&mut self) {
+        if self.preferences.quick_bar_enabled && self.quick_bar.is_none() {
+            let bridge_qb = self.bridge.clone();
+            let placement = quick_bar_placement_from_preferences(&self.preferences);
+            if let Ok(qb) = QuickBar::create(self.palette, placement, true, move |ev| {
+                bridge_qb.send(AppEvent::QuickBar(ev));
+            }) {
+                self.quick_bar = Some(qb);
+                self.refresh_quick_bar_fullscreen();
+            }
+        }
+    }
+
+    fn ensure_lazy_background_ready(&mut self, main_ready: &Cell<bool>) {
+        if main_ready.get() {
+            return;
+        }
+        main_ready.set(true);
+        if self.webview2_version.is_none() {
+            self.webview2_version = detect_webview2_version();
+        }
+        self.sync_main_view();
+    }
+
+    pub(super) fn sync_mouse_hook_active(&self) {
+        if let Some(ref mh) = self.mouse_hook {
+            let active = should_keep_mouse_hook_active(
+                self.popup.is_visible(),
+                self.preferences.popup_enabled,
+                mh.has_enabled_side_buttons(),
+                self.double_tap.as_ref().is_some_and(|dt| dt.is_hook_active()),
+                is_foreground_fullscreen_cached(),
+            );
+            mh.request_active(active);
+        }
+    }
+}
+
+struct LiveDebounceGuard;
+
+impl LiveDebounceGuard {
+    fn activate() -> Self {
+        ConfigPersister::set_live_debounce_enabled(true);
+        Self
+    }
+}
+
+impl Drop for LiveDebounceGuard {
+    fn drop(&mut self) {
+        ConfigPersister::set_live_debounce_enabled(false);
+        ConfigPersister::global().flush();
+    }
+}
+
+fn event_is_passive_background_signal(ev: &AppEvent) -> bool {
+    matches!(
+        ev,
+        AppEvent::ForegroundChanged(_) | AppEvent::Mouse(_) | AppEvent::UpdateChecked { silent: true, .. }
+    )
 }
 
 pub(super) fn should_intercept_popup_escape(
@@ -221,9 +285,19 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let display = load_display_settings(None);
     let interaction = load_interaction_settings(None);
     let glossary = Arc::new(load_glossary(None));
-    let (legacy_settings, legacy_dev) = load_legacy_model_settings(Some(&app_dir));
-    let profiles =
-        ModelProfilesStore::new(legacy_settings, legacy_dev, Some(app_dir.clone()), None);
+    let profiles_path = app_data_dir().join("model-profiles.json");
+    let (legacy_settings, legacy_dev) = if profiles_path.is_file() {
+        (ModelSettings::default(), "auto".to_string())
+    } else {
+        load_legacy_model_settings(Some(&app_dir))
+    };
+    let profiles = ModelProfilesStore::new(
+        legacy_settings,
+        legacy_dev,
+        Some(app_dir.clone()),
+        Some(profiles_path),
+    );
+    let _debounce_guard = LiveDebounceGuard::activate();
     let startup = StartupRegistration::current();
     let startup_enabled = startup.enabled();
     let history = Arc::new(HistoryStore::open(None)?);
@@ -266,7 +340,11 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         result_has_formula_or_table: false,
         source_preview_active: false,
         source_has_formula_or_table: false,
-        webview2_version: detect_webview2_version(),
+        webview2_version: if background {
+            None
+        } else {
+            detect_webview2_version()
+        },
         is_favourite: false,
         speaking_source: false,
         speaking_translation: false,
@@ -312,8 +390,9 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
                 f();
             }
         } else if matches!(act, MainAction::SessionEnding) {
-            // WM_ENDSESSION is synchronous: abort WinHTTP and tear down llama-server
-            // immediately, then drain shutdown cleanly if not re-entering a modal loop.
+            // WM_ENDSESSION is synchronous: flush debounced config writes, abort WinHTTP,
+            // and tear down llama-server immediately, then drain shutdown cleanly.
+            ConfigPersister::global().flush();
             cloud_for_end.abort_active_requests();
             engine_for_end.close();
             ocr_vl_for_end.close();
@@ -358,17 +437,18 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         bridge_snip.send(AppEvent::SnipPin(ev));
     });
 
-    let bridge_qb = bridge.clone();
-    let qb_placement = quick_bar_placement_from_preferences(&preferences);
-    let quick_bar = QuickBar::create(
-        palette,
-        qb_placement,
-        preferences.quick_bar_enabled,
-        move |ev| {
+    // Skip creating QuickBar's top-most layered D2D window + tooltip HWND when disabled;
+    // `ensure_lazy_quick_bar()` creates it on demand the first time the user enables it.
+    let quick_bar = if preferences.quick_bar_enabled {
+        let bridge_qb = bridge.clone();
+        let qb_placement = quick_bar_placement_from_preferences(&preferences);
+        QuickBar::create(palette, qb_placement, true, move |ev| {
             bridge_qb.send(AppEvent::QuickBar(ev));
-        },
-    )
-    .ok();
+        })
+        .ok()
+    } else {
+        None
+    };
 
     let bridge_speech_err = bridge.clone();
     let bridge_speech_done = bridge.clone();
@@ -427,15 +507,22 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     })
     .ok();
 
+    let xb1 = side_button_enabled(&preferences.mouse_xbutton1_action);
+    let xb2 = side_button_enabled(&preferences.mouse_xbutton2_action);
+    let init_mouse_hook_active = should_keep_mouse_hook_active(
+        false,
+        preferences.popup_enabled,
+        xb1 || xb2,
+        dt_mod != DoubleTapModifier::None,
+        false,
+    );
     let bridge_mouse = bridge.clone();
-    let mouse_hook = MouseHook::start(move |me| {
+    let mouse_hook = MouseHook::start_with_initial_state(init_mouse_hook_active, move |me| {
         bridge_mouse.send(AppEvent::Mouse(me));
     })
     .ok();
     if let Some(ref mh) = mouse_hook {
         let bridge_sb = bridge.clone();
-        let xb1 = side_button_enabled(&preferences.mouse_xbutton1_action);
-        let xb2 = side_button_enabled(&preferences.mouse_xbutton2_action);
         mh.set_side_button_handler(xb1, xb2, move |btn, _x, _y| {
             bridge_sb.send(AppEvent::MouseSideButton(btn));
         });
@@ -554,9 +641,23 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         exiting: false,
     }));
 
-    app.borrow().sync_main_view();
+    let main_ready = Rc::new(Cell::new(!background));
+    if background {
+        // Cold `--background` boot: avoid redundant MainWindow state cloning, disk `is_file()`
+        // probing, and WebView2Loader DLL/registry queries until the user first interacts.
+        let a = app.borrow();
+        if let Some(ref tray) = a.tray {
+            tray.set_startup_enabled(a.startup_enabled);
+            tray.set_selection_enabled(a.preferences.popup_enabled);
+            tray.set_quick_bar_checked(a.preferences.quick_bar_enabled);
+            tray.set_tooltip(&a.compute_tray_tooltip());
+        }
+    } else {
+        app.borrow().sync_main_view();
+    }
     app.borrow().refresh_quick_bar_fullscreen();
     app.borrow().sync_popup_mouse_dispatch();
+    app.borrow().sync_mouse_hook_active();
     if let Some(warn) = hotkey_startup_warning {
         app.borrow().set_main_status(&warn, true, false);
     }
@@ -581,6 +682,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         let in_d = Rc::clone(&in_dispatch);
         let rx_d = Rc::clone(&rx_rc);
         let bridge_d = bridge.clone();
+        let main_ready_d = Rc::clone(&main_ready);
         *drain_fn.borrow_mut() = Some(Box::new(move || {
             if in_d.get() {
                 return;
@@ -595,10 +697,18 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
                     break;
                 }
                 for ev in batch {
+                    if !main_ready_d.get() && !event_is_passive_background_signal(&ev) {
+                        app_d.borrow_mut().ensure_lazy_background_ready(&main_ready_d);
+                    }
                     app_d.borrow_mut().handle_event(ev);
+                    app_d.borrow_mut().ensure_lazy_quick_bar();
                 }
             }
-            app_d.borrow().sync_popup_mouse_dispatch();
+            {
+                let a = app_d.borrow();
+                a.sync_popup_mouse_dispatch();
+                a.sync_mouse_hook_active();
+            }
             in_d.set(false);
         }));
     }
@@ -623,6 +733,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
                         let handled = a.popup.handle_escape_for_hwnd(msg.hwnd);
                         if handled {
                             a.sync_popup_mouse_dispatch();
+                            a.sync_mouse_hook_active();
                         }
                         handled
                     })
@@ -703,7 +814,10 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
             MsgWaitForMultipleObjects(Some(&handles), false, u32::MAX, QS_ALLINPUT)
         };
         if wait == WAIT_OBJECT_0 {
-            app.borrow().show_main_window();
+            if let Ok(mut a) = app.try_borrow_mut() {
+                a.ensure_lazy_background_ready(&main_ready);
+                a.show_main_window();
+            }
         }
     }
 
