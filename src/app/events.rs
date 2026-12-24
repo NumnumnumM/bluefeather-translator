@@ -245,6 +245,7 @@ impl App {
                 segments,
                 target_code,
                 record_id,
+                favourite,
                 elapsed_ms,
                 cached,
                 tm_hit,
@@ -257,6 +258,7 @@ impl App {
                 segments,
                 target_code,
                 record_id,
+                favourite,
                 elapsed_ms,
                 cached,
                 tm_hit,
@@ -743,6 +745,7 @@ impl App {
         segments: Vec<(RichText, RichText)>,
         target_code: String,
         record_id: Option<i64>,
+        favourite: bool,
         elapsed_ms: u64,
         cached: bool,
         tm_hit: bool,
@@ -761,6 +764,7 @@ impl App {
         let has_segs = segments.len() > 1;
         self.arm_idle_timer();
         self.refresh_live_counts();
+        self.prewarm_speech_if_used();
 
         if origin.is_main() {
             if !self.main_job.as_ref().is_some_and(|j| j.id == id) {
@@ -840,9 +844,7 @@ impl App {
             self.main_result = stored_result;
             self.main_segments = segments;
             self.main_record_id = record_id;
-            self.main_favourite = record_id
-                .and_then(|rid| self.history.get(rid).ok().flatten())
-                .is_some_and(|r| r.favourite);
+            self.main_favourite = favourite;
             self.main_win.finish_result_rich(&display_result);
             let result_badge = if let Some(pm) = origin.polish_mode() {
                 format!("润色 · {}", pm.label())
@@ -953,9 +955,7 @@ impl App {
             self.popup_job = None;
             self.popup_segments = segments;
             self.popup_record_id = record_id;
-            self.popup_favourite = record_id
-                .and_then(|rid| self.history.get(rid).ok().flatten())
-                .is_some_and(|r| r.favourite);
+            self.popup_favourite = favourite;
             let popup_badge = if vision_used {
                 format!("视觉 · {badge}")
             } else {

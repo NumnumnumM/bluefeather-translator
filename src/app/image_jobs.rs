@@ -23,9 +23,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{POINT, RECT};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use std::time::Instant;
+use windows::Win32::Foundation::{BOOL, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmFlush, DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+};
 
 pub(super) enum ImageInput {
     Snapshots {
@@ -112,7 +114,7 @@ impl App {
         let ocr_vl = Arc::clone(&self.ocr_vl_engine);
         let target_code = self.target_code.clone();
         let tone = self.preferences.tone.clone();
-        let glossary = self.glossary.clone();
+        let glossary = Arc::clone(&self.glossary);
         let cloud_pool = Arc::clone(&self.cloud_pool);
         let history = Arc::clone(&self.history);
         let save_history = self.preferences.history_enabled;
@@ -155,7 +157,7 @@ impl App {
                         if glossary.entries.is_empty() && !glossary.protect_literals {
                             None
                         } else {
-                            Some(&glossary)
+                            Some(glossary.as_ref())
                         };
                     let partial_status = match &dest {
                         ImageTranslateDest::Popup { .. } => "正在视觉直译…".to_string(),
@@ -219,6 +221,7 @@ impl App {
                                 segments: Vec::new(),
                                 target_code,
                                 record_id,
+                                favourite: false,
                                 elapsed_ms: started.elapsed().as_millis() as u64,
                                 cached: false,
                                 tm_hit: false,
@@ -331,8 +334,30 @@ impl App {
             qb.set_capture_hidden(true);
         }
         if from_main_window {
+            // Suppress Win10/11 hide fade-out transition before hiding so 2 DWM frames
+            // (~16–33ms) guarantee a ghost-free desktop snapshot without 160ms UI sleep.
+            let hwnd = self.main_win.hwnd();
+            let disable = BOOL(1);
+            let enable = BOOL(0);
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&disable as *const BOOL).cast(),
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+            }
             self.main_win.hide();
-            thread::sleep(Duration::from_millis(160));
+            unsafe {
+                let _ = DwmFlush();
+                let _ = DwmFlush();
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_TRANSITIONS_FORCEDISABLED,
+                    (&enable as *const BOOL).cast(),
+                    std::mem::size_of::<BOOL>() as u32,
+                );
+            }
         } else if quick_bar_was_visible || popup_was_visible {
             // Wait one DWM composition frame so hidden layered windows never ghost into BitBlt.
             unsafe {
@@ -438,7 +463,6 @@ impl App {
         } else {
             self.popup.set_speaking_state(false);
         }
-        self.speech.prewarm();
         self.popup_is_screenshot = true;
         let is_paddle = self.preferences.ocr_engine == "paddle_vl";
         self.popup.start_card(

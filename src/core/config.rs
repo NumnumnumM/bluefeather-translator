@@ -2,19 +2,19 @@
 //! `%LOCALAPPDATA%\Bluefeather-Translator` JSON files and DPAPI-protected API keys
 //! (with automatic legacy migration from `%LOCALAPPDATA%\HyMT-Translate`).
 
-use crate::core::crypto::{base64_decode, base64_encode};
+use crate::core::crypto::{base64_decode, base64_encode, sha256_hex};
 use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, TARGET_LANGUAGES};
 use crate::core::prompt::validate_prompt_template;
 use crate::platform::credentials::{protect_dpapi, unprotect_dpapi};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub const MIN_FONT_SIZE: i32 = 6;
 pub const MAX_FONT_SIZE: i32 = 32;
@@ -25,10 +25,65 @@ pub const MAX_PROFILE_NAME: usize = 40;
 pub const MAX_RECENT_TARGET_LANGUAGES: usize = 5;
 const MAX_PROFILES_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROTECTED_KEY: usize = 64 * 1024;
+const MAX_DPAPI_CACHE_ENTRIES: usize = 128;
 const CHAT_PATH: &str = "/chat/completions";
+
+type DpapiCacheMap = HashMap<(Vec<u8>, String), String>;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static MIGRATED_ONCE: std::sync::Once = std::sync::Once::new();
+static DPAPI_BINDING_CACHE: OnceLock<Mutex<DpapiCacheMap>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DPAPI_PROTECT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn dpapi_cache() -> &'static Mutex<DpapiCacheMap> {
+    DPAPI_BINDING_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn secret_digest(plain: &str) -> String {
+    sha256_hex(plain.as_bytes())
+}
+
+fn remember_dpapi_binding(entropy: &[u8], plain: &str, encoded_ciphertext: &str) {
+    if plain.is_empty()
+        || encoded_ciphertext.is_empty()
+        || encoded_ciphertext.len() > MAX_PROTECTED_KEY
+    {
+        return;
+    }
+    let key = (entropy.to_vec(), secret_digest(plain));
+    let mut cache = dpapi_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_DPAPI_CACHE_ENTRIES && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, encoded_ciphertext.to_string());
+}
+
+fn protect_or_reuse_dpapi(
+    entropy: &[u8],
+    plain: &str,
+    existing_ciphertext: &str,
+) -> Result<String, u32> {
+    let key = (entropy.to_vec(), secret_digest(plain));
+    {
+        let cache = dpapi_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.get(&key) {
+            if !existing_ciphertext.is_empty() && cached == existing_ciphertext {
+                return Ok(existing_ciphertext.to_string());
+            }
+            return Ok(cached.clone());
+        }
+    }
+    #[cfg(test)]
+    TEST_DPAPI_PROTECT_CALLS.with(|c| c.set(c.get() + 1));
+    let encrypted = protect_dpapi(plain.as_bytes(), entropy)?;
+    let encoded = base64_encode(&encrypted);
+    remember_dpapi_binding(entropy, plain, &encoded);
+    Ok(encoded)
+}
 
 fn base_local_app_data() -> Option<PathBuf> {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
@@ -531,6 +586,7 @@ pub fn load_preferences(path: Option<&Path>) -> Preferences {
                 if let Ok(plain) = unprotect_dpapi(&raw, SPEECH_CLOUD_KEY_ENTROPY) {
                     if let Ok(s) = String::from_utf8(plain) {
                         if let Ok(valid_key) = validate_api_key(&s) {
+                            remember_dpapi_binding(SPEECH_CLOUD_KEY_ENTROPY, &valid_key, enc);
                             pref.speech_cloud_api_key = valid_key;
                             pref.speech_cloud_api_key_dpapi = enc.to_string();
                         }
@@ -710,8 +766,12 @@ pub fn save_preferences(pref: &Preferences, path: Option<&Path>) -> std::io::Res
     let trimmed_key = to_save.speech_cloud_api_key.trim();
     if trimmed_key.is_empty() {
         to_save.speech_cloud_api_key_dpapi.clear();
-    } else if let Ok(enc) = protect_dpapi(trimmed_key.as_bytes(), SPEECH_CLOUD_KEY_ENTROPY) {
-        to_save.speech_cloud_api_key_dpapi = base64_encode(&enc);
+    } else if let Ok(enc) = protect_or_reuse_dpapi(
+        SPEECH_CLOUD_KEY_ENTROPY,
+        trimmed_key,
+        &to_save.speech_cloud_api_key_dpapi,
+    ) {
+        to_save.speech_cloud_api_key_dpapi = enc;
     }
     let mut json = serde_json::to_string_pretty(&to_save)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -1422,12 +1482,25 @@ pub fn validate_cloud_settings(cloud: &CloudSettings) -> Result<CloudSettings, S
         return Err("无法读取已保存的 API 密钥，请重新填写。".into());
     }
     let api_key = validate_api_key(&cloud.api_key)?;
+    let protected_key = if !api_key.is_empty() && !cloud.protected_key.is_empty() {
+        let same_origin = cloud_provider_origin(&cloud.base_url)
+            .ok()
+            .zip(cloud_provider_origin(&base_url).ok())
+            .is_some_and(|(a, b)| a == b);
+        if same_origin {
+            cloud.protected_key.clone()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     Ok(CloudSettings {
         base_url,
         model,
         api_key,
         credential_unavailable: false,
-        protected_key: String::new(),
+        protected_key,
         suppress_thinking: cloud.suppress_thinking,
     })
 }
@@ -1503,29 +1576,38 @@ fn read_cloud_json(val: Option<&serde_json::Value>) -> CloudSettings {
             ..Default::default()
         };
     }
-    let decoded = (|| -> Result<String, ()> {
+    let decoded = (|| -> Result<(String, String), ()> {
         let raw = base64_decode(encrypted)?;
         let entropy = credential_entropy(&base_url).map_err(|_| ())?;
-        let plain = unprotect_dpapi(&raw, &entropy)
-            .or_else(|_| {
-                let legacy = legacy_credential_entropy(&base_url).map_err(|_| 0u32)?;
-                unprotect_dpapi(&raw, &legacy)
-            })
-            .map_err(|_| ())?;
+        let (plain, used_current_entropy) = match unprotect_dpapi(&raw, &entropy) {
+            Ok(p) => (p, true),
+            Err(_) => {
+                let legacy = legacy_credential_entropy(&base_url).map_err(|_| ())?;
+                let p = unprotect_dpapi(&raw, &legacy).map_err(|_| ())?;
+                (p, false)
+            }
+        };
         let s = String::from_utf8(plain).map_err(|_| ())?;
         let key = validate_api_key(&s).map_err(|_| ())?;
         if key.is_empty() {
             return Err(());
         }
-        Ok(key)
+        let retained_protected = if used_current_entropy {
+            remember_dpapi_binding(&entropy, &key, encrypted);
+            encrypted.to_string()
+        } else {
+            // Re-encrypt legacy HyMT-Translate entropy ciphertext under current entropy on next save.
+            String::new()
+        };
+        Ok((key, retained_protected))
     })();
     match decoded {
-        Ok(api_key) => CloudSettings {
+        Ok((api_key, protected_key)) => CloudSettings {
             base_url,
             model,
             api_key,
             credential_unavailable: false,
-            protected_key: String::new(),
+            protected_key,
             suppress_thinking,
         },
         Err(()) => CloudSettings {
@@ -1566,11 +1648,11 @@ fn serialize_cloud_json(cloud: &CloudSettings, active: bool) -> Result<serde_jso
             return Err("请填写 API 地址后再保存密钥。".into());
         }
         let entropy = credential_entropy(&base_url)?;
-        let encrypted =
-            protect_dpapi(api_key.as_bytes(), &entropy).map_err(|_| "Windows 无法加密 API 密钥。")?;
+        let encoded = protect_or_reuse_dpapi(&entropy, &api_key, &c.protected_key)
+            .map_err(|_| "Windows 无法加密 API 密钥。")?;
         map.insert(
             "api_key_dpapi".into(),
-            serde_json::Value::String(base64_encode(&encrypted)),
+            serde_json::Value::String(encoded),
         );
     } else if c.credential_unavailable && !c.protected_key.is_empty() {
         map.insert(
@@ -1838,12 +1920,22 @@ impl ModelProfilesStore {
     fn write_locked(
         &self,
         g: &mut ProfilesInner,
-        profiles: Vec<ModelProfile>,
+        mut profiles: Vec<ModelProfile>,
         active_name: String,
     ) -> Result<(), String> {
         let mut arr = Vec::with_capacity(profiles.len());
-        for p in &profiles {
-            arr.push(self.serialize_profile(p)?);
+        for p in &mut profiles {
+            let serialized = self.serialize_profile(p)?;
+            if let Some(enc) = serialized
+                .get("cloud")
+                .and_then(|c| c.get("api_key_dpapi"))
+                .and_then(|v| v.as_str())
+            {
+                if !enc.is_empty() && !p.settings.cloud.credential_unavailable {
+                    p.settings.cloud.protected_key = enc.to_string();
+                }
+            }
+            arr.push(serialized);
         }
         let doc = serde_json::json!({
             "version": 1,
@@ -2215,5 +2307,155 @@ mod tests {
         let ser = serialize_cloud_json(&custom, true).unwrap();
         let reloaded = read_cloud_json(Some(&ser));
         assert!(!reloaded.suppress_thinking);
+    }
+
+    #[test]
+    fn fifty_cloud_profiles_and_preferences_reuse_dpapi_ciphertext_without_reencrypting() {
+        let dir = std::env::temp_dir().join(format!(
+            "bf-dpapi-reuse-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("model-profiles.json");
+        let salt = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        let store = ModelProfilesStore::new(
+            ModelSettings::default(),
+            "auto".into(),
+            Some(dir.clone()),
+            Some(path.clone()),
+        );
+
+        // Create 50 cloud profiles (MAX_PROFILES) with distinct origins & API keys
+        TEST_DPAPI_PROTECT_CALLS.with(|c| c.set(0));
+        for i in 0..MAX_PROFILES {
+            let name = if i == 0 {
+                "默认配置".to_string()
+            } else {
+                format!("云端配置-{i:02}")
+            };
+            let settings = ModelSettings {
+                model_path: None,
+                prompt_template: None,
+                backend: "cloud".into(),
+                cloud: CloudSettings {
+                    base_url: format!("https://p{i}.example.com/v1"),
+                    model: format!("model-{i}"),
+                    api_key: format!("sk-key-{salt}-{i}"),
+                    credential_unavailable: false,
+                    protected_key: String::new(),
+                    suppress_thinking: true,
+                },
+            };
+            store.commit(settings, "auto", Some(&name)).unwrap();
+        }
+        // Even across 50 incremental commits (1+2+...+50 = 1,275 profile serializations),
+        // protect_dpapi must only have been called once per unique profile (50 total, NOT 1,275!).
+        let init_calls = TEST_DPAPI_PROTECT_CALLS.with(|c| c.get());
+        assert_eq!(
+            init_calls, MAX_PROFILES,
+            "expected exactly 1 DPAPI encrypt per new profile across 50 commits, got {init_calls}"
+        );
+
+        // Reload fresh from disk (cold store) -> read_cloud_json must retain `protected_key`
+        let reloaded = ModelProfilesStore::new(
+            ModelSettings::default(),
+            "auto".into(),
+            Some(dir.clone()),
+            Some(path.clone()),
+        );
+        assert_eq!(reloaded.names().len(), MAX_PROFILES);
+        assert!(!reloaded.current().settings.cloud.protected_key.is_empty());
+
+        // Switching active profile & renaming with 50 profiles must execute ZERO protect_dpapi calls!
+        TEST_DPAPI_PROTECT_CALLS.with(|c| c.set(0));
+        let p10 = reloaded.get("云端配置-10").unwrap();
+        reloaded
+            .commit(p10.settings.clone(), &p10.inference_device, Some(&p10.name))
+            .unwrap();
+        reloaded.rename("云端配置-10-改名").unwrap();
+        assert_eq!(
+            TEST_DPAPI_PROTECT_CALLS.with(|c| c.get()),
+            0,
+            "switching/renaming across 50 unchanged cloud profiles must invoke protect_dpapi 0 times"
+        );
+
+        // Modifying ONLY 1 profile's api_key invokes protect_dpapi exactly ONCE
+        TEST_DPAPI_PROTECT_CALLS.with(|c| c.set(0));
+        let mut p10_new_key = reloaded.current();
+        p10_new_key.settings.cloud.api_key = format!("sk-rotated-{salt}");
+        reloaded
+            .commit(
+                p10_new_key.settings.clone(),
+                &p10_new_key.inference_device,
+                None,
+            )
+            .unwrap();
+        assert_eq!(TEST_DPAPI_PROTECT_CALLS.with(|c| c.get()), 1);
+
+        // Modifying ONLY 1 profile's base_url origin (keeping same api_key & old protected_key)
+        // MUST re-encrypt ONCE under the new origin's entropy!
+        TEST_DPAPI_PROTECT_CALLS.with(|c| c.set(0));
+        let mut p10_new_origin = reloaded.current();
+        p10_new_origin.settings.cloud.base_url = "https://new-origin.example.com/v1".into();
+        reloaded
+            .commit(
+                p10_new_origin.settings.clone(),
+                &p10_new_origin.inference_device,
+                None,
+            )
+            .unwrap();
+        assert_eq!(TEST_DPAPI_PROTECT_CALLS.with(|c| c.get()), 1);
+
+        // Verify disk reload decrypts cleanly under the new origin
+        let verified = ModelProfilesStore::new(
+            ModelSettings::default(),
+            "auto".into(),
+            Some(dir.clone()),
+            Some(path.clone()),
+        );
+        assert_eq!(
+            verified.current().settings.cloud.base_url,
+            "https://new-origin.example.com/v1"
+        );
+        assert_eq!(
+            verified.current().settings.cloud.api_key,
+            format!("sk-rotated-{salt}")
+        );
+
+        // Preferences speech_cloud_api_key DPAPI reuse
+        let pref_path = dir.join("preferences.json");
+        TEST_DPAPI_PROTECT_CALLS.with(|c| c.set(0));
+        let mut pref = Preferences {
+            speech_cloud_api_key: format!("sk-tts-{salt}"),
+            ..Default::default()
+        };
+        save_preferences(&pref, Some(&pref_path)).unwrap();
+        assert_eq!(TEST_DPAPI_PROTECT_CALLS.with(|c| c.get()), 1);
+
+        // Saving Preferences 10 times without changing speech key must do 0 DPAPI encrypts
+        TEST_DPAPI_PROTECT_CALLS.with(|c| c.set(0));
+        for w in 0..10 {
+            pref.window_width = 920 + w;
+            save_preferences(&pref, Some(&pref_path)).unwrap();
+        }
+        let loaded_pref = load_preferences(Some(&pref_path));
+        save_preferences(&loaded_pref, Some(&pref_path)).unwrap();
+        assert_eq!(TEST_DPAPI_PROTECT_CALLS.with(|c| c.get()), 0);
+        assert_eq!(loaded_pref.speech_cloud_api_key, format!("sk-tts-{salt}"));
+
+        // Changing speech key re-encrypts exactly once
+        TEST_DPAPI_PROTECT_CALLS.with(|c| c.set(0));
+        let mut updated_pref = loaded_pref;
+        updated_pref.speech_cloud_api_key = format!("sk-tts-new-{salt}");
+        save_preferences(&updated_pref, Some(&pref_path)).unwrap();
+        assert_eq!(TEST_DPAPI_PROTECT_CALLS.with(|c| c.get()), 1);
+        assert_eq!(
+            load_preferences(Some(&pref_path)).speech_cloud_api_key,
+            format!("sk-tts-new-{salt}")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

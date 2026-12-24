@@ -9,7 +9,7 @@ use crate::core::cloud::{is_qwen_mt_model, CloudBackend, CloudClientPool};
 use crate::core::config::{validate_cloud_settings, ModelProfile, ModelSettings};
 use crate::core::doc_file::{translate_document_file, DocOutputMode};
 use crate::core::glossary::Glossary;
-use crate::core::history::{cache_key, HistoryStore};
+use crate::core::history::{cache_key, HistoryStore, TranslationCommit};
 use crate::core::languages::{
     looks_like_wrong_target_language, resolve_document_target, resolve_target,
 };
@@ -518,7 +518,7 @@ pub(super) struct TranslateJob {
     pub(super) origin: JobOrigin,
     pub(super) source: RichText,
     pub(super) target_code: String,
-    pub(super) glossary: Glossary,
+    pub(super) glossary: Arc<Glossary>,
     pub(super) prompt_template: Option<String>,
     pub(super) deep_base: Option<(String, Option<i64>)>,
     pub(super) model_settings: ModelSettings,
@@ -536,7 +536,7 @@ pub(super) struct DocJob {
     pub(super) output_path: PathBuf,
     pub(super) mode: DocOutputMode,
     pub(super) target_code: String,
-    pub(super) glossary: Glossary,
+    pub(super) glossary: Arc<Glossary>,
     pub(super) prompt_template: Option<String>,
     pub(super) model_settings: ModelSettings,
     pub(super) inference_device: String,
@@ -928,7 +928,7 @@ fn run_translation_job(
     {
         None
     } else {
-        Some(&job.glossary)
+        Some(job.glossary.as_ref())
     };
     let prompt_for_cache = if is_wc {
         Some(WORD_PROMPT)
@@ -958,7 +958,7 @@ fn run_translation_job(
 
     // 1. Check SQLite persistent cache (including 0ms cached Word Cards unless force-refreshed)
     if job.use_cache && is_wc {
-        if let Ok(Some((rec_id, cached_raw, _fav))) =
+        if let Ok(Some((rec_id, cached_raw, fav))) =
             history.find_cached_word_card(&source.text, &effective_target)
         {
             bridge.send(AppEvent::TranslateDone {
@@ -969,6 +969,7 @@ fn run_translation_job(
                 segments: Vec::new(),
                 target_code: effective_target,
                 record_id: Some(rec_id),
+                favourite: fav,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cached: true,
                 tm_hit: false,
@@ -1002,6 +1003,7 @@ fn run_translation_job(
                     segments: cached_segs,
                     target_code: effective_target,
                     record_id,
+                    favourite: false,
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     cached: true,
                     tm_hit: false,
@@ -1031,6 +1033,7 @@ fn run_translation_job(
                 segments: Vec::new(),
                 target_code: effective_target,
                 record_id,
+                favourite: false,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cached: false,
                 tm_hit: true,
@@ -1144,7 +1147,7 @@ fn run_translation_job(
         let glossary_opt = if job.glossary.entries.is_empty() {
             None
         } else {
-            Some(&job.glossary)
+            Some(job.glossary.as_ref())
         };
         let mut on_partial = |partial: RichText| {
             bridge.send(AppEvent::TranslatePartial {
@@ -1195,26 +1198,35 @@ fn run_translation_job(
                     &translated.text,
                     &effective_target,
                 );
-            if job.use_cache && !is_wc && !is_wc_deep && !wrong_lang {
-                let _ = history.cache_put(&ckey, &translated, &segments);
-            }
-            if job.tm_enabled && is_regular && !wrong_lang {
-                let _ = history.record_sentence_tm(
-                    &source.text,
-                    &translated.text,
-                    &effective_target,
-                    &job.tone,
-                );
-            }
-            let record_id = if is_wc_deep {
+            let (record_id, favourite) = if is_wc_deep {
                 if let Some((_, Some(existing_id))) = job.deep_base {
                     let _ = history.update_record_result(existing_id, &translated);
-                    Some(existing_id)
+                    let fav = history.is_favourite(existing_id).unwrap_or(false);
+                    (Some(existing_id), fav)
                 } else {
-                    record_history(&translated, &segments)
+                    (record_history(&translated, &segments), false)
                 }
             } else {
-                record_history(&translated, &segments)
+                let commit_cache_key = if job.use_cache && !is_wc && !wrong_lang {
+                    Some(ckey.as_str())
+                } else {
+                    None
+                };
+                let outcome = history
+                    .commit_translation_result(&TranslationCommit {
+                        cache_key: commit_cache_key,
+                        record_tm: job.tm_enabled && is_regular && !wrong_lang,
+                        save_history: job.save_history,
+                        source: &source,
+                        result: &translated,
+                        segments: &segments,
+                        target: &effective_target,
+                        tone: &job.tone,
+                        model_label: &model_label,
+                        kind: job.origin.history_kind(),
+                    })
+                    .unwrap_or_default();
+                (outcome.record_id, false)
             };
             bridge.send(AppEvent::TranslateDone {
                 id: job.id,
@@ -1224,6 +1236,7 @@ fn run_translation_job(
                 segments,
                 target_code: effective_target,
                 record_id,
+                favourite,
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 cached: false,
                 tm_hit: false,
@@ -1301,7 +1314,7 @@ fn run_doc_job(
     let glossary_opt = if job.glossary.entries.is_empty() && !job.glossary.protect_literals {
         None
     } else {
-        Some(&job.glossary)
+        Some(job.glossary.as_ref())
     };
     let mut on_progress = |done: usize, total: usize| {
         bridge.send(AppEvent::DocProgress {
@@ -1363,7 +1376,7 @@ pub(super) fn spawn_compare_worker(
     profile: ModelProfile,
     pool: Arc<CloudClientPool>,
     eng: Arc<LocalEngine>,
-    glos: Glossary,
+    glos: Arc<Glossary>,
     tone: String,
     src: RichText,
     target_code: String,
@@ -1405,7 +1418,7 @@ pub(super) fn spawn_compare_worker(
         let glos_opt = if glos.entries.is_empty() && !glos.protect_literals {
             None
         } else {
-            Some(&glos)
+            Some(glos.as_ref())
         };
         let tx_part = tx.clone();
         let tx_prog = tx.clone();

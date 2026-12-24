@@ -5,7 +5,7 @@ use crate::core::config::{app_data_dir, atomic_write_bytes};
 use crate::core::crypto::Sha256Hasher;
 use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, looks_like_wrong_target_language};
-use crate::core::rich_text::{ExportRichText, RichText};
+use crate::core::rich_text::{ExportRichText, RichText, StyleSpan};
 use crate::core::srs::{
     apply_sm2, is_mastered, ReviewGrade, SrsState, MASTERED_INTERVAL_DAYS, SECS_PER_DAY,
 };
@@ -14,11 +14,12 @@ use crate::core::tm::{
 };
 use crate::core::word_card::{format_word_card_anki, parse_word_card};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::w;
 use windows::Win32::Foundation::HMODULE;
@@ -27,10 +28,11 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 pub const MAX_HISTORY: usize = 1000;
 pub const MAX_CACHE: usize = 500;
 pub const MAX_TM_ENTRIES: usize = 10_000;
+const MAX_CACHE_LRU_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TEXT: usize = 200_000;
 const MAX_TM_FUZZY_SCAN: i64 = 500;
 const MAX_TM_SEGMENT_CHARS: usize = 2000;
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 const SQLITE_OK: c_int = 0;
 const SQLITE_ROW: c_int = 100;
@@ -86,6 +88,7 @@ struct SqliteApi {
     column_text: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> *const u8,
     column_bytes: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
     last_insert_rowid: unsafe extern "C" fn(*mut sqlite3) -> i64,
+    changes: unsafe extern "C" fn(*mut sqlite3) -> c_int,
     _destructor_keep: Option<DestructorFn>,
 }
 
@@ -129,6 +132,7 @@ fn api() -> Result<&'static SqliteApi, String> {
                 column_text: load!("sqlite3_column_text"),
                 column_bytes: load!("sqlite3_column_bytes"),
                 last_insert_rowid: load!("sqlite3_last_insert_rowid"),
+                changes: load!("sqlite3_changes"),
                 _destructor_keep: None,
             })
         })
@@ -250,6 +254,12 @@ impl DbConn {
 
     fn last_insert_rowid(&self) -> i64 {
         api().map(|a| unsafe { (a.last_insert_rowid)(self.raw) }).unwrap_or(0)
+    }
+
+    fn changes(&self) -> i64 {
+        api()
+            .map(|a| i64::from(unsafe { (a.changes)(self.raw) }))
+            .unwrap_or(0)
     }
 
     fn in_transaction<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -900,16 +910,257 @@ fn row_to_srs_vocab_card(stmt: &Stmt) -> SrsVocabCard {
 }
 
 // ---------------------------------------------------------------------------
-// HistoryStore
+// In-Memory Exact Cache LRU (capped at `max_cache` entries & 4 MB bytes)
 // ---------------------------------------------------------------------------
 
-pub struct HistoryStore {
-    pub path: PathBuf,
+struct LruNode {
+    key: String,
+    result: RichText,
+    segments: Vec<(RichText, RichText)>,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+fn estimate_cache_entry_bytes(
+    key: &str,
+    result: &RichText,
+    segments: &[(RichText, RichText)],
+) -> usize {
+    let span_sz = std::mem::size_of::<StyleSpan>();
+    let seg_bytes: usize = segments
+        .iter()
+        .map(|(s, t)| s.text.len() + t.text.len() + (s.spans.len() + t.spans.len()) * span_sz)
+        .sum();
+    key.len() + result.text.len() + result.spans.len() * span_sz + seg_bytes
+}
+
+struct CacheLru {
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    head: Option<usize>,
+    tail: Option<usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    index: HashMap<String, usize>,
+    touched_for_db: HashMap<String, i64>,
+}
+
+impl CacheLru {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            head: None,
+            tail: None,
+            nodes: Vec::new(),
+            free: Vec::new(),
+            index: HashMap::new(),
+            touched_for_db: HashMap::new(),
+        }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let Some(n) = self.nodes[idx].as_mut() else {
+                return;
+            };
+            (n.prev.take(), n.next.take())
+        };
+        if let Some(p) = prev {
+            if let Some(pn) = self.nodes[p].as_mut() {
+                pn.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(nx) = next {
+            if let Some(nn) = self.nodes[nx].as_mut() {
+                nn.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(n) = self.nodes[idx].as_mut() {
+            n.prev = None;
+            n.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(hn) = self.nodes[h].as_mut() {
+                hn.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    fn pop_back(&mut self) -> Option<()> {
+        let idx = self.tail?;
+        self.unlink(idx);
+        if let Some(node) = self.nodes[idx].take() {
+            self.index.remove(&node.key);
+            self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
+            self.free.push(idx);
+        }
+        Some(())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn get(&mut self, key: &str, touch_ts: i64) -> Option<(RichText, Vec<(RichText, RichText)>)> {
+        let idx = *self.index.get(key)?;
+        self.move_to_front(idx);
+        let node = self.nodes[idx].as_ref()?;
+        self.touched_for_db.insert(node.key.clone(), touch_ts);
+        Some((node.result.clone(), node.segments.clone()))
+    }
+
+    fn put(
+        &mut self,
+        key: String,
+        result: RichText,
+        segments: Vec<(RichText, RichText)>,
+        db_touch_ts: Option<i64>,
+    ) {
+        if let Some(idx) = self.index.remove(&key) {
+            self.unlink(idx);
+            if let Some(node) = self.nodes[idx].take() {
+                self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
+                self.free.push(idx);
+            }
+        }
+        match db_touch_ts {
+            Some(ts) => {
+                self.touched_for_db.insert(key.clone(), ts);
+            }
+            None => {
+                self.touched_for_db.remove(&key);
+            }
+        }
+        if self.max_entries == 0 {
+            return;
+        }
+        let bytes = estimate_cache_entry_bytes(&key, &result, &segments);
+        if bytes > self.max_bytes {
+            return;
+        }
+        while self.index.len() >= self.max_entries
+            || self.total_bytes.saturating_add(bytes) > self.max_bytes
+        {
+            if self.pop_back().is_none() {
+                break;
+            }
+        }
+        let node = LruNode {
+            key: key.clone(),
+            result,
+            segments,
+            bytes,
+            prev: None,
+            next: None,
+        };
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            self.nodes.push(Some(node));
+            self.nodes.len() - 1
+        };
+        self.index.insert(key, idx);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.push_front(idx);
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.touched_for_db.remove(key);
+        if let Some(idx) = self.index.remove(key) {
+            self.unlink(idx);
+            if let Some(node) = self.nodes[idx].take() {
+                self.total_bytes = self.total_bytes.saturating_sub(node.bytes);
+                self.free.push(idx);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.total_bytes = 0;
+        self.head = None;
+        self.tail = None;
+        self.nodes.clear();
+        self.free.clear();
+        self.index.clear();
+        self.touched_for_db.clear();
+    }
+
+    fn take_pending_touches(&mut self) -> Vec<(String, i64)> {
+        self.touched_for_db.drain().collect()
+    }
+
+    fn restore_pending_touches(&mut self, touches: Vec<(String, i64)>) {
+        for (k, ts) in touches {
+            self.touched_for_db
+                .entry(k)
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+        }
+    }
+}
+
+/// Parameters for committing a completed translation's cache, sentence TM, and history
+/// record atomically inside a single WAL transaction.
+pub struct TranslationCommit<'a> {
+    pub cache_key: Option<&'a str>,
+    pub record_tm: bool,
+    pub save_history: bool,
+    pub source: &'a RichText,
+    pub result: &'a RichText,
+    pub segments: &'a [(RichText, RichText)],
+    pub target: &'a str,
+    pub tone: &'a str,
+    pub model_label: &'a str,
+    pub kind: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TranslationCommitOutcome {
+    pub record_id: Option<i64>,
+    pub tm_stored: usize,
+}
+
+// ---------------------------------------------------------------------------
+// HistoryStore (Arc-backed shared handle for single-connection coherence)
+// ---------------------------------------------------------------------------
+
+struct HistoryStoreInner {
     conn: Mutex<DbConn>,
+    cache_lru: Mutex<CacheLru>,
     max_history: usize,
     max_cache: usize,
-    max_tm: usize,
+    max_tm: AtomicUsize,
     last_tm_ns: AtomicI64,
+    last_cache_ns: AtomicI64,
+    tm_count: AtomicI64,
+    cache_count: AtomicI64,
+}
+
+#[derive(Clone)]
+pub struct HistoryStore {
+    pub path: PathBuf,
+    inner: Arc<HistoryStoreInner>,
 }
 
 impl HistoryStore {
@@ -947,122 +1198,572 @@ impl HistoryStore {
             }
         };
         if user_version < SCHEMA_VERSION {
-            conn.exec(
-                "CREATE TABLE IF NOT EXISTS history (
-                    id INTEGER PRIMARY KEY,
-                    created_at TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    source_spans TEXT NOT NULL,
-                    result TEXT NOT NULL,
-                    result_spans TEXT NOT NULL,
-                    target TEXT NOT NULL,
-                    model_label TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    favourite INTEGER NOT NULL DEFAULT 0,
-                    segments TEXT NOT NULL DEFAULT '[]',
-                    mastered INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS cache (
-                    key TEXT PRIMARY KEY,
-                    result TEXT NOT NULL,
-                    result_spans TEXT NOT NULL,
-                    accessed INTEGER NOT NULL,
-                    segments TEXT NOT NULL DEFAULT '[]'
-                );
-                CREATE INDEX IF NOT EXISTS cache_accessed ON cache(accessed);
-                CREATE TABLE IF NOT EXISTS vocab_cards (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    term TEXT NOT NULL,
-                    normalized_term TEXT NOT NULL UNIQUE,
-                    source_lang TEXT NOT NULL DEFAULT '',
-                    target_lang TEXT NOT NULL DEFAULT 'zh',
-                    phonetic TEXT NOT NULL DEFAULT '',
-                    definition TEXT NOT NULL DEFAULT '',
-                    card_payload TEXT NOT NULL DEFAULT '',
-                    source_translation_id INTEGER,
-                    ease_factor REAL NOT NULL DEFAULT 2.5,
-                    interval_days INTEGER NOT NULL DEFAULT 0,
-                    repetitions INTEGER NOT NULL DEFAULT 0,
-                    lapses INTEGER NOT NULL DEFAULT 0,
-                    due_at INTEGER NOT NULL DEFAULT 0,
-                    last_reviewed_at INTEGER NOT NULL DEFAULT 0,
-                    mastered INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_vocab_cards_due_at ON vocab_cards(due_at);
-                CREATE INDEX IF NOT EXISTS idx_vocab_cards_source_tx ON vocab_cards(source_translation_id);
-                CREATE TABLE IF NOT EXISTS translation_memory (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    normalized_source TEXT NOT NULL,
-                    source_text TEXT NOT NULL,
-                    target_lang TEXT NOT NULL,
-                    target_text TEXT NOT NULL,
-                    tone TEXT NOT NULL DEFAULT 'standard',
-                    hit_count INTEGER NOT NULL DEFAULT 1,
-                    updated_at INTEGER NOT NULL,
-                    UNIQUE(normalized_source, target_lang, tone)
-                );
-                CREATE INDEX IF NOT EXISTS idx_tm_lang_tone_updated
-                    ON translation_memory(target_lang, tone, updated_at DESC);",
-            )?;
-            for table in ["history", "cache"] {
-                let mut has_segments = false;
-                let mut has_mastered = false;
-                {
-                    let stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
-                    while stmt.step()? {
-                        match stmt.col_str(1).as_str() {
-                            "segments" => has_segments = true,
-                            "mastered" => has_mastered = true,
-                            _ => {}
+            if user_version < 1 {
+                conn.exec(
+                    "CREATE TABLE IF NOT EXISTS history (
+                        id INTEGER PRIMARY KEY,
+                        created_at TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        source_spans TEXT NOT NULL,
+                        result TEXT NOT NULL,
+                        result_spans TEXT NOT NULL,
+                        target TEXT NOT NULL,
+                        model_label TEXT NOT NULL,
+                        kind TEXT NOT NULL,
+                        favourite INTEGER NOT NULL DEFAULT 0,
+                        segments TEXT NOT NULL DEFAULT '[]',
+                        mastered INTEGER NOT NULL DEFAULT 0
+                    );
+                    CREATE TABLE IF NOT EXISTS cache (
+                        key TEXT PRIMARY KEY,
+                        result TEXT NOT NULL,
+                        result_spans TEXT NOT NULL,
+                        accessed INTEGER NOT NULL,
+                        segments TEXT NOT NULL DEFAULT '[]'
+                    );
+                    CREATE INDEX IF NOT EXISTS cache_accessed ON cache(accessed);
+                    CREATE TABLE IF NOT EXISTS vocab_cards (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        term TEXT NOT NULL,
+                        normalized_term TEXT NOT NULL UNIQUE,
+                        source_lang TEXT NOT NULL DEFAULT '',
+                        target_lang TEXT NOT NULL DEFAULT 'zh',
+                        phonetic TEXT NOT NULL DEFAULT '',
+                        definition TEXT NOT NULL DEFAULT '',
+                        card_payload TEXT NOT NULL DEFAULT '',
+                        source_translation_id INTEGER,
+                        ease_factor REAL NOT NULL DEFAULT 2.5,
+                        interval_days INTEGER NOT NULL DEFAULT 0,
+                        repetitions INTEGER NOT NULL DEFAULT 0,
+                        lapses INTEGER NOT NULL DEFAULT 0,
+                        due_at INTEGER NOT NULL DEFAULT 0,
+                        last_reviewed_at INTEGER NOT NULL DEFAULT 0,
+                        mastered INTEGER NOT NULL DEFAULT 0,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_vocab_cards_due_at ON vocab_cards(due_at);
+                    CREATE INDEX IF NOT EXISTS idx_vocab_cards_source_tx ON vocab_cards(source_translation_id);
+                    CREATE TABLE IF NOT EXISTS translation_memory (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        normalized_source TEXT NOT NULL,
+                        source_text TEXT NOT NULL,
+                        target_lang TEXT NOT NULL,
+                        target_text TEXT NOT NULL,
+                        tone TEXT NOT NULL DEFAULT 'standard',
+                        hit_count INTEGER NOT NULL DEFAULT 1,
+                        updated_at INTEGER NOT NULL,
+                        UNIQUE(normalized_source, target_lang, tone)
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_tm_lang_tone_updated
+                        ON translation_memory(target_lang, tone, updated_at DESC);",
+                )?;
+                for table in ["history", "cache"] {
+                    let mut has_segments = false;
+                    let mut has_mastered = false;
+                    {
+                        let stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                        while stmt.step()? {
+                            match stmt.col_str(1).as_str() {
+                                "segments" => has_segments = true,
+                                "mastered" => has_mastered = true,
+                                _ => {}
+                            }
                         }
                     }
+                    if !has_segments {
+                        conn.exec(&format!(
+                            "ALTER TABLE {table} ADD COLUMN segments TEXT NOT NULL DEFAULT '[]'"
+                        ))?;
+                    }
+                    if table == "history" && !has_mastered {
+                        conn.exec(
+                            "ALTER TABLE history ADD COLUMN mastered INTEGER NOT NULL DEFAULT 0",
+                        )?;
+                    }
                 }
-                if !has_segments {
-                    conn.exec(&format!(
-                        "ALTER TABLE {table} ADD COLUMN segments TEXT NOT NULL DEFAULT '[]'"
-                    ))?;
-                }
-                if table == "history" && !has_mastered {
-                    conn.exec("ALTER TABLE history ADD COLUMN mastered INTEGER NOT NULL DEFAULT 0")?;
-                }
+                conn.exec(
+                    "CREATE INDEX IF NOT EXISTS idx_history_kind_mastered ON history(kind, mastered);
+                     CREATE INDEX IF NOT EXISTS idx_history_kind_target_source ON history(kind, target, LOWER(TRIM(source)));
+                     CREATE INDEX IF NOT EXISTS idx_history_trim ON history(id DESC) WHERE favourite = 0 AND kind NOT IN ('word', 'word_card');",
+                )?;
+                migrate_legacy_vocab_cards(&conn)?;
             }
+
+            // Schema v2 performance indexes (eliminates TEMP B-TREE on tm_trim, tm_fuzzy, vocab All/Due/Learning).
             conn.exec(
-                "CREATE INDEX IF NOT EXISTS idx_history_kind_mastered ON history(kind, mastered);
-                 CREATE INDEX IF NOT EXISTS idx_history_kind_target_source ON history(kind, target, LOWER(TRIM(source)));
-                 CREATE INDEX IF NOT EXISTS idx_history_trim ON history(id DESC) WHERE favourite = 0 AND kind NOT IN ('word', 'word_card');",
+                "CREATE INDEX IF NOT EXISTS idx_tm_updated_id
+                    ON translation_memory(updated_at ASC, id ASC);
+                 CREATE INDEX IF NOT EXISTS idx_tm_lang_tone_updated_id
+                    ON translation_memory(target_lang, tone, updated_at DESC, id DESC);
+                 CREATE INDEX IF NOT EXISTS idx_vocab_cards_due_id
+                    ON vocab_cards(due_at ASC, id DESC);
+                 CREATE INDEX IF NOT EXISTS idx_vocab_cards_mastered_due
+                    ON vocab_cards(mastered, due_at ASC, id DESC);",
             )?;
-            migrate_legacy_vocab_cards(&conn)?;
             conn.exec(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         }
         Ok(Self {
             path,
-            conn: Mutex::new(conn),
-            max_history,
-            max_cache,
-            max_tm: MAX_TM_ENTRIES,
-            last_tm_ns: AtomicI64::new(0),
+            inner: Arc::new(HistoryStoreInner {
+                conn: Mutex::new(conn),
+                cache_lru: Mutex::new(CacheLru::new(max_cache, MAX_CACHE_LRU_BYTES)),
+                max_history,
+                max_cache,
+                max_tm: AtomicUsize::new(MAX_TM_ENTRIES),
+                last_tm_ns: AtomicI64::new(0),
+                last_cache_ns: AtomicI64::new(0),
+                tm_count: AtomicI64::new(-1),
+                cache_count: AtomicI64::new(-1),
+            }),
         })
     }
 
     /// Override the maximum number of retained Translation Memory entries (default: `MAX_TM_ENTRIES`).
-    pub fn with_max_tm(mut self, max_tm: usize) -> Self {
-        self.max_tm = max_tm.max(1);
+    pub fn with_max_tm(self, max_tm: usize) -> Self {
+        self.inner.max_tm.store(max_tm.max(1), Ordering::Release);
         self
     }
 
     fn next_tm_timestamp(&self) -> i64 {
         let now = now_ns();
         loop {
-            let prev = self.last_tm_ns.load(Ordering::Relaxed);
+            let prev = self.inner.last_tm_ns.load(Ordering::Relaxed);
             let next = now.max(prev.saturating_add(1));
             if self
+                .inner
                 .last_tm_ns
                 .compare_exchange(prev, next, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
             {
                 return next;
+            }
+        }
+    }
+
+    fn next_cache_timestamp(&self) -> i64 {
+        let now = now_ns();
+        loop {
+            let prev = self.inner.last_cache_ns.load(Ordering::Relaxed);
+            let next = now.max(prev.saturating_add(1));
+            if self
+                .inner
+                .last_cache_ns
+                .compare_exchange(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return next;
+            }
+        }
+    }
+
+    fn ensure_tm_count_locked(&self, conn: &DbConn) -> i64 {
+        let cur = self.inner.tm_count.load(Ordering::Acquire);
+        if cur >= 0 {
+            return cur;
+        }
+        let count = conn
+            .prepare("SELECT COUNT(*) FROM translation_memory")
+            .ok()
+            .and_then(|stmt| {
+                if stmt.step().unwrap_or(false) {
+                    Some(stmt.col_i64(0).max(0))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        self.inner.tm_count.store(count, Ordering::Release);
+        count
+    }
+
+    fn ensure_cache_count_locked(&self, conn: &DbConn) -> i64 {
+        let cur = self.inner.cache_count.load(Ordering::Acquire);
+        if cur >= 0 {
+            return cur;
+        }
+        let count = conn
+            .prepare("SELECT COUNT(*) FROM cache")
+            .ok()
+            .and_then(|stmt| {
+                if stmt.step().unwrap_or(false) {
+                    Some(stmt.col_i64(0).max(0))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        self.inner.cache_count.store(count, Ordering::Release);
+        count
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_in_conn(
+        &self,
+        conn: &DbConn,
+        created_at: &str,
+        source: &RichText,
+        src_spans: &str,
+        result: &RichText,
+        res_spans: &str,
+        target: &str,
+        model_label: &str,
+        kind: &str,
+        seg_json: &str,
+    ) -> Result<Option<i64>, String> {
+        let ins = conn.prepare(
+            "INSERT INTO history (created_at, source, source_spans, result, result_spans, target, model_label, kind, segments)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )?;
+        ins.bind_text(1, created_at)?;
+        ins.bind_text(2, &source.text)?;
+        ins.bind_text(3, src_spans)?;
+        ins.bind_text(4, &result.text)?;
+        ins.bind_text(5, res_spans)?;
+        ins.bind_text(6, target)?;
+        ins.bind_text(7, model_label)?;
+        ins.bind_text(8, kind)?;
+        ins.bind_text(9, seg_json)?;
+        ins.step()?;
+        let id = conn.last_insert_rowid();
+
+        // Never evict favourite rows or vocabulary cards (`word` / `word_card`), and
+        // trim non-favourite, non-vocab history rows in a single indexed pass (`idx_history_trim`).
+        let trim = conn.prepare(
+            "DELETE FROM history WHERE id IN (
+                SELECT id FROM history
+                WHERE favourite = 0 AND kind NOT IN ('word', 'word_card')
+                ORDER BY id DESC
+                LIMIT -1 OFFSET ?
+            )",
+        )?;
+        trim.bind_i64(1, self.inner.max_history as i64)?;
+        trim.step()?;
+
+        let check = conn.prepare("SELECT 1 FROM history WHERE id = ?")?;
+        check.bind_i64(1, id)?;
+        let retained = check.step()?;
+
+        // Automatically sync new word / word_card records into the dedicated SM-2 `vocab_cards` table.
+        if retained && matches!(kind, "word" | "word_card") {
+            let now = now_unix_secs();
+            let _ = upsert_vocab_card_in_conn(
+                conn,
+                &VocabCardUpsert {
+                    term: &source.text,
+                    source_lang: "",
+                    target_lang: target,
+                    phonetic: "",
+                    definition: "",
+                    card_payload: &result.text,
+                    source_translation_id: Some(id),
+                },
+                now,
+            );
+        }
+
+        Ok(if retained { Some(id) } else { None })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cache_put_in_conn(
+        &self,
+        conn: &DbConn,
+        key: &str,
+        result_text: &str,
+        spans: &str,
+        seg_json: &str,
+        pending_touches: &[(String, i64)],
+        cur_cache_count: i64,
+    ) -> Result<(Vec<String>, i64), String> {
+        if !pending_touches.is_empty() {
+            let upd_touch = conn.prepare("UPDATE cache SET accessed = ? WHERE key = ?")?;
+            for (tk, ts) in pending_touches {
+                upd_touch.bind_i64(1, *ts)?;
+                upd_touch.bind_text(2, tk)?;
+                let _ = upd_touch.step();
+                upd_touch.reset()?;
+            }
+        }
+
+        let ts = self.next_cache_timestamp();
+        let ins = conn.prepare(
+            "INSERT OR IGNORE INTO cache (key, result, result_spans, accessed, segments)
+             VALUES (?, ?, ?, ?, ?)",
+        )?;
+        ins.bind_text(1, key)?;
+        ins.bind_text(2, result_text)?;
+        ins.bind_text(3, spans)?;
+        ins.bind_i64(4, ts)?;
+        ins.bind_text(5, seg_json)?;
+        ins.step()?;
+        let inserted = if conn.changes() > 0 {
+            1i64
+        } else {
+            let upd = conn.prepare(
+                "UPDATE cache
+                 SET result = ?, result_spans = ?, accessed = ?, segments = ?
+                 WHERE key = ?",
+            )?;
+            upd.bind_text(1, result_text)?;
+            upd.bind_text(2, spans)?;
+            upd.bind_i64(3, ts)?;
+            upd.bind_text(4, seg_json)?;
+            upd.bind_text(5, key)?;
+            upd.step()?;
+            0i64
+        };
+
+        let next_count = cur_cache_count.saturating_add(inserted);
+        let max_cache = self.inner.max_cache as i64;
+        if next_count > max_cache {
+            let excess = next_count - max_cache;
+            let mut evicted = Vec::with_capacity(excess.max(0) as usize);
+            let sel = conn.prepare("SELECT key FROM cache ORDER BY accessed ASC LIMIT ?")?;
+            sel.bind_i64(1, excess)?;
+            while sel.step()? {
+                evicted.push(sel.col_str(0));
+            }
+            drop(sel);
+
+            let mut deleted = 0i64;
+            if !evicted.is_empty() {
+                let del = conn.prepare("DELETE FROM cache WHERE key = ?")?;
+                for ev_key in &evicted {
+                    del.bind_text(1, ev_key)?;
+                    del.step()?;
+                    deleted += conn.changes();
+                    del.reset()?;
+                }
+            }
+            Ok((evicted, (next_count - deleted).max(0)))
+        } else {
+            Ok((Vec::new(), next_count))
+        }
+    }
+
+    fn record_sentence_tm_in_conn(
+        &self,
+        conn: &DbConn,
+        valid_pairs: &[(String, String, String)],
+        lang: &str,
+        tone_clean: &str,
+        cur_tm_count: i64,
+    ) -> Result<(usize, i64), String> {
+        let ins = conn.prepare(
+            "INSERT OR IGNORE INTO translation_memory (
+                normalized_source, source_text, target_lang, target_text, tone, hit_count, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 1, ?)",
+        )?;
+        let mut upd_opt: Option<Stmt> = None;
+        let mut inserted_new = 0i64;
+
+        for (norm, src_text, tgt_text) in valid_pairs {
+            let ts = self.next_tm_timestamp();
+            ins.bind_text(1, norm)?;
+            ins.bind_text(2, src_text)?;
+            ins.bind_text(3, lang)?;
+            ins.bind_text(4, tgt_text)?;
+            ins.bind_text(5, tone_clean)?;
+            ins.bind_i64(6, ts)?;
+            ins.step()?;
+            let changed = conn.changes();
+            ins.reset()?;
+
+            if changed > 0 {
+                inserted_new += 1;
+            } else {
+                if upd_opt.is_none() {
+                    upd_opt = Some(conn.prepare(
+                        "UPDATE translation_memory
+                         SET source_text = ?,
+                             target_text = ?,
+                             hit_count = hit_count + 1,
+                             updated_at = ?
+                         WHERE normalized_source = ? AND target_lang = ? AND tone = ?",
+                    )?);
+                }
+                let upd = upd_opt.as_ref().unwrap();
+                upd.bind_text(1, src_text)?;
+                upd.bind_text(2, tgt_text)?;
+                upd.bind_i64(3, ts)?;
+                upd.bind_text(4, norm)?;
+                upd.bind_text(5, lang)?;
+                upd.bind_text(6, tone_clean)?;
+                upd.step()?;
+                upd.reset()?;
+            }
+        }
+        drop(ins);
+        drop(upd_opt);
+
+        let next_count = cur_tm_count.saturating_add(inserted_new);
+        let max_tm = self.inner.max_tm.load(Ordering::Acquire) as i64;
+        let final_count = if next_count > max_tm {
+            let excess = next_count - max_tm;
+            let trim = conn.prepare(
+                "DELETE FROM translation_memory WHERE id IN (
+                    SELECT id FROM translation_memory
+                    ORDER BY updated_at ASC, id ASC
+                    LIMIT ?
+                )",
+            )?;
+            trim.bind_i64(1, excess)?;
+            trim.step()?;
+            (next_count - conn.changes()).max(0)
+        } else {
+            next_count
+        };
+        Ok((valid_pairs.len(), final_count))
+    }
+
+    /// Commit exact cache entry, sentence-level TM pairs, and history record inside a
+    /// SINGLE WAL transaction (reducing 3 WAL commits per translation to 1).
+    pub fn commit_translation_result(
+        &self,
+        commit: &TranslationCommit<'_>,
+    ) -> Result<TranslationCommitOutcome, String> {
+        let do_cache = commit.cache_key.is_some()
+            && !commit.result.text.trim().is_empty()
+            && commit.result.char_len() <= MAX_TEXT;
+        let do_history = commit.save_history
+            && !commit.source.text.trim().is_empty()
+            && !commit.result.text.trim().is_empty()
+            && commit.source.char_len().max(commit.result.char_len()) <= MAX_TEXT;
+        let tm_prepared = if commit.record_tm {
+            prepare_tm_pairs(&commit.source.text, &commit.result.text, commit.target, commit.tone)
+        } else {
+            None
+        };
+
+        if !do_cache && !do_history && tm_prepared.is_none() {
+            return Ok(TranslationCommitOutcome::default());
+        }
+
+        // Pre-serialize JSON outside the SQLite mutex.
+        let res_spans = if do_cache || do_history {
+            commit.result.spans_to_json()
+        } else {
+            String::new()
+        };
+        let seg_json = if do_cache || do_history {
+            segments_to_json(commit.segments)
+        } else {
+            String::new()
+        };
+        let (created_at, src_spans) = if do_history {
+            (utc_iso8601_now(), commit.source.spans_to_json())
+        } else {
+            (String::new(), String::new())
+        };
+
+        let conn = self.inner.conn.lock().unwrap();
+        let pending_touches = if do_cache {
+            self.inner
+                .cache_lru
+                .lock()
+                .unwrap()
+                .take_pending_touches()
+        } else {
+            Vec::new()
+        };
+        let cur_cache_count = if do_cache {
+            self.ensure_cache_count_locked(&conn)
+        } else {
+            0
+        };
+        let cur_tm_count = if tm_prepared.is_some() {
+            self.ensure_tm_count_locked(&conn)
+        } else {
+            0
+        };
+
+        let tx_res = conn.in_transaction(|| {
+            let cache_outcome = if let Some(ckey) = commit.cache_key.filter(|_| do_cache) {
+                Some(self.cache_put_in_conn(
+                    &conn,
+                    ckey,
+                    &commit.result.text,
+                    &res_spans,
+                    &seg_json,
+                    &pending_touches,
+                    cur_cache_count,
+                )?)
+            } else {
+                None
+            };
+
+            let tm_outcome = if let Some(ref tm) = tm_prepared {
+                Some(self.record_sentence_tm_in_conn(
+                    &conn,
+                    &tm.pairs,
+                    tm.lang,
+                    tm.tone,
+                    cur_tm_count,
+                )?)
+            } else {
+                None
+            };
+
+            let record_id = if do_history {
+                self.record_in_conn(
+                    &conn,
+                    &created_at,
+                    commit.source,
+                    &src_spans,
+                    commit.result,
+                    &res_spans,
+                    commit.target,
+                    commit.model_label,
+                    commit.kind,
+                    &seg_json,
+                )?
+            } else {
+                None
+            };
+
+            Ok((cache_outcome, tm_outcome, record_id))
+        });
+
+        match tx_res {
+            Ok((cache_outcome, tm_outcome, record_id)) => {
+                if let Some((evicted, new_cache_count)) = cache_outcome {
+                    self.inner
+                        .cache_count
+                        .store(new_cache_count, Ordering::Release);
+                    let mut lru = self.inner.cache_lru.lock().unwrap();
+                    for ev_key in &evicted {
+                        lru.remove(ev_key);
+                    }
+                    if let Some(ckey) = commit.cache_key {
+                        lru.put(
+                            ckey.to_string(),
+                            commit.result.clone(),
+                            commit.segments.to_vec(),
+                            None,
+                        );
+                    }
+                }
+                let tm_stored = if let Some((stored, new_tm_count)) = tm_outcome {
+                    self.inner.tm_count.store(new_tm_count, Ordering::Release);
+                    stored
+                } else {
+                    0
+                };
+                Ok(TranslationCommitOutcome {
+                    record_id,
+                    tm_stored,
+                })
+            }
+            Err(e) => {
+                if !pending_touches.is_empty() {
+                    self.inner
+                        .cache_lru
+                        .lock()
+                        .unwrap()
+                        .restore_pending_touches(pending_touches);
+                }
+                Err(e)
             }
         }
     }
@@ -1087,61 +1788,94 @@ impl HistoryStore {
         let res_spans = result.spans_to_json();
         let seg_json = segments_to_json(segments);
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.in_transaction(|| {
-            let ins = conn.prepare(
-                "INSERT INTO history (created_at, source, source_spans, result, result_spans, target, model_label, kind, segments)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            ins.bind_text(1, &created_at)?;
-            ins.bind_text(2, &source.text)?;
-            ins.bind_text(3, &src_spans)?;
-            ins.bind_text(4, &result.text)?;
-            ins.bind_text(5, &res_spans)?;
-            ins.bind_text(6, target)?;
-            ins.bind_text(7, model_label)?;
-            ins.bind_text(8, kind)?;
-            ins.bind_text(9, &seg_json)?;
-            ins.step()?;
-            let id = conn.last_insert_rowid();
-
-            // Never evict favourite rows or vocabulary cards (`word` / `word_card`), and
-            // trim non-favourite, non-vocab history rows in a single indexed pass (`idx_history_trim`).
-            let trim = conn.prepare(
-                "DELETE FROM history WHERE id IN (
-                    SELECT id FROM history
-                    WHERE favourite = 0 AND kind NOT IN ('word', 'word_card')
-                    ORDER BY id DESC
-                    LIMIT -1 OFFSET ?
-                )",
-            )?;
-            trim.bind_i64(1, self.max_history as i64)?;
-            trim.step()?;
-
-            let check = conn.prepare("SELECT 1 FROM history WHERE id = ?")?;
-            check.bind_i64(1, id)?;
-            let retained = check.step()?;
-
-            // Automatically sync new word / word_card records into the dedicated SM-2 `vocab_cards` table.
-            if retained && matches!(kind, "word" | "word_card") {
-                let now = now_unix_secs();
-                let _ = upsert_vocab_card_in_conn(
-                    &conn,
-                    &VocabCardUpsert {
-                        term: &source.text,
-                        source_lang: "",
-                        target_lang: target,
-                        phonetic: "",
-                        definition: "",
-                        card_payload: &result.text,
-                        source_translation_id: Some(id),
-                    },
-                    now,
-                );
-            }
-
-            Ok(if retained { Some(id) } else { None })
+            self.record_in_conn(
+                &conn,
+                &created_at,
+                source,
+                &src_spans,
+                result,
+                &res_spans,
+                target,
+                model_label,
+                kind,
+                &seg_json,
+            )
         })
+    }
+
+    fn search_internal(
+        &self,
+        query: &str,
+        favourites: bool,
+        kind: Option<&str>,
+        limit: usize,
+        include_segments: bool,
+    ) -> Result<Vec<HistoryRecord>, String> {
+        let q: String = query.trim().chars().take(1000).collect();
+        let kind_str = kind.unwrap_or("");
+        let capped = limit.clamp(1, self.inner.max_history.max(MAX_HISTORY)) as i64;
+
+        let cols = if include_segments {
+            "id, created_at, source, source_spans, result, result_spans, target, model_label, kind, favourite, segments"
+        } else {
+            "id, created_at, source, source_spans, result, result_spans, target, model_label, kind, favourite"
+        };
+
+        let mut conds: Vec<&'static str> = Vec::with_capacity(3);
+        if favourites {
+            conds.push("favourite = 1");
+        }
+        if !kind_str.is_empty() {
+            conds.push("kind = ?");
+        }
+        let pattern = if !q.is_empty() {
+            conds.push(
+                "(source LIKE ? ESCAPE '\\' OR result LIKE ? ESCAPE '\\' OR model_label LIKE ? ESCAPE '\\')",
+            );
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            Some(format!("%{escaped}%"))
+        } else {
+            None
+        };
+
+        let sql = if conds.is_empty() {
+            format!("SELECT {cols} FROM history ORDER BY id DESC LIMIT ?")
+        } else {
+            format!(
+                "SELECT {cols} FROM history WHERE {} ORDER BY id DESC LIMIT ?",
+                conds.join(" AND ")
+            )
+        };
+
+        let conn = self.inner.conn.lock().unwrap();
+        let stmt = conn.prepare(&sql)?;
+        let mut idx = 1;
+        if !kind_str.is_empty() {
+            stmt.bind_text(idx, kind_str)?;
+            idx += 1;
+        }
+        if let Some(ref pat) = pattern {
+            stmt.bind_text(idx, pat)?;
+            idx += 1;
+            stmt.bind_text(idx, pat)?;
+            idx += 1;
+            stmt.bind_text(idx, pat)?;
+            idx += 1;
+        }
+        stmt.bind_i64(idx, capped)?;
+
+        let mut records = Vec::new();
+        while stmt.step()? {
+            if let Ok(rec) = row_to_record(&stmt, include_segments) {
+                records.push(rec);
+            }
+        }
+        Ok(records)
     }
 
     pub fn search(
@@ -1151,57 +1885,50 @@ impl HistoryStore {
         kind: Option<&str>,
         limit: usize,
     ) -> Result<Vec<HistoryRecord>, String> {
-        let q: String = query.trim().chars().take(1000).collect();
-        let escaped = q
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
-        let kind_str = kind.unwrap_or("");
-        let capped = limit.clamp(1, self.max_history.max(MAX_HISTORY)) as i64;
+        self.search_internal(query, favourites, kind, limit, true)
+    }
 
-        let conn = self.conn.lock().unwrap();
-        let stmt = conn.prepare(
-            "SELECT id, created_at, source, source_spans, result, result_spans, target, model_label, kind, favourite, segments
-             FROM history
-             WHERE (? = 0 OR favourite = 1)
-               AND (? = '' OR kind = ?)
-               AND (source LIKE ? ESCAPE '\\' OR result LIKE ? ESCAPE '\\' OR model_label LIKE ? ESCAPE '\\')
-             ORDER BY id DESC LIMIT ?",
-        )?;
-        stmt.bind_i64(1, if favourites { 1 } else { 0 })?;
-        stmt.bind_text(2, kind_str)?;
-        stmt.bind_text(3, kind_str)?;
-        stmt.bind_text(4, &pattern)?;
-        stmt.bind_text(5, &pattern)?;
-        stmt.bind_text(6, &pattern)?;
-        stmt.bind_i64(7, capped)?;
-
-        let mut records = Vec::new();
-        while stmt.step()? {
-            if let Ok(rec) = row_to_record(&stmt) {
-                records.push(rec);
-            }
-        }
-        Ok(records)
+    /// Lightweight list projection of [`Self::search`] that omits the `segments` column
+    /// (avoiding reading/deserializing up to 400 KB of aligned-segment JSON per row).
+    pub fn search_summaries(
+        &self,
+        query: &str,
+        favourites: bool,
+        kind: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<HistoryRecord>, String> {
+        self.search_internal(query, favourites, kind, limit, false)
     }
 
     pub fn get(&self, id: i64) -> Result<Option<HistoryRecord>, String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let stmt = conn.prepare(
             "SELECT id, created_at, source, source_spans, result, result_spans, target, model_label, kind, favourite, segments
              FROM history WHERE id = ?",
         )?;
         stmt.bind_i64(1, id)?;
         if stmt.step()? {
-            Ok(row_to_record(&stmt).ok())
+            Ok(row_to_record(&stmt, true).ok())
         } else {
             Ok(None)
         }
     }
 
+    /// Lightweight single-column check for whether a history record is favourited
+    /// (reads 1 integer instead of deserializing `source`/`result`/`segments`).
+    pub fn is_favourite(&self, id: i64) -> Result<bool, String> {
+        let conn = self.inner.conn.lock().unwrap();
+        let stmt = conn.prepare("SELECT favourite FROM history WHERE id = ?")?;
+        stmt.bind_i64(1, id)?;
+        if stmt.step()? {
+            Ok(stmt.col_i64(0) != 0)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub fn set_favourite(&self, id: i64, enabled: bool) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let stmt = conn.prepare("UPDATE history SET favourite = ? WHERE id = ?")?;
         stmt.bind_i64(1, if enabled { 1 } else { 0 })?;
         stmt.bind_i64(2, id)?;
@@ -1253,7 +1980,7 @@ impl HistoryStore {
     }
 
     pub fn delete(&self, id: i64) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let stmt = conn.prepare("DELETE FROM history WHERE id = ?")?;
         stmt.bind_i64(1, id)?;
         stmt.step()?;
@@ -1261,7 +1988,7 @@ impl HistoryStore {
     }
 
     pub fn clear(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.exec("DELETE FROM history")
     }
 
@@ -1276,7 +2003,7 @@ impl HistoryStore {
         if clean.is_empty() {
             return Ok(None);
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let stmt = conn.prepare(
             "SELECT id, result, favourite
              FROM history
@@ -1306,7 +2033,7 @@ impl HistoryStore {
             return Ok(());
         }
         let spans = result.spans_to_json();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let stmt = conn.prepare("UPDATE history SET result = ?, result_spans = ? WHERE id = ?")?;
         stmt.bind_text(1, &result.text)?;
         stmt.bind_text(2, &spans)?;
@@ -1341,13 +2068,21 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Fetch both cached rich result and aligned segments in ONE single lock/query!
+    /// Fetch both cached rich result and aligned segments with an in-memory LRU fast path
+    /// (<= `max_cache` entries & <= 4 MB bytes) and zero read-path SQLite writes.
     #[allow(clippy::type_complexity)]
     pub fn cache_get_full(
         &self,
         key: &str,
     ) -> Result<Option<(RichText, Vec<(RichText, RichText)>)>, String> {
-        let conn = self.conn.lock().unwrap();
+        {
+            let mut lru = self.inner.cache_lru.lock().unwrap();
+            if let Some(hit) = lru.get(key, self.next_cache_timestamp()) {
+                return Ok(Some(hit));
+            }
+        }
+
+        let conn = self.inner.conn.lock().unwrap();
         let stmt = conn.prepare("SELECT result, result_spans, segments FROM cache WHERE key = ?")?;
         stmt.bind_text(1, key)?;
         if !stmt.step()? {
@@ -1360,16 +2095,31 @@ impl HistoryStore {
 
         match RichText::from_db(text, &spans, MAX_TEXT) {
             Ok(rich) => {
-                let upd = conn.prepare("UPDATE cache SET accessed = ? WHERE key = ?")?;
-                upd.bind_i64(1, now_ns())?;
-                upd.bind_text(2, key)?;
-                let _ = upd.step();
-                Ok(Some((rich, segments_from_json(&segs_raw))))
+                let segs = segments_from_json(&segs_raw);
+                // Backfill in-memory LRU without writing `UPDATE cache SET accessed` to SQLite!
+                self.inner.cache_lru.lock().unwrap().put(
+                    key.to_string(),
+                    rich.clone(),
+                    segs.clone(),
+                    Some(self.next_cache_timestamp()),
+                );
+                Ok(Some((rich, segs)))
             }
             Err(_) => {
                 let del = conn.prepare("DELETE FROM cache WHERE key = ?")?;
                 del.bind_text(1, key)?;
-                let _ = del.step();
+                if del.step().is_ok() {
+                    let deleted = conn.changes();
+                    if deleted > 0 {
+                        let cur = self.inner.cache_count.load(Ordering::Acquire);
+                        if cur > 0 {
+                            self.inner
+                                .cache_count
+                                .store((cur - deleted).max(0), Ordering::Release);
+                        }
+                    }
+                }
+                self.inner.cache_lru.lock().unwrap().remove(key);
                 Ok(None)
             }
         }
@@ -1386,34 +2136,54 @@ impl HistoryStore {
         }
         let spans = result.spans_to_json();
         let seg_json = segments_to_json(segments);
-        let conn = self.conn.lock().unwrap();
-        conn.in_transaction(|| {
-            let ins = conn.prepare(
-                "INSERT INTO cache (key, result, result_spans, accessed, segments) VALUES (?, ?, ?, ?, ?)
-                 ON CONFLICT(key) DO UPDATE SET result = excluded.result, result_spans = excluded.result_spans,
-                 accessed = excluded.accessed, segments = excluded.segments",
-            )?;
-            ins.bind_text(1, key)?;
-            ins.bind_text(2, &result.text)?;
-            ins.bind_text(3, &spans)?;
-            ins.bind_i64(4, now_ns())?;
-            ins.bind_text(5, &seg_json)?;
-            ins.step()?;
-
-            let trim = conn.prepare(
-                "DELETE FROM cache WHERE key IN (
-                    SELECT key FROM cache ORDER BY accessed DESC LIMIT -1 OFFSET ?
-                )",
-            )?;
-            trim.bind_i64(1, self.max_cache as i64)?;
-            trim.step()?;
-            Ok(())
-        })
+        let conn = self.inner.conn.lock().unwrap();
+        let pending_touches = self
+            .inner
+            .cache_lru
+            .lock()
+            .unwrap()
+            .take_pending_touches();
+        let cur_cache_count = self.ensure_cache_count_locked(&conn);
+        let tx_res = conn.in_transaction(|| {
+            self.cache_put_in_conn(
+                &conn,
+                key,
+                &result.text,
+                &spans,
+                &seg_json,
+                &pending_touches,
+                cur_cache_count,
+            )
+        });
+        match tx_res {
+            Ok((evicted, new_count)) => {
+                self.inner.cache_count.store(new_count, Ordering::Release);
+                let mut lru = self.inner.cache_lru.lock().unwrap();
+                for ev_key in &evicted {
+                    lru.remove(ev_key);
+                }
+                lru.put(key.to_string(), result.clone(), segments.to_vec(), None);
+                Ok(())
+            }
+            Err(e) => {
+                if !pending_touches.is_empty() {
+                    self.inner
+                        .cache_lru
+                        .lock()
+                        .unwrap()
+                        .restore_pending_touches(pending_touches);
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn clear_cache(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        conn.exec("DELETE FROM cache")
+        let conn = self.inner.conn.lock().unwrap();
+        conn.exec("DELETE FROM cache")?;
+        self.inner.cache_count.store(0, Ordering::Release);
+        self.inner.cache_lru.lock().unwrap().clear();
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1428,13 +2198,13 @@ impl HistoryStore {
         input: &VocabCardUpsert<'_>,
         now_unix: i64,
     ) -> Result<SrsVocabCard, String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.in_transaction(|| upsert_vocab_card_in_conn(&conn, input, now_unix))
     }
 
     /// Fetch a single SM-2 vocabulary card by its primary key.
     pub fn get_vocab_card(&self, card_id: i64) -> Result<Option<SrsVocabCard>, String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let stmt = conn.prepare(
             "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
                     definition, card_payload, source_translation_id,
@@ -1469,32 +2239,32 @@ impl HistoryStore {
         let pattern = format!("%{escaped}%");
         let capped = limit.clamp(1, 10_000) as i64;
 
-        let conn = self.conn.lock().unwrap();
-        let (where_filter, order_by, bind_now) = match filter {
-            VocabFilter::Due => ("due_at <= ?", "due_at ASC, id DESC", true),
-            VocabFilter::Learning => ("mastered = 0", "due_at ASC, id DESC", false),
-            VocabFilter::Mastered => ("mastered != 0", "updated_at DESC, id DESC", false),
-            VocabFilter::All => (
-                "1 = 1",
-                "CASE WHEN due_at <= ? THEN 0 ELSE 1 END ASC, due_at ASC, id DESC",
-                true,
-            ),
+        let conn = self.inner.conn.lock().unwrap();
+        // `due_at` is NOT NULL, so `due_at ASC, id DESC` is mathematically identical to
+        // `CASE WHEN due_at <= ? THEN 0 ELSE 1 END ASC, due_at ASC, id DESC` while
+        // hitting `idx_vocab_cards_due_id` directly with zero TEMP B-TREE sort.
+        let (where_filter, order_by) = match filter {
+            VocabFilter::Due => (Some("due_at <= ?"), "due_at ASC, id DESC"),
+            VocabFilter::Learning => (Some("mastered = 0"), "due_at ASC, id DESC"),
+            VocabFilter::Mastered => (Some("mastered != 0"), "updated_at DESC, id DESC"),
+            VocabFilter::All => (None, "due_at ASC, id DESC"),
         };
 
-        let search_clause = if has_search {
-            " AND (term LIKE ? ESCAPE '\\' OR normalized_term LIKE ? ESCAPE '\\' \
+        let search_pred = "(term LIKE ? ESCAPE '\\' OR normalized_term LIKE ? ESCAPE '\\' \
               OR phonetic LIKE ? ESCAPE '\\' OR definition LIKE ? ESCAPE '\\' \
-              OR card_payload LIKE ? ESCAPE '\\')"
-        } else {
-            ""
+              OR card_payload LIKE ? ESCAPE '\\')";
+        let where_clause = match (where_filter, has_search) {
+            (Some(wf), true) => format!(" WHERE {wf} AND {search_pred}"),
+            (Some(wf), false) => format!(" WHERE {wf}"),
+            (None, true) => format!(" WHERE {search_pred}"),
+            (None, false) => String::new(),
         };
         let sql = format!(
             "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
                     definition, card_payload, source_translation_id,
                     ease_factor, interval_days, repetitions, lapses,
                     due_at, last_reviewed_at, mastered, created_at, updated_at
-             FROM vocab_cards
-             WHERE {where_filter}{search_clause}
+             FROM vocab_cards{where_clause}
              ORDER BY {order_by}
              LIMIT ?"
         );
@@ -1511,10 +2281,6 @@ impl HistoryStore {
                 idx += 1;
             }
         }
-        if filter == VocabFilter::All && bind_now {
-            stmt.bind_i64(idx, now_unix)?;
-            idx += 1;
-        }
         stmt.bind_i64(idx, capped)?;
 
         let mut cards = Vec::new();
@@ -1526,7 +2292,7 @@ impl HistoryStore {
 
     /// Return aggregate SM-2 deck counters (`total`, `due_now`, `learning`, `mastered`) at `now_unix`.
     pub fn vocab_srs_stats(&self, now_unix: i64) -> VocabSrsStats {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let Ok(stmt) = conn.prepare(
             "SELECT COUNT(*),
                     COALESCE(SUM(CASE WHEN due_at <= ? THEN 1 ELSE 0 END), 0),
@@ -1560,7 +2326,7 @@ impl HistoryStore {
         grade: ReviewGrade,
         now_unix: i64,
     ) -> Result<SrsVocabCard, String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         conn.in_transaction(|| {
             let sel = conn.prepare(
                 "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
@@ -1621,7 +2387,7 @@ impl HistoryStore {
 
     /// Delete a vocabulary card from `vocab_cards` by id.
     pub fn delete_vocab_card(&self, card_id: i64) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
         let stmt = conn.prepare("DELETE FROM vocab_cards WHERE id = ?")?;
         stmt.bind_i64(1, card_id)?;
         stmt.step()?;
@@ -1642,97 +2408,17 @@ impl HistoryStore {
         target_lang: &str,
         tone: &str,
     ) -> Result<usize, String> {
-        let src_trimmed = source.trim();
-        let tgt_trimmed = target.trim();
-        let lang = target_lang.trim();
-        if src_trimmed.is_empty() || tgt_trimmed.is_empty() || lang.is_empty() {
+        let Some(tm) = prepare_tm_pairs(source, target, target_lang, tone) else {
             return Ok(0);
-        }
-        let tone_clean = if tone.trim().is_empty() {
-            "standard"
-        } else {
-            tone.trim()
         };
 
-        let src_sents = split_sentences(src_trimmed);
-        let tgt_sents = split_sentences(tgt_trimmed);
-        let mut pairs: Vec<(String, String)> = Vec::new();
-
-        if !src_sents.is_empty() && src_sents.len() == tgt_sents.len() {
-            for (s, t) in src_sents.iter().zip(tgt_sents.iter()) {
-                pairs.push((s.clone(), t.clone()));
-            }
-            if src_sents.len() >= 2 && src_sents.len() <= 3 {
-                pairs.push((src_trimmed.to_string(), tgt_trimmed.to_string()));
-            }
-        } else if !src_sents.is_empty() && src_sents.len() <= 3 {
-            pairs.push((src_trimmed.to_string(), tgt_trimmed.to_string()));
-        } else {
-            return Ok(0);
-        }
-
-        let valid_pairs: Vec<(String, String, String)> = pairs
-            .into_iter()
-            .filter_map(|(s, t)| {
-                let s_t = s.trim();
-                let t_t = t.trim();
-                if s_t.is_empty()
-                    || t_t.is_empty()
-                    || s_t.chars().count() > MAX_TM_SEGMENT_CHARS
-                    || t_t.chars().count() > MAX_TM_SEGMENT_CHARS
-                    || looks_like_wrong_target_language(s_t, t_t, lang)
-                {
-                    return None;
-                }
-                let norm = normalize_for_tm(s_t);
-                if norm.is_empty() {
-                    return None;
-                }
-                Some((norm, s_t.to_string(), t_t.to_string()))
-            })
-            .collect();
-
-        if valid_pairs.is_empty() {
-            return Ok(0);
-        }
-
-        let conn = self.conn.lock().unwrap();
-        let stored = valid_pairs.len();
-        conn.in_transaction(|| {
-            let ins = conn.prepare(
-                "INSERT INTO translation_memory (
-                    normalized_source, source_text, target_lang, target_text, tone, hit_count, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, 1, ?)
-                 ON CONFLICT(normalized_source, target_lang, tone) DO UPDATE SET
-                    source_text = excluded.source_text,
-                    target_text = excluded.target_text,
-                    hit_count = translation_memory.hit_count + 1,
-                    updated_at = excluded.updated_at",
-            )?;
-            for (norm, src_text, tgt_text) in &valid_pairs {
-                let ts = self.next_tm_timestamp();
-                ins.bind_text(1, norm)?;
-                ins.bind_text(2, src_text)?;
-                ins.bind_text(3, lang)?;
-                ins.bind_text(4, tgt_text)?;
-                ins.bind_text(5, tone_clean)?;
-                ins.bind_i64(6, ts)?;
-                ins.step()?;
-                ins.reset()?;
-            }
-            drop(ins);
-
-            let trim = conn.prepare(
-                "DELETE FROM translation_memory WHERE id IN (
-                    SELECT id FROM translation_memory
-                    ORDER BY updated_at DESC, id DESC
-                    LIMIT -1 OFFSET ?
-                )",
-            )?;
-            trim.bind_i64(1, self.max_tm as i64)?;
-            trim.step()?;
-            Ok(stored)
-        })
+        let conn = self.inner.conn.lock().unwrap();
+        let cur_tm_count = self.ensure_tm_count_locked(&conn);
+        let (stored, final_count) = conn.in_transaction(|| {
+            self.record_sentence_tm_in_conn(&conn, &tm.pairs, tm.lang, tm.tone, cur_tm_count)
+        })?;
+        self.inner.tm_count.store(final_count, Ordering::Release);
+        Ok(stored)
     }
 
     /// Look up sentence-level Translation Memory matches for `text` in `(target_lang, tone)`.
@@ -1760,7 +2446,7 @@ impl HistoryStore {
             return Vec::new();
         }
 
-        let conn = self.conn.lock().unwrap();
+        let conn = self.inner.conn.lock().unwrap();
 
         let exact_stmt = conn
             .prepare(
@@ -1869,27 +2555,99 @@ impl HistoryStore {
             .collect()
     }
 
-    /// Return the total number of stored rows in `translation_memory`.
+    /// Return the total number of stored rows in `translation_memory` (O(1) atomic read).
     pub fn tm_entry_count(&self) -> usize {
-        let conn = self.conn.lock().unwrap();
-        let Ok(stmt) = conn.prepare("SELECT COUNT(*) FROM translation_memory") else {
-            return 0;
-        };
-        if stmt.step().unwrap_or(false) {
-            stmt.col_i64(0).max(0) as usize
-        } else {
-            0
+        let cached = self.inner.tm_count.load(Ordering::Acquire);
+        if cached >= 0 {
+            return cached as usize;
         }
+        let conn = self.inner.conn.lock().unwrap();
+        self.ensure_tm_count_locked(&conn).max(0) as usize
     }
 
     /// Remove all entries from `translation_memory`.
     pub fn clear_tm(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        conn.exec("DELETE FROM translation_memory")
+        let conn = self.inner.conn.lock().unwrap();
+        conn.exec("DELETE FROM translation_memory")?;
+        self.inner.tm_count.store(0, Ordering::Release);
+        Ok(())
     }
 }
 
-fn row_to_record(stmt: &Stmt) -> Result<HistoryRecord, String> {
+struct PreparedTmPairs<'a> {
+    lang: &'a str,
+    tone: &'a str,
+    pairs: Vec<(String, String, String)>,
+}
+
+fn prepare_tm_pairs<'a>(
+    source: &'a str,
+    target: &'a str,
+    target_lang: &'a str,
+    tone: &'a str,
+) -> Option<PreparedTmPairs<'a>> {
+    let src_trimmed = source.trim();
+    let tgt_trimmed = target.trim();
+    let lang = target_lang.trim();
+    if src_trimmed.is_empty() || tgt_trimmed.is_empty() || lang.is_empty() {
+        return None;
+    }
+    let tone_clean = if tone.trim().is_empty() {
+        "standard"
+    } else {
+        tone.trim()
+    };
+
+    let src_sents = split_sentences(src_trimmed);
+    let tgt_sents = split_sentences(tgt_trimmed);
+    let mut pairs: Vec<(String, String)> = Vec::new();
+
+    if !src_sents.is_empty() && src_sents.len() == tgt_sents.len() {
+        for (s, t) in src_sents.iter().zip(tgt_sents.iter()) {
+            pairs.push((s.clone(), t.clone()));
+        }
+        if src_sents.len() >= 2 && src_sents.len() <= 3 {
+            pairs.push((src_trimmed.to_string(), tgt_trimmed.to_string()));
+        }
+    } else if !src_sents.is_empty() && src_sents.len() <= 3 {
+        pairs.push((src_trimmed.to_string(), tgt_trimmed.to_string()));
+    } else {
+        return None;
+    }
+
+    let valid_pairs: Vec<(String, String, String)> = pairs
+        .into_iter()
+        .filter_map(|(s, t)| {
+            let s_t = s.trim();
+            let t_t = t.trim();
+            if s_t.is_empty()
+                || t_t.is_empty()
+                || s_t.chars().count() > MAX_TM_SEGMENT_CHARS
+                || t_t.chars().count() > MAX_TM_SEGMENT_CHARS
+                || looks_like_wrong_target_language(s_t, t_t, lang)
+            {
+                return None;
+            }
+            let norm = normalize_for_tm(s_t);
+            if norm.is_empty() {
+                return None;
+            }
+            Some((norm, s_t.to_string(), t_t.to_string()))
+        })
+        .collect();
+
+    if valid_pairs.is_empty() {
+        None
+    } else {
+        Some(PreparedTmPairs {
+            lang,
+            tone: tone_clean,
+            pairs: valid_pairs,
+        })
+    }
+}
+
+fn row_to_record(stmt: &Stmt, include_segments: bool) -> Result<HistoryRecord, String> {
     let id = stmt.col_i64(0);
     let created_at = stmt.col_str(1);
     let source = RichText::from_db(stmt.col_str(2), &stmt.col_str(3), MAX_TEXT)?;
@@ -1898,7 +2656,11 @@ fn row_to_record(stmt: &Stmt) -> Result<HistoryRecord, String> {
     let model_label = stmt.col_str(7);
     let kind = stmt.col_str(8);
     let favourite = stmt.col_i64(9) != 0;
-    let segments = segments_from_json(&stmt.col_str(10));
+    let segments = if include_segments {
+        segments_from_json(&stmt.col_str(10))
+    } else {
+        Vec::new()
+    };
     Ok(HistoryRecord {
         id,
         created_at,
@@ -2079,12 +2841,24 @@ mod tests {
                 .cache_put("cache-4", &RichText::plain("text 4"), &[])
                 .unwrap();
             assert_eq!(store.cache_get_full("cache-4").unwrap().unwrap().0.text, "text 4");
-            // Corrupt result_spans directly via SqliteConn
-            let conn = store.conn.lock().unwrap();
-            conn.exec("UPDATE cache SET result_spans = 'invalid' WHERE key = 'cache-4'")
-                .unwrap();
-            drop(conn);
-            assert!(store.cache_get_full("cache-4").unwrap().is_none());
+            // Corrupt result_spans directly on disk, then reopen cold HistoryStore to verify
+            // disk corruption recovery deletes the bad row and returns None.
+            {
+                let conn = store.inner.conn.lock().unwrap();
+                conn.exec("UPDATE cache SET result_spans = 'invalid' WHERE key = 'cache-4'")
+                    .unwrap();
+            }
+            drop(store);
+            let cold = HistoryStore::open(Some(&db_path)).unwrap();
+            assert!(cold.cache_get_full("cache-4").unwrap().is_none());
+            // Corrupt row must have been purged from SQLite.
+            let remaining = {
+                let conn = cold.inner.conn.lock().unwrap();
+                let s = conn.prepare("SELECT COUNT(*) FROM cache WHERE key = 'cache-4'").unwrap();
+                assert!(s.step().unwrap());
+                s.col_i64(0)
+            };
+            assert_eq!(remaining, 0);
         }
         let _ = fs::remove_dir_all(db_path.parent().unwrap());
 
@@ -2211,7 +2985,7 @@ mod tests {
         {
             let store = HistoryStore::open(Some(&fav_db)).unwrap();
             {
-                let conn = store.conn.lock().unwrap();
+                let conn = store.inner.conn.lock().unwrap();
                 conn.in_transaction(|| {
                     for i in 0..(MAX_HISTORY + 5) {
                         conn.exec(&format!(
@@ -2258,7 +3032,7 @@ mod tests {
         let db_path = unique_temp_db("pragma-idx-rollback.sqlite3");
         {
             let store = HistoryStore::open(Some(&db_path)).unwrap();
-            let conn = store.conn.lock().unwrap();
+            let conn = store.inner.conn.lock().unwrap();
 
             // PRAGMA synchronous = NORMAL (1)
             let sync_stmt = conn.prepare("PRAGMA synchronous;").unwrap();
@@ -2396,7 +3170,7 @@ mod tests {
         let db_path = unique_temp_db("warm-open.sqlite3");
         {
             let store = HistoryStore::open(Some(&db_path)).unwrap();
-            let conn = store.conn.lock().unwrap();
+            let conn = store.inner.conn.lock().unwrap();
 
             let ver = conn.prepare("PRAGMA user_version;").unwrap();
             assert!(ver.step().unwrap());
@@ -2427,6 +3201,348 @@ mod tests {
             "warm HistoryStore::open must execute 0 database writes"
         );
         drop(warm);
+        drop(verifier);
+        let _ = fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    fn explain_query_plan(conn: &DbConn, sql: &str) -> Vec<String> {
+        let stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap_or_else(|e| panic!("EXPLAIN failed for `{sql}`: {e}"));
+        let mut details = Vec::new();
+        while stmt.step().unwrap() {
+            details.push(stmt.col_str(3));
+        }
+        details
+    }
+
+    #[test]
+    fn v2_indexes_eliminate_temp_btree_in_explain_query_plan() {
+        let db_path = unique_temp_db("v2-eqp.sqlite3");
+        {
+            let store = HistoryStore::open(Some(&db_path)).unwrap();
+            let now = 1_750_000_000i64;
+            for i in 0..8 {
+                let due = if i % 2 == 0 {
+                    now - (i + 1) * 3600
+                } else {
+                    now + (i + 1) * 3600
+                };
+                let card = store
+                    .upsert_vocab_card(
+                        &VocabCardUpsert {
+                            term: &format!("word-{i}"),
+                            source_lang: "en",
+                            target_lang: "zh",
+                            phonetic: "",
+                            definition: "def",
+                            card_payload: "",
+                            source_translation_id: None,
+                        },
+                        now,
+                    )
+                    .unwrap();
+                let conn = store.inner.conn.lock().unwrap();
+                let u = conn
+                    .prepare("UPDATE vocab_cards SET due_at = ? WHERE id = ?")
+                    .unwrap();
+                u.bind_i64(1, due).unwrap();
+                u.bind_i64(2, card.id).unwrap();
+                u.step().unwrap();
+            }
+
+            // Verify VocabFilter::All still orders overdue cards before future cards (due_at ASC, id DESC)
+            let all_cards = store
+                .list_srs_vocab_cards(VocabFilter::All, "", now, 50)
+                .unwrap();
+            assert_eq!(all_cards.len(), 8);
+            for pair in all_cards.windows(2) {
+                assert!(
+                    pair[0].srs.due_at < pair[1].srs.due_at
+                        || (pair[0].srs.due_at == pair[1].srs.due_at && pair[0].id > pair[1].id),
+                    "VocabFilter::All ordering violated"
+                );
+            }
+
+            let conn = store.inner.conn.lock().unwrap();
+            let queries = [
+                (
+                    "tm_trim",
+                    "DELETE FROM translation_memory WHERE id IN (SELECT id FROM translation_memory ORDER BY updated_at ASC, id ASC LIMIT 5)",
+                    "idx_tm_updated_id",
+                ),
+                (
+                    "tm_fuzzy",
+                    "SELECT normalized_source, source_text, target_text, hit_count FROM translation_memory WHERE target_lang = 'zh' AND tone = 'standard' ORDER BY updated_at DESC, id DESC LIMIT 500",
+                    "idx_tm_lang_tone_updated_id",
+                ),
+                (
+                    "vocab_all",
+                    "SELECT id FROM vocab_cards ORDER BY due_at ASC, id DESC LIMIT 200",
+                    "idx_vocab_cards_due_id",
+                ),
+                (
+                    "vocab_due",
+                    "SELECT id FROM vocab_cards WHERE due_at <= 1750000000 ORDER BY due_at ASC, id DESC LIMIT 200",
+                    "idx_vocab_cards_due_id",
+                ),
+                (
+                    "vocab_learning",
+                    "SELECT id FROM vocab_cards WHERE mastered = 0 ORDER BY due_at ASC, id DESC LIMIT 200",
+                    "idx_vocab_cards_mastered_due",
+                ),
+                (
+                    "history_empty_search",
+                    "SELECT id, created_at, source, source_spans, result, result_spans, target, model_label, kind, favourite FROM history ORDER BY id DESC LIMIT 200",
+                    "history",
+                ),
+            ];
+            for (name, sql, expected_idx) in queries {
+                let plan = explain_query_plan(&conn, sql);
+                let joined = plan.join(" | ");
+                assert!(
+                    !joined.to_ascii_uppercase().contains("TEMP B-TREE"),
+                    "{name} unexpectedly used TEMP B-TREE: {joined}"
+                );
+                assert!(
+                    joined.contains(expected_idx),
+                    "{name} expected index `{expected_idx}`, got: {joined}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn cold_cache_get_full_zero_data_version_change_and_lru_4mb_cap() {
+        let db_path = unique_temp_db("cache-lru-nowrite.sqlite3");
+        {
+            let store = HistoryStore::open(Some(&db_path)).unwrap();
+            let segs = vec![(RichText::plain("src"), RichText::plain("tgt"))];
+            store
+                .cache_put("cold-k1", &RichText::plain("cached translation"), &segs)
+                .unwrap();
+        }
+
+        // Open a separate verifier connection and cold HistoryStore:
+        // reading `cold-k1` must backfill in-memory LRU with ZERO SQLite writes!
+        let verifier = DbConn::open(&db_path).unwrap();
+        let dv_before = {
+            let s = verifier.prepare("PRAGMA data_version;").unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0)
+        };
+        let cold = HistoryStore::open(Some(&db_path)).unwrap();
+        let shared = cold.clone();
+        assert!(
+            Arc::ptr_eq(&cold.inner, &shared.inner),
+            "HistoryStore::clone must share the single underlying Arc<HistoryStoreInner>"
+        );
+
+        let (hit1, segs1) = cold.cache_get_full("cold-k1").unwrap().expect("cold hit");
+        assert_eq!(hit1.text, "cached translation");
+        assert_eq!(segs1.len(), 1);
+        // Second read from shared handle hits in-memory LRU directly
+        let (hit2, _) = shared.cache_get_full("cold-k1").unwrap().expect("warm hit");
+        assert_eq!(hit2.text, "cached translation");
+
+        let dv_after = {
+            let s = verifier.prepare("PRAGMA data_version;").unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0)
+        };
+        assert_eq!(
+            dv_before, dv_after,
+            "cold & hot cache_get_full must perform 0 SQLite writes (data_version unchanged)"
+        );
+
+        // Verify 4 MB memory byte cap on CacheLru while SQLite stays intact
+        let big_payload = "A".repeat(150_000); // 150 KB each; 35 * 150 KB = 5.25 MB > 4 MB
+        for i in 0..35 {
+            cold.cache_put(&format!("big-{i}"), &RichText::plain(&big_payload), &[])
+                .unwrap();
+        }
+        {
+            let lru = cold.inner.cache_lru.lock().unwrap();
+            assert!(
+                lru.total_bytes <= MAX_CACHE_LRU_BYTES,
+                "in-memory LRU exceeded 4 MB cap: {} bytes",
+                lru.total_bytes
+            );
+            assert!(lru.index.len() <= MAX_CACHE);
+            assert!(
+                lru.index.len() < 35,
+                "4 MB byte cap should have evicted older large entries from RAM LRU"
+            );
+        }
+        // Entry evicted from RAM LRU due to 4 MB cap still loads from SQLite cleanly
+        assert!(cold.cache_get_full("big-0").unwrap().is_some());
+
+        // clear_cache clears BOTH SQLite and shared in-memory LRU immediately
+        shared.clear_cache().unwrap();
+        assert_eq!(cold.inner.cache_lru.lock().unwrap().index.len(), 0);
+        assert!(cold.cache_get_full("cold-k1").unwrap().is_none());
+        assert!(cold.cache_get_full("big-34").unwrap().is_none());
+
+        drop(shared);
+        drop(cold);
+        drop(verifier);
+        let _ = fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn single_tx_commit_tm_trim_gating_v1_upgrade_and_search_summaries() {
+        let db_path = unique_temp_db("single-tx-v1-upgrade.sqlite3");
+
+        // 1. Seed a v1 DB (user_version = 1, without the 4 v2 indexes) and verify clean upgrade to v2
+        {
+            let conn = DbConn::open(&db_path).unwrap();
+            conn.exec("PRAGMA journal_mode=WAL;").unwrap();
+            conn.exec(
+                "CREATE TABLE history (
+                    id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, source TEXT NOT NULL,
+                    source_spans TEXT NOT NULL, result TEXT NOT NULL, result_spans TEXT NOT NULL,
+                    target TEXT NOT NULL, model_label TEXT NOT NULL, kind TEXT NOT NULL,
+                    favourite INTEGER NOT NULL DEFAULT 0, segments TEXT NOT NULL DEFAULT '[]',
+                    mastered INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE cache (
+                    key TEXT PRIMARY KEY, result TEXT NOT NULL, result_spans TEXT NOT NULL,
+                    accessed INTEGER NOT NULL, segments TEXT NOT NULL DEFAULT '[]'
+                );
+                CREATE INDEX cache_accessed ON cache(accessed);
+                CREATE TABLE vocab_cards (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, term TEXT NOT NULL,
+                    normalized_term TEXT NOT NULL UNIQUE, source_lang TEXT NOT NULL DEFAULT '',
+                    target_lang TEXT NOT NULL DEFAULT 'zh', phonetic TEXT NOT NULL DEFAULT '',
+                    definition TEXT NOT NULL DEFAULT '', card_payload TEXT NOT NULL DEFAULT '',
+                    source_translation_id INTEGER, ease_factor REAL NOT NULL DEFAULT 2.5,
+                    interval_days INTEGER NOT NULL DEFAULT 0, repetitions INTEGER NOT NULL DEFAULT 0,
+                    lapses INTEGER NOT NULL DEFAULT 0, due_at INTEGER NOT NULL DEFAULT 0,
+                    last_reviewed_at INTEGER NOT NULL DEFAULT 0, mastered INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE translation_memory (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, normalized_source TEXT NOT NULL,
+                    source_text TEXT NOT NULL, target_lang TEXT NOT NULL, target_text TEXT NOT NULL,
+                    tone TEXT NOT NULL DEFAULT 'standard', hit_count INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL, UNIQUE(normalized_source, target_lang, tone)
+                );
+                PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let store = HistoryStore::open(Some(&db_path)).unwrap().with_max_tm(5);
+        {
+            let conn = store.inner.conn.lock().unwrap();
+            let v = conn.prepare("PRAGMA user_version;").unwrap();
+            assert!(v.step().unwrap());
+            assert_eq!(v.col_i64(0), 2);
+            drop(v);
+            let idx = conn
+                .prepare(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                        'idx_tm_updated_id',
+                        'idx_tm_lang_tone_updated_id',
+                        'idx_vocab_cards_due_id',
+                        'idx_vocab_cards_mastered_due'
+                    )",
+                )
+                .unwrap();
+            assert!(idx.step().unwrap());
+            assert_eq!(idx.col_i64(0), 4);
+        }
+
+        // 2. Single WAL transaction commit writes cache + TM + history atomically
+        let verifier = DbConn::open(&db_path).unwrap();
+        let dv0 = {
+            let s = verifier.prepare("PRAGMA data_version;").unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0)
+        };
+        let src = RichText::plain("First sentence. Second sentence.");
+        let res = RichText::plain("第一句。第二句。");
+        let segs = vec![
+            (RichText::plain("First sentence."), RichText::plain("第一句。")),
+            (RichText::plain("Second sentence."), RichText::plain("第二句。")),
+        ];
+        let outcome = store
+            .commit_translation_result(&TranslationCommit {
+                cache_key: Some("tx-k1"),
+                record_tm: true,
+                save_history: true,
+                source: &src,
+                result: &res,
+                segments: &segs,
+                target: "zh",
+                tone: "standard",
+                model_label: "Cloud",
+                kind: "window",
+            })
+            .unwrap();
+        let rid = outcome.record_id.expect("history record inserted");
+        assert_eq!(outcome.tm_stored, 3); // 2 sentences + 1 whole 2-sentence segment
+        assert_eq!(store.tm_entry_count(), 3);
+        assert_eq!(store.cache_get_full("tx-k1").unwrap().unwrap().0, res);
+        let dv1 = {
+            let s = verifier.prepare("PRAGMA data_version;").unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0)
+        };
+        assert_eq!(
+            dv1,
+            dv0 + 1,
+            "commit_translation_result must commit cache + TM + history in exactly 1 WAL transaction"
+        );
+
+        // 3. search_summaries omits segments while full search & get keep segments
+        let summaries = store.search_summaries("", false, None, 20).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, rid);
+        assert_eq!(summaries[0].source.text, src.text);
+        assert!(summaries[0].segments.is_empty());
+        let full = store.search("", false, None, 20).unwrap();
+        assert_eq!(full[0].segments, segs);
+        assert!(!store.is_favourite(rid).unwrap());
+        store.set_favourite(rid, true).unwrap();
+        assert!(store.is_favourite(rid).unwrap());
+
+        // 4. Atomic tm_count gating: duplicate doesn't inflate count; exceeding max_tm=5 prunes oldest
+        store
+            .record_sentence_tm("First sentence.", "第一句。", "zh", "standard")
+            .unwrap();
+        assert_eq!(store.tm_entry_count(), 3);
+        for i in 0..5 {
+            store
+                .record_sentence_tm(
+                    &format!("Unique sentence {i}."),
+                    &format!("独立句子 {i}。"),
+                    "zh",
+                    "standard",
+                )
+                .unwrap();
+        }
+        assert_eq!(store.tm_entry_count(), 5);
+        // Verify SQLite actual row count matches atomic counter exactly
+        let sql_count = {
+            let conn = store.inner.conn.lock().unwrap();
+            let s = conn
+                .prepare("SELECT COUNT(*) FROM translation_memory")
+                .unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0) as usize
+        };
+        assert_eq!(sql_count, 5);
+        // Newest sentence must remain; oldest ("Second sentence.") must have been pruned
+        assert!(!store
+            .lookup_sentence_tm("Unique sentence 4.", "zh", "standard", 1.0)
+            .is_empty());
+        assert!(store
+            .lookup_sentence_tm("Second sentence.", "zh", "standard", 1.0)
+            .is_empty());
+
+        drop(store);
         drop(verifier);
         let _ = fs::remove_dir_all(db_path.parent().unwrap());
     }

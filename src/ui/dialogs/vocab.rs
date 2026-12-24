@@ -29,7 +29,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_LEFT, VK_MENU, VK_NUMPAD1,
     VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_RETURN, VK_RIGHT, VK_SPACE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, MoveWindow, SendMessageW, WM_SETFONT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, KillTimer, MoveWindow, SendMessageW, SetTimer, WM_SETFONT,
+};
 
 const ID_DONE: u32 = 1;
 const ID_FILTER_DUE: u32 = 10;
@@ -48,6 +50,8 @@ const ID_GRADE_GOOD: u32 = 43;
 const ID_GRADE_EASY: u32 = 44;
 
 const CTRL_ID_SEARCH: u16 = 200;
+const TIMER_SEARCH_DEBOUNCE: usize = 301;
+const SEARCH_DEBOUNCE_MS: u32 = 120;
 const EN_CHANGE: u16 = 0x0300;
 const EM_SETCUEBANNER: u32 = 0x1501;
 
@@ -57,6 +61,7 @@ struct VocabReviewModel {
     store: Option<HistoryStore>,
     filter: VocabFilter,
     search_query: String,
+    search_debounce_pending: bool,
     ed_search: HWND,
     cards: Vec<SrsVocabCard>,
     index: usize,
@@ -136,10 +141,21 @@ impl VocabReviewModel {
         }
     }
 
-    fn reload_cards(&mut self, preserve_id: Option<i64>) {
+    fn cancel_search_debounce(&mut self, hwnd: HWND) {
+        self.search_debounce_pending = false;
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_SEARCH_DEBOUNCE);
+            }
+        }
+    }
+
+    fn reload_cards(&mut self, preserve_id: Option<i64>, refresh_stats: bool) {
         let now = now_unix_secs();
         if let Some(ref st) = self.store {
-            self.stats = st.vocab_srs_stats(now);
+            if refresh_stats {
+                self.stats = st.vocab_srs_stats(now);
+            }
             match st.list_srs_vocab_cards(self.filter, &self.search_query, now, 2000) {
                 Ok(list) => {
                     self.cards = list;
@@ -167,15 +183,16 @@ impl VocabReviewModel {
         self.sync_card_ui();
     }
 
-    fn set_filter(&mut self, filter: VocabFilter) {
+    fn set_filter(&mut self, hwnd: HWND, filter: VocabFilter) {
         if self.filter == filter {
             return;
         }
+        self.cancel_search_debounce(hwnd);
         self.filter = filter;
         self.revealed = false;
         self.status = DEFAULT_HINT.into();
         self.status_is_error = false;
-        self.reload_cards(None);
+        self.reload_cards(None, false);
     }
 
     fn step_card(&mut self, delta: isize) {
@@ -246,11 +263,12 @@ impl VocabReviewModel {
             self.revealed = false;
 
             if self.store.is_some() {
-                // Reload from SQLite; if the card left the current filter (e.g. Due queue),
-                // keep the same index position so the next due card appears seamlessly.
+                // Reload from SQLite (including refreshed deck SRS stats since data changed);
+                // if the card left the current filter (e.g. Due queue), keep the same index
+                // position so the next due card appears seamlessly.
                 let prev_len = self.cards.len();
                 let prev_idx = self.index;
-                self.reload_cards(None);
+                self.reload_cards(None, true);
                 if self.cards.len() == prev_len && prev_len > 1 {
                     self.index = (prev_idx + 1) % self.cards.len();
                     self.sync_card_ui();
@@ -278,7 +296,8 @@ impl VocabReviewModel {
         }
     }
 
-    fn clear_search(&mut self) {
+    fn clear_search(&mut self, hwnd: HWND) {
+        self.cancel_search_debounce(hwnd);
         if self.search_query.is_empty() {
             return;
         }
@@ -288,7 +307,7 @@ impl VocabReviewModel {
         }
         self.status = DEFAULT_HINT.into();
         self.status_is_error = false;
-        self.reload_cards(None);
+        self.reload_cards(None, false);
     }
 
     fn export_anki(&mut self, hwnd: HWND) {
@@ -1252,11 +1271,11 @@ impl FluentDialogModel for VocabReviewModel {
         }
         match id {
             ID_DONE => return true,
-            ID_FILTER_DUE => self.set_filter(VocabFilter::Due),
-            ID_FILTER_LEARNING => self.set_filter(VocabFilter::Learning),
-            ID_FILTER_MASTERED => self.set_filter(VocabFilter::Mastered),
-            ID_FILTER_ALL => self.set_filter(VocabFilter::All),
-            ID_CLEAR_SEARCH => self.clear_search(),
+            ID_FILTER_DUE => self.set_filter(hwnd, VocabFilter::Due),
+            ID_FILTER_LEARNING => self.set_filter(hwnd, VocabFilter::Learning),
+            ID_FILTER_MASTERED => self.set_filter(hwnd, VocabFilter::Mastered),
+            ID_FILTER_ALL => self.set_filter(hwnd, VocabFilter::All),
+            ID_CLEAR_SEARCH => self.clear_search(hwnd),
             ID_REVEAL => self.toggle_reveal(),
             ID_PREV => self.step_card(-1),
             ID_NEXT => self.step_card(1),
@@ -1271,22 +1290,43 @@ impl FluentDialogModel for VocabReviewModel {
         false
     }
 
-    fn on_command(&mut self, _hwnd: HWND, ctrl_id: u16, notify_code: u16) -> bool {
+    fn on_command(&mut self, hwnd: HWND, ctrl_id: u16, notify_code: u16) -> bool {
         if ctrl_id == CTRL_ID_SEARCH && notify_code == EN_CHANGE && !self.ed_search.0.is_null() {
             let next_q = get_win_text(self.ed_search);
             if next_q != self.search_query {
+                let clear_btn_toggled =
+                    self.search_query.trim().is_empty() != next_q.trim().is_empty();
                 self.search_query = next_q;
                 self.revealed = false;
-                self.reload_cards(None);
-                return true;
+                self.search_debounce_pending = true;
+                if !hwnd.0.is_null() {
+                    unsafe {
+                        let _ = SetTimer(hwnd, TIMER_SEARCH_DEBOUNCE, SEARCH_DEBOUNCE_MS, None);
+                    }
+                }
+                return clear_btn_toggled;
             }
         }
         false
     }
 
+    fn on_timer(&mut self, hwnd: HWND) -> bool {
+        if !self.search_debounce_pending {
+            return false;
+        }
+        self.cancel_search_debounce(hwnd);
+        // Search typing does not mutate deck totals; skip full-table `vocab_srs_stats`.
+        self.reload_cards(None, false);
+        true
+    }
+
     fn on_key_down(&mut self, hwnd: HWND, vk: u32) -> (bool, bool) {
         if self.search_is_focused() {
             if vk == VK_RETURN.0 as u32 {
+                if self.search_debounce_pending {
+                    self.cancel_search_debounce(hwnd);
+                    self.reload_cards(None, false);
+                }
                 unsafe {
                     let _ = SetFocus(hwnd);
                 }
@@ -1294,7 +1334,7 @@ impl FluentDialogModel for VocabReviewModel {
             }
             if vk == VK_ESCAPE.0 as u32 {
                 if !self.search_query.is_empty() {
-                    self.clear_search();
+                    self.clear_search(hwnd);
                 }
                 unsafe {
                     let _ = SetFocus(hwnd);
@@ -1404,7 +1444,9 @@ pub fn open_vocab_review_dialog<F>(
     let fallback_cards = store
         .list_srs_vocab_cards(initial_filter, "", now, 2000)
         .unwrap_or_default();
-    let live_store = HistoryStore::open(Some(&store.path)).ok();
+    // Share the caller's single process-wide HistoryStore (Arc-backed) instead of opening
+    // a second SQLite connection, preventing cache/counter divergence.
+    let live_store = Some(store.clone());
     let speak_cb: Box<dyn Fn(&str)> = Box::new(on_speak);
 
     run_fluent_dialog(
@@ -1462,6 +1504,7 @@ pub fn open_vocab_review_dialog<F>(
                 store: live_store,
                 filter: initial_filter,
                 search_query: String::new(),
+                search_debounce_pending: false,
                 ed_search,
                 cards: fallback_cards,
                 index: 0,
@@ -1476,7 +1519,7 @@ pub fn open_vocab_review_dialog<F>(
                 on_speak: speak_cb,
             };
             model.layout_children(hwnd, dpi, Some(font));
-            model.reload_cards(None);
+            model.sync_card_ui();
             Box::new(model)
         },
     );
@@ -1560,6 +1603,7 @@ mod tests {
             store: None,
             filter: VocabFilter::Due,
             search_query: String::new(),
+            search_debounce_pending: false,
             ed_search: HWND::default(),
             cards,
             index: 0,
@@ -1612,5 +1656,137 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(parent);
         }
+    }
+
+    #[test]
+    fn search_debounce_defers_reload_and_skips_stats_refresh() {
+        use crate::core::history::VocabCardUpsert;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "bf-vocab-debounce-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = HistoryStore::open(Some(&dir.join("vocab.sqlite3"))).unwrap();
+        let now = now_unix_secs();
+        store
+            .upsert_vocab_card(
+                &VocabCardUpsert {
+                    term: "serendipity",
+                    source_lang: "en",
+                    target_lang: "zh",
+                    phonetic: "",
+                    definition: "n. 意外之喜",
+                    card_payload: "",
+                    source_translation_id: None,
+                },
+                now,
+            )
+            .unwrap();
+        store
+            .upsert_vocab_card(
+                &VocabCardUpsert {
+                    term: "ephemeral",
+                    source_lang: "en",
+                    target_lang: "zh",
+                    phonetic: "",
+                    definition: "adj. 短暂的",
+                    card_payload: "",
+                    source_translation_id: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                200,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create hidden parent")
+        };
+        let font = super::super::host::make_edit_font(96, 10);
+        let ed_search =
+            create_fluent_edit(parent, "", 10, 10, 200, 22, usize::from(CTRL_ID_SEARCH), font);
+        let pal = Palette::for_dark(true);
+        let def_box = RichEditBox::create_with_scrollbar(
+            parent, 25, true, pal.card_result, pal.ink, "", 11, 4, false,
+        )
+        .expect("create def_box");
+
+        let init_cards = store
+            .list_srs_vocab_cards(VocabFilter::All, "", now, 100)
+            .unwrap();
+        // Sentinel stats to verify search typing does NOT re-run `vocab_srs_stats`
+        let sentinel_stats = VocabSrsStats {
+            total: 999,
+            due_now: 888,
+            learning: 777,
+            mastered: 666,
+        };
+        let mut model = VocabReviewModel {
+            store: Some(store.clone()),
+            filter: VocabFilter::All,
+            search_query: String::new(),
+            search_debounce_pending: false,
+            ed_search,
+            cards: init_cards,
+            index: 0,
+            parsed_card: None,
+            stats: sentinel_stats,
+            revealed: false,
+            def_box,
+            def_track: None,
+            dragging_scroll: false,
+            status: DEFAULT_HINT.into(),
+            status_is_error: false,
+            on_speak: Box::new(|_| {}),
+        };
+
+        // Typing into search box schedules debounce without immediately hitting SQLite
+        set_win_text(ed_search, "ephem");
+        let _ = model.on_command(parent, CTRL_ID_SEARCH, EN_CHANGE);
+        assert!(model.search_debounce_pending);
+        assert_eq!(
+            model.cards.len(),
+            2,
+            "cards must not reload before 120ms timer fires"
+        );
+
+        // Firing the debounce timer reloads matching cards WITHOUT recomputing vocab_srs_stats
+        assert!(model.on_timer(parent));
+        assert!(!model.search_debounce_pending);
+        assert_eq!(model.cards.len(), 1);
+        assert_eq!(model.cards[0].term, "ephemeral");
+        assert_eq!(
+            model.stats, sentinel_stats,
+            "debounced search must NOT re-run full-table vocab_srs_stats"
+        );
+
+        drop(model);
+        unsafe {
+            let _ = DestroyWindow(parent);
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(
+                windows::Win32::Graphics::Gdi::HGDIOBJ(font.0),
+            );
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

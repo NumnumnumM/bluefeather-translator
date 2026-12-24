@@ -115,7 +115,6 @@ impl App {
         } else {
             self.popup.set_speaking_state(false);
         }
-        self.speech.prewarm();
         self.popup_is_screenshot = origin == JobOrigin::Screenshot;
 
         if !origin.is_word_card() && !origin.is_word_card_deep() {
@@ -186,7 +185,7 @@ impl App {
             origin,
             source,
             target_code: effective_target,
-            glossary: self.glossary.clone(),
+            glossary: Arc::clone(&self.glossary),
             prompt_template: effective_tpl,
             deep_base: None,
             model_settings: profile.settings,
@@ -232,7 +231,7 @@ impl App {
             origin: JobOrigin::PopupWordCardDeep,
             source: sel,
             target_code,
-            glossary: Glossary::default(),
+            glossary: Arc::new(Glossary::default()),
             prompt_template: Some(build_word_deep_prompt_template(hint.as_deref())),
             deep_base: Some((base_raw, self.popup_record_id)),
             model_settings: profile.settings,
@@ -531,6 +530,7 @@ impl App {
             PopupAction::SpeakText(text) => {
                 let clean = text.trim();
                 if !clean.is_empty() {
+                    self.speech_used_in_session.set(true);
                     self.speech.speak(clean);
                     self.set_speaking_role(SpeakingRole::PopupTranslation);
                 }
@@ -618,7 +618,6 @@ impl App {
                     return;
                 }
                 self.cancel_spotlight_job();
-                self.speech.prewarm();
                 let (id, cancel) = self.alloc_job();
                 self.spotlight_job = Some(ActiveJob {
                     id,
@@ -635,7 +634,7 @@ impl App {
                     origin: JobOrigin::Spotlight,
                     source: RichText::plain(clean),
                     target_code: target,
-                    glossary: self.glossary.clone(),
+                    glossary: Arc::clone(&self.glossary),
                     prompt_template: effective_tpl,
                     deep_base: None,
                     model_settings: profile.settings,
@@ -950,21 +949,25 @@ impl App {
             MouseEvent::Press { serial, x, y } => {
                 self.latest_mouse_serial = serial;
                 self.uia.note_serial(serial);
-                let pt_hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+                // Gate `WindowFromPoint` behind visibility & fast rect checks so idle clicks
+                // never issue a synchronous cross-window hit-test Win32 syscall.
                 if self.popup.is_visible()
                     && !self.popup.is_pinned()
                     && !self.popup.is_dragging()
                     && self.popup.dismiss_on_focus_loss()
                     && !self.popup.contains_point(x, y)
-                    && !self.popup.contains_hwnd(pt_hwnd)
                     && !self.snip_pins.contains_point(x, y)
-                    && !self.snip_pins.contains_hwnd(pt_hwnd)
-                    && !self.spotlight.contains_hwnd(pt_hwnd)
                     && !self.quick_bar_contains_point(x, y)
-                    && !self.quick_bar_contains_hwnd(pt_hwnd)
                 {
-                    self.cancel_popup_job();
-                    self.popup.dismiss();
+                    let pt_hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+                    if !self.popup.contains_hwnd(pt_hwnd)
+                        && !self.snip_pins.contains_hwnd(pt_hwnd)
+                        && !self.spotlight.contains_hwnd(pt_hwnd)
+                        && !self.quick_bar_contains_hwnd(pt_hwnd)
+                    {
+                        self.cancel_popup_job();
+                        self.popup.dismiss();
+                    }
                 }
             }
             MouseEvent::Gesture {
@@ -1050,7 +1053,7 @@ impl App {
         let profiles_arc = Arc::new(profiles_map);
         let cloud_pool = Arc::clone(&self.cloud_pool);
         let local_engine = Arc::clone(&self.engine);
-        let glossary = self.glossary.clone();
+        let glossary = Arc::clone(&self.glossary);
         let tone = self.preferences.tone.clone();
         let src_rt = RichText::plain(source_text.clone());
         let last_selected = Arc::new(Mutex::new(initial_review_profile.clone()));
@@ -1087,7 +1090,7 @@ impl App {
                     profile,
                     Arc::clone(&cloud_pool),
                     Arc::clone(&local_engine),
-                    glossary.clone(),
+                    Arc::clone(&glossary),
                     tone.clone(),
                     src_rt.clone(),
                     target_code.clone(),

@@ -289,7 +289,7 @@ impl App {
                 };
                 self.preferences.speech_engine = norm;
                 self.save_prefs_and_sync();
-                self.speech.prewarm();
+                self.prewarm_speech_if_used();
             }
             MainAction::SetSpeechZhVoice(voice) => {
                 if !voice.trim().is_empty() {
@@ -422,9 +422,13 @@ impl App {
 
             // Startup, Storage, OCR, About & Window Lifecycle
             MainAction::ToggleStartup => {
-                let target = !self.startup.enabled();
-                if let Err(e) = self.startup.set_enabled(target) {
-                    show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+                let target = !self.startup_enabled;
+                match self.startup.set_enabled(target) {
+                    Ok(()) => self.startup_enabled = target,
+                    Err(e) => {
+                        self.startup_enabled = self.startup.enabled();
+                        show_error(self.main_win.hwnd(), PRODUCT_NAME, &e);
+                    }
                 }
                 self.sync_main_view();
             }
@@ -528,7 +532,6 @@ impl App {
             .filter(|e| src_lower.contains(&e.source.to_lowercase()))
             .count();
         self.cancel_main_job();
-        self.speech.prewarm();
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
@@ -599,7 +602,7 @@ impl App {
             },
             source,
             target_code: self.target_code.clone(),
-            glossary: self.glossary.clone(),
+            glossary: Arc::clone(&self.glossary),
             prompt_template: effective_tpl,
             deep_base: None,
             model_settings: profile.settings,
@@ -620,7 +623,6 @@ impl App {
         }
         let source = RichText::plain(plain);
         self.cancel_main_job();
-        self.speech.prewarm();
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
@@ -645,7 +647,7 @@ impl App {
             origin: JobOrigin::MainPolish(mode),
             source,
             target_code: format!("polish:{}", mode.code()),
-            glossary: Glossary::default(),
+            glossary: Arc::new(Glossary::default()),
             prompt_template: None,
             deep_base: None,
             model_settings: profile.settings,
@@ -675,7 +677,6 @@ impl App {
         };
 
         self.cancel_main_job();
-        self.speech.prewarm();
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
@@ -700,7 +701,7 @@ impl App {
             origin: JobOrigin::MainBackTranslate,
             source: back_source,
             target_code: back_target,
-            glossary: self.glossary.clone(),
+            glossary: Arc::clone(&self.glossary),
             prompt_template: effective_tpl,
             deep_base: None,
             model_settings: profile.settings,
@@ -770,7 +771,7 @@ impl App {
             output_path,
             mode,
             target_code: self.target_code.clone(),
-            glossary: self.glossary.clone(),
+            glossary: Arc::clone(&self.glossary),
             prompt_template: effective_tpl,
             model_settings: profile.settings,
             inference_device: profile.inference_device,
@@ -1301,7 +1302,7 @@ impl App {
                     &format!("保存术语表失败：{e}"),
                 );
             } else {
-                self.glossary = next;
+                self.glossary = Arc::new(next);
                 self.sync_main_view();
             }
         }

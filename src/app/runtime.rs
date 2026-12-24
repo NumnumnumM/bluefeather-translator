@@ -214,11 +214,12 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let initial_target = preferences.target.clone();
     let display = load_display_settings(None);
     let interaction = load_interaction_settings(None);
-    let glossary = load_glossary(None);
+    let glossary = Arc::new(load_glossary(None));
     let (legacy_settings, legacy_dev) = load_legacy_model_settings(Some(&app_dir));
     let profiles =
         ModelProfilesStore::new(legacy_settings, legacy_dev, Some(app_dir.clone()), None);
     let startup = StartupRegistration::current();
+    let startup_enabled = startup.enabled();
     let history = Arc::new(HistoryStore::open(None)?);
     let engine = Arc::new(LocalEngine::new(app_dir.clone()));
     let ocr_vl_engine = Arc::new(LocalOcrEngine::new(app_dir.clone()));
@@ -283,8 +284,8 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         display: display.clone(),
         interaction: interaction.clone(),
         preferences: preferences.clone(),
-        glossary: glossary.clone(),
-        startup_enabled: startup.enabled(),
+        glossary: (*glossary).clone(),
+        startup_enabled,
     };
 
     // Re-entrancy-safe event drain handle installed once App is constructed
@@ -389,7 +390,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         None
     };
     let bridge_tray = bridge.clone();
-    let tray = TrayIcon::start(icon_opt, startup.enabled(), move |te| {
+    let tray = TrayIcon::start(icon_opt, startup_enabled, move |te| {
         bridge_tray.send(AppEvent::Tray(te));
     })
     .ok();
@@ -469,6 +470,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
     let main_hwnd = main_win.hwnd();
     let main_source_hwnd = main_win.source_hwnd();
 
+    let synced_glossary_ptr = Cell::new(Arc::as_ptr(&glossary) as usize);
     let app = Rc::new(RefCell::new(App {
         app_dir,
         bridge: bridge.clone(),
@@ -494,13 +496,16 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         history,
         profiles,
         speech,
+        speech_used_in_session: Rc::new(Cell::new(false)),
         startup,
+        startup_enabled,
         fg_hook,
         palette,
         preferences,
         display,
         interaction,
         glossary,
+        synced_glossary_ptr,
         target_code: initial_target,
         model_state: "idle".into(),
         cloud_test_seq: 0,

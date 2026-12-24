@@ -42,6 +42,7 @@ use crate::ui::quick_bar::{
 use crate::ui::snip_pin::{SnipPinEvent, SnipPinManager};
 use crate::ui::spotlight::{SpotlightBar, SpotlightEvent};
 use crate::ui::webview_preview::{AssetResolver, WebViewEnvHub};
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -436,6 +437,7 @@ pub(super) enum AppEvent {
         segments: Vec<(RichText, RichText)>,
         target_code: String,
         record_id: Option<i64>,
+        favourite: bool,
         elapsed_ms: u64,
         cached: bool,
         tm_hit: bool,
@@ -554,7 +556,9 @@ pub(super) struct App {
     pub(super) history: Arc<HistoryStore>,
     pub(super) profiles: ModelProfilesStore,
     pub(super) speech: Rc<Speech>,
+    pub(super) speech_used_in_session: Rc<Cell<bool>>,
     pub(super) startup: StartupRegistration,
+    pub(super) startup_enabled: bool,
     pub(super) fg_hook: HWINEVENTHOOK,
 
     // Persisted configs
@@ -562,7 +566,8 @@ pub(super) struct App {
     pub(super) preferences: Preferences,
     pub(super) display: DisplaySettings,
     pub(super) interaction: InteractionSettings,
-    pub(super) glossary: Glossary,
+    pub(super) glossary: Arc<Glossary>,
+    pub(super) synced_glossary_ptr: Cell<usize>,
     pub(super) target_code: String,
 
     // Model & update UI state
@@ -624,7 +629,14 @@ impl App {
         self.refresh_live_counts_now();
         self.main_win.show(self.preferences.maximized);
         self.refresh_quick_bar_fullscreen();
-        self.speech.prewarm();
+    }
+
+    /// Gently prewarm the speech transport only after the user has actively used
+    /// speech at least once in this session (avoids unconditional handshake/retry storms).
+    pub(super) fn prewarm_speech_if_used(&self) {
+        if self.speech_used_in_session.get() {
+            self.speech.prewarm();
+        }
     }
 
     pub(super) fn visible_modal_owner(&self) -> HWND {
@@ -1009,11 +1021,15 @@ impl App {
 
     pub(super) fn open_vocab_review(&self, owner: HWND) {
         let speech = Rc::clone(&self.speech);
+        let speech_used = Rc::clone(&self.speech_used_in_session);
         open_vocab_review_dialog(
             owner,
             &self.history,
             self.palette,
-            move |text| speech.speak(text),
+            move |text| {
+                speech_used.set(true);
+                speech.speak(text);
+            },
         );
         self.refresh_live_counts();
     }
@@ -1062,6 +1078,7 @@ impl App {
         if clean.is_empty() {
             return;
         }
+        self.speech_used_in_session.set(true);
         self.speech.speak(clean);
         self.set_speaking_role(role);
         if let Some(msg) = status_msg {
@@ -1076,13 +1093,19 @@ impl App {
         let tray_tip = self.compute_tray_tooltip();
         let profiles_list = self.profiles.names();
         let active_name = self.profiles.active_name();
-        let startup_en = self.startup.enabled();
+        let startup_en = self.startup_enabled;
         let selection_en = self.preferences.popup_enabled;
         let display = self.display.clone();
         let interaction = self.interaction.clone();
         let preferences = self.preferences.clone();
         let recent_langs = self.preferences.recent_target_languages.clone();
-        let glossary = self.glossary.clone();
+        let glossary_ptr = Arc::as_ptr(&self.glossary) as usize;
+        let glossary_update = if glossary_ptr != self.synced_glossary_ptr.get() {
+            self.synced_glossary_ptr.set(glossary_ptr);
+            Some((*self.glossary).clone())
+        } else {
+            None
+        };
         let target_code = self.target_code.clone();
         let palette = self.palette;
         let available_update = self.pending_update.as_ref().map(|r| r.version.clone());
@@ -1113,7 +1136,9 @@ impl App {
             s.display = display;
             s.interaction = interaction;
             s.preferences = preferences;
-            s.glossary = glossary;
+            if let Some(glossary) = glossary_update {
+                s.glossary = glossary;
+            }
             s.startup_enabled = startup_en;
             if let Some((due, tm_count)) = live_counts {
                 s.vocab_due_count = due;

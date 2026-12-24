@@ -419,10 +419,10 @@ mod tests {
             output_path: doc_out.clone(),
             mode: DocOutputMode::TranslatedOnly,
             target_code: "zh".into(),
-            glossary: Glossary {
+            glossary: Arc::new(Glossary {
                 entries: Vec::new(),
                 protect_literals: false,
-            },
+            }),
             prompt_template: None,
             model_settings: cloud_settings.clone(),
             inference_device: "auto".into(),
@@ -435,7 +435,7 @@ mod tests {
             origin: JobOrigin::Popup,
             source: RichText::plain("quick selection"),
             target_code: "zh".into(),
-            glossary: Glossary::default(),
+            glossary: Arc::new(Glossary::default()),
             prompt_template: None,
             deep_base: None,
             model_settings: cloud_settings,
@@ -476,6 +476,85 @@ mod tests {
         doc_worker.stop();
         worker.stop();
         let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_word_card_propagates_favourite_flag_without_ui_db_get() {
+        use super::types::JobOrigin;
+        use super::workers::{InteractivePriorityGate, TranslateJob, TranslationWorker, WorkerCmd};
+        use crate::core::cloud::CloudClientPool;
+        use crate::core::glossary::Glossary;
+        use crate::core::history::HistoryStore;
+        use crate::core::local_engine::LocalEngine;
+        use crate::core::local_ocr_engine::LocalOcrEngine;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bf-wc-fav-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = Arc::new(HistoryStore::open(Some(&dir.join("hist.db"))).unwrap());
+        let rid = history
+            .record(
+                &RichText::plain("ephemeral"),
+                &RichText::plain("[释义] adj. 短暂的"),
+                "zh",
+                "Cloud",
+                "word",
+                &[],
+            )
+            .unwrap()
+            .unwrap();
+        history.set_favourite(rid, true).unwrap();
+
+        let (tx, rx) = mpsc::channel::<AppEvent>();
+        let bridge = EventBridge::new(tx);
+        let mut worker = TranslationWorker::start(
+            Arc::new(LocalEngine::new(dir.clone())),
+            Arc::new(LocalOcrEngine::new(dir.clone())),
+            Arc::new(CloudClientPool::new()),
+            Arc::clone(&history),
+            bridge,
+            InteractivePriorityGate::new(),
+        );
+        worker.send(WorkerCmd::Translate(TranslateJob {
+            id: 42,
+            origin: JobOrigin::PopupWordCard,
+            source: RichText::plain("ephemeral"),
+            target_code: "zh".into(),
+            glossary: Arc::new(Glossary::default()),
+            prompt_template: None,
+            deep_base: None,
+            model_settings: ModelSettings::default(),
+            inference_device: "auto".into(),
+            use_cache: true,
+            save_history: true,
+            tm_enabled: false,
+            tone: "standard".into(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        }));
+
+        match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            AppEvent::TranslateDone {
+                id: 42,
+                record_id,
+                favourite,
+                cached,
+                ..
+            } => {
+                assert!(cached);
+                assert_eq!(record_id, Some(rid));
+                assert!(favourite, "cached word card must propagate favourite=true");
+            }
+            _ => panic!("expected TranslateDone for cached word card"),
+        }
+        worker.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
