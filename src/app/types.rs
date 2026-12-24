@@ -2,7 +2,8 @@
 //! `App` controller state, and shared view/formatting helpers.
 
 use crate::app::workers::{DocTranslationWorker, TranslationWorker, UiaWorker, WorkerCmd};
-use crate::core::cloud::CloudClientPool;
+use crate::core::cancel::CancelToken;
+use crate::core::cloud::{reset_endpoint_caps, CloudClientPool};
 use crate::core::config::{
     cloud_provider_origin, save_preferences, CloudSettings, DisplaySettings, InteractionSettings,
     ModelProfile, ModelProfilesStore, ModelSettings, Preferences,
@@ -29,7 +30,7 @@ use crate::platform::mouse_hook::{
     set_foreground_fullscreen, set_popup_dispatch_active, set_popup_or_probe_active, MouseEvent,
     MouseHook,
 };
-use crate::platform::screenshot::MonitorSnapshotBgra;
+use crate::platform::screenshot::SharedMonitorSnapshot;
 use crate::platform::speech::{Speech, SpeechConfig};
 use crate::platform::winhttp::ProxyMode;
 use crate::platform::theme::is_system_dark_mode;
@@ -375,7 +376,18 @@ pub(super) enum AppEvent {
         job_id: u64,
         text: RichText,
     },
-    OverlayCaptureFinished(Option<(OverlayCaptureKind, RECT, POINT, Arc<Vec<MonitorSnapshotBgra>>)>),
+    OverlayCaptureFinished(
+        Option<(
+            OverlayCaptureKind,
+            RECT,
+            POINT,
+            Arc<Vec<SharedMonitorSnapshot>>,
+        )>,
+    ),
+    OcrClipboardEncodedImage {
+        bytes: Vec<u8>,
+        mime: &'static str,
+    },
     OcrFinished {
         ocr_id: u64,
         cursor: POINT,
@@ -473,6 +485,7 @@ pub(super) enum AppEvent {
 pub(super) struct EventBridge {
     tx: mpsc::Sender<AppEvent>,
     pub(super) hwnd: Arc<AtomicIsize>,
+    wakeup_posted: Arc<AtomicBool>,
 }
 
 impl EventBridge {
@@ -480,6 +493,7 @@ impl EventBridge {
         Self {
             tx,
             hwnd: Arc::new(AtomicIsize::new(0)),
+            wakeup_posted: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -490,21 +504,104 @@ impl EventBridge {
     pub(super) fn send(&self, ev: AppEvent) {
         let _ = self.tx.send(ev);
         let h = self.hwnd.load(Ordering::Acquire);
-        if h != 0 {
+        if h != 0 && !self.wakeup_posted.swap(true, Ordering::SeqCst) {
             unsafe {
                 let _ = PostMessageW(HWND(h as _), WM_APP_EVENT, WPARAM(0), LPARAM(0));
             }
         }
     }
+
+    /// Drain all queued events, clear the coalesced `PostMessageW` wakeup flag
+    /// before draining (preventing lost wakeups), and coalesce redundant
+    /// `TranslatePartial` frames sharing `(id, origin)` without ever crossing
+    /// `TranslateDone` / `TranslateError` / `TranslateCancelled` / `TranslateProgress` boundaries.
+    pub(super) fn drain_coalesced(&self, rx: &mpsc::Receiver<AppEvent>) -> Vec<AppEvent> {
+        self.wakeup_posted.store(false, Ordering::SeqCst);
+        let mut raw = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            raw.push(ev);
+        }
+        coalesce_app_events(raw)
+    }
+
+    #[cfg(test)]
+    pub(super) fn wakeup_posted(&self) -> bool {
+        self.wakeup_posted.load(Ordering::Acquire)
+    }
+}
+
+pub(super) fn coalesce_app_events(events: Vec<AppEvent>) -> Vec<AppEvent> {
+    if events.len() <= 1 {
+        return events;
+    }
+    let mut slots: Vec<Option<AppEvent>> = events.into_iter().map(Some).collect();
+    // Tracks the latest non-crossed TranslatePartial slot index per (id, origin).
+    let mut active_partial: Vec<((u64, JobOrigin), usize)> = Vec::new();
+
+    for idx in 0..slots.len() {
+        match slots[idx].as_ref() {
+            Some(AppEvent::TranslatePartial { id, origin, .. }) => {
+                let key = (*id, *origin);
+                if let Some(entry) = active_partial.iter_mut().find(|(k, _)| *k == key) {
+                    slots[entry.1] = None;
+                    entry.1 = idx;
+                } else {
+                    active_partial.push((key, idx));
+                }
+            }
+            Some(
+                AppEvent::TranslateDone { id, origin, .. }
+                | AppEvent::TranslateError { id, origin, .. }
+                | AppEvent::TranslateCancelled { id, origin }
+                | AppEvent::TranslateProgress { id, origin, .. },
+            ) => {
+                let key = (*id, *origin);
+                if let Some(pos) = active_partial.iter().position(|(k, _)| *k == key) {
+                    active_partial.swap_remove(pos);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    slots.into_iter().flatten().collect()
 }
 
 // ---------------------------------------------------------------------------
 // Main Application Controller State
 // ---------------------------------------------------------------------------
 
+/// Per-job cancellation handle pairing an event-driven [`CancelToken`] (for `<0.05ms`
+/// targeted WinHTTP handle abort and Condvar wakeup) with an [`AtomicBool`] flag for
+/// trait-level cooperative checks.
+#[derive(Clone)]
+pub(super) struct JobCancel {
+    pub(super) token: CancelToken,
+    pub(super) flag: Arc<AtomicBool>,
+}
+
+impl JobCancel {
+    pub(super) fn new() -> Self {
+        Self {
+            token: CancelToken::new(),
+            flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(super) fn cancel(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.token.cancel();
+    }
+
+    #[inline]
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled() || self.flag.load(Ordering::Acquire)
+    }
+}
+
 pub(super) struct ActiveJob {
     pub(super) id: u64,
-    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) cancel: JobCancel,
 }
 
 pub(super) struct PendingPopupTrigger {
@@ -651,27 +748,21 @@ impl App {
         }
     }
 
-    pub(super) fn alloc_job(&mut self) -> (u64, Arc<AtomicBool>) {
+    pub(super) fn alloc_job(&mut self) -> (u64, JobCancel) {
         self.next_job_id += 1;
-        (self.next_job_id, Arc::new(AtomicBool::new(false)))
+        (self.next_job_id, JobCancel::new())
     }
 
     pub(super) fn cancel_main_job(&mut self) {
         if let Some(j) = self.main_job.take() {
-            j.cancel.store(true, Ordering::Relaxed);
-            if self.doc_job.is_none() && self.popup_job.is_none() && self.spotlight_job.is_none() {
-                self.cloud_pool.abort_active_requests();
-            }
+            j.cancel.cancel();
         }
     }
 
     pub(super) fn cancel_doc_job(&mut self) {
         self.doc_job_uses_local = false;
         if let Some(j) = self.doc_job.take() {
-            j.cancel.store(true, Ordering::Relaxed);
-            if self.main_job.is_none() && self.popup_job.is_none() && self.spotlight_job.is_none() {
-                self.cloud_pool.abort_active_requests();
-            }
+            j.cancel.cancel();
         }
     }
 
@@ -679,22 +770,16 @@ impl App {
         self.pending_rich_trigger = None;
         self.pending_replace = None;
         if let Some(j) = self.popup_job.take() {
-            j.cancel.store(true, Ordering::Relaxed);
-            if self.main_job.is_none() && self.doc_job.is_none() && self.spotlight_job.is_none() {
-                self.cloud_pool.abort_active_requests();
-            }
+            j.cancel.cancel();
         }
         if let Some(j) = self.ocr_job.take() {
-            j.cancel.store(true, Ordering::Relaxed);
+            j.cancel.cancel();
         }
     }
 
     pub(super) fn cancel_spotlight_job(&mut self) {
         if let Some(j) = self.spotlight_job.take() {
-            j.cancel.store(true, Ordering::Relaxed);
-            if self.main_job.is_none() && self.doc_job.is_none() && self.popup_job.is_none() {
-                self.cloud_pool.abort_active_requests();
-            }
+            j.cancel.cancel();
         }
     }
 
@@ -1203,6 +1288,7 @@ impl App {
     }
 
     pub(super) fn apply_profile_change(&mut self, profile: ModelProfile, reload_if_local: bool) {
+        reset_endpoint_caps();
         self.engine.set_model(profile.settings.model_path.clone());
         self.engine.set_preference(&profile.inference_device);
         self.ocr_vl_engine.set_preference(&profile.inference_device);

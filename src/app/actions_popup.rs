@@ -24,6 +24,7 @@ use crate::platform::mouse_hook::{is_drag_ocr_excluded_target, MouseEvent};
 use crate::platform::screenshot::{capture_region_bgra, effective_dpi_for_rect};
 use crate::platform::theme::{application_name, monitor_at, open_shell_target};
 use crate::platform::tray::{TrayEvent, TrayQuickEvent};
+use crate::platform::uia::should_skip_rich_upgrade;
 use crate::ui::dialogs::{
     open_aligned_reading, open_compare_dialog_with_preview, open_source_editor, CompareUpdate,
 };
@@ -90,7 +91,7 @@ impl App {
         let (id, cancel) = self.alloc_job();
         self.popup_job = Some(ActiveJob {
             id,
-            cancel: Arc::clone(&cancel),
+            cancel: cancel.clone(),
         });
         self.popup_segments.clear();
         self.popup_record_id = None;
@@ -219,7 +220,7 @@ impl App {
         let (id, cancel) = self.alloc_job();
         self.popup_job = Some(ActiveJob {
             id,
-            cancel: Arc::clone(&cancel),
+            cancel: cancel.clone(),
         });
         self.popup
             .set_word_card_deep_loading(true, "正在深度解析词根与近义辨析…");
@@ -257,9 +258,16 @@ impl App {
                 }
                 let auto_wc = self.preferences.auto_word_card_on_single_word
                     && is_single_word(&sel.text);
-                // If selection already arrived via silent clipboard fallback (which includes CF_HTML),
-                // or no source HWND exists, launch translation directly without re-probing UIA.
-                if src_hwnd == 0 || from_clipboard {
+                // Skip the expensive second UIA `upgrade_rich` roundtrip in 0ms when:
+                // - selection already arrived via silent clipboard fallback (which includes CF_HTML),
+                // - no source HWND exists,
+                // - auto Word Card is triggered (word cards never need inline rich spans), or
+                // - `should_skip_rich_upgrade` identifies a short single token / plain selection.
+                if src_hwnd == 0
+                    || from_clipboard
+                    || auto_wc
+                    || should_skip_rich_upgrade(&sel.text)
+                {
                     self.pending_rich_trigger = None;
                     let origin = if auto_wc {
                         JobOrigin::PopupWordCard
@@ -622,7 +630,7 @@ impl App {
                 let (id, cancel) = self.alloc_job();
                 self.spotlight_job = Some(ActiveJob {
                     id,
-                    cancel: Arc::clone(&cancel),
+                    cancel: cancel.clone(),
                 });
                 self.remember_context(clean);
                 self.spotlight.set_loading("正在翻译…");
@@ -1010,6 +1018,7 @@ impl App {
                     drag_rect,
                     clipboard_fallback_allowed,
                     drag_ocr_allowed,
+                    (!app_name.is_empty()).then_some(app_name),
                 );
             }
         }

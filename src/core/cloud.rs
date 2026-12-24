@@ -7,6 +7,7 @@ use crate::core::backend::{
     TranslationError, MAX_RESPONSE_BYTES,
 };
 pub use crate::core::backend::ThinkAnswerFilter;
+use crate::core::cancel::CancelToken;
 use crate::core::config::{
     cloud_completion_url, normalize_base_url, validate_cloud_settings, CloudSettings,
 };
@@ -15,7 +16,7 @@ use crate::core::languages::{
     language_label, looks_like_wrong_target_language, qwen_mt_language_name, resolve_target,
 };
 use crate::core::prompt::{build_instruction, TranslationTone};
-use crate::platform::screenshot::{encode_png_data_uri, PNG_SIGNATURE};
+use crate::platform::screenshot::{encode_image_data_uri, PNG_SIGNATURE};
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
 use serde::de::{self, Deserialize, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Serialize;
@@ -693,6 +694,7 @@ pub struct CloudBackend {
     cumulative_stream: bool,
     suppress_thinking: bool,
     on_thinking: Option<Arc<dyn Fn() + Send + Sync>>,
+    cancel_token: Option<CancelToken>,
     timeout_ms: u32,
 }
 
@@ -747,6 +749,7 @@ impl CloudBackend {
             cumulative_stream,
             suppress_thinking: false,
             on_thinking: None,
+            cancel_token: None,
             timeout_ms: timeout_secs.saturating_mul(1000).max(5000),
         })
     }
@@ -762,6 +765,13 @@ impl CloudBackend {
     /// or `<think>` tokens before visible translation output begins.
     pub fn with_thinking_callback(mut self, cb: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_thinking = Some(cb);
+        self
+    }
+
+    /// Attach an event-driven [`CancelToken`] for `<0.05ms` per-request WinHTTP abort
+    /// without spawning polling watcher threads or aborting sibling requests.
+    pub fn with_cancel_token(mut self, token: CancelToken) -> Self {
+        self.cancel_token = Some(token);
         self
     }
 
@@ -1094,18 +1104,49 @@ impl CloudBackend {
 
         for retry_attempt in 0..=MAX_TRANSIENT_RETRIES {
             check_cancelled(cancel).map_err(CloudPostError::Translation)?;
+            if self
+                .cancel_token
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+            {
+                return Err(CloudPostError::Translation(TranslationError::Cancelled));
+            }
 
-            let mut resp = self
-                .client
-                .post_stream(&self.url, &headers, body, self.timeout_ms, cancel)
-                .map_err(|e| CloudPostError::Translation(map_http_error(e)))?;
+            let mut resp = if let Some(ref tok) = self.cancel_token {
+                self.client
+                    .post_stream_with_token(&self.url, &headers, body, self.timeout_ms, Some(tok))
+                    .map_err(|e| CloudPostError::Translation(map_http_error(e)))?
+            } else {
+                self.client
+                    .post_stream(&self.url, &headers, body, self.timeout_ms, cancel)
+                    .map_err(|e| CloudPostError::Translation(map_http_error(e)))?
+            };
 
             check_cancelled(cancel).map_err(CloudPostError::Translation)?;
+            if self
+                .cancel_token
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+            {
+                return Err(CloudPostError::Translation(TranslationError::Cancelled));
+            }
             if resp.status != 200 {
+                let err_cancel = if self.cancel_token.is_some() {
+                    None
+                } else {
+                    cancel
+                };
                 let err_raw = resp
-                    .read_bounded(MAX_ERROR_BODY_BYTES, cancel)
+                    .read_bounded(MAX_ERROR_BODY_BYTES, err_cancel)
                     .unwrap_or_default();
                 check_cancelled(cancel).map_err(CloudPostError::Translation)?;
+                if self
+                    .cancel_token
+                    .as_ref()
+                    .is_some_and(CancelToken::is_cancelled)
+                {
+                    return Err(CloudPostError::Translation(TranslationError::Cancelled));
+                }
                 let err_info = extract_api_error_info(&err_raw);
                 let fallback_raw_text = if err_info.message.is_none() {
                     std::str::from_utf8(&err_raw)
@@ -1129,7 +1170,13 @@ impl CloudBackend {
                         err_info.retry_after_secs,
                         now_unix_secs(),
                     );
-                    sleep_with_cancel(delay, cancel).map_err(CloudPostError::Translation)?;
+                    if let Some(ref tok) = self.cancel_token {
+                        if tok.wait_timeout(delay) {
+                            return Err(CloudPostError::Translation(TranslationError::Cancelled));
+                        }
+                    } else {
+                        sleep_with_cancel(delay, cancel).map_err(CloudPostError::Translation)?;
+                    }
                     continue;
                 }
 
@@ -1225,8 +1272,8 @@ impl CloudBackend {
                 };
                 let thinking_cb: Option<&dyn Fn()> =
                     self.on_thinking.as_ref().map(|cb| cb.as_ref() as &dyn Fn());
-                let outcome = resp
-                    .with_cancel_watcher(cancel, |stream| {
+                let outcome = if let Some(ref tok) = self.cancel_token {
+                    resp.with_cancel_token(Some(tok), |stream| {
                         read_chat_stream_raw(
                             stream,
                             cancel,
@@ -1236,14 +1283,39 @@ impl CloudBackend {
                             max_bytes,
                         )
                     })
-                    .map_err(CloudPostError::Translation)?;
+                    .map_err(CloudPostError::Translation)?
+                } else {
+                    resp.with_cancel_watcher(cancel, |stream| {
+                        read_chat_stream_raw(
+                            stream,
+                            cancel,
+                            partial_arg,
+                            thinking_cb,
+                            self.cumulative_stream,
+                            max_bytes,
+                        )
+                    })
+                    .map_err(CloudPostError::Translation)?
+                };
                 return Ok(outcome);
             }
 
+            let body_cancel = if self.cancel_token.is_some() {
+                None
+            } else {
+                cancel
+            };
             let raw = resp
-                .read_bounded(MAX_RESPONSE_BYTES, cancel)
+                .read_bounded(MAX_RESPONSE_BYTES, body_cancel)
                 .map_err(|e| CloudPostError::Translation(map_http_error(e)))?;
             check_cancelled(cancel).map_err(CloudPostError::Translation)?;
+            if self
+                .cancel_token
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+            {
+                return Err(CloudPostError::Translation(TranslationError::Cancelled));
+            }
             let data: serde_json::Value = serde_json::from_slice(&raw).map_err(|_| {
                 CloudPostError::Translation(TranslationError::Other(
                     "云端 API 返回了无法读取的响应。".into(),
@@ -1290,19 +1362,25 @@ impl CloudBackend {
 }
 
 fn build_image_messages(
-    png_bytes: &[u8],
+    image_bytes: &[u8],
     system_prompt: &str,
     user_text: &str,
 ) -> Result<serde_json::Value, TranslationError> {
-    if png_bytes.len() < PNG_SIGNATURE.len() || !png_bytes.starts_with(&PNG_SIGNATURE) {
+    let mime = if image_bytes.len() >= PNG_SIGNATURE.len()
+        && image_bytes.starts_with(&PNG_SIGNATURE)
+    {
+        "image/png"
+    } else if image_bytes.len() >= 3 && image_bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else {
         return Err(TranslationError::Other("无效的 PNG 图片数据。".into()));
-    }
-    if png_bytes.len() > MAX_VISION_PNG_BYTES {
+    };
+    if image_bytes.len() > MAX_VISION_PNG_BYTES {
         return Err(TranslationError::Limit(
             "截图体积过大（超过 20 MB），请缩小框选区域后重试。".into(),
         ));
     }
-    let data_uri = encode_png_data_uri(png_bytes);
+    let data_uri = encode_image_data_uri(image_bytes, mime);
     Ok(serde_json::json!([
         {
             "role": "system",

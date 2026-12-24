@@ -20,7 +20,9 @@ use crate::core::local_engine::{app_directory, LocalEngine};
 use crate::core::local_ocr_engine::LocalOcrEngine;
 use crate::core::rich_text::RichText;
 use crate::core::updater;
-use crate::platform::clipboard::{clipboard_has_unicode_text, read_clipboard_image_bgra};
+use crate::platform::clipboard::{
+    clipboard_has_unicode_text, read_clipboard_encoded_image, read_clipboard_image_bgra,
+};
 use crate::platform::double_tap::{DoubleTapHook, DoubleTapModifier};
 use crate::platform::hotkeys::HotkeyManager;
 use crate::platform::lifecycle::{SingleInstance, StartupRegistration};
@@ -578,17 +580,23 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         let app_d = Rc::clone(&app);
         let in_d = Rc::clone(&in_dispatch);
         let rx_d = Rc::clone(&rx_rc);
+        let bridge_d = bridge.clone();
         *drain_fn.borrow_mut() = Some(Box::new(move || {
             if in_d.get() {
                 return;
             }
             in_d.set(true);
             loop {
-                let next = rx_d.borrow().try_recv().ok();
-                let Some(ev) = next else {
-                    break;
+                let batch = {
+                    let rx_guard = rx_d.borrow();
+                    bridge_d.drain_coalesced(&rx_guard)
                 };
-                app_d.borrow_mut().handle_event(ev);
+                if batch.is_empty() {
+                    break;
+                }
+                for ev in batch {
+                    app_d.borrow_mut().handle_event(ev);
+                }
             }
             app_d.borrow().sync_popup_mouse_dispatch();
             in_d.set(false);
@@ -671,6 +679,10 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
                     clipboard_has_unicode_text(),
                 )
             {
+                if let Ok(Some((bytes, mime))) = read_clipboard_encoded_image(main_hwnd) {
+                    bridge.send(AppEvent::OcrClipboardEncodedImage { bytes, mime });
+                    continue;
+                }
                 if let Ok(Some((width, height, bgra))) = read_clipboard_image_bgra(main_hwnd) {
                     bridge.send(AppEvent::Main(MainAction::OcrClipboardImage {
                         width,

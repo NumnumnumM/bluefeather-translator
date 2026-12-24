@@ -68,6 +68,9 @@ impl App {
             AppEvent::OverlayCaptureFinished(outcome) => {
                 self.handle_overlay_capture_finished(outcome);
             }
+            AppEvent::OcrClipboardEncodedImage { bytes, mime } => {
+                self.begin_clipboard_encoded_image_ocr(bytes, mime);
+            }
             AppEvent::ForegroundChanged(fg) => self.handle_foreground_changed(fg),
             AppEvent::SpeechError(msg) => {
                 self.set_speaking_role(SpeakingRole::None);

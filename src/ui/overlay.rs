@@ -8,7 +8,7 @@
 //! magnifier loupe during selection/resize, and a floating post-selection
 //! action bar (`翻译`, `识字`, `公式`, `贴图`, `取消`).
 
-use crate::platform::screenshot::{MonitorSnapshot, MonitorSnapshotBgra};
+use crate::platform::screenshot::{MonitorSnapshot, MonitorSnapshotBgra, SharedMonitorSnapshot};
 use crate::platform::theme::{all_monitors, MonitorMetrics};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -890,6 +890,77 @@ unsafe fn build_monitor_surfaces_from_bgra(
     (frozen_bmp, dimmed_bmp, back_bmp)
 }
 
+fn find_matching_shared_snapshot<'a>(
+    snapshots: Option<&'a [SharedMonitorSnapshot]>,
+    mon: &MonitorMetrics,
+) -> Option<&'a SharedMonitorSnapshot> {
+    let w = mon.bounds.right - mon.bounds.left;
+    let h = mon.bounds.bottom - mon.bounds.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    snapshots?.iter().find(|snap| {
+        snap.bounds == mon.bounds
+            && snap.width == w
+            && snap.height == h
+            && !snap.hbitmap().0.is_null()
+    })
+}
+
+/// Construct overlay surfaces directly from a zero-copy [`SharedMonitorSnapshot`] DIB
+/// via fast GDI `BitBlt` (zero 33 MB 4K `Vec<u8>` intermediate allocation or alpha loop).
+unsafe fn build_monitor_surfaces_from_shared(
+    mon: &MonitorMetrics,
+    snap: &SharedMonitorSnapshot,
+) -> (HBITMAP, HBITMAP, HBITMAP) {
+    let w = mon.bounds.right - mon.bounds.left;
+    let h = mon.bounds.bottom - mon.bounds.top;
+    if w <= 0 || h <= 0 || snap.hbitmap().0.is_null() {
+        return capture_monitor_surfaces(mon);
+    }
+    let screen_dc = GetDC(HWND::default());
+    if screen_dc.0.is_null() {
+        return (HBITMAP::default(), HBITMAP::default(), HBITMAP::default());
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    let src_dc = CreateCompatibleDC(screen_dc);
+    if mem_dc.0.is_null() || src_dc.0.is_null() {
+        if !src_dc.0.is_null() {
+            let _ = DeleteDC(src_dc);
+        }
+        if !mem_dc.0.is_null() {
+            let _ = DeleteDC(mem_dc);
+        }
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        return (HBITMAP::default(), HBITMAP::default(), HBITMAP::default());
+    }
+
+    let frozen_bmp = CreateCompatibleBitmap(screen_dc, w, h);
+    if frozen_bmp.0.is_null() {
+        let _ = DeleteDC(src_dc);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        return capture_monitor_surfaces(mon);
+    }
+    let old_dst = SelectObject(mem_dc, HGDIOBJ(frozen_bmp.0));
+    let old_src = SelectObject(src_dc, HGDIOBJ(snap.hbitmap().0));
+    let ok = BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY).is_ok();
+    let _ = SelectObject(src_dc, old_src);
+    let _ = SelectObject(mem_dc, old_dst);
+    let _ = DeleteDC(src_dc);
+    if !ok {
+        let _ = DeleteObject(HGDIOBJ(frozen_bmp.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        return capture_monitor_surfaces(mon);
+    }
+
+    let (dimmed_bmp, back_bmp) = build_dimmed_and_back_surfaces(screen_dc, mem_dc, frozen_bmp, w, h);
+    let _ = DeleteDC(mem_dc);
+    let _ = ReleaseDC(HWND::default(), screen_dc);
+    (frozen_bmp, dimmed_bmp, back_bmp)
+}
+
 /// Capture full-color frozen bitmap, pre-dimmed backdrop bitmap, and reusable backbuffer
 /// for a monitor BEFORE showing any overlay window.
 unsafe fn capture_monitor_surfaces(mon: &MonitorMetrics) -> (HBITMAP, HBITMAP, HBITMAP) {
@@ -961,7 +1032,24 @@ where
 {
     let snaps_for_cb = snapshots.clone().unwrap_or_else(|| Arc::new(Vec::new()));
     let slice = snapshots.as_deref().map(Vec::as_slice);
-    show_screen_overlay_internal(kind, slice, move |res| {
+    show_screen_overlay_internal(kind, slice, None, move |res| {
+        on_done(res.map(|(chosen, bounds, cursor)| (chosen, bounds, cursor, snaps_for_cb)));
+    })
+}
+
+/// Show the frozen-screen screenshot overlay reusing zero-copy [`SharedMonitorSnapshot`]s
+/// backed by `CreateDIBSection`, eliminating full-screen 4K BGRA intermediate copies.
+pub fn open_screen_overlay_for_kind_shared<F>(
+    kind: OverlayCaptureKind,
+    snapshots: Option<Arc<Vec<SharedMonitorSnapshot>>>,
+    on_done: F,
+) -> Result<(), String>
+where
+    F: FnOnce(Option<(OverlayCaptureKind, RECT, POINT, Arc<Vec<SharedMonitorSnapshot>>)>) + 'static,
+{
+    let snaps_for_cb = snapshots.clone().unwrap_or_else(|| Arc::new(Vec::new()));
+    let slice = snapshots.as_deref().map(Vec::as_slice);
+    show_screen_overlay_internal(kind, None, slice, move |res| {
         on_done(res.map(|(chosen, bounds, cursor)| (chosen, bounds, cursor, snaps_for_cb)));
     })
 }
@@ -969,6 +1057,7 @@ where
 fn show_screen_overlay_internal<F>(
     initial_kind: OverlayCaptureKind,
     snapshots: Option<&[MonitorSnapshot]>,
+    shared_snapshots: Option<&[SharedMonitorSnapshot]>,
     on_done: F,
 ) -> Result<(), String>
 where
@@ -982,15 +1071,18 @@ where
     }
     let desktop = virtual_desktop_bounds(&monitors);
 
-    // 1. Reuse pre-captured BGRA snapshots where available; freeze remaining monitors BEFORE showing overlay.
+    // 1. Reuse pre-captured snapshots (preferring zero-copy SharedDibSection) where available.
     let mut captured: Vec<(MonitorMetrics, HBITMAP, HBITMAP, HBITMAP)> =
         Vec::with_capacity(monitors.len());
     for mon in monitors {
-        let (frozen, dimmed, back) = if let Some(bgra) = find_matching_bgra_snapshot(snapshots, &mon) {
-            unsafe { build_monitor_surfaces_from_bgra(&mon, bgra) }
-        } else {
-            unsafe { capture_monitor_surfaces(&mon) }
-        };
+        let (frozen, dimmed, back) =
+            if let Some(shared) = find_matching_shared_snapshot(shared_snapshots, &mon) {
+                unsafe { build_monitor_surfaces_from_shared(&mon, shared) }
+            } else if let Some(bgra) = find_matching_bgra_snapshot(snapshots, &mon) {
+                unsafe { build_monitor_surfaces_from_bgra(&mon, bgra) }
+            } else {
+                unsafe { capture_monitor_surfaces(&mon) }
+            };
         captured.push((mon, frozen, dimmed, back));
     }
 

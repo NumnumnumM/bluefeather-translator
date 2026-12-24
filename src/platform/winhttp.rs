@@ -1058,21 +1058,24 @@ impl<'c> HttpResponseStream<'c> {
         max_bytes: usize,
         cancel: Option<&AtomicBool>,
     ) -> Result<Vec<u8>, HttpError> {
-        self.with_cancel_watcher(cancel, |this| {
+        let slot = Arc::clone(&self.req.slot);
+        let tok = self.cancel_token.clone();
+        let self_cancel = self.cancel;
+        with_cancel_scope(&slot, tok.as_ref(), cancel, self_cancel, || {
             let mut out = Vec::new();
             let mut chunk = [0u8; 8192];
             loop {
-                if this.req.is_aborted()
+                if self.req.is_aborted()
                     || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                    || this.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                    || this
+                    || self.cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+                    || self
                         .cancel_token
                         .as_ref()
                         .is_some_and(CancelToken::is_cancelled)
                 {
                     return Err(HttpError::Cancelled);
                 }
-                let n = this.read(&mut chunk).map_err(|e| match e.kind() {
+                let n = self.read(&mut chunk).map_err(|e| match e.kind() {
                     io::ErrorKind::Interrupted => HttpError::Cancelled,
                     io::ErrorKind::TimedOut => HttpError::Timeout,
                     _ => HttpError::Network(0),

@@ -8,7 +8,7 @@ use crate::app::types::{
 };
 use crate::app::workers::{DocJob, TranslateJob, WorkerCmd};
 use crate::core::backend::VisionMode;
-use crate::core::cloud::{cloud_models_url, fetch_cloud_models_with_client};
+use crate::core::cloud::{cloud_models_url, fetch_cloud_models_with_client, reset_endpoint_caps};
 use crate::core::config::{
     save_display_settings, save_glossary, save_interaction_settings, save_preferences,
     validate_cloud_settings, ModelSettings,
@@ -535,7 +535,7 @@ impl App {
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
-            cancel: Arc::clone(&cancel),
+            cancel: cancel.clone(),
         });
         self.main_source = source.clone();
         self.main_result = RichText::default();
@@ -626,7 +626,7 @@ impl App {
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
-            cancel: Arc::clone(&cancel),
+            cancel: cancel.clone(),
         });
         self.main_source = source.clone();
         self.main_result = RichText::default();
@@ -680,7 +680,7 @@ impl App {
         let (id, cancel) = self.alloc_job();
         self.main_job = Some(ActiveJob {
             id,
-            cancel: Arc::clone(&cancel),
+            cancel: cancel.clone(),
         });
         self.reset_main_result_fields(false, false);
         self.reset_main_result_preview();
@@ -755,7 +755,7 @@ impl App {
         let profile = self.profiles.current();
         self.doc_job = Some(ActiveJob {
             id,
-            cancel: Arc::clone(&cancel),
+            cancel: cancel.clone(),
         });
         self.doc_job_uses_local = profile.settings.backend != "cloud";
         let effective_tpl = self.effective_prompt(profile.settings.prompt_template.as_deref());
@@ -1156,6 +1156,7 @@ impl App {
         }
         match self.profiles.commit(cur.settings, &cur.inference_device, None) {
             Ok(saved) => {
+                reset_endpoint_caps();
                 self.apply_profile_change(saved, false);
                 self.main_win.with_state(|s| {
                     s.cloud_feedback = "云端模型配置已通过 Windows DPAPI 加密保存。".into();
@@ -1178,6 +1179,7 @@ impl App {
         } else {
             "已关闭思考链抑制（允许混合推理模型执行完整思考）。"
         };
+        reset_endpoint_caps();
         if self
             .profiles
             .commit(cur.settings, &cur.inference_device, None)
@@ -1221,6 +1223,7 @@ impl App {
                 return;
             }
         };
+        reset_endpoint_caps();
         self.cloud_test_seq += 1;
         let req_id = self.cloud_test_seq;
         self.main_win.with_state(|s| {

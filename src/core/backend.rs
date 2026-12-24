@@ -2,6 +2,7 @@
 //! glossary literal protection, `<mtfN>` inline style alignment, `<think>`/`<answer>`
 //! wrapper stripping, and throttled streaming callbacks.
 
+use crate::core::cancel::CancelToken;
 use crate::core::cloud::{should_use_vision, CloudClientPool};
 pub use crate::core::cloud::VisionMode;
 use crate::core::config::{validate_cloud_settings, ModelSettings};
@@ -1044,6 +1045,7 @@ pub struct TranslationBackend<'a> {
     settings: &'a ModelSettings,
     cloud_pool: &'a CloudClientPool,
     timeout_secs: u32,
+    cancel_token: Option<CancelToken>,
 }
 
 impl<'a> TranslationBackend<'a> {
@@ -1052,11 +1054,17 @@ impl<'a> TranslationBackend<'a> {
             settings,
             cloud_pool,
             timeout_secs: 120,
+            cancel_token: None,
         }
     }
 
     pub fn with_timeout_secs(mut self, timeout_secs: u32) -> Self {
         self.timeout_secs = timeout_secs;
+        self
+    }
+
+    pub fn with_cancel_token(mut self, token: CancelToken) -> Self {
+        self.cancel_token = Some(token);
         self
     }
 
@@ -1105,9 +1113,12 @@ impl<'a> TranslationBackend<'a> {
         }
         let validated =
             validate_cloud_settings(&self.settings.cloud).map_err(TranslationError::Other)?;
-        let cloud = self
+        let mut cloud = self
             .cloud_pool
             .backend_with_settings(&validated, self.timeout_secs)?;
+        if let Some(ref tok) = self.cancel_token {
+            cloud = cloud.with_cancel_token(tok.clone());
+        }
         cloud.stream_translate_image(png_bytes, target, tone, glossary, cancel, on_partial)
     }
 
@@ -1133,12 +1144,15 @@ impl<'a> TranslationBackend<'a> {
         }
         let validated =
             validate_cloud_settings(&self.settings.cloud).map_err(TranslationError::Other)?;
-        let cloud = self.cloud_pool.backend(
+        let mut cloud = self.cloud_pool.backend(
             &validated.base_url,
             &validated.model,
             &validated.api_key,
             self.timeout_secs,
         )?;
+        if let Some(ref tok) = self.cancel_token {
+            cloud = cloud.with_cancel_token(tok.clone());
+        }
         cloud.recognize_formula_image(png_bytes, cancel)
     }
 }
