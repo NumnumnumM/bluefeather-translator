@@ -16,9 +16,11 @@
 //!   routing `Esc` / `Ctrl+Enter` back to Win32.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use webview2_com_sys::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2AcceleratorKeyPressedEventArgs,
     ICoreWebView2AcceleratorKeyPressedEventHandler,
@@ -53,9 +55,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 /// Virtual offline origin served exclusively from embedded assets.
 pub const PREVIEW_ORIGIN: &str = "https://bluefeather.local/";
+
+/// Default idle timeout (seconds) after all WebView2 hosts become hidden/inactive before
+/// closing idle controllers and releasing the shared `ICoreWebView2Environment`.
+pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 180;
 
 /// Official Microsoft Evergreen WebView2 Runtime bootstrapper download link.
 pub const WEBVIEW2_DOWNLOAD_URL: &str = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
@@ -723,7 +730,7 @@ fn is_dark_rgb(rgb: u32) -> bool {
 
 fn build_asset_response_headers(asset: &ResolvedAsset) -> String {
     let mut headers = format!(
-        "Content-Type: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store",
+        "Content-Type: {}\r\nContent-Security-Policy: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: public, max-age=31536000, immutable",
         asset.content_type,
         build_csp_header(),
     );
@@ -751,19 +758,221 @@ enum EnvPhase {
     Idle,
     Initializing { waiters: Vec<EnvWaiter> },
     Ready(ICoreWebView2Environment),
+    #[cfg(test)]
+    ReadyMock,
     Failed(String),
 }
 
 struct EnvHubInner {
     user_data_folder: PathBuf,
     phase: EnvPhase,
+    hosts: Vec<Weak<RefCell<HostInner>>>,
+    idle_timeout: Duration,
+    idle_since: Option<Instant>,
+    idle_timer_id: usize,
+}
+
+impl EnvHubInner {
+    fn is_ready(&self) -> bool {
+        #[cfg(test)]
+        if matches!(self.phase, EnvPhase::ReadyMock) {
+            return true;
+        }
+        matches!(self.phase, EnvPhase::Ready(_))
+    }
+}
+
+impl Drop for EnvHubInner {
+    fn drop(&mut self) {
+        disarm_idle_timer_locked(self);
+    }
+}
+
+thread_local! {
+    static ENV_IDLE_TIMERS: RefCell<HashMap<usize, Weak<RefCell<EnvHubInner>>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn disarm_idle_timer_locked(st: &mut EnvHubInner) {
+    let tid = st.idle_timer_id;
+    if tid != 0 {
+        st.idle_timer_id = 0;
+        ENV_IDLE_TIMERS.with(|m| {
+            if let Ok(mut map) = m.try_borrow_mut() {
+                map.remove(&tid);
+            }
+        });
+        unsafe {
+            let _ = KillTimer(HWND::default(), tid);
+        }
+    }
+}
+
+fn arm_idle_timer_locked(hub: &Rc<RefCell<EnvHubInner>>, st: &mut EnvHubInner, delay: Duration) {
+    disarm_idle_timer_locked(st);
+    let delay_ms = delay.as_millis().clamp(16, u32::MAX as u128) as u32;
+    let tid = unsafe { SetTimer(HWND::default(), 0, delay_ms, Some(env_idle_timer_proc)) };
+    if tid != 0 {
+        st.idle_timer_id = tid;
+        ENV_IDLE_TIMERS.with(|m| {
+            if let Ok(mut map) = m.try_borrow_mut() {
+                map.insert(tid, Rc::downgrade(hub));
+            }
+        });
+    }
+}
+
+unsafe extern "system" fn env_idle_timer_proc(
+    _hwnd: HWND,
+    _msg: u32,
+    timer_id: usize,
+    _time: u32,
+) {
+    let hub_rc = ENV_IDLE_TIMERS.with(|m| {
+        m.try_borrow()
+            .ok()
+            .and_then(|map| map.get(&timer_id).and_then(Weak::upgrade))
+    });
+    let Some(hub) = hub_rc else {
+        ENV_IDLE_TIMERS.with(|m| {
+            if let Ok(mut map) = m.try_borrow_mut() {
+                map.remove(&timer_id);
+            }
+        });
+        let _ = KillTimer(HWND::default(), timer_id);
+        return;
+    };
+    let _ = reclaim_idle_hosts_at(&hub, Instant::now());
+}
+
+fn prune_hosts_and_check_visible(hosts: &mut Vec<Weak<RefCell<HostInner>>>) -> bool {
+    let mut any_visible = false;
+    hosts.retain(|w| {
+        let Some(rc) = w.upgrade() else {
+            return false;
+        };
+        let keep = match rc.try_borrow() {
+            Ok(hs) => {
+                if hs.closed {
+                    false
+                } else {
+                    if hs.desired_visible {
+                        any_visible = true;
+                    }
+                    true
+                }
+            }
+            // Conservatively keep a currently borrowed host alive and treat it as active.
+            Err(_) => {
+                any_visible = true;
+                true
+            }
+        };
+        keep
+    });
+    any_visible
+}
+
+fn refresh_hub_idle_state(hub: &Rc<RefCell<EnvHubInner>>, now: Instant, reset_idle_clock: bool) {
+    let Ok(mut st) = hub.try_borrow_mut() else {
+        return;
+    };
+    let any_visible = prune_hosts_and_check_visible(&mut st.hosts);
+    if any_visible {
+        st.idle_since = None;
+        disarm_idle_timer_locked(&mut st);
+        return;
+    }
+    if !st.hosts.is_empty() || st.is_ready() {
+        if reset_idle_clock || st.idle_since.is_none() {
+            st.idle_since = Some(now);
+        }
+        let since = st.idle_since.unwrap_or(now);
+        let remaining = st
+            .idle_timeout
+            .saturating_sub(now.saturating_duration_since(since));
+        arm_idle_timer_locked(hub, &mut st, remaining);
+    } else {
+        st.idle_since = None;
+        disarm_idle_timer_locked(&mut st);
+    }
+}
+
+fn reclaim_idle_hosts_at(hub: &Rc<RefCell<EnvHubInner>>, now: Instant) -> usize {
+    let to_close: Vec<Rc<RefCell<HostInner>>> = {
+        let Ok(mut st) = hub.try_borrow_mut() else {
+            return 0;
+        };
+        let any_visible = prune_hosts_and_check_visible(&mut st.hosts);
+        if any_visible {
+            st.idle_since = None;
+            disarm_idle_timer_locked(&mut st);
+            return 0;
+        }
+        if st.hosts.is_empty() && !st.is_ready() {
+            st.idle_since = None;
+            disarm_idle_timer_locked(&mut st);
+            return 0;
+        }
+        let Some(since) = st.idle_since else {
+            st.idle_since = Some(now);
+            let timeout = st.idle_timeout;
+            arm_idle_timer_locked(hub, &mut st, timeout);
+            return 0;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed < st.idle_timeout {
+            let remaining = st.idle_timeout.saturating_sub(elapsed);
+            arm_idle_timer_locked(hub, &mut st, remaining);
+            return 0;
+        }
+        disarm_idle_timer_locked(&mut st);
+        st.hosts.iter().filter_map(Weak::upgrade).collect()
+    };
+
+    let mut closed_count = 0usize;
+    for host_rc in to_close {
+        if close_host_inner(&host_rc, false) {
+            closed_count += 1;
+        }
+    }
+
+    // Drop any released `ICoreWebView2Environment` OUTSIDE the RefCell borrow.
+    let dropped_phase: Option<EnvPhase> = {
+        let Ok(mut st) = hub.try_borrow_mut() else {
+            return closed_count;
+        };
+        let any_visible = prune_hosts_and_check_visible(&mut st.hosts);
+        if st.hosts.is_empty() && st.is_ready() {
+            st.idle_since = None;
+            disarm_idle_timer_locked(&mut st);
+            Some(std::mem::replace(&mut st.phase, EnvPhase::Idle))
+        } else if any_visible {
+            st.idle_since = None;
+            disarm_idle_timer_locked(&mut st);
+            None
+        } else if !st.hosts.is_empty() {
+            st.idle_since = Some(now);
+            let timeout = st.idle_timeout;
+            arm_idle_timer_locked(hub, &mut st, timeout);
+            None
+        } else {
+            st.idle_since = None;
+            disarm_idle_timer_locked(&mut st);
+            None
+        }
+    };
+    drop(dropped_phase);
+    closed_count
 }
 
 /// Lazy shared `ICoreWebView2Environment` hub for the UI thread.
 ///
 /// Cheaply cloneable via internal `Rc<RefCell<_>>` so the main window and standalone
 /// preview window share a single Chromium browser process while incurring 0 ms / 0 MB
-/// startup overhead until the first preview host is actually opened.
+/// startup overhead until the first preview host is actually opened, and automatically
+/// closing idle hosts + releasing `ICoreWebView2Environment` after [`DEFAULT_IDLE_TIMEOUT_SECS`]
+/// of inactivity so Chromium child processes exit cleanly.
 #[derive(Clone)]
 pub struct WebViewEnvHub {
     inner: Rc<RefCell<EnvHubInner>>,
@@ -777,27 +986,136 @@ impl WebViewEnvHub {
             inner: Rc::new(RefCell::new(EnvHubInner {
                 user_data_folder,
                 phase: EnvPhase::Idle,
+                hosts: Vec::new(),
+                idle_timeout: Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
+                idle_since: None,
+                idle_timer_id: 0,
             })),
         }
     }
 
     pub fn user_data_folder(&self) -> PathBuf {
-        self.inner.borrow().user_data_folder.clone()
+        self.inner
+            .try_borrow()
+            .ok()
+            .map(|st| st.user_data_folder.clone())
+            .unwrap_or_default()
     }
 
     pub fn is_ready(&self) -> bool {
-        matches!(self.inner.borrow().phase, EnvPhase::Ready(_))
+        self.inner
+            .try_borrow()
+            .ok()
+            .is_some_and(|st| st.is_ready())
     }
 
     pub fn has_failed(&self) -> bool {
-        matches!(self.inner.borrow().phase, EnvPhase::Failed(_))
+        self.inner
+            .try_borrow()
+            .ok()
+            .is_some_and(|st| matches!(st.phase, EnvPhase::Failed(_)))
     }
 
     pub fn failure_reason(&self) -> Option<String> {
-        match &self.inner.borrow().phase {
+        self.inner.try_borrow().ok().and_then(|st| match &st.phase {
             EnvPhase::Failed(msg) => Some(msg.clone()),
             _ => None,
+        })
+    }
+
+    /// Configure the inactivity duration after which hidden/idle WebView2 hosts and the shared
+    /// `ICoreWebView2Environment` are automatically released (default: 180 seconds).
+    pub fn set_idle_timeout(&self, timeout: Duration) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.idle_timeout = timeout;
         }
+        refresh_hub_idle_state(&self.inner, Instant::now(), false);
+    }
+
+    pub fn idle_timeout(&self) -> Duration {
+        self.inner
+            .try_borrow()
+            .ok()
+            .map(|st| st.idle_timeout)
+            .unwrap_or_else(|| Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS))
+    }
+
+    /// Number of currently registered non-closed hosts attached to this hub.
+    pub fn active_host_count(&self) -> usize {
+        let Ok(mut st) = self.inner.try_borrow_mut() else {
+            return 0;
+        };
+        let _ = prune_hosts_and_check_visible(&mut st.hosts);
+        st.hosts.len()
+    }
+
+    /// Number of currently registered non-closed hosts marked visible (`desired_visible == true`).
+    pub fn visible_host_count(&self) -> usize {
+        let Ok(mut st) = self.inner.try_borrow_mut() else {
+            return 0;
+        };
+        let _ = prune_hosts_and_check_visible(&mut st.hosts);
+        st.hosts
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|h| h.try_borrow().ok().is_some_and(|hs| !hs.closed && hs.desired_visible))
+            .count()
+    }
+
+    /// Timestamp when all live hosts became hidden/inactive (or when the last host closed while
+    /// the environment was still ready), or `None` when any host is visible or hub is idle.
+    pub fn idle_since(&self) -> Option<Instant> {
+        self.inner.try_borrow().ok().and_then(|st| st.idle_since)
+    }
+
+    /// Reclaim all idle hidden hosts and release the shared `ICoreWebView2Environment` when
+    /// inactivity at `now` meets or exceeds [`Self::idle_timeout`]. Returns closed host count.
+    pub fn reclaim_idle_if_expired(&self, now: Instant) -> usize {
+        reclaim_idle_hosts_at(&self.inner, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_mock_ready_for_test(&self) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.phase = EnvPhase::ReadyMock;
+        }
+        refresh_hub_idle_state(&self.inner, Instant::now(), false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_mock_host_for_test(
+        &self,
+        visible: bool,
+        page_ready: bool,
+    ) -> WebViewPreviewHost {
+        let inner = Rc::new(RefCell::new(HostInner {
+            parent: HWND::default(),
+            bounds: RECT::default(),
+            bg_rgb: 0xFFFFFF,
+            desired_visible: visible,
+            page_ready,
+            katex_loaded: false,
+            rendered_math_count: 0,
+            suspended: false,
+            suspending_in_flight: false,
+            resume_requested: false,
+            pending_suspend: false,
+            closed: false,
+            failed: None,
+            pending: PendingPreviewQueue::new(),
+            resolver: Arc::new(|_| None),
+            on_event: Rc::new(|_| {}),
+            env_hub: Rc::downgrade(&self.inner),
+            env: None,
+            controller: None,
+            webview: None,
+            tokens: EventTokens::default(),
+        }));
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.hosts.push(Rc::downgrade(&inner));
+        }
+        refresh_hub_idle_state(&self.inner, Instant::now(), true);
+        WebViewPreviewHost { inner }
     }
 
     /// Ensure the shared `ICoreWebView2Environment` is created and invoke `on_ready`
@@ -807,9 +1125,15 @@ impl WebViewEnvHub {
         on_ready: impl FnOnce(Result<ICoreWebView2Environment, String>) + 'static,
     ) {
         let immediate: Option<(Result<ICoreWebView2Environment, String>, EnvWaiter)> = {
-            let mut st = self.inner.borrow_mut();
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
             match &mut st.phase {
                 EnvPhase::Ready(env) => Some((Ok(env.clone()), Box::new(on_ready))),
+                #[cfg(test)]
+                EnvPhase::ReadyMock => {
+                    return;
+                }
                 EnvPhase::Failed(msg) => Some((Err(msg.clone()), Box::new(on_ready))),
                 EnvPhase::Initializing { waiters } => {
                     waiters.push(Box::new(on_ready));
@@ -829,7 +1153,7 @@ impl WebViewEnvHub {
             return;
         }
 
-        let folder = self.inner.borrow().user_data_folder.clone();
+        let folder = self.user_data_folder();
         if let Err(e) = std::fs::create_dir_all(&folder) {
             self.finish_init(Err(format!("无法创建 WebView2 数据目录：{e}")));
             return;
@@ -870,7 +1194,9 @@ fn finish_env_hub(
     result: Result<ICoreWebView2Environment, String>,
 ) {
     let waiters: Vec<EnvWaiter> = {
-        let mut st = hub.borrow_mut();
+        let Ok(mut st) = hub.try_borrow_mut() else {
+            return;
+        };
         let old = std::mem::replace(
             &mut st.phase,
             match &result {
@@ -889,6 +1215,7 @@ fn finish_env_hub(
     for waiter in waiters {
         waiter(result.clone());
     }
+    refresh_hub_idle_state(hub, Instant::now(), false);
 }
 
 #[implement(ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler)]
@@ -946,6 +1273,7 @@ struct HostInner {
     pending: PendingPreviewQueue,
     resolver: AssetResolver,
     on_event: EventCallback,
+    env_hub: Weak<RefCell<EnvHubInner>>,
     env: Option<ICoreWebView2Environment>,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
@@ -990,11 +1318,17 @@ impl WebViewPreviewHost {
             pending: PendingPreviewQueue::new(),
             resolver,
             on_event: Rc::new(on_event),
+            env_hub: Rc::downgrade(&env_hub.inner),
             env: None,
             controller: None,
             webview: None,
             tokens: EventTokens::default(),
         }));
+
+        if let Ok(mut hub_st) = env_hub.inner.try_borrow_mut() {
+            hub_st.hosts.push(Rc::downgrade(&inner));
+        }
+        refresh_hub_idle_state(&env_hub.inner, Instant::now(), false);
 
         let weak_host = Rc::downgrade(&inner);
         env_hub.ensure_environment(move |env_res| {
@@ -1004,7 +1338,9 @@ impl WebViewPreviewHost {
             match env_res {
                 Ok(env) => {
                     let parent_hwnd = {
-                        let mut st = host_rc.borrow_mut();
+                        let Ok(mut st) = host_rc.try_borrow_mut() else {
+                            return;
+                        };
                         if st.closed {
                             return;
                         }
@@ -1032,7 +1368,9 @@ impl WebViewPreviewHost {
 
     pub fn set_bounds(&mut self, rect: RECT) {
         let ctrl = {
-            let mut st = self.inner.borrow_mut();
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
             st.bounds = rect;
             if st.closed {
                 return;
@@ -1047,7 +1385,11 @@ impl WebViewPreviewHost {
     }
 
     pub fn notify_parent_window_position_changed(&self) {
-        let ctrl = self.inner.borrow().controller.clone();
+        let ctrl = self
+            .inner
+            .try_borrow()
+            .ok()
+            .and_then(|st| st.controller.clone());
         if let Some(ctrl) = ctrl {
             unsafe {
                 let _ = ctrl.NotifyParentWindowPositionChanged();
@@ -1059,24 +1401,31 @@ impl WebViewPreviewHost {
         if visible {
             self.resume();
         }
-        let ctrl = {
-            let mut st = self.inner.borrow_mut();
+        let (ctrl, hub_opt) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
             st.desired_visible = visible;
             if st.closed {
                 return;
             }
-            st.controller.clone()
+            (st.controller.clone(), st.env_hub.upgrade())
         };
         if let Some(ctrl) = ctrl {
             unsafe {
                 let _ = ctrl.SetIsVisible(BOOL::from(visible));
             }
         }
+        if let Some(hub) = hub_opt {
+            refresh_hub_idle_state(&hub, Instant::now(), !visible);
+        }
     }
 
     pub fn set_background_color(&mut self, rgb: u32) {
         let (ctrl, wv) = {
-            let mut st = self.inner.borrow_mut();
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
             st.bg_rgb = rgb;
             if st.closed {
                 return;
@@ -1088,7 +1437,9 @@ impl WebViewPreviewHost {
 
     pub fn post_theme_json(&mut self, json: String) {
         let direct_wv = {
-            let mut st = self.inner.borrow_mut();
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
             if st.closed || st.failed.is_some() {
                 return;
             }
@@ -1106,7 +1457,9 @@ impl WebViewPreviewHost {
 
     pub fn post_render_json(&mut self, json: String) {
         let direct_wv = {
-            let mut st = self.inner.borrow_mut();
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
             if st.closed || st.failed.is_some() {
                 return;
             }
@@ -1129,22 +1482,38 @@ impl WebViewPreviewHost {
 
     /// Hide and call `ICoreWebView2_3::TrySuspend` to reclaim renderer memory when inactive.
     pub fn suspend(&mut self) {
-        let (ctrl, wv) = {
-            let mut st = self.inner.borrow_mut();
+        let (ctrl, wv, hub_opt) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
             if st.closed || st.failed.is_some() || st.suspended || st.suspending_in_flight {
                 st.desired_visible = false;
                 st.resume_requested = false;
+                let hub = st.env_hub.upgrade();
+                drop(st);
+                if let Some(hub) = hub {
+                    refresh_hub_idle_state(&hub, Instant::now(), false);
+                }
                 return;
             }
             st.desired_visible = false;
             st.resume_requested = false;
             if !st.page_ready {
                 st.pending_suspend = true;
+                let hub = st.env_hub.upgrade();
+                drop(st);
+                if let Some(hub) = hub {
+                    refresh_hub_idle_state(&hub, Instant::now(), true);
+                }
                 return;
             }
             st.pending_suspend = false;
-            st.suspending_in_flight = true;
-            (st.controller.clone(), st.webview.clone())
+            if st.webview.is_some() {
+                st.suspending_in_flight = true;
+            } else {
+                st.suspended = true;
+            }
+            (st.controller.clone(), st.webview.clone(), st.env_hub.upgrade())
         };
         if let Some(ctrl) = ctrl {
             unsafe {
@@ -1154,20 +1523,30 @@ impl WebViewPreviewHost {
         if let Some(wv) = wv {
             request_try_suspend(&self.inner, &wv);
         }
+        if let Some(hub) = hub_opt {
+            refresh_hub_idle_state(&hub, Instant::now(), true);
+        }
     }
 
     /// Resume a previously suspended WebView2 instance and flush any queued messages.
     pub fn resume(&mut self) {
-        let (wv_to_resume, queued) = {
-            let mut st = self.inner.borrow_mut();
+        let (wv_to_resume, queued, hub_opt) = {
+            let Ok(mut st) = self.inner.try_borrow_mut() else {
+                return;
+            };
             st.pending_suspend = false;
             st.resume_requested = true;
             if st.closed || st.failed.is_some() {
                 return;
             }
+            let hub = st.env_hub.upgrade();
             if st.suspending_in_flight {
                 // TrySuspendHandler::Invoke will observe `resume_requested == true` and
                 // immediately call `Resume()` + flush queued messages once TrySuspend finishes.
+                drop(st);
+                if let Some(hub) = hub {
+                    refresh_hub_idle_state(&hub, Instant::now(), true);
+                }
                 return;
             }
             let wv = if st.suspended {
@@ -1184,6 +1563,7 @@ impl WebViewPreviewHost {
             (
                 wv.or_else(|| if !queued.is_empty() { st.webview.clone() } else { None }),
                 queued,
+                hub,
             )
         };
         if let Some(wv) = wv_to_resume {
@@ -1196,74 +1576,118 @@ impl WebViewPreviewHost {
                 post_json_to_webview(&wv, &msg);
             }
         }
+        if let Some(hub) = hub_opt {
+            refresh_hub_idle_state(&hub, Instant::now(), true);
+        }
     }
 
     pub fn is_ready(&self) -> bool {
-        let st = self.inner.borrow();
-        st.page_ready && !st.closed && st.failed.is_none()
+        self.inner
+            .try_borrow()
+            .ok()
+            .is_some_and(|st| st.page_ready && !st.closed && st.failed.is_none())
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.try_borrow().ok().is_some_and(|st| st.closed)
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.inner
+            .try_borrow()
+            .ok()
+            .is_some_and(|st| st.suspended || st.pending_suspend || st.suspending_in_flight)
     }
 
     pub fn katex_loaded(&self) -> bool {
-        self.inner.borrow().katex_loaded
+        self.inner
+            .try_borrow()
+            .ok()
+            .is_some_and(|st| st.katex_loaded)
     }
 
     pub fn rendered_math_count(&self) -> usize {
-        self.inner.borrow().rendered_math_count
+        self.inner
+            .try_borrow()
+            .ok()
+            .map_or(0, |st| st.rendered_math_count)
     }
 
     pub fn has_failed(&self) -> bool {
-        self.inner.borrow().failed.is_some()
+        self.inner
+            .try_borrow()
+            .ok()
+            .is_some_and(|st| st.failed.is_some())
     }
 
     pub fn failure_reason(&self) -> Option<String> {
-        self.inner.borrow().failed.clone()
+        self.inner
+            .try_borrow()
+            .ok()
+            .and_then(|st| st.failed.clone())
     }
 
     /// Cleanly detach event handlers, close the WebView2 controller, and release COM objects.
     pub fn close(&mut self) {
-        let (ctrl, wv, tokens) = {
-            let mut st = self.inner.borrow_mut();
-            if st.closed {
-                return;
-            }
-            st.closed = true;
-            st.page_ready = false;
-            st.suspended = false;
-            st.suspending_in_flight = false;
-            st.resume_requested = false;
-            st.pending_suspend = false;
-            st.pending.clear();
-            st.env = None;
-            (
-                st.controller.take(),
-                st.webview.take(),
-                std::mem::take(&mut st.tokens),
-            )
-        };
+        let _ = close_host_inner(&self.inner, true);
+    }
+}
 
-        unsafe {
-            if let Some(wv) = wv {
-                if let Some(tok) = tokens.web_resource {
-                    let _ = wv.remove_WebResourceRequested(tok);
-                }
-                if let Some(tok) = tokens.nav_starting {
-                    let _ = wv.remove_NavigationStarting(tok);
-                }
-                if let Some(tok) = tokens.new_window {
-                    let _ = wv.remove_NewWindowRequested(tok);
-                }
-                if let Some(tok) = tokens.web_message {
-                    let _ = wv.remove_WebMessageReceived(tok);
-                }
+fn close_host_inner(host: &Rc<RefCell<HostInner>>, notify_hub: bool) -> bool {
+    let (ctrl, wv, tokens, env_opt, hub_opt) = {
+        let Ok(mut st) = host.try_borrow_mut() else {
+            return false;
+        };
+        if st.closed {
+            return false;
+        }
+        st.closed = true;
+        st.desired_visible = false;
+        st.page_ready = false;
+        st.suspended = false;
+        st.suspending_in_flight = false;
+        st.resume_requested = false;
+        st.pending_suspend = false;
+        st.pending.clear();
+        (
+            st.controller.take(),
+            st.webview.take(),
+            std::mem::take(&mut st.tokens),
+            st.env.take(),
+            st.env_hub.upgrade(),
+        )
+    };
+
+    unsafe {
+        if let Some(wv) = wv {
+            if let Some(tok) = tokens.web_resource {
+                let _ = wv.remove_WebResourceRequested(tok);
             }
-            if let Some(ctrl) = ctrl {
-                if let Some(tok) = tokens.accel_key {
-                    let _ = ctrl.remove_AcceleratorKeyPressed(tok);
-                }
-                let _ = ctrl.Close();
+            if let Some(tok) = tokens.nav_starting {
+                let _ = wv.remove_NavigationStarting(tok);
+            }
+            if let Some(tok) = tokens.new_window {
+                let _ = wv.remove_NewWindowRequested(tok);
+            }
+            if let Some(tok) = tokens.web_message {
+                let _ = wv.remove_WebMessageReceived(tok);
             }
         }
+        if let Some(ctrl) = ctrl {
+            if let Some(tok) = tokens.accel_key {
+                let _ = ctrl.remove_AcceleratorKeyPressed(tok);
+            }
+            let _ = ctrl.Close();
+        }
     }
+    drop(env_opt);
+
+    if notify_hub {
+        if let Some(hub) = hub_opt {
+            refresh_hub_idle_state(&hub, Instant::now(), false);
+        }
+    }
+    true
 }
 
 fn post_json_to_webview(wv: &ICoreWebView2, json: &str) {
@@ -1301,7 +1725,9 @@ fn apply_background_and_scheme(
 
 fn emit_host_event(host: &Rc<RefCell<HostInner>>, event: PreviewHostEvent) {
     let cb = {
-        let st = host.borrow();
+        let Ok(st) = host.try_borrow() else {
+            return;
+        };
         if st.closed {
             return;
         }
@@ -1312,7 +1738,9 @@ fn emit_host_event(host: &Rc<RefCell<HostInner>>, event: PreviewHostEvent) {
 
 fn mark_host_failed(host: &Rc<RefCell<HostInner>>, reason: String) {
     let cb = {
-        let mut st = host.borrow_mut();
+        let Ok(mut st) = host.try_borrow_mut() else {
+            return;
+        };
         if st.closed || st.failed.is_some() {
             return;
         }
@@ -1347,7 +1775,12 @@ fn attach_controller(host: &Rc<RefCell<HostInner>>, ctrl: ICoreWebView2Controlle
     };
 
     let (env, bounds, bg_rgb, desired_visible, resolver) = {
-        let st = host.borrow();
+        let Ok(st) = host.try_borrow() else {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            return;
+        };
         if st.closed {
             unsafe {
                 let _ = ctrl.Close();
@@ -1458,7 +1891,12 @@ fn attach_controller(host: &Rc<RefCell<HostInner>>, ctrl: ICoreWebView2Controlle
     }
 
     {
-        let mut st = host.borrow_mut();
+        let Ok(mut st) = host.try_borrow_mut() else {
+            unsafe {
+                let _ = ctrl.Close();
+            }
+            return;
+        };
         if st.closed {
             unsafe {
                 let _ = ctrl.Close();
@@ -1726,7 +2164,9 @@ impl ICoreWebView2WebMessageReceivedEventHandler_Impl for WebMessageHandler_Impl
 
         if matches!(event, PreviewHostEvent::Ready) {
             let (wv_for_flush, queued, should_suspend, ctrl_for_hide) = {
-                let mut st = host_rc.borrow_mut();
+                let Ok(mut st) = host_rc.try_borrow_mut() else {
+                    return Ok(());
+                };
                 if st.closed {
                     return Ok(());
                 }
@@ -1832,5 +2272,83 @@ impl ICoreWebView2TrySuspendCompletedHandler_Impl for TrySuspendHandler_Impl {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asset_response_headers_use_immutable_long_lived_cache_control() {
+        let asset = ResolvedAsset {
+            bytes: b"body{}",
+            content_type: "text/css; charset=utf-8",
+            content_encoding: None,
+        };
+        let headers = build_asset_response_headers(&asset);
+        assert!(
+            headers.contains("Cache-Control: public, max-age=31536000, immutable"),
+            "expected immutable Cache-Control header, got: {headers}"
+        );
+        assert!(!headers.contains("no-store"));
+        assert!(headers.contains("Content-Security-Policy:"));
+    }
+
+    #[test]
+    fn webview_env_hub_idle_auto_reclaim_closes_hidden_hosts_and_releases_environment() {
+        let hub = WebViewEnvHub::new(std::env::temp_dir().join("bf-wv2-idle-reclaim-test"));
+        assert_eq!(hub.idle_timeout(), Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS));
+        hub.set_idle_timeout(Duration::from_secs(180));
+        hub.set_mock_ready_for_test();
+        assert!(hub.is_ready());
+
+        // Two hosts: one visible, one hidden -> idle timer must NOT start while any host is visible.
+        let mut h1 = hub.create_mock_host_for_test(true, true);
+        let h2 = hub.create_mock_host_for_test(false, true);
+        assert_eq!(hub.active_host_count(), 2);
+        assert_eq!(hub.visible_host_count(), 1);
+        assert!(hub.idle_since().is_none());
+        assert_eq!(
+            hub.reclaim_idle_if_expired(Instant::now() + Duration::from_secs(600)),
+            0,
+            "visible host must block idle reclamation"
+        );
+        assert!(hub.is_ready());
+
+        // Hide the last visible host -> idle countdown starts.
+        h1.set_visible(false);
+        assert_eq!(hub.visible_host_count(), 0);
+        let idle_start = hub.idle_since().expect("idle_since set once all hosts hidden");
+
+        // Just before threshold (179s): hosts & environment stay warm.
+        assert_eq!(
+            hub.reclaim_idle_if_expired(idle_start + Duration::from_secs(179)),
+            0
+        );
+        assert_eq!(hub.active_host_count(), 2);
+        assert!(!h1.is_closed());
+        assert!(!h2.is_closed());
+        assert!(hub.is_ready());
+
+        // Showing h1 again cancels idle countdown.
+        h1.set_visible(true);
+        assert!(hub.idle_since().is_none());
+        assert_eq!(
+            hub.reclaim_idle_if_expired(idle_start + Duration::from_secs(300)),
+            0
+        );
+
+        // Hide again and let 180s elapse -> closes all idle hosts and releases environment.
+        h1.suspend();
+        assert!(h1.is_suspended());
+        let idle_start_2 = hub.idle_since().expect("idle_since set after suspend");
+        let closed = hub.reclaim_idle_if_expired(idle_start_2 + Duration::from_secs(180));
+        assert_eq!(closed, 2, "both hidden hosts should be closed on idle expiry");
+        assert!(h1.is_closed());
+        assert!(h2.is_closed());
+        assert_eq!(hub.active_host_count(), 0);
+        assert!(!hub.is_ready(), "environment must drop back to Idle once active host count reaches 0");
+        assert!(hub.idle_since().is_none());
     }
 }

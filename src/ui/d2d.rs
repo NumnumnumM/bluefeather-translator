@@ -79,16 +79,68 @@ pub struct TextKey {
     pub wrap: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Fixed-capacity UTF-8 stack string (`Copy`, zero heap allocation) for TLS cache keys.
+#[derive(Clone, Copy)]
+pub(crate) struct SmallStr<const N: usize> {
+    len: u8,
+    buf: [u8; N],
+}
+
+impl<const N: usize> SmallStr<N> {
+    #[inline]
+    pub(crate) fn try_from_str(s: &str) -> Option<Self> {
+        debug_assert!(N <= u8::MAX as usize);
+        let bytes = s.as_bytes();
+        if bytes.len() > N {
+            return None;
+        }
+        let mut buf = [0u8; N];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(Self {
+            len: bytes.len() as u8,
+            buf,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len as usize]
+    }
+}
+
+impl<const N: usize> PartialEq for SmallStr<N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl<const N: usize> Eq for SmallStr<N> {}
+
+impl<const N: usize> std::hash::Hash for SmallStr<N> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl<const N: usize> std::fmt::Debug for SmallStr<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = std::str::from_utf8(self.as_bytes()).unwrap_or("");
+        f.debug_tuple("SmallStr").field(&s).finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PreviewTextKey {
-    family: String,
+    family: SmallStr<64>,
     size_tenths: u16,
     extra_spacing_tenths: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct TextWidthKey {
-    text: String,
+    text: SmallStr<64>,
     size_tenths: u16,
     weight: u8,
 }
@@ -243,23 +295,11 @@ fn cached_preview_format(
 ) -> Option<IDWriteTextFormat> {
     let sz = size_px.max(8.0);
     let extra = extra_spacing_px.max(0.0);
-    let key = PreviewTextKey {
-        family: family.to_string(),
-        size_tenths: (sz * 10.0).round() as u16,
-        extra_spacing_tenths: (extra * 10.0).round() as u16,
-    };
-    TLS_PREVIEW_FORMATS.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if let Some(fmt) = map.get(&key) {
-            return Some(fmt.clone());
-        }
-        if map.len() >= 64 {
-            map.clear();
-        }
+    let create_fmt = || {
         let fam_w = HSTRING::from(family);
         let line_h = (sz * 1.30 + extra).max(sz * 1.15);
         let baseline = sz * 1.02;
-        let fmt = unsafe {
+        unsafe {
             let f = factories()
                 .dwrite
                 .CreateTextFormat(
@@ -276,8 +316,26 @@ fn cached_preview_format(
             let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
             let _ = f.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line_h, baseline);
-            f
-        };
+            Some(f)
+        }
+    };
+    let Some(family_key) = SmallStr::<64>::try_from_str(family) else {
+        return create_fmt();
+    };
+    let key = PreviewTextKey {
+        family: family_key,
+        size_tenths: (sz * 10.0).round() as u16,
+        extra_spacing_tenths: (extra * 10.0).round() as u16,
+    };
+    TLS_PREVIEW_FORMATS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(fmt) = map.get(&key) {
+            return Some(fmt.clone());
+        }
+        if map.len() >= 64 {
+            map.clear();
+        }
+        let fmt = create_fmt()?;
         map.insert(key, fmt.clone());
         Some(fmt)
     })
@@ -1135,15 +1193,15 @@ impl<'a> Canvas<'a> {
     }
 
     /// Measure the exact rendered DirectWrite advance width of a single-line string,
-    /// caching short labels (e.g. pill buttons) in thread-local storage.
+    /// caching short labels (e.g. pill buttons) in thread-local storage with a stack-allocated key.
     pub fn measure_text_width(&self, text: &str, size_px: f32, weight: u8) -> f32 {
         if text.is_empty() {
             return 0.0;
         }
         let size_tenths = (size_px * 10.0).round().max(80.0) as u16;
-        if text.len() <= 64 {
+        if let Some(text_key) = SmallStr::<64>::try_from_str(text) {
             let cache_key = TextWidthKey {
-                text: text.to_string(),
+                text: text_key,
                 size_tenths,
                 weight,
             };
@@ -2247,5 +2305,38 @@ mod tests {
         // Oversized buffer (> 384px slack) shrinks cleanly to reclaim memory
         let (sw, sh) = bucketed_backbuffer_size(436, 120, 512, 896);
         assert_eq!((sw, sh), (512, 128));
+    }
+
+    #[test]
+    fn small_str_text_width_key_is_copy_hashable_and_bounds_checked() {
+        let k1 = TextWidthKey {
+            text: SmallStr::<64>::try_from_str("复制译文 (Ctrl+C)").expect("fits 64B"),
+            size_tenths: 130,
+            weight: 1,
+        };
+        let k2 = TextWidthKey {
+            text: SmallStr::<64>::try_from_str("复制译文 (Ctrl+C)").expect("fits 64B"),
+            size_tenths: 130,
+            weight: 1,
+        };
+        let k3 = TextWidthKey {
+            text: SmallStr::<64>::try_from_str("复制译文 (Ctrl+C)").expect("fits 64B"),
+            size_tenths: 140,
+            weight: 1,
+        };
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+
+        // Exact 64-byte boundary succeeds; 65 bytes cleanly returns None (uncached fallback).
+        let exact_64 = "a".repeat(64);
+        let over_65 = "a".repeat(65);
+        assert!(SmallStr::<64>::try_from_str(&exact_64).is_some());
+        assert!(SmallStr::<64>::try_from_str(&over_65).is_none());
+
+        // Copy key round-trips cleanly in HashMap with zero heap String fields.
+        let mut map: HashMap<TextWidthKey, f32> = HashMap::new();
+        map.insert(k1, 92.5);
+        assert_eq!(map.get(&k2).copied(), Some(92.5));
+        assert_eq!(map.get(&k3).copied(), None);
     }
 }

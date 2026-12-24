@@ -7,6 +7,7 @@ use crate::platform::theme::{apply_dark_control_theme, rgb_to_colorref, window_d
 use crate::ui::palette::blend_rgb;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING};
@@ -23,7 +24,8 @@ use windows::Win32::UI::Controls::RichEdit::{
     PFM_LINESPACING, PFM_SPACEAFTER, REQRESIZE, SCF_ALL, SCF_SELECTION, SETTEXTEX, ST_DEFAULT,
 };
 use windows::Win32::UI::Controls::{
-    EM_GETLINECOUNT, EM_POSFROMCHAR, EM_REPLACESEL, EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL, NMHDR,
+    EM_GETLINECOUNT, EM_LINESCROLL, EM_POSFROMCHAR, EM_REPLACESEL, EM_SCROLL, EM_SCROLLCARET,
+    EM_SETMODIFY, EM_SETREADONLY, EM_SETSEL, NMHDR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -31,8 +33,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MoveWindow, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, ES_AUTOVSCROLL,
     ES_MULTILINE, ES_READONLY, ES_WANTRETURN, GWLP_WNDPROC, GWL_STYLE, HMENU, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_SETREDRAW, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLEAR, WM_CUT, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCDESTROY, WM_PASTE, WM_SETFONT, WM_SETREDRAW, WM_SETTEXT, WM_SIZE,
+    WM_TIMER, WM_UNDO, WM_VSCROLL, WNDPROC, WS_CHILD, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 static MSFTEDIT: OnceLock<()> = OnceLock::new();
@@ -44,11 +48,12 @@ pub struct ScrollState {
     pub max_scroll: i32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct SubclassEntry {
     orig_proc: isize,
     font_pt: i32,
     spacing_px: i32,
+    scroll_dirty: Rc<Cell<bool>>,
 }
 
 thread_local! {
@@ -194,7 +199,7 @@ unsafe extern "system" fn richedit_subclass_proc(
     let entry = RICH_SUBCLASSES.with(|m| {
         m.try_borrow()
             .ok()
-            .and_then(|b| b.get(&(hwnd.0 as isize)).copied())
+            .and_then(|b| b.get(&(hwnd.0 as isize)).cloned())
     });
     let Some(info) = entry else {
         return LRESULT(0);
@@ -203,6 +208,7 @@ unsafe extern "system" fn richedit_subclass_proc(
 
     match msg {
         WM_NCDESTROY => {
+            info.scroll_dirty.set(true);
             RICH_SUBCLASSES.with(|m| {
                 if let Ok(mut b) = m.try_borrow_mut() {
                     b.remove(&(hwnd.0 as isize));
@@ -228,6 +234,7 @@ unsafe extern "system" fn richedit_subclass_proc(
                     WPARAM(0),
                     LPARAM(&pt as *const POINT as isize),
                 );
+                info.scroll_dirty.set(true);
                 if let Ok(parent) = GetParent(hwnd) {
                     if !parent.0.is_null() {
                         let _ = InvalidateRect(parent, None, false);
@@ -252,12 +259,44 @@ unsafe extern "system" fn richedit_subclass_proc(
             return LRESULT(1);
         }
         WM_KEYUP | WM_LBUTTONUP | WM_VSCROLL => {
+            info.scroll_dirty.set(true);
             let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            info.scroll_dirty.set(true);
             if let Ok(parent) = GetParent(hwnd) {
                 if !parent.0.is_null() {
                     let _ = InvalidateRect(parent, None, false);
                 }
             }
+            return res;
+        }
+        WM_SIZE
+        | WM_DPICHANGED
+        | WM_KEYDOWN
+        | WM_CHAR
+        | WM_PASTE
+        | WM_CUT
+        | WM_CLEAR
+        | WM_UNDO
+        | WM_SETTEXT
+        | WM_SETFONT
+        | WM_IME_COMPOSITION
+        | WM_IME_ENDCOMPOSITION
+        | EM_SETSCROLLPOS
+        | EM_SETTEXTEX
+        | EM_REPLACESEL
+        | EM_SETPARAFORMAT
+        | EM_LINESCROLL
+        | EM_SCROLL
+        | EM_SCROLLCARET => {
+            info.scroll_dirty.set(true);
+            let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            info.scroll_dirty.set(true);
+            return res;
+        }
+        WM_MOUSEMOVE | WM_TIMER if GetCapture() == hwnd => {
+            info.scroll_dirty.set(true);
+            let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+            info.scroll_dirty.set(true);
             return res;
         }
         _ => {}
@@ -518,6 +557,13 @@ pub struct RichEditBox {
     font_family: String,
     font_pt: i32,
     spacing_px: i32,
+    scroll_dirty: Rc<Cell<bool>>,
+    cached_scroll: Cell<Option<ScrollState>>,
+    scroll_cache_enabled: bool,
+    #[cfg(test)]
+    test_clock_advance: Duration,
+    #[cfg(test)]
+    scroll_query_count: Cell<usize>,
 }
 
 fn default_semantic_colors(bg_rgb: u32) -> (u32, u32, u32) {
@@ -649,6 +695,8 @@ impl RichEditBox {
             )
             .map_err(|_| "无法创建文本编辑控件。".to_string())?
         };
+        let scroll_dirty = Rc::new(Cell::new(true));
+        let mut scroll_cache_enabled = false;
         unsafe {
             SendMessageW(
                 hwnd,
@@ -666,15 +714,19 @@ impl RichEditBox {
                     richedit_subclass_proc as *const () as isize,
                 );
                 if prev != 0 {
+                    scroll_cache_enabled = true;
                     RICH_SUBCLASSES.with(|m| {
-                        m.borrow_mut().insert(
-                            hwnd.0 as isize,
-                            SubclassEntry {
-                                orig_proc: prev,
-                                font_pt,
-                                spacing_px,
-                            },
-                        );
+                        if let Ok(mut map) = m.try_borrow_mut() {
+                            map.insert(
+                                hwnd.0 as isize,
+                                SubclassEntry {
+                                    orig_proc: prev,
+                                    font_pt,
+                                    spacing_px,
+                                    scroll_dirty: Rc::clone(&scroll_dirty),
+                                },
+                            );
+                        }
                     });
                 }
             }
@@ -704,13 +756,54 @@ impl RichEditBox {
             },
             font_pt,
             spacing_px,
+            scroll_dirty,
+            cached_scroll: Cell::new(None),
+            scroll_cache_enabled,
+            #[cfg(test)]
+            test_clock_advance: Duration::ZERO,
+            #[cfg(test)]
+            scroll_query_count: Cell::new(0),
         };
         bx.apply_style();
         Ok(bx)
     }
 
+    #[inline]
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + self.test_clock_advance
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_test_clock(&mut self, delta: Duration) {
+        self.test_clock_advance += delta;
+    }
+
+    /// Mark cached scroll metrics dirty so the next [`Self::scroll_state`] queries Win32.
+    #[inline]
+    pub fn invalidate_scroll_cache(&self) {
+        self.scroll_dirty.set(true);
+    }
+
     pub fn scroll_state(&self) -> Option<ScrollState> {
-        query_scroll_metrics(self.hwnd, self.font_pt, self.spacing_px)
+        if self.scroll_cache_enabled && !self.scroll_dirty.get() {
+            return self.cached_scroll.get();
+        }
+        #[cfg(test)]
+        self.scroll_query_count
+            .set(self.scroll_query_count.get().saturating_add(1));
+        let st = query_scroll_metrics(self.hwnd, self.font_pt, self.spacing_px);
+        if self.scroll_cache_enabled {
+            self.cached_scroll.set(st);
+            self.scroll_dirty.set(false);
+        }
+        st
     }
 
     pub fn scroll_to_top(&self) {
@@ -723,6 +816,7 @@ impl RichEditBox {
                 LPARAM(&pt as *const POINT as isize),
             );
         }
+        self.invalidate_scroll_cache();
     }
 
     /// Measure the exact pixel height required to display 100% of the RichEdit's formatted
@@ -833,6 +927,7 @@ impl RichEditBox {
                     LPARAM(&pt as *const POINT as isize),
                 );
             }
+            self.invalidate_scroll_cache();
         }
     }
 
@@ -860,6 +955,7 @@ impl RichEditBox {
                 WPARAM(0),
                 LPARAM(&pt as *const POINT as isize),
             );
+            self.invalidate_scroll_cache();
             true
         }
     }
@@ -868,6 +964,7 @@ impl RichEditBox {
         unsafe {
             let _ = MoveWindow(self.hwnd, x, y, w.max(1), h.max(1), true);
         }
+        self.invalidate_scroll_cache();
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -919,11 +1016,14 @@ impl RichEditBox {
         self.font_pt = font_pt;
         self.spacing_px = spacing_px;
         RICH_SUBCLASSES.with(|m| {
-            if let Some(entry) = m.borrow_mut().get_mut(&(self.hwnd.0 as isize)) {
-                entry.font_pt = font_pt;
-                entry.spacing_px = spacing_px;
+            if let Ok(mut map) = m.try_borrow_mut() {
+                if let Some(entry) = map.get_mut(&(self.hwnd.0 as isize)) {
+                    entry.font_pt = font_pt;
+                    entry.spacing_px = spacing_px;
+                }
             }
         });
+        self.invalidate_scroll_cache();
         self.fade_cohorts.clear();
         self.has_unfinished_fade = false;
         self.reapply_style_and_spans();
@@ -947,6 +1047,7 @@ impl RichEditBox {
             return;
         }
         self.compact_spacing = compact;
+        self.invalidate_scroll_cache();
         self.fade_cohorts.clear();
         self.has_unfinished_fade = false;
         self.reapply_style_and_spans();
@@ -1138,6 +1239,7 @@ impl RichEditBox {
             let home = CHARRANGE { cpMin: 0, cpMax: 0 };
             SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&home as *const CHARRANGE as isize));
         }
+        self.invalidate_scroll_cache();
     }
 
     pub fn get_text(&self) -> String {
@@ -1512,7 +1614,7 @@ impl RichEditBox {
             coh.utf16_end > coh.utf16_start
         });
 
-        let now = Instant::now();
+        let now = self.now();
         let relevant_spans = self.collect_relevant_semantic_spans(
             &content.spans,
             common_chars.min(total_chars),
@@ -1665,6 +1767,7 @@ impl RichEditBox {
                 LPARAM(&restore_sel as *const CHARRANGE as isize),
             );
             if follow_bottom && was_near_bottom {
+                self.invalidate_scroll_cache();
                 if let Some(st) = self.scroll_state() {
                     let pt = POINT {
                         x: 0,
@@ -1693,6 +1796,7 @@ impl RichEditBox {
             SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
             let _ = InvalidateRect(self.hwnd, None, false);
         }
+        self.invalidate_scroll_cache();
 
         self.last_plain = normalized;
         self.last_spans = content.spans.clone();
@@ -1746,7 +1850,7 @@ impl RichEditBox {
                 return true;
             }
         }
-        let now = Instant::now();
+        let now = self.now();
         let mut updates: Vec<(i32, i32, u32)> = Vec::new();
         for coh in &mut self.fade_cohorts {
             let elapsed = if now >= coh.started_at {
@@ -1868,6 +1972,7 @@ impl RichEditBox {
                         SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
                     }
                 }
+                self.invalidate_scroll_cache();
                 self.last_plain = normalized;
             }
             return;
@@ -1911,6 +2016,7 @@ impl RichEditBox {
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
         }
+        self.invalidate_scroll_cache();
         self.last_plain = normalized;
         self.last_spans = content.spans.clone();
         self.has_spans = !content.spans.is_empty();
@@ -1967,6 +2073,7 @@ impl RichEditBox {
                 flags,
             );
         }
+        self.invalidate_scroll_cache();
         true
     }
 }
@@ -2488,6 +2595,110 @@ mod tests {
             expected,
             "finish_fade_immediately must restore crisp ink even after clear_fade"
         );
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn scroll_state_cache_avoids_redundant_queries_and_invalidates_on_changes() {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, WS_POPUP};
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                160,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create host parent")
+        };
+        let mut bx = RichEditBox::create_with_scrollbar(
+            parent,
+            995,
+            true,
+            0x1E222B,
+            0xF1F5F9,
+            "Microsoft YaHei UI",
+            11,
+            4,
+            false,
+        )
+        .expect("create subclassed richedit");
+        bx.set_bounds(10, 10, 260, 80);
+        let long_text = (1..=40)
+            .map(|i| format!("Line {i}: scroll state caching verification text"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        bx.set_plain(&long_text);
+
+        bx.scroll_query_count.set(0);
+        let first = bx
+            .scroll_state()
+            .expect("long text in 80px viewport must be scrollable");
+        assert_eq!(bx.scroll_query_count.get(), 1);
+        assert!(first.max_scroll > 0);
+        assert_eq!(first.ratio_top, 0.0);
+
+        // 50 repeated paint-path scroll_state() reads hit the cache with zero Win32 queries.
+        for _ in 0..50 {
+            let cached = bx.scroll_state().expect("cached scroll state");
+            assert_eq!(cached.max_scroll, first.max_scroll);
+            assert_eq!(cached.ratio_top, first.ratio_top);
+        }
+        assert_eq!(
+            bx.scroll_query_count.get(),
+            1,
+            "repeated scroll_state() calls must reuse cache without querying Win32"
+        );
+
+        // Wheel scroll through subclass proc invalidates cache and refreshes ratio_top.
+        let wheel_down = WPARAM(((-120i16 as u16) as usize) << 16);
+        unsafe {
+            let _ = SendMessageW(bx.hwnd, WM_MOUSEWHEEL, wheel_down, LPARAM(0));
+        }
+        let after_wheel = bx.scroll_state().expect("scrollable after wheel");
+        assert_eq!(bx.scroll_query_count.get(), 2);
+        assert!(
+            after_wheel.ratio_top > 0.0,
+            "ratio_top should advance after wheel scroll, got {}",
+            after_wheel.ratio_top
+        );
+
+        // Second read after wheel stays cached.
+        let _ = bx.scroll_state();
+        assert_eq!(bx.scroll_query_count.get(), 2);
+
+        // Resizing bounds invalidates cache and updates max_scroll.
+        bx.set_bounds(10, 10, 260, 140);
+        let after_resize = bx.scroll_state().expect("still scrollable after taller bounds");
+        assert_eq!(bx.scroll_query_count.get(), 3);
+        assert!(after_resize.max_scroll < first.max_scroll);
+
+        // Font/spacing appearance change invalidates cache.
+        bx.update_appearance(0x1E222B, 0xF1F5F9, "Microsoft YaHei UI", 16, 8);
+        let after_font = bx.scroll_state().expect("scrollable after larger font");
+        assert_eq!(bx.scroll_query_count.get(), 4);
+        assert!(after_font.max_scroll > after_resize.max_scroll);
+
+        // Text change to short string invalidates cache -> None, and None stays cached too.
+        bx.set_plain("short");
+        assert!(bx.scroll_state().is_none());
+        assert_eq!(bx.scroll_query_count.get(), 5);
+        for _ in 0..10 {
+            assert!(bx.scroll_state().is_none());
+        }
+        assert_eq!(bx.scroll_query_count.get(), 5);
 
         unsafe {
             let _ = DestroyWindow(parent);

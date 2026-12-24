@@ -326,6 +326,7 @@ struct SpotlightInner {
     status_is_error: bool,
     anim_start: Instant,
     anim_running: bool,
+    has_input: bool,
     suppress_en_change: bool,
     manual_origin: Option<POINT>,
     drag_state: Option<(SpotlightHit, POINT, RECT)>,
@@ -471,6 +472,7 @@ impl SpotlightBar {
             status_is_error: false,
             anim_start: Instant::now(),
             anim_running: false,
+            has_input: false,
             suppress_en_change: false,
             manual_origin: None,
             drag_state: None,
@@ -568,6 +570,7 @@ impl SpotlightBar {
             s.suppress_en_change = true;
             let text = prefill.unwrap_or("");
             s.input_box.set_plain(text);
+            s.has_input = !text.trim().is_empty();
             if !text.is_empty() {
                 s.input_box.select_all();
             }
@@ -957,6 +960,15 @@ impl SpotlightInner {
         scale_px(logical, self.dpi)
     }
 
+    fn refresh_has_input(&mut self) {
+        let len = unsafe { richedit_text_len(self.input_box.hwnd) };
+        self.has_input = if len <= 0 {
+            false
+        } else {
+            !self.input_box.get_text().trim().is_empty()
+        };
+    }
+
     fn raw_preview_text(&self) -> String {
         if !self.raw_result.is_empty() {
             self.raw_result.clone()
@@ -1246,7 +1258,7 @@ impl SpotlightInner {
         let speaking_source = self.speaking_source;
         let has_result = !self.result.text.is_empty();
         let has_rich_preview = self.has_rich_preview;
-        let has_input = !self.input_box.get_text().trim().is_empty();
+        let has_input = self.has_input;
         let target_label = format!("{} ▾", short_lang_pill(&self.target_code));
         let status_pill = self.status_pill.clone();
         let status_is_error = self.status_is_error;
@@ -2151,7 +2163,8 @@ unsafe extern "system" fn spotlight_wnd_proc(
             let ctrl_id = wparam.0 & 0xFFFF;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
             if ctrl_id == ID_INPUT_BOX && code == EN_CHANGE_CODE {
-                let info = with_inner(hwnd, |s| {
+                let info = with_inner_mut(hwnd, |s| {
+                    s.refresh_has_input();
                     (s.suppress_en_change, s.visible, s.last_layout.input_bar_h)
                 });
                 if let Some((suppressed, visible, prev_in_h)) = info {
@@ -2651,5 +2664,41 @@ mod tests {
         assert_eq!(format_latency_pill(999), "999 ms");
         assert_eq!(format_latency_pill(1000), "1.0 s");
         assert_eq!(format_latency_pill(1450), "1.5 s");
+    }
+
+    #[test]
+    fn spotlight_cached_has_input_tracks_prefill_and_en_change() {
+        let mut bar = SpotlightBar::create(
+            Palette::for_dark(true),
+            DisplaySettings::default(),
+            |_| {},
+        )
+        .expect("create spotlight");
+        let hwnd = bar.hwnd();
+
+        assert_eq!(with_inner(hwnd, |s| s.has_input), Some(false));
+
+        bar.show_and_focus(Some("   "), "zh", &[], Palette::for_dark(true));
+        assert_eq!(with_inner(hwnd, |s| s.has_input), Some(false));
+
+        bar.show_and_focus(Some("hello"), "zh", &[], Palette::for_dark(true));
+        assert_eq!(with_inner(hwnd, |s| s.has_input), Some(true));
+
+        // Simulate programmatic/user clear followed by EN_CHANGE notification
+        with_inner_mut(hwnd, |s| s.input_box.set_plain(""));
+        let wp = WPARAM(((EN_CHANGE_CODE as usize) << 16) | ID_INPUT_BOX);
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_COMMAND, wp, LPARAM(bar.input_hwnd().0 as isize));
+        }
+        assert_eq!(with_inner(hwnd, |s| s.has_input), Some(false));
+
+        // Non-whitespace text + EN_CHANGE updates cached flag back to true
+        with_inner_mut(hwnd, |s| s.input_box.set_plain("翻译测试"));
+        unsafe {
+            let _ = SendMessageW(hwnd, WM_COMMAND, wp, LPARAM(bar.input_hwnd().0 as isize));
+        }
+        assert_eq!(with_inner(hwnd, |s| s.has_input), Some(true));
+
+        bar.hide();
     }
 }

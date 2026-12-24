@@ -314,6 +314,27 @@ fn ui_wndprocs_are_reentrancy_safe_and_fluent_invariants_hold() {
         );
     }
 
+    // 1b. WebView2 COM completion/event callbacks and host/hub methods in
+    //     `src/ui/webview_preview.rs` run re-entrantly on the UI STA message pump and MUST
+    //     never use panicking `.borrow()` / `.borrow_mut()`.
+    let wv_src = read_repo_file("src/ui/webview_preview.rs");
+    for handler_marker in [
+        "EnvCompletedHandler_Impl",
+        "ControllerCompletedHandler_Impl",
+        "AcceleratorKeyHandler_Impl",
+        "WebMessageHandler_Impl",
+        "TrySuspendHandler_Impl",
+    ] {
+        assert!(
+            wv_src.contains(handler_marker),
+            "src/ui/webview_preview.rs missing expected COM handler `{handler_marker}`"
+        );
+    }
+    assert!(
+        !wv_src.contains(".borrow(") && !wv_src.contains(".borrow_mut("),
+        "src/ui/webview_preview.rs uses panicking `.borrow()`/`.borrow_mut()`; use `try_borrow()`/`try_borrow_mut()`"
+    );
+
     // 2. Single-line EDIT controls must not use classic Win32 WS_BORDER (Direct2D draws rounded frames),
     //    and classic MessageBoxW must not be called in UI modules (use Fluent message dialogs).
     let mut ui_files = Vec::new();

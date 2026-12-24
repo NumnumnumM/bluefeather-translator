@@ -40,6 +40,8 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+#[cfg(test)]
+use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -245,6 +247,8 @@ pub(super) struct PopupInner {
     pub(super) tooltip_ready: bool,
     pub(super) preview: InlinePreviewPane,
     pub(super) auto_preview_formula: bool,
+    #[cfg(test)]
+    pub(super) test_clock_advance: Duration,
     pub(super) on_action: Rc<dyn Fn(PopupAction)>,
 }
 
@@ -495,6 +499,8 @@ fn create_popup_window(
         tooltip_ready: false,
         preview,
         auto_preview_formula,
+        #[cfg(test)]
+        test_clock_advance: Duration::ZERO,
         on_action,
     };
     POPUP_MAP.with(|m| {
@@ -1543,7 +1549,7 @@ pub(super) fn step_anim_rc(inst: &Rc<RefCell<PopupInner>>) -> bool {
         let Ok(mut p) = inst.try_borrow_mut() else {
             return false;
         };
-        let now = Instant::now();
+        let now = p.anim_now();
         let raw_dt = p
             .last_anim_tick
             .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
@@ -1777,16 +1783,24 @@ impl PopupInner {
             && unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
-    /// Pre-warm (or wake) the hidden WebView2 host in parallel with OCR / LLM translation
-    /// whenever formulas or tables are likely (screenshot, formula OCR, LaTeX source, or
-    /// previously warmed host), eliminating the post-translation delay before KaTeX appears.
-    pub(super) fn prewarm_preview_if_likely(&mut self) {
+    /// Return `true` when formulas or tables are actually likely and warrant parallel
+    /// WebView2 pre-warming. Plain screenshot translations must NOT launch Chromium.
+    pub(super) fn should_prewarm_preview(&self) -> bool {
         if !self.auto_preview_formula || self.is_word_card {
+            return false;
+        }
+        self.heading.contains("公式") || has_complex_formula_or_table(&self.selection.text)
+    }
+
+    /// Pre-warm (or wake) the hidden WebView2 host in parallel with OCR / LLM translation
+    /// ONLY when formulas or tables are likely (formula OCR or LaTeX/table source),
+    /// eliminating the post-translation delay before KaTeX appears without waking Chromium
+    /// for ordinary text or plain screenshot translations.
+    pub(super) fn prewarm_preview_if_likely(&mut self) {
+        let likely = self.should_prewarm_preview();
+        if !likely {
             return;
         }
-        let likely = self.is_screenshot
-            || self.heading.contains("公式")
-            || has_complex_formula_or_table(&self.selection.text);
         let default_bounds = self.default_preview_bounds();
         let hwnd = self.hwnd;
         self.preview.prewarm(
@@ -1961,10 +1975,28 @@ impl PopupInner {
         }
     }
 
+    #[inline]
+    pub(super) fn anim_now(&self) -> Instant {
+        #[cfg(test)]
+        {
+            Instant::now() + self.test_clock_advance
+        }
+        #[cfg(not(test))]
+        {
+            Instant::now()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance_test_clock(&mut self, delta: Duration) {
+        self.test_clock_advance += delta;
+        self.result_box.advance_test_clock(delta);
+    }
+
     pub(super) fn start_anim(&mut self) {
         if !self.anim_running {
             self.anim_running = true;
-            self.last_anim_tick = Some(Instant::now());
+            self.last_anim_tick = Some(self.anim_now());
             unsafe {
                 let _ = SetTimer(self.hwnd, TIMER_ANIM, 16, None);
             }
@@ -2574,7 +2606,7 @@ mod tests {
         );
 
         for _ in 0..4 {
-            std::thread::sleep(std::time::Duration::from_millis(16));
+            with_popup_mut(hwnd, |p| p.advance_test_clock(Duration::from_millis(16)));
             unsafe {
                 SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
             }
@@ -2592,7 +2624,7 @@ mod tests {
         let shown_on_complete = with_popup(hwnd, |p| p.result_box.get_text());
         assert_eq!(shown_on_complete, final_txt);
 
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        with_popup_mut(hwnd, |p| p.advance_test_clock(Duration::from_millis(450)));
         unsafe {
             SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
             SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
@@ -2724,7 +2756,7 @@ mod tests {
         }
         for _ in 0..40 {
             with_popup_mut(hwnd, |p| {
-                p.last_anim_tick = Some(Instant::now() - std::time::Duration::from_millis(16));
+                p.advance_test_clock(Duration::from_millis(16));
             });
             unsafe {
                 SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
@@ -2793,7 +2825,7 @@ mod tests {
 
         popup.complete(&RichText::plain(multi), false, "320 ms", false, None);
         pump_messages();
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        with_popup_mut(hwnd, |p| p.advance_test_clock(Duration::from_millis(450)));
         unsafe {
             SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
             SendMessageW(hwnd, WM_TIMER, WPARAM(TIMER_ANIM), LPARAM(0));
@@ -3077,6 +3109,67 @@ mod tests {
         // Switching to normal text badge clears OCR badge mode
         popup.offer_badge(RichText::plain("hello"), 0, 420, 300);
         assert!(!popup.is_ocr_badge());
+        cleanup_popup(&popup);
+    }
+
+    #[test]
+    fn plain_screenshot_translation_never_prewarms_webview2_while_formula_does() {
+        let popup = SelectionPopup::create(
+            Palette::for_dark(true),
+            DisplaySettings::default(),
+            |_| {},
+        )
+        .expect("create popup");
+        let hwnd = popup.hwnd();
+        let hub = WebViewEnvHub::new(std::env::temp_dir().join("bf-popup-no-prewarm-test"));
+        let resolver: AssetResolver = Arc::new(|_| None);
+        popup.attach_webview_runtime(hub.clone(), resolver);
+        popup.set_auto_preview_formula(true);
+
+        // 1. Plain screenshot translation (`is_screenshot = true`, normal text) MUST NOT prewarm WebView2.
+        popup.start_card(
+            RichText::plain("Hello world from plain screenshot OCR"),
+            0,
+            200,
+            200,
+            "截图翻译",
+            "正在翻译…",
+            true,
+            false,
+        );
+        pump_messages();
+        with_popup(hwnd, |p| {
+            assert!(p.is_screenshot);
+            assert!(
+                !p.should_prewarm_preview(),
+                "plain screenshot must not trigger WebView2 prewarm"
+            );
+            assert!(
+                !p.preview.has_host(),
+                "plain screenshot must not create a WebView2 host"
+            );
+        });
+        assert!(!hub.is_ready());
+        assert_eq!(hub.active_host_count(), 0);
+
+        // 2. Formula OCR heading and LaTeX/table selections DO qualify for parallel prewarm.
+        with_popup_mut(hwnd, |p| {
+            p.heading = "公式识别 (LaTeX)".into();
+            p.selection = RichText::plain("");
+            assert!(p.should_prewarm_preview());
+
+            p.heading = "划词翻译".into();
+            p.selection = RichText::plain("$$E = mc^2$$");
+            assert!(p.should_prewarm_preview());
+
+            // Word card or auto_preview_formula=false suppresses prewarm cleanly.
+            p.is_word_card = true;
+            assert!(!p.should_prewarm_preview());
+            p.is_word_card = false;
+            p.auto_preview_formula = false;
+            assert!(!p.should_prewarm_preview());
+        });
+
         cleanup_popup(&popup);
     }
 }

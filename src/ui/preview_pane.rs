@@ -122,16 +122,15 @@ impl InlinePreviewPane {
     }
 
     pub fn has_host(&self) -> bool {
-        self.host.is_some()
+        self.host.as_ref().is_some_and(|wv| !wv.is_closed())
     }
 
     /// Return `true` when the underlying WebView2 host has completed initialization and not failed.
     pub fn is_host_ready(&self) -> bool {
         self.failed.is_none()
-            && self
-                .host
-                .as_ref()
-                .is_some_and(|wv| (self.ready || wv.is_ready()) && !wv.has_failed())
+            && self.host.as_ref().is_some_and(|wv| {
+                !wv.is_closed() && (self.ready || wv.is_ready()) && !wv.has_failed()
+            })
     }
 
     /// Return `true` when this pane is active and its WebView2 host is ready to show onscreen.
@@ -167,7 +166,7 @@ impl InlinePreviewPane {
         F: Fn(PreviewHostEvent) + 'static,
     {
         if let Some(ref wv) = self.host {
-            if !wv.has_failed() {
+            if !wv.has_failed() && !wv.is_closed() {
                 return Ok(());
             }
         }
@@ -195,7 +194,8 @@ impl InlinePreviewPane {
     }
 
     /// Pre-warm (or wake) the hidden WebView2 host in parallel with OCR / translation
-    /// whenever formulas or tables are likely, eliminating post-translation display latency.
+    /// ONLY when `likely == true` (formulas or tables are expected), never waking an
+    /// already-suspended Chromium process for ordinary text or plain screenshots.
     #[allow(clippy::too_many_arguments)]
     pub fn prewarm<F>(
         &mut self,
@@ -209,19 +209,17 @@ impl InlinePreviewPane {
     ) where
         F: Fn(PreviewHostEvent) + 'static,
     {
-        if !self.can_activate() {
+        if !likely || !self.can_activate() {
             return;
         }
-        if self.host.is_some() {
-            if let Some(ref mut wv) = self.host {
-                if !wv.has_failed() {
-                    wv.resume();
-                }
+        if let Some(ref mut wv) = self.host {
+            if !wv.has_failed() && !wv.is_closed() {
+                wv.resume();
+                self.sync_theme(palette, display, bg_rgb);
+                return;
             }
-            self.sync_theme(palette, display, bg_rgb);
-        } else if likely {
-            let _ = self.ensure_host(parent, default_bounds, bg_rgb, palette, display, on_event);
         }
+        let _ = self.ensure_host(parent, default_bounds, bg_rgb, palette, display, on_event);
     }
 
     /// Synchronize palette, display settings, and background fill color to the host.
@@ -293,7 +291,7 @@ impl InlinePreviewPane {
 
     pub fn resume(&mut self) {
         if let Some(ref mut wv) = self.host {
-            if !wv.has_failed() {
+            if !wv.has_failed() && !wv.is_closed() {
                 wv.resume();
             }
         }
@@ -411,5 +409,61 @@ mod tests {
 
         pane.deactivate(true, true);
         assert_eq!(pane.user_override(), None);
+    }
+
+    #[test]
+    fn prewarm_likely_false_never_wakes_suspended_host_or_creates_new_host() {
+        use std::sync::Arc;
+
+        let hub = WebViewEnvHub::new(std::env::temp_dir().join("bf-preview-pane-prewarm-test"));
+        hub.set_mock_ready_for_test();
+        let resolver: AssetResolver = Arc::new(|_| None);
+        let pal = Palette::for_dark(true);
+        let disp = DisplaySettings::default();
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 200,
+        };
+
+        // 1. With no host yet, prewarm(likely = false) must never create one.
+        let mut pane = InlinePreviewPane::new(true);
+        pane.set_context(hub.clone(), Arc::clone(&resolver));
+        pane.prewarm(HWND::default(), rect, pal.card, pal, &disp, false, |_| {});
+        assert!(!pane.has_host(), "likely=false must not create a WebView2 host");
+
+        // 2. With an existing suspended host, prewarm(likely = false) must NOT call resume().
+        let mut host = hub.create_mock_host_for_test(false, true);
+        host.suspend();
+        assert!(host.is_suspended());
+        pane.ready = true;
+        pane.host = Some(host);
+        assert!(pane.has_host());
+        assert!(pane.is_host_ready());
+
+        pane.prewarm(HWND::default(), rect, pal.card, pal, &disp, false, |_| {});
+        assert!(
+            pane.host.as_ref().is_some_and(|wv| wv.is_suspended()),
+            "prewarm(likely = false) must NEVER wake a suspended WebView2 host"
+        );
+
+        // 3. When likely = true (and WebView2 runtime is present), prewarm wakes the host cleanly.
+        if detect_webview2_version().is_some() {
+            pane.prewarm(HWND::default(), rect, pal.card, pal, &disp, true, |_| {});
+            assert!(
+                pane.host.as_ref().is_some_and(|wv| !wv.is_suspended()),
+                "prewarm(likely = true) should resume the existing suspended host"
+            );
+        }
+
+        // 4. After hub idle reclamation closes the host, pane reports !has_host and !is_host_ready.
+        pane.deactivate(true, true);
+        let idle_start = hub.idle_since().expect("idle_since armed");
+        let closed = hub.reclaim_idle_if_expired(idle_start + Duration::from_secs(180));
+        assert_eq!(closed, 1);
+        assert!(!pane.has_host());
+        assert!(!pane.is_host_ready());
+        assert!(!hub.is_ready());
     }
 }

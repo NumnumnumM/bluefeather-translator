@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use windows::core::w;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -818,7 +818,7 @@ unsafe fn draw_toolbar_icon(
 
 struct SnipPinWindow {
     hwnd: HWND,
-    image: PinnedImage,
+    image: Arc<PinnedImage>,
     palette: Palette,
     dpi: u32,
     zoom: f32,
@@ -1127,7 +1127,7 @@ unsafe extern "system" fn snip_pin_wnd_proc(
                 if let Some(rc) = snip_rc(hwnd) {
                     let img_opt = rc.try_borrow_mut().ok().map(|mut w| {
                         w.show_hud("已复制");
-                        w.image.clone()
+                        (*w.image).clone()
                     });
                     if let Some(img) = img_opt {
                         emit_snip_event(&rc, SnipPinEvent::CopyImage(img));
@@ -1262,10 +1262,10 @@ unsafe extern "system" fn snip_pin_wnd_proc(
                         match hit.unwrap() {
                             ToolbarBtn::Copy => {
                                 w.show_hud("已复制");
-                                UpOutcome::Emit(SnipPinEvent::CopyImage(w.image.clone()))
+                                UpOutcome::Emit(SnipPinEvent::CopyImage((*w.image).clone()))
                             }
                             ToolbarBtn::OcrTranslate => {
-                                UpOutcome::Emit(SnipPinEvent::OcrTranslate(w.image.clone()))
+                                UpOutcome::Emit(SnipPinEvent::OcrTranslate((*w.image).clone()))
                             }
                             ToolbarBtn::Close => UpOutcome::CloseThis,
                         }
@@ -1365,26 +1365,26 @@ unsafe extern "system" fn snip_pin_wnd_proc(
                 CMD_COPY_IMAGE => {
                     let img_opt = rc.try_borrow_mut().ok().map(|mut w| {
                         w.show_hud("已复制");
-                        w.image.clone()
+                        (*w.image).clone()
                     });
                     if let Some(img) = img_opt {
                         emit_snip_event(&rc, SnipPinEvent::CopyImage(img));
                     }
                 }
                 CMD_OCR_TRANSLATE => {
-                    let img_opt = rc.try_borrow().ok().map(|w| w.image.clone());
+                    let img_opt = rc.try_borrow().ok().map(|w| (*w.image).clone());
                     if let Some(img) = img_opt {
                         emit_snip_event(&rc, SnipPinEvent::OcrTranslate(img));
                     }
                 }
                 CMD_OCR_COPY => {
-                    let img_opt = rc.try_borrow().ok().map(|w| w.image.clone());
+                    let img_opt = rc.try_borrow().ok().map(|w| (*w.image).clone());
                     if let Some(img) = img_opt {
                         emit_snip_event(&rc, SnipPinEvent::OcrCopy(img));
                     }
                 }
                 CMD_OCR_FORMULA => {
-                    let img_opt = rc.try_borrow().ok().map(|w| w.image.clone());
+                    let img_opt = rc.try_borrow().ok().map(|w| (*w.image).clone());
                     if let Some(img) = img_opt {
                         emit_snip_event(&rc, SnipPinEvent::OcrFormula(img));
                     }
@@ -1414,7 +1414,7 @@ unsafe extern "system" fn snip_pin_wnd_proc(
             if !hdc.0.is_null() {
                 if let Some(rc) = snip_rc(hwnd) {
                     if let Ok(mut w) = rc.try_borrow_mut() {
-                        let img = w.image.clone();
+                        let img = Arc::clone(&w.image);
                         let pal = w.palette;
                         let hov = w.hovered;
                         let foc = w.focused;
@@ -1436,7 +1436,7 @@ unsafe extern "system" fn snip_pin_wnd_proc(
             let painted = snip_rc(hwnd)
                 .and_then(|rc| {
                     rc.try_borrow_mut().ok().map(|mut w| {
-                        let img = w.image.clone();
+                        let img = Arc::clone(&w.image);
                         let pal = w.palette;
                         let hov = w.hovered;
                         let foc = w.focused;
@@ -1568,7 +1568,7 @@ impl SnipPinManager {
         let dpi = window_dpi(hwnd);
         let state = SnipPinWindow {
             hwnd,
-            image: img,
+            image: Arc::new(img),
             palette,
             dpi,
             zoom: 1.0,
@@ -1826,5 +1826,41 @@ mod tests {
         let gray = cropped.to_gray();
         assert_eq!(gray.len(), 4);
         assert!(gray[3] > gray[0]);
+    }
+
+    #[test]
+    fn snip_pin_paint_reuses_arc_image_without_cloning_pixels() {
+        let mut mgr = SnipPinManager::new(|_| {});
+        let img = PinnedImage::new(64, 48, vec![0x80; 64 * 48 * 4]).expect("valid image");
+        let id = mgr
+            .pin_image(img, 160, 160, Palette::for_dark(true))
+            .expect("pin image");
+        let hwnd = HWND(id as _);
+
+        let (orig_arc_ptr, orig_buf_ptr) = {
+            let rc = snip_rc(hwnd).expect("snip window registered");
+            let w = rc.borrow();
+            assert_eq!(Arc::strong_count(&w.image), 1);
+            (Arc::as_ptr(&w.image), w.image.bgra.as_ptr())
+        };
+
+        // Trigger multiple WM_PAINT frames; image Arc and pixel buffer pointer stay identical.
+        for _ in 0..8 {
+            unsafe {
+                let _ = InvalidateRect(hwnd, None, false);
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+
+        {
+            let rc = snip_rc(hwnd).expect("snip window still registered");
+            let w = rc.borrow();
+            assert_eq!(Arc::strong_count(&w.image), 1);
+            assert_eq!(Arc::as_ptr(&w.image), orig_arc_ptr);
+            assert_eq!(w.image.bgra.as_ptr(), orig_buf_ptr);
+            assert!(w.surface.bitmap.is_some());
+        }
+
+        mgr.close_all();
     }
 }
