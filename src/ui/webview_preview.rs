@@ -282,6 +282,23 @@ pub fn parse_web_message(raw_json: &str) -> Option<PreviewHostEvent> {
     }
 }
 
+fn is_resync_web_message(raw_json: &str) -> bool {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return false;
+    };
+    let val = match parsed {
+        serde_json::Value::String(inner) => match serde_json::from_str::<serde_json::Value>(&inner) {
+            Ok(v) => v,
+            Err(_) => return false,
+        },
+        other => other,
+    };
+    val.as_object()
+        .and_then(|obj| obj.get("type"))
+        .and_then(|v| v.as_str())
+        == Some("resync")
+}
+
 fn parse_web_message_diagnostics(raw_json: &str) -> Option<(Option<bool>, Option<usize>)> {
     let parsed: serde_json::Value = serde_json::from_str(raw_json).ok()?;
     let val = match parsed {
@@ -1103,6 +1120,7 @@ impl WebViewEnvHub {
             closed: false,
             failed: None,
             pending: PendingPreviewQueue::new(),
+            last_resync_snapshot: None,
             resolver: Arc::new(|_| None),
             on_event: Rc::new(|_| {}),
             env_hub: Rc::downgrade(&self.inner),
@@ -1271,6 +1289,7 @@ struct HostInner {
     closed: bool,
     failed: Option<String>,
     pending: PendingPreviewQueue,
+    last_resync_snapshot: Option<(String, bool)>,
     resolver: AssetResolver,
     on_event: EventCallback,
     env_hub: Weak<RefCell<EnvHubInner>>,
@@ -1316,6 +1335,7 @@ impl WebViewPreviewHost {
             closed: false,
             failed: None,
             pending: PendingPreviewQueue::new(),
+            last_resync_snapshot: None,
             resolver,
             on_event: Rc::new(on_event),
             env_hub: Rc::downgrade(&env_hub.inner),
@@ -1475,8 +1495,41 @@ impl WebViewPreviewHost {
         }
     }
 
+    /// Record the latest raw Markdown snapshot so an incoming `{"type":"resync"}` from
+    /// `preview.js` can immediately replay a full `render` message without extra caller wiring.
+    pub fn set_resync_snapshot(&mut self, raw: &str, streaming: bool) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            if st.closed {
+                return;
+            }
+            if let Some((ref mut buf, ref mut stream_flag)) = st.last_resync_snapshot {
+                buf.clear();
+                buf.push_str(raw);
+                *stream_flag = streaming;
+            } else {
+                st.last_resync_snapshot = Some((raw.to_string(), streaming));
+            }
+        }
+    }
+
+    /// Return `true` when messages can be delivered immediately to the live JS page without
+    /// queueing in `PendingPreviewQueue`.
+    pub fn can_accept_patch_now(&self) -> bool {
+        self.inner.try_borrow().ok().is_some_and(|st| {
+            !st.closed
+                && st.failed.is_none()
+                && st.page_ready
+                && !st.suspended
+                && !st.suspending_in_flight
+                && !st.pending_suspend
+        })
+    }
+
     /// Clear rendered blocks cleanly so stale content never flashes when reusing a warm host.
     pub fn clear_content(&mut self) {
+        if let Ok(mut st) = self.inner.try_borrow_mut() {
+            st.last_resync_snapshot = None;
+        }
         self.post_render_json(r#"{"type":"render","streaming":false,"blocks":[]}"#.to_string());
     }
 
@@ -2147,6 +2200,23 @@ impl ICoreWebView2WebMessageReceivedEventHandler_Impl for WebMessageHandler_Impl
         let Some(raw_msg) = raw_msg else {
             return Ok(());
         };
+        if is_resync_web_message(&raw_msg) {
+            let replay = host_rc.try_borrow().ok().and_then(|st| {
+                if st.closed || st.failed.is_some() {
+                    return None;
+                }
+                let wv = st.webview.clone()?;
+                let (raw, streaming) = st.last_resync_snapshot.as_ref()?;
+                Some((
+                    wv,
+                    crate::core::preview_html::build_render_message_json(raw, *streaming),
+                ))
+            });
+            if let Some((wv, full_json)) = replay {
+                post_json_to_webview(&wv, &full_json);
+            }
+            return Ok(());
+        }
         let Some(event) = parse_web_message(&raw_msg) else {
             return Ok(());
         };
@@ -2293,6 +2363,14 @@ mod tests {
         );
         assert!(!headers.contains("no-store"));
         assert!(headers.contains("Content-Security-Policy:"));
+    }
+
+    #[test]
+    fn resync_web_message_detection_handles_object_and_double_encoded_json() {
+        assert!(is_resync_web_message(r#"{"type":"resync"}"#));
+        assert!(is_resync_web_message(r#""{\"type\":\"resync\"}""#));
+        assert!(!is_resync_web_message(r#"{"type":"ready"}"#));
+        assert!(!is_resync_web_message("not-json"));
     }
 
     #[test]

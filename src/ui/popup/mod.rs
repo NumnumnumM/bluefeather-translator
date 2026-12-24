@@ -16,8 +16,8 @@ use crate::core::config::DisplaySettings;
 use crate::core::document::format_popup_rich;
 use crate::core::languages::is_word;
 use crate::core::markdown::{
-    has_complex_formula_or_table, has_markdown_syntax, has_rich_preview_content,
-    render_translation_markdown,
+    has_complex_formula_or_table, has_markdown_syntax, render_translation_markdown, DocFeatures,
+    IncrementalMarkdownState,
 };
 use crate::core::rich_text::RichText;
 use crate::core::word_card::{
@@ -202,6 +202,8 @@ pub(super) struct PopupInner {
     pub selection: RichText,
     pub result: RichText,
     pub(super) raw_result: String,
+    pub(super) md_state: IncrementalMarkdownState,
+    pub(super) doc_features: DocFeatures,
     pub(super) heading: String,
     pub(super) status: String,
     pub(super) status_error: bool,
@@ -454,6 +456,8 @@ fn create_popup_window(
         selection: RichText::default(),
         result: RichText::default(),
         raw_result: String::new(),
+        md_state: IncrementalMarkdownState::new(),
+        doc_features: DocFeatures::NONE,
         heading: "译文".into(),
         status: String::new(),
         status_error: false,
@@ -1179,9 +1183,13 @@ impl SelectionPopup {
                     }
                     p.revealer.push_partial(&formatted);
                     let follow_bottom = !p.auto_fit_without_scroll();
-                    if let Some(first_slice) = p.revealer.advance(0.016) {
-                        p.result_box
-                            .set_rich_text_animated(&first_slice, 0.0, follow_bottom);
+                    let PopupInner {
+                        revealer,
+                        result_box,
+                        ..
+                    } = &mut *p;
+                    if let Some(first_delta) = revealer.advance_delta(0.016) {
+                        let _ = result_box.apply_reveal_delta(first_delta, follow_bottom, false);
                     }
                 }
                 p.update_stream_target_bounds();
@@ -1562,12 +1570,16 @@ pub(super) fn step_anim_rc(inst: &Rc<RefCell<PopupInner>>) -> bool {
         let mut revealed_more = false;
         let fading = if p.revealer.has_pending() {
             let follow_bottom = !p.auto_fit_without_scroll();
-            if let Some(next_slice) = p.revealer.advance(dt) {
+            let PopupInner {
+                revealer,
+                result_box,
+                ..
+            } = &mut *p;
+            if let Some(next_delta) = revealer.advance_delta(dt) {
                 revealed_more = true;
-                p.result_box
-                    .set_rich_text_animated_and_tick_fade(&next_slice, 0.0, follow_bottom)
+                result_box.apply_reveal_delta(next_delta, follow_bottom, true)
             } else {
-                p.result_box.tick_fade()
+                result_box.tick_fade()
             }
         } else {
             p.result_box.tick_fade()
@@ -1600,7 +1612,11 @@ pub(super) fn step_anim_rc(inst: &Rc<RefCell<PopupInner>>) -> bool {
         }
 
         if pending_bounds.is_none() && (p.running || revealed_more || bounds_moving) {
-            p.repaint();
+            if p.running && !revealed_more && !bounds_moving && p.mode == PopupMode::Card {
+                p.repaint_progress_bar();
+            } else {
+                p.repaint();
+            }
         } else if !p.running && !fading && !p.revealer.has_pending() && !bounds_moving {
             p.stop_anim();
         }
@@ -1682,9 +1698,42 @@ impl PopupInner {
     }
 
     pub(super) fn refresh_rich_preview_flag(&mut self) {
-        let raw = self.raw_preview_str();
-        self.has_rich_preview =
-            !raw.trim().is_empty() && (has_rich_preview_content(raw) || self.heading.contains("公式"));
+        let raw = if !self.raw_result.is_empty() {
+            self.raw_result.as_str()
+        } else {
+            self.result.text.as_str()
+        };
+        if raw.trim().is_empty() {
+            self.md_state.reset();
+            self.doc_features = DocFeatures::NONE;
+            self.has_rich_preview = false;
+            return;
+        }
+        let feats = self.md_state.update_features(raw);
+        self.doc_features = feats;
+        self.has_rich_preview = feats.has_rich_preview() || self.heading.contains("公式");
+    }
+
+    /// Invalidate only the 2px animated header progress strip so 60fps running sweeps clip
+    /// software D2D rasterization and `BitBlt` to a ~6px band instead of the whole card.
+    pub(super) fn repaint_progress_bar(&self) {
+        unsafe {
+            if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                let mut rc = RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut rc);
+                let head_h = self.px(42);
+                let pad = self.px(3).max(2);
+                let dirty = RECT {
+                    left: 0,
+                    top: (head_h - pad - self.px(2)).max(0),
+                    right: rc.right,
+                    bottom: (head_h + pad).min(rc.bottom),
+                };
+                if dirty.right > dirty.left && dirty.bottom > dirty.top {
+                    let _ = InvalidateRect(self.hwnd, Some(&dirty), false);
+                }
+            }
+        }
     }
 
     pub(super) fn speakable_text(&self) -> String {
@@ -1722,6 +1771,8 @@ impl PopupInner {
         self.word_card_deep_loading = false;
         self.word_card_raw.clear();
         self.raw_result.clear();
+        self.md_state.reset();
+        self.doc_features = DocFeatures::NONE;
         self.has_rich_preview = false;
         self.word_card_data = None;
         self.word_card_drill_chips.clear();
@@ -1864,7 +1915,7 @@ impl PopupInner {
             return;
         }
         let has_math_or_table =
-            has_complex_formula_or_table(raw) || self.heading.contains("公式");
+            self.doc_features.has_complex_formula_or_table() || self.heading.contains("公式");
         if !has_math_or_table || !self.preview_can_activate() {
             return;
         }

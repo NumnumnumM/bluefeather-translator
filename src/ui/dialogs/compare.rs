@@ -9,7 +9,7 @@ use super::host::{
 use crate::core::config::DisplaySettings;
 use crate::core::diff::{render_side_by_side_diff_rich, DiffSummary};
 use crate::core::markdown::{
-    has_markdown_syntax, has_rich_preview_content, render_translation_markdown,
+    has_markdown_syntax, render_translation_markdown, DocFeatures, IncrementalMarkdownState,
 };
 use crate::core::rich_text::RichText;
 use crate::platform::clipboard::copy_formatted_text;
@@ -23,18 +23,197 @@ use crate::ui::webview_preview::{
 };
 use crate::ui::win32_util::drag_richedit_scroll;
 use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Instant;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, HFONT};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible, KillTimer, SetTimer};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallWindowProcW, DefWindowProcW, GetClientRect, IsWindow, IsWindowVisible, KillTimer,
+    PostMessageW, SetTimer, SetWindowLongPtrW, GWLP_WNDPROC, WM_APP, WM_COMMAND, WM_NCDESTROY,
+    WNDPROC,
+};
 
 const COMPARE_TIMER_ID: usize = 93;
-const POLL_INTERVAL_MS: u32 = 16;
+/// 30 Hz animation cadence used ONLY while `StreamRevealer` / fade cohorts are actively
+/// animating; zero `WM_TIMER` runs while idle or waiting for network TTFB.
+const ANIM_INTERVAL_MS: u32 = 33;
+/// Custom Win32 message posted by the background review forwarder and preview events to
+/// wake the compare dialog immediately with 0% idle polling.
+const WM_APP_COMPARE_WAKE: u32 = WM_APP + 0x51;
+/// Synthetic `WM_COMMAND` control ID used by `compare_wake_subclass_proc` to forward
+/// `WM_APP_COMPARE_WAKE` into `FluentDialogModel::on_command` cleanly.
+const ID_COMPARE_WAKE_CMD: u16 = 0x7F51;
+
+thread_local! {
+    static COMPARE_WAKE_ORIG_PROCS: RefCell<HashMap<isize, isize>> = RefCell::new(HashMap::new());
+}
+
+unsafe extern "system" fn compare_wake_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let orig_proc = COMPARE_WAKE_ORIG_PROCS.with(|m| {
+        m.try_borrow()
+            .ok()
+            .and_then(|map| map.get(&(hwnd.0 as isize)).copied())
+    });
+    let Some(orig_addr) = orig_proc else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    let orig: WNDPROC = Some(std::mem::transmute::<
+        isize,
+        unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    >(orig_addr));
+
+    if msg == WM_NCDESTROY {
+        COMPARE_WAKE_ORIG_PROCS.with(|m| {
+            if let Ok(mut map) = m.try_borrow_mut() {
+                map.remove(&(hwnd.0 as isize));
+            }
+        });
+        return CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_APP_COMPARE_WAKE {
+        return CallWindowProcW(
+            orig,
+            hwnd,
+            WM_COMMAND,
+            WPARAM(ID_COMPARE_WAKE_CMD as usize),
+            LPARAM(0),
+        );
+    }
+
+    CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+}
+
+fn install_compare_wake_subclass(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let key = hwnd.0 as isize;
+    let already = COMPARE_WAKE_ORIG_PROCS.with(|m| {
+        m.try_borrow()
+            .ok()
+            .is_some_and(|map| map.contains_key(&key))
+    });
+    if already {
+        return;
+    }
+    unsafe {
+        let prev = SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            compare_wake_subclass_proc as *const () as isize,
+        );
+        if prev != 0 {
+            COMPARE_WAKE_ORIG_PROCS.with(|m| {
+                if let Ok(mut map) = m.try_borrow_mut() {
+                    map.insert(key, prev);
+                }
+            });
+        }
+    }
+}
+
+/// Shared event-driven queue bridging background review updates to `PostMessageW` wakeups
+/// so the compare dialog consumes 0% CPU and zero `WM_TIMER` ticks while waiting for TTFB.
+struct CompareWakeChannel {
+    queue: Mutex<VecDeque<CompareUpdate>>,
+    wake_pending: AtomicBool,
+    disconnected: AtomicBool,
+    alive: AtomicBool,
+}
+
+impl CompareWakeChannel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            wake_pending: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+        })
+    }
+
+    fn post_wake_if_needed(&self, target_hwnd: isize) {
+        if !self.alive.load(Ordering::Acquire) || target_hwnd == 0 {
+            return;
+        }
+        if !self.wake_pending.swap(true, Ordering::AcqRel) {
+            unsafe {
+                let hwnd = HWND(target_hwnd as _);
+                if IsWindow(hwnd).as_bool() {
+                    let _ = PostMessageW(hwnd, WM_APP_COMPARE_WAKE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+
+    fn push_and_wake(&self, upd: CompareUpdate, target_hwnd: isize) {
+        if !self.alive.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut q) = self.queue.lock() {
+            // Coalesce consecutive Partial snapshots while the UI thread is busy.
+            if matches!(upd, CompareUpdate::Partial(_))
+                && matches!(q.back(), Some(CompareUpdate::Partial(_)))
+            {
+                let _ = q.pop_back();
+            }
+            q.push_back(upd);
+        }
+        self.post_wake_if_needed(target_hwnd);
+    }
+
+    fn mark_disconnected_and_wake(&self, target_hwnd: isize) {
+        self.disconnected.store(true, Ordering::Release);
+        self.post_wake_if_needed(target_hwnd);
+    }
+
+    fn drain(&self) -> (Vec<CompareUpdate>, bool) {
+        self.wake_pending.store(false, Ordering::Release);
+        let items = self
+            .queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
+        let disc = self.disconnected.load(Ordering::Acquire);
+        (items, disc)
+    }
+
+    fn shutdown(&self) {
+        self.alive.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_compare_wake_bridge(
+    worker_rx: mpsc::Receiver<CompareUpdate>,
+    channel: Arc<CompareWakeChannel>,
+    target_hwnd: isize,
+) {
+    let _ = std::thread::Builder::new()
+        .name("bf-compare-wake".into())
+        .spawn(move || {
+            while let Ok(upd) = worker_rx.recv() {
+                if !channel.alive.load(Ordering::Acquire) {
+                    return;
+                }
+                let is_terminal = matches!(upd, CompareUpdate::Done { .. } | CompareUpdate::Error(_));
+                channel.push_and_wake(upd, target_hwnd);
+                if is_terminal {
+                    return;
+                }
+            }
+            channel.mark_disconnected_and_wake(target_hwnd);
+        });
+}
 
 const ID_ADOPT: u32 = 1;
 const ID_CLOSE: u32 = 2;
@@ -75,6 +254,9 @@ struct CompareModel {
     profiles: Vec<String>,
     selected_profile: usize,
     review_text: String,
+    primary_doc_features: DocFeatures,
+    review_md_state: IncrementalMarkdownState,
+    review_doc_features: DocFeatures,
     show_diff: bool,
     diff_summary: Option<DiffSummary>,
     running: bool,
@@ -82,7 +264,8 @@ struct CompareModel {
     elapsed_ms: Option<u64>,
     error_msg: Option<String>,
     active_cancel: Option<Arc<AtomicBool>>,
-    rx: Option<mpsc::Receiver<CompareUpdate>>,
+    wake_channel: Option<Arc<CompareWakeChannel>>,
+    anim_timer_active: bool,
     run_review: ReviewRunner,
     source_box: RichEditBox,
     primary_box: RichEditBox,
@@ -110,7 +293,9 @@ impl Drop for CompareModel {
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.rx = None;
+        if let Some(ch) = self.wake_channel.take() {
+            ch.shutdown();
+        }
         if !self.hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(self.hwnd, COMPARE_TIMER_ID);
@@ -170,8 +355,10 @@ impl CompareModel {
                     q.push(ev);
                 }
                 unsafe {
-                    let _ = SetTimer(notify_hwnd, COMPARE_TIMER_ID, POLL_INTERVAL_MS, None);
-                    let _ = InvalidateRect(notify_hwnd, None, false);
+                    if IsWindow(notify_hwnd).as_bool() {
+                        let _ = PostMessageW(notify_hwnd, WM_APP_COMPARE_WAKE, WPARAM(0), LPARAM(0));
+                        let _ = InvalidateRect(notify_hwnd, None, false);
+                    }
                 }
             },
         ) {
@@ -188,9 +375,6 @@ impl CompareModel {
             self.preview_pane.resume();
         }
         self.layout_children(hwnd, self.dpi);
-        unsafe {
-            let _ = SetTimer(hwnd, COMPARE_TIMER_ID, POLL_INTERVAL_MS, None);
-        }
     }
 
     fn drain_preview_events(&mut self, hwnd: HWND) -> bool {
@@ -340,13 +524,36 @@ impl CompareModel {
         self.review_box.set_visible(!show_preview);
     }
 
+    fn sync_anim_timer(&mut self, hwnd: HWND) {
+        let need_anim = self.review_revealer.has_pending() || self.review_box.has_active_fade();
+        if need_anim && !self.anim_timer_active {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = SetTimer(hwnd, COMPARE_TIMER_ID, ANIM_INTERVAL_MS, None);
+                }
+                self.anim_timer_active = true;
+                self.last_timer_tick = Some(Instant::now());
+            }
+        } else if !need_anim && self.anim_timer_active {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
+                }
+            }
+            self.anim_timer_active = false;
+        }
+    }
+
     fn cancel_active(&mut self, hwnd: HWND) {
         if let Some(cancel) = self.active_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.rx = None;
+        if let Some(ch) = self.wake_channel.take() {
+            ch.shutdown();
+        }
         self.running = false;
         self.last_painted_tenths = None;
+        self.anim_timer_active = false;
         if !hwnd.0.is_null() {
             unsafe {
                 let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
@@ -363,6 +570,8 @@ impl CompareModel {
         let Some(profile) = self.current_profile().map(|s| s.to_string()) else {
             self.error_msg = Some("暂无可用的复核配置。".into());
             self.review_text.clear();
+            self.review_md_state.reset();
+            self.review_doc_features = DocFeatures::NONE;
             self.review_box
                 .set_plain("暂无可用复核配置，请先在设置中配置云端或本地引擎。");
             self.status = "暂无可用复核配置。".into();
@@ -371,12 +580,15 @@ impl CompareModel {
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
+        let (tx, worker_rx) = mpsc::channel();
+        let wake_channel = CompareWakeChannel::new();
         self.running = true;
         self.started_at = Some(Instant::now());
         self.elapsed_ms = None;
         self.error_msg = None;
         self.review_text.clear();
+        self.review_md_state.reset();
+        self.review_doc_features = DocFeatures::NONE;
         self.diff_summary = None;
         self.primary_box
             .set_rich_text(&render_compare_clean(&self.primary_text, false));
@@ -389,12 +601,12 @@ impl CompareModel {
         self.status = format!("正在向「{profile}」请求复核译文…");
         self.status_is_error = false;
         self.active_cancel = Some(Arc::clone(&cancel));
-        self.rx = Some(rx);
+        self.wake_channel = Some(Arc::clone(&wake_channel));
 
+        // Event-driven wakeup via PostMessageW(WM_APP_COMPARE_WAKE): zero 16ms WM_TIMER
+        // polling while waiting for network TTFB or idle.
+        spawn_compare_wake_bridge(worker_rx, wake_channel, hwnd.0 as isize);
         (self.run_review)(profile, cancel, tx);
-        unsafe {
-            let _ = SetTimer(hwnd, COMPARE_TIMER_ID, POLL_INTERVAL_MS, None);
-        }
     }
 
     fn apply_diff_mode_to_panes(&mut self) {
@@ -426,6 +638,207 @@ impl CompareModel {
             CompareDrag::Review => (self.review_track, &self.review_box),
         };
         drag_richedit_scroll(track, y, box_ref)
+    }
+
+    fn process_updates_and_anim(&mut self, hwnd: HWND, from_wake: bool) -> bool {
+        let preview_changed = self.drain_preview_events(hwnd);
+        let now = Instant::now();
+        let dt = self
+            .last_timer_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.033)
+            .clamp(0.004, 0.05);
+        self.last_timer_tick = Some(now);
+
+        let mut latest_partial: Option<String> = None;
+        let mut finished: Option<Result<(String, u64), String>> = None;
+        let mut disconnected = false;
+
+        if let Some(ref ch) = self.wake_channel {
+            let (items, disc) = ch.drain();
+            disconnected = disc;
+            for upd in items {
+                match upd {
+                    CompareUpdate::Partial(txt) => {
+                        latest_partial = Some(txt);
+                    }
+                    CompareUpdate::Done { text, elapsed_ms } => {
+                        finished = Some(Ok((text, elapsed_ms)));
+                        break;
+                    }
+                    CompareUpdate::Error(err) => {
+                        finished = Some(Err(err));
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(res) = finished {
+            if let Some(ch) = self.wake_channel.take() {
+                ch.shutdown();
+            }
+            self.active_cancel = None;
+            self.running = false;
+            match res {
+                Ok((text, elapsed_ms)) => {
+                    let was_streaming = self.review_revealer.is_active();
+                    if !was_streaming {
+                        self.review_box.clear_fade();
+                        self.review_box.set_plain("");
+                    }
+                    self.review_text = text;
+                    self.elapsed_ms = Some(elapsed_ms);
+                    self.error_msg = None;
+                    let (rendered_clean, feats) =
+                        self.review_md_state.update(&self.review_text, false);
+                    self.review_doc_features = feats;
+                    let (left_diff, right_diff, summary) =
+                        render_side_by_side_diff_rich(&self.primary_text, &self.review_text);
+                    self.diff_summary = Some(summary);
+                    let rt = if self.show_diff {
+                        self.primary_box.set_rich_text(&left_diff);
+                        right_diff
+                    } else {
+                        self.primary_box
+                            .set_rich_text(&render_compare_clean(&self.primary_text, false));
+                        rendered_clean
+                    };
+                    self.review_revealer.finish(&rt);
+                    self.review_box
+                        .set_rich_text_animated(&rt, if was_streaming { 14.0 } else { 10.0 }, false);
+                    if self.preview_pane.is_active() {
+                        let _ = self.preview_pane.push_content(&self.review_text, false, true);
+                    }
+                    let rev_chars = self.review_text.chars().count();
+                    self.status = format!(
+                        "复核完成（{} 字，耗时 {}），可对比后点击「采用复核译文」。",
+                        rev_chars,
+                        format_latency(elapsed_ms)
+                    );
+                    self.status_is_error = false;
+                }
+                Err(err) => {
+                    self.review_revealer.reset();
+                    self.review_box.clear_fade();
+                    self.review_md_state.reset();
+                    self.review_doc_features = DocFeatures::NONE;
+                    if self.preview_pane.is_active() {
+                        self.preview_pane.deactivate(false, true);
+                        self.review_box.set_visible(true);
+                    }
+                    self.diff_summary = None;
+                    self.primary_box
+                        .set_rich_text(&render_compare_clean(&self.primary_text, false));
+                    self.error_msg = Some(err.clone());
+                    self.review_box.set_plain(&format!("复核失败：{err}"));
+                    self.status = format!("复核失败：{err}");
+                    self.status_is_error = true;
+                }
+            }
+            self.sync_anim_timer(hwnd);
+            return true;
+        }
+
+        let prev_has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
+
+        if let Some(partial) = latest_partial {
+            if !self.review_revealer.is_active() {
+                self.review_box.clear_fade();
+                self.review_box.set_plain("");
+            }
+            self.review_text = partial;
+            let (rendered_partial, feats) = self.review_md_state.update(&self.review_text, true);
+            self.review_doc_features = feats;
+            self.review_revealer.push_partial(&rendered_partial);
+            if self.preview_pane.is_active() {
+                let _ = self.preview_pane.push_content(&self.review_text, true, false);
+            }
+        }
+
+        let mut revealed_more = false;
+        let _fading = if self.review_revealer.has_pending() {
+            if let Some(delta) = self.review_revealer.advance_delta(dt) {
+                revealed_more = true;
+                self.review_box.apply_reveal_delta(delta, true, true)
+            } else {
+                self.review_box.tick_fade()
+            }
+        } else {
+            self.review_box.tick_fade()
+        };
+        let cur_has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
+        let state_changed = cur_has_review != prev_has_review;
+
+        if disconnected && self.running {
+            if let Some(ch) = self.wake_channel.take() {
+                ch.shutdown();
+            }
+            self.active_cancel = None;
+            self.running = false;
+            self.last_painted_tenths = None;
+            if self.review_text.trim().is_empty() {
+                self.review_revealer.reset();
+                self.review_box.clear_fade();
+                self.review_md_state.reset();
+                self.review_doc_features = DocFeatures::NONE;
+                if self.preview_pane.is_active() {
+                    self.preview_pane.deactivate(false, true);
+                    self.review_box.set_visible(true);
+                }
+                self.diff_summary = None;
+                self.primary_box
+                    .set_rich_text(&render_compare_clean(&self.primary_text, false));
+                let msg = "复核任务意外中断，请点击「重新复核」重试。".to_string();
+                self.error_msg = Some(msg.clone());
+                self.review_box.set_plain(&msg);
+                self.status = msg;
+                self.status_is_error = true;
+            } else {
+                let (rendered_clean, feats) =
+                    self.review_md_state.update(&self.review_text, false);
+                self.review_doc_features = feats;
+                let (left_diff, right_diff, summary) =
+                    render_side_by_side_diff_rich(&self.primary_text, &self.review_text);
+                self.diff_summary = Some(summary);
+                let rt = if self.show_diff {
+                    self.primary_box.set_rich_text(&left_diff);
+                    right_diff
+                } else {
+                    self.primary_box
+                        .set_rich_text(&render_compare_clean(&self.primary_text, false));
+                    rendered_clean
+                };
+                self.review_revealer.finish(&rt);
+                self.review_box.set_rich_text_animated(&rt, 12.0, false);
+                if self.preview_pane.is_active() {
+                    let _ = self.preview_pane.push_content(&self.review_text, false, true);
+                }
+                let ms = self
+                    .started_at
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
+                self.elapsed_ms = Some(ms);
+                self.status = format!("复核已结束（耗时 {}）。", format_latency(ms));
+                self.status_is_error = false;
+            }
+            self.sync_anim_timer(hwnd);
+            return true;
+        }
+
+        self.sync_anim_timer(hwnd);
+        let elapsed_ms = self.started_at.map(|t| t.elapsed().as_millis() as u64);
+        let (need_repaint, next_tenths) = should_repaint_compare_tick(
+            self.running,
+            elapsed_ms,
+            self.last_painted_tenths,
+            revealed_more || preview_changed || from_wake,
+            state_changed,
+        );
+        if need_repaint {
+            self.last_painted_tenths = next_tenths;
+        }
+        need_repaint || preview_changed
     }
 }
 
@@ -915,12 +1328,11 @@ impl FluentDialogModel for CompareModel {
             bottom: by + bh,
         };
         let can_preview = has_review || !self.primary_text.trim().is_empty();
-        let preview_src = if has_review {
-            self.review_text.as_str()
+        let preview_rich = if has_review {
+            self.review_doc_features.has_rich_preview()
         } else {
-            self.primary_text.as_str()
+            can_preview && self.primary_doc_features.has_rich_preview()
         };
-        let preview_rich = can_preview && has_rich_preview_content(preview_src);
         let b_preview = D2D_RECT_F {
             left: b_copy.left - 10.0 * sc - 76.0 * sc,
             top: by,
@@ -1127,212 +1539,15 @@ impl FluentDialogModel for CompareModel {
         }
     }
 
+    fn on_command(&mut self, hwnd: HWND, ctrl_id: u16, _notify_code: u16) -> bool {
+        if ctrl_id == ID_COMPARE_WAKE_CMD {
+            return self.process_updates_and_anim(hwnd, true);
+        }
+        false
+    }
+
     fn on_timer(&mut self, hwnd: HWND) -> bool {
-        let preview_changed = self.drain_preview_events(hwnd);
-        let now = Instant::now();
-        let dt = self
-            .last_timer_tick
-            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
-            .unwrap_or(0.016)
-            .clamp(0.004, 0.05);
-        self.last_timer_tick = Some(now);
-
-        let mut latest_partial: Option<String> = None;
-        let mut finished: Option<Result<(String, u64), String>> = None;
-        let mut disconnected = false;
-
-        if let Some(ref rx) = self.rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(CompareUpdate::Partial(txt)) => {
-                        latest_partial = Some(txt);
-                    }
-                    Ok(CompareUpdate::Done { text, elapsed_ms }) => {
-                        finished = Some(Ok((text, elapsed_ms)));
-                        break;
-                    }
-                    Ok(CompareUpdate::Error(err)) => {
-                        finished = Some(Err(err));
-                        break;
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(res) = finished {
-            self.rx = None;
-            self.active_cancel = None;
-            self.running = false;
-            match res {
-                Ok((text, elapsed_ms)) => {
-                    let was_streaming = self.review_revealer.is_active();
-                    if !was_streaming {
-                        self.review_box.clear_fade();
-                        self.review_box.set_plain("");
-                    }
-                    self.review_text = text;
-                    self.elapsed_ms = Some(elapsed_ms);
-                    self.error_msg = None;
-                    let (left_diff, right_diff, summary) =
-                        render_side_by_side_diff_rich(&self.primary_text, &self.review_text);
-                    self.diff_summary = Some(summary);
-                    let rt = if self.show_diff {
-                        self.primary_box.set_rich_text(&left_diff);
-                        right_diff
-                    } else {
-                        self.primary_box
-                            .set_rich_text(&render_compare_clean(&self.primary_text, false));
-                        render_compare_clean(&self.review_text, false)
-                    };
-                    self.review_revealer.finish(&rt);
-                    self.review_box
-                        .set_rich_text_animated(&rt, if was_streaming { 14.0 } else { 10.0 }, false);
-                    if self.preview_pane.is_active() {
-                        let _ = self.preview_pane.push_content(&self.review_text, false, true);
-                    }
-                    let rev_chars = self.review_text.chars().count();
-                    self.status = format!(
-                        "复核完成（{} 字，耗时 {}），可对比后点击「采用复核译文」。",
-                        rev_chars,
-                        format_latency(elapsed_ms)
-                    );
-                    self.status_is_error = false;
-                }
-                Err(err) => {
-                    self.review_revealer.reset();
-                    self.review_box.clear_fade();
-                    if self.preview_pane.is_active() {
-                        self.preview_pane.deactivate(false, true);
-                        self.review_box.set_visible(true);
-                    }
-                    self.diff_summary = None;
-                    self.primary_box
-                        .set_rich_text(&render_compare_clean(&self.primary_text, false));
-                    self.error_msg = Some(err.clone());
-                    self.review_box.set_plain(&format!("复核失败：{err}"));
-                    self.status = format!("复核失败：{err}");
-                    self.status_is_error = true;
-                }
-            }
-            if !self.review_box.has_active_fade() {
-                unsafe {
-                    let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
-                }
-            }
-            return true;
-        }
-
-        let prev_has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
-
-        if let Some(partial) = latest_partial {
-            if !self.review_revealer.is_active() {
-                self.review_box.clear_fade();
-                self.review_box.set_plain("");
-            }
-            self.review_text = partial;
-            self.review_revealer
-                .push_partial(&render_compare_clean(&self.review_text, true));
-            if self.preview_pane.is_active() {
-                let _ = self.preview_pane.push_content(&self.review_text, true, false);
-            }
-        }
-
-        let mut revealed_more = false;
-        let fading = if self.review_revealer.has_pending() {
-            if let Some(slice) = self.review_revealer.advance(dt) {
-                revealed_more = true;
-                self.review_box
-                    .set_rich_text_animated_and_tick_fade(&slice, 0.0, true)
-            } else {
-                self.review_box.tick_fade()
-            }
-        } else {
-            self.review_box.tick_fade()
-        };
-        let cur_has_review = !self.review_text.trim().is_empty() && self.error_msg.is_none();
-        let state_changed = cur_has_review != prev_has_review;
-
-        if disconnected && self.running {
-            self.rx = None;
-            self.active_cancel = None;
-            self.running = false;
-            self.last_painted_tenths = None;
-            if self.review_text.trim().is_empty() {
-                self.review_revealer.reset();
-                self.review_box.clear_fade();
-                if self.preview_pane.is_active() {
-                    self.preview_pane.deactivate(false, true);
-                    self.review_box.set_visible(true);
-                }
-                self.diff_summary = None;
-                self.primary_box
-                    .set_rich_text(&render_compare_clean(&self.primary_text, false));
-                let msg = "复核任务意外中断，请点击「重新复核」重试。".to_string();
-                self.error_msg = Some(msg.clone());
-                self.review_box.set_plain(&msg);
-                self.status = msg;
-                self.status_is_error = true;
-            } else {
-                let (left_diff, right_diff, summary) =
-                    render_side_by_side_diff_rich(&self.primary_text, &self.review_text);
-                self.diff_summary = Some(summary);
-                let rt = if self.show_diff {
-                    self.primary_box.set_rich_text(&left_diff);
-                    right_diff
-                } else {
-                    self.primary_box
-                        .set_rich_text(&render_compare_clean(&self.primary_text, false));
-                    render_compare_clean(&self.review_text, false)
-                };
-                self.review_revealer.finish(&rt);
-                self.review_box.set_rich_text_animated(&rt, 12.0, false);
-                if self.preview_pane.is_active() {
-                    let _ = self.preview_pane.push_content(&self.review_text, false, true);
-                }
-                let ms = self
-                    .started_at
-                    .map(|t| t.elapsed().as_millis() as u64)
-                    .unwrap_or(0);
-                self.elapsed_ms = Some(ms);
-                self.status = format!("复核已结束（耗时 {}）。", format_latency(ms));
-                self.status_is_error = false;
-            }
-            if !self.review_box.has_active_fade() {
-                unsafe {
-                    let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
-                }
-            }
-            return true;
-        }
-
-        let waiting_preview_ready =
-            self.preview_pane.is_active() && !self.preview_pane.is_host_ready();
-        if !self.running
-            && !fading
-            && !self.review_revealer.has_pending()
-            && !waiting_preview_ready
-        {
-            unsafe {
-                let _ = KillTimer(hwnd, COMPARE_TIMER_ID);
-            }
-        }
-        let elapsed_ms = self.started_at.map(|t| t.elapsed().as_millis() as u64);
-        let (need_repaint, next_tenths) = should_repaint_compare_tick(
-            self.running,
-            elapsed_ms,
-            self.last_painted_tenths,
-            revealed_more || preview_changed,
-            state_changed,
-        );
-        if need_repaint {
-            self.last_painted_tenths = next_tenths;
-        }
-        need_repaint || preview_changed
+        self.process_updates_and_anim(hwnd, false)
     }
 
     fn on_wheel(&mut self, delta: i32, x: f32, y: f32) -> bool {
@@ -1490,6 +1705,8 @@ where
             if let Some((env, resolver)) = preview_ctx {
                 preview_pane.set_context(env, resolver);
             }
+            install_compare_wake_subclass(hwnd);
+            let primary_doc_features = crate::core::markdown::analyze_doc_features(&prim_res);
 
             let mut model = CompareModel {
                 hwnd,
@@ -1505,6 +1722,9 @@ where
                 profiles: profile_list,
                 selected_profile,
                 review_text: String::new(),
+                primary_doc_features,
+                review_md_state: IncrementalMarkdownState::new(),
+                review_doc_features: DocFeatures::NONE,
                 show_diff: true,
                 diff_summary: None,
                 running: false,
@@ -1512,7 +1732,8 @@ where
                 elapsed_ms: None,
                 error_msg: None,
                 active_cancel: None,
-                rx: None,
+                wake_channel: None,
+                anim_timer_active: false,
                 run_review: runner,
                 source_box,
                 primary_box,
@@ -1607,5 +1828,79 @@ mod tests {
             }),
             "差异：仅空白/排版微调"
         );
+    }
+
+    #[test]
+    fn compare_wake_channel_coalesces_partials_and_posts_wm_app_without_timer() {
+        use windows::core::w;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, PeekMessageW, MSG, PM_REMOVE, WINDOW_EX_STYLE,
+            WS_POPUP,
+        };
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                120,
+                80,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create wake test window")
+        };
+
+        let ch = CompareWakeChannel::new();
+        let (tx, rx) = mpsc::channel();
+        spawn_compare_wake_bridge(rx, Arc::clone(&ch), hwnd.0 as isize);
+
+        tx.send(CompareUpdate::Partial("第一段".into())).unwrap();
+        tx.send(CompareUpdate::Partial("第一段第二段".into())).unwrap();
+        tx.send(CompareUpdate::Done {
+            text: "第一段第二段完成".into(),
+            elapsed_ms: 88,
+        })
+        .unwrap();
+
+        // Wait up to 500ms for the PostMessageW(WM_APP_COMPARE_WAKE) wakeup
+        let deadline = Instant::now() + std::time::Duration::from_millis(500);
+        let mut saw_wake = false;
+        let mut saw_done = false;
+        let mut msg = MSG::default();
+        while Instant::now() < deadline && !saw_done {
+            unsafe {
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_APP_COMPARE_WAKE {
+                        saw_wake = true;
+                        let (items, _) = ch.drain();
+                        for it in items {
+                            if let CompareUpdate::Done { text, elapsed_ms } = it {
+                                assert_eq!(text, "第一段第二段完成");
+                                assert_eq!(elapsed_ms, 88);
+                                saw_done = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !saw_done {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert!(saw_wake, "background review must actively wake dialog via WM_APP_COMPARE_WAKE");
+        assert!(saw_done, "Done payload must arrive via event-driven wake channel");
+
+        ch.shutdown();
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

@@ -131,6 +131,49 @@
     scheduleHeightReport();
   }
 
+  function applyPatch(msg) {
+    if (!contentEl) {
+      return;
+    }
+    var fromIndex = typeof msg.fromIndex === "number" && msg.fromIndex >= 0 ? msg.fromIndex : 0;
+    var totalCount = typeof msg.totalCount === "number" && msg.totalCount >= 0 ? msg.totalCount : 0;
+    var blocks = Array.isArray(msg.blocks) ? msg.blocks : [];
+
+    // Desync guard: if the DOM has fewer blocks than fromIndex, request a full render resync.
+    if (contentEl.children.length < fromIndex) {
+      postToHost({ type: "resync" });
+      return;
+    }
+
+    while (contentEl.children.length > totalCount) {
+      contentEl.removeChild(contentEl.lastElementChild);
+    }
+
+    for (var i = 0; i < blocks.length; i++) {
+      var idx = fromIndex + i;
+      var blk = blocks[i];
+      var key = blk && typeof blk.key === "string" ? blk.key : "";
+      var html = blk && typeof blk.html === "string" ? blk.html : "";
+      var existing = idx < contentEl.children.length ? contentEl.children[idx] : null;
+      if (existing && existing.getAttribute("data-key") === key) {
+        continue;
+      }
+      var section = document.createElement("section");
+      section.className = "bf-block";
+      section.setAttribute("data-key", key);
+      section.innerHTML = html;
+      renderMathIn(section);
+      if (existing) {
+        contentEl.replaceChild(section, existing);
+      } else {
+        contentEl.appendChild(section);
+      }
+    }
+
+    contentEl.dataset.streaming = msg.streaming ? "1" : "0";
+    scheduleHeightReport();
+  }
+
   function handleMessage(event) {
     var msg = event && event.data;
     if (typeof msg === "string") {
@@ -147,6 +190,8 @@
       applyTheme(msg);
     } else if (msg.type === "render") {
       applyRender(msg);
+    } else if (msg.type === "patch") {
+      applyPatch(msg);
     }
   }
 

@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect, UpdateWindow, HDC};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, GetClipBox, InvalidateRect, UpdateWindow, HDC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetClientRect, GetWindowRect, IsWindow, LoadCursorW, RegisterClassExW,
@@ -58,7 +58,17 @@ impl PopupTooltipState {
         let Self { surface, text, palette, dpi, .. } = self;
         let sc = (*dpi as f32 / 96.0).max(0.5);
         let pal = *palette;
-        surface.paint_hdc(hdc, |c: &mut Canvas<'_>| {
+        let mut clip_rc = RECT::default();
+        let dirty_opt = unsafe {
+            let clip_type = GetClipBox(hdc, &mut clip_rc);
+            if clip_type.0 > 1 && clip_rc.right > clip_rc.left && clip_rc.bottom > clip_rc.top {
+                Some(clip_rc)
+            } else {
+                None
+            }
+        };
+
+        surface.paint_hdc_clipped(hdc, dirty_opt, |c: &mut Canvas<'_>| {
             c.clear(pal.card);
             let inner = d2d_rect(0.5, 0.5, (w - 0.5).max(1.0), (h - 0.5).max(1.0));
             c.stroke_round_rect(
@@ -372,7 +382,17 @@ impl PopupInner {
         overflow_chips.clear();
         hits.clear();
 
-        surface.paint_hdc(hdc, |c: &mut Canvas<'_>| {
+        let mut clip_rc = RECT::default();
+        let dirty_opt = unsafe {
+            let clip_type = GetClipBox(hdc, &mut clip_rc);
+            if clip_type.0 > 1 && clip_rc.right > clip_rc.left && clip_rc.bottom > clip_rc.top {
+                Some(clip_rc)
+            } else {
+                None
+            }
+        };
+
+        surface.paint_hdc_clipped(hdc, dirty_opt, |c: &mut Canvas<'_>| {
             if mode == PopupMode::Badge {
                 let full = d2d_rect(0.0, 0.0, w, h);
                 if is_ocr_badge {

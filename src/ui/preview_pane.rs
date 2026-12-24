@@ -6,7 +6,7 @@
 //! MainWindow (source + result) all share one implementation.
 
 use crate::core::config::DisplaySettings;
-use crate::core::preview_html::build_render_message_json;
+use crate::core::preview_html::build_patch_or_render_message_json;
 use crate::ui::palette::Palette;
 use crate::ui::webview_preview::{
     build_preview_theme_json_compact, build_preview_theme_json_with_bg, detect_webview2_version,
@@ -42,6 +42,7 @@ pub struct InlinePreviewPane {
     last_push_at: Option<Instant>,
     last_pushed_raw: String,
     last_pushed_streaming: bool,
+    last_sent_keys: Vec<String>,
     compact_theme: bool,
 }
 
@@ -68,6 +69,7 @@ impl InlinePreviewPane {
             last_push_at: None,
             last_pushed_raw: String::new(),
             last_pushed_streaming: false,
+            last_sent_keys: Vec::new(),
             compact_theme,
         }
     }
@@ -174,6 +176,7 @@ impl InlinePreviewPane {
             old.close();
         }
         self.ready = false;
+        self.last_sent_keys.clear();
         if detect_webview2_version().is_none() {
             let msg = "未检测到 Edge WebView2 运行时，已保持原生轻量渲染（可在设置→显示中下载）。"
                 .to_string();
@@ -249,8 +252,17 @@ impl InlinePreviewPane {
         }
         if let Some(ref mut wv) = self.host {
             if !wv.has_failed() {
-                let render_json = build_render_message_json(raw, streaming);
-                wv.post_render_json(render_json);
+                // Only emit incremental `patch` when the live page can receive immediately;
+                // queued or forced updates always send a self-contained full `render`.
+                let force_full = force || !wv.can_accept_patch_now();
+                let payload_json = build_patch_or_render_message_json(
+                    raw,
+                    streaming,
+                    &mut self.last_sent_keys,
+                    force_full,
+                );
+                wv.set_resync_snapshot(raw, streaming);
+                wv.post_render_json(payload_json);
                 self.last_push_at = Some(Instant::now());
                 self.last_pushed_raw.clear();
                 self.last_pushed_raw.push_str(raw);
@@ -272,6 +284,7 @@ impl InlinePreviewPane {
         self.last_push_at = None;
         self.last_pushed_raw.clear();
         self.last_pushed_streaming = false;
+        self.last_sent_keys.clear();
         if let Some(ref mut wv) = self.host {
             wv.set_visible(false);
             if suspend_host {
@@ -336,6 +349,7 @@ impl InlinePreviewPane {
     pub fn handle_ready(&mut self, parent_visible: bool, keep_warm: bool) -> bool {
         self.ready = true;
         self.failed = None;
+        self.last_sent_keys.clear();
         if !parent_visible || !self.active {
             if let Some(ref mut wv) = self.host {
                 wv.set_visible(false);
@@ -377,6 +391,7 @@ impl InlinePreviewPane {
         self.last_push_at = None;
         self.last_pushed_raw.clear();
         self.last_pushed_streaming = false;
+        self.last_sent_keys.clear();
     }
 }
 

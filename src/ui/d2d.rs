@@ -16,11 +16,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
-    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-    D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1PathGeometry, ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_MULTI_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
@@ -514,19 +515,24 @@ impl D2dDibBackbuffer {
     }
 
     pub fn ensure(&mut self, ref_dc: HDC, w: i32, h: i32) -> bool {
+        self.ensure_tracking_realloc(ref_dc, w, h).0
+    }
+
+    /// Ensure the DIB backbuffer covers `(w, h)` and report `(ok, reallocated)`.
+    pub fn ensure_tracking_realloc(&mut self, ref_dc: HDC, w: i32, h: i32) -> (bool, bool) {
         let (alloc_w, alloc_h) = bucketed_backbuffer_size(w, h, self.buf_w, self.buf_h);
         if !self.mem_dc.0.is_null()
             && !self.mem_bmp.0.is_null()
             && self.buf_w == alloc_w
             && self.buf_h == alloc_h
         {
-            return true;
+            return (true, false);
         }
         unsafe {
             if self.mem_dc.0.is_null() {
                 self.mem_dc = CreateCompatibleDC(ref_dc);
                 if self.mem_dc.0.is_null() {
-                    return false;
+                    return (false, false);
                 }
             }
             let bmi = BITMAPINFO {
@@ -551,9 +557,9 @@ impl D2dDibBackbuffer {
                     self.mem_bmp = bmp;
                     self.buf_w = alloc_w;
                     self.buf_h = alloc_h;
-                    true
+                    (true, true)
                 }
-                Err(_) => false,
+                Err(_) => (false, false),
             }
         }
     }
@@ -575,6 +581,7 @@ pub struct D2dSurface {
     brush: Option<ID2D1SolidColorBrush>,
     grad_brushes: RefCell<HashMap<GradKey, ID2D1LinearGradientBrush>>,
     backbuffer: D2dDibBackbuffer,
+    last_painted_size: Option<(i32, i32)>,
 }
 
 impl Drop for D2dSurface {
@@ -597,6 +604,38 @@ pub fn bucketed_backbuffer_size(w: i32, h: i32, cur_w: i32, cur_h: i32) -> (i32,
     (next_w, next_h)
 }
 
+/// Clamp and expand `rc_paint` by `pad_px` (for AA safety margin) against client bounds
+/// `(client_w, client_h)`. Returns `None` when `rc_paint` is empty or completely outside.
+pub fn normalize_dirty_rect(
+    rc_paint: RECT,
+    client_w: i32,
+    client_h: i32,
+    pad_px: i32,
+) -> Option<RECT> {
+    if client_w <= 0
+        || client_h <= 0
+        || rc_paint.right <= rc_paint.left
+        || rc_paint.bottom <= rc_paint.top
+    {
+        return None;
+    }
+    let pad = pad_px.max(0);
+    let left = rc_paint.left.saturating_sub(pad).clamp(0, client_w);
+    let top = rc_paint.top.saturating_sub(pad).clamp(0, client_h);
+    let right = rc_paint.right.saturating_add(pad).clamp(0, client_w);
+    let bottom = rc_paint.bottom.saturating_add(pad).clamp(0, client_h);
+    if right <= left || bottom <= top {
+        None
+    } else {
+        Some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+}
+
 impl D2dSurface {
     pub fn new(hwnd: HWND) -> Self {
         Self {
@@ -605,6 +644,7 @@ impl D2dSurface {
             brush: None,
             grad_brushes: RefCell::new(HashMap::new()),
             backbuffer: D2dDibBackbuffer::new(),
+            last_painted_size: None,
         }
     }
 
@@ -613,6 +653,7 @@ impl D2dSurface {
         self.brush = None;
         self.target = None;
         self.backbuffer.discard();
+        self.last_painted_size = None;
     }
 
     pub fn resize(&mut self, _width: u32, _height: u32) {
@@ -656,43 +697,102 @@ impl D2dSurface {
     where
         F: FnOnce(&mut Canvas<'_>),
     {
+        self.paint_hdc_clipped(hdc, None, draw_fn);
+    }
+
+    /// Render onto the software Direct2D backbuffer clipped to `dirty_rc` (usually `ps.rcPaint`),
+    /// pushing an aliased D2D axis-aligned clip rect and performing a local `BitBlt` of only
+    /// the dirty region. Automatically falls back to a full-surface paint after creation,
+    /// resize, `discard()`, or backbuffer reallocation so preserved offscreen pixels stay valid.
+    pub fn paint_hdc_clipped<F>(&mut self, hdc: HDC, dirty_rc: Option<RECT>, draw_fn: F)
+    where
+        F: FnOnce(&mut Canvas<'_>),
+    {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let w = (rc.right - rc.left).max(1);
         let h = (rc.bottom - rc.top).max(1);
-        if self.ensure_target().is_err() || !self.backbuffer.ensure(hdc, w, h) {
+        if self.ensure_target().is_err() {
             return;
         }
-        let rt = self.target.as_ref().unwrap().clone();
-        let brush = self.brush.as_ref().unwrap().clone();
-        let bind_rc = RECT {
+        let (ok, reallocated) = self.backbuffer.ensure_tracking_realloc(hdc, w, h);
+        if !ok {
+            return;
+        }
+
+        let full_rc = RECT {
             left: 0,
             top: 0,
             right: w,
             bottom: h,
         };
-        if unsafe { rt.BindDC(self.backbuffer.dc(), &bind_rc) }.is_err() {
+        let must_paint_full = reallocated || self.last_painted_size != Some((w, h));
+        let clip_rc = if must_paint_full {
+            full_rc
+        } else if let Some(rc_paint) = dirty_rc {
+            match normalize_dirty_rect(rc_paint, w, h, 2) {
+                Some(norm) => norm,
+                None => return,
+            }
+        } else {
+            full_rc
+        };
+        let is_partial = clip_rc != full_rc;
+
+        let rt = self.target.as_ref().unwrap().clone();
+        let brush = self.brush.as_ref().unwrap().clone();
+        if unsafe { rt.BindDC(self.backbuffer.dc(), &full_rc) }.is_err() {
             self.discard();
             return;
         }
+        let clip_f = is_partial.then_some(D2D_RECT_F {
+            left: clip_rc.left as f32,
+            top: clip_rc.top as f32,
+            right: clip_rc.right as f32,
+            bottom: clip_rc.bottom as f32,
+        });
         unsafe {
             rt.BeginDraw();
             rt.SetTransform(&Matrix3x2::identity());
+            if let Some(ref cf) = clip_f {
+                rt.PushAxisAlignedClip(cf, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
         }
         {
             let mut canvas = Canvas {
                 rt: &rt,
                 brush: &brush,
                 grad_brushes: &self.grad_brushes,
+                clip_rect: clip_f,
             };
             draw_fn(&mut canvas);
         }
-        let end_res = unsafe { rt.EndDraw(None, None) };
+        let end_res = unsafe {
+            if clip_f.is_some() {
+                rt.PopAxisAlignedClip();
+            }
+            rt.EndDraw(None, None)
+        };
         if end_res.is_ok() {
-            unsafe {
-                let _ = BitBlt(hdc, 0, 0, w, h, self.backbuffer.dc(), 0, 0, SRCCOPY);
+            self.last_painted_size = Some((w, h));
+            let bw = (clip_rc.right - clip_rc.left).max(0);
+            let bh = (clip_rc.bottom - clip_rc.top).max(0);
+            if bw > 0 && bh > 0 {
+                unsafe {
+                    let _ = BitBlt(
+                        hdc,
+                        clip_rc.left,
+                        clip_rc.top,
+                        bw,
+                        bh,
+                        self.backbuffer.dc(),
+                        clip_rc.left,
+                        clip_rc.top,
+                        SRCCOPY,
+                    );
+                }
             }
         } else {
             self.discard();
@@ -890,6 +990,7 @@ impl LayeredD2dSurface {
                 rt: &rt,
                 brush: &brush,
                 grad_brushes: &self.grad_brushes,
+                clip_rect: None,
             };
             draw_fn(&mut canvas);
         }
@@ -934,9 +1035,28 @@ pub struct Canvas<'a> {
     rt: &'a ID2D1DCRenderTarget,
     brush: &'a ID2D1SolidColorBrush,
     grad_brushes: &'a RefCell<HashMap<GradKey, ID2D1LinearGradientBrush>>,
+    clip_rect: Option<D2D_RECT_F>,
 }
 
 impl<'a> Canvas<'a> {
+    /// Active dirty-rect clip bounds when painting via [`D2dSurface::paint_hdc_clipped`],
+    /// or `None` during a full-surface paint.
+    #[inline]
+    pub fn clip_rect(&self) -> Option<D2D_RECT_F> {
+        self.clip_rect
+    }
+
+    /// Return `true` if `r` intersects the active clip rect (or if painting full-surface).
+    #[inline]
+    pub fn intersects_clip(&self, r: D2D_RECT_F) -> bool {
+        match self.clip_rect {
+            None => true,
+            Some(c) => {
+                r.right > c.left && r.left < c.right && r.bottom > c.top && r.top < c.bottom
+            }
+        }
+    }
+
     pub fn push_clip(&self, r: D2D_RECT_F) {
         unsafe {
             self.rt
@@ -2338,5 +2458,143 @@ mod tests {
         map.insert(k1, 92.5);
         assert_eq!(map.get(&k2).copied(), Some(92.5));
         assert_eq!(map.get(&k3).copied(), None);
+    }
+
+    #[test]
+    fn normalize_dirty_rect_clamps_expands_and_rejects_empty_bounds() {
+        let bar = RECT {
+            left: 10,
+            top: 62,
+            right: 590,
+            bottom: 65,
+        };
+        assert_eq!(
+            normalize_dirty_rect(bar, 600, 440, 2),
+            Some(RECT {
+                left: 8,
+                top: 60,
+                right: 592,
+                bottom: 67,
+            })
+        );
+
+        let edge = RECT {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 3,
+        };
+        assert_eq!(
+            normalize_dirty_rect(edge, 600, 440, 2),
+            Some(RECT {
+                left: 0,
+                top: 0,
+                right: 600,
+                bottom: 5,
+            })
+        );
+
+        assert_eq!(
+            normalize_dirty_rect(
+                RECT {
+                    left: 50,
+                    top: 50,
+                    right: 50,
+                    bottom: 80
+                },
+                600,
+                440,
+                2
+            ),
+            None
+        );
+        assert_eq!(
+            normalize_dirty_rect(
+                RECT {
+                    left: 700,
+                    top: 10,
+                    right: 750,
+                    bottom: 40
+                },
+                600,
+                440,
+                2
+            ),
+            None
+        );
+        assert_eq!(normalize_dirty_rect(bar, 0, 440, 2), None);
+    }
+
+    #[test]
+    fn d2d_surface_paint_hdc_clipped_preserves_outside_pixels_and_updates_dirty_strip() {
+        use windows::core::w;
+        use windows::Win32::Graphics::Gdi::{GetPixel, ReleaseDC};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                100,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create hidden d2d host")
+        };
+        let mut surface = D2dSurface::new(hwnd);
+        let screen_dc = unsafe { GetDC(HWND::default()) };
+        let mut dst = D2dDibBackbuffer::new();
+        assert!(dst.ensure(screen_dc, 200, 100));
+
+        // 1. First paint fills the entire surface with dark blue (0x102030)
+        surface.paint_hdc_clipped(dst.dc(), None, |c| {
+            assert!(c.clip_rect().is_none());
+            c.clear(0x102030);
+        });
+        let p_outside_before = unsafe { GetPixel(dst.dc(), 10, 10) };
+        let p_inside_before = unsafe { GetPixel(dst.dc(), 50, 50) };
+        assert_eq!(p_outside_before.0, 0x0030_2010);
+        assert_eq!(p_inside_before.0, 0x0030_2010);
+
+        // 2. Clipped paint clears to bright red (0xE02010) inside dirty strip [40..80, 45..55]
+        let dirty = RECT {
+            left: 40,
+            top: 45,
+            right: 80,
+            bottom: 55,
+        };
+        let mut saw_clip = false;
+        surface.paint_hdc_clipped(dst.dc(), Some(dirty), |c| {
+            saw_clip = c.clip_rect().is_some();
+            c.clear(0xE02010);
+        });
+        assert!(saw_clip, "subsequent partial paint must activate D2D clip rect");
+
+        let p_outside_after = unsafe { GetPixel(dst.dc(), 10, 10) };
+        let p_inside_after = unsafe { GetPixel(dst.dc(), 50, 50) };
+        assert_eq!(
+            p_outside_after.0, 0x0030_2010,
+            "pixels outside dirty rect must stay completely untouched"
+        );
+        assert_eq!(
+            p_inside_after.0, 0x0010_20E0,
+            "pixels inside dirty rect must update to new color"
+        );
+
+        unsafe {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            let _ = DestroyWindow(hwnd);
+        }
     }
 }

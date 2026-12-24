@@ -49,6 +49,18 @@ struct RenderMessage<'a> {
 }
 
 #[derive(Serialize)]
+struct PatchMessage<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(rename = "fromIndex")]
+    from_index: usize,
+    #[serde(rename = "totalCount")]
+    total_count: usize,
+    streaming: bool,
+    blocks: &'a [PreviewBlock],
+}
+
+#[derive(Serialize)]
 struct ThemeMessage<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
@@ -505,6 +517,52 @@ pub fn build_render_message_json(raw: &str, streaming: bool) -> String {
     };
     serde_json::to_string(&msg)
         .unwrap_or_else(|_| r#"{"type":"render","streaming":false,"blocks":[]}"#.to_string())
+}
+
+/// Build either an incremental `patch` JSON message (transmitting only changed/appended tail
+/// blocks beyond the unchanged key prefix) or a full `render` JSON message when `force_full`
+/// is true or no prefix blocks match `sent_keys`.
+///
+/// Updates `sent_keys` in place to match the newly emitted block sequence.
+pub fn build_patch_or_render_message_json(
+    raw: &str,
+    streaming: bool,
+    sent_keys: &mut Vec<String>,
+    force_full: bool,
+) -> String {
+    let blocks = render_markdown_blocks(raw, streaming);
+    let common_prefix = sent_keys
+        .iter()
+        .zip(blocks.iter())
+        .take_while(|(prev, blk)| prev.as_str() == blk.key.as_str())
+        .count();
+
+    let use_patch = !force_full && !sent_keys.is_empty() && common_prefix > 0;
+    let payload = if use_patch {
+        let msg = PatchMessage {
+            kind: "patch",
+            from_index: common_prefix,
+            total_count: blocks.len(),
+            streaming,
+            blocks: &blocks[common_prefix..],
+        };
+        serde_json::to_string(&msg).unwrap_or_else(|_| {
+            r#"{"type":"render","streaming":false,"blocks":[]}"#.to_string()
+        })
+    } else {
+        let msg = RenderMessage {
+            kind: "render",
+            streaming,
+            blocks: &blocks,
+        };
+        serde_json::to_string(&msg).unwrap_or_else(|_| {
+            r#"{"type":"render","streaming":false,"blocks":[]}"#.to_string()
+        })
+    };
+
+    sent_keys.truncate(common_prefix);
+    sent_keys.extend(blocks[common_prefix..].iter().map(|b| b.key.clone()));
+    payload
 }
 
 /// Build the WebView2 `PostWebMessageAsJson` payload for live Light/Dark theme + typography sync,
@@ -2202,5 +2260,85 @@ mod katex_text_sanitize_tests {
         });
         assert_eq!(parses4, 6);
         assert_eq!(hits4, 8);
+    }
+
+    #[test]
+    fn patch_protocol_reduces_streaming_payload_over_90_percent_and_falls_back_cleanly() {
+        let mut blocks_src: Vec<String> = Vec::with_capacity(40);
+        for i in 0..40 {
+            blocks_src.push(format!(
+                "### 第 {} 节 学术公式与分析\n\n这是第 {} 个较长段落，包含行内公式 $\\sum_{{k=1}}^{{{}}} \\frac{{1}}{{k^2}} + \\alpha_{{{}}}$ 以及 **重要结论**、*技术细节* 与 `symbol_{}`，用于验证 WebView2 增量 patch 协议在流式长文档中的载荷压缩率。",
+                i + 1,
+                i + 1,
+                i + 2,
+                i + 1,
+                i + 1
+            ));
+        }
+
+        let mut sent_keys: Vec<String> = Vec::new();
+        let mut total_full_bytes = 0usize;
+        let mut total_patch_bytes = 0usize;
+        let mut doc = String::new();
+
+        for (step, blk) in blocks_src.iter().enumerate() {
+            if !doc.is_empty() {
+                doc.push_str("\n\n");
+            }
+            doc.push_str(blk);
+
+            let full_json = build_render_message_json(&doc, true);
+            let msg_json = build_patch_or_render_message_json(&doc, true, &mut sent_keys, false);
+            total_full_bytes += full_json.len();
+            total_patch_bytes += msg_json.len();
+
+            let parsed: serde_json::Value =
+                serde_json::from_str(&msg_json).expect("valid patch/render json");
+            if step == 0 {
+                assert_eq!(parsed["type"], "render", "first frame must emit full render");
+            } else {
+                assert_eq!(parsed["type"], "patch", "step {step} must emit incremental patch");
+                assert!(
+                    parsed["fromIndex"].as_u64().unwrap() > 0,
+                    "step {step} must preserve unchanged prefix"
+                );
+                assert_eq!(
+                    parsed["totalCount"].as_u64().unwrap() as usize,
+                    sent_keys.len()
+                );
+                assert!(
+                    parsed["blocks"].as_array().unwrap().len() <= 2,
+                    "step {step} should transmit only trailing changed blocks"
+                );
+            }
+        }
+
+        // Finalize streaming=false with identical blocks -> tiny patch with 0 HTML blocks
+        let done_json = build_patch_or_render_message_json(&doc, false, &mut sent_keys, false);
+        let done_val: serde_json::Value = serde_json::from_str(&done_json).unwrap();
+        assert_eq!(done_val["type"], "patch");
+        assert_eq!(done_val["streaming"], false);
+        assert!(done_val["blocks"].as_array().unwrap().is_empty());
+
+        // >90% total IPC payload reduction over 40 streaming blocks
+        let reduction = 1.0 - (total_patch_bytes as f64 / total_full_bytes as f64);
+        assert!(
+            reduction > 0.90,
+            "expected >90% payload reduction, got {:.1}% (patch={} B vs full={} B)",
+            reduction * 100.0,
+            total_patch_bytes,
+            total_full_bytes
+        );
+
+        // force_full=true or completely replaced document falls back to full `render`
+        let forced = build_patch_or_render_message_json(&doc, false, &mut sent_keys, true);
+        let forced_val: serde_json::Value = serde_json::from_str(&forced).unwrap();
+        assert_eq!(forced_val["type"], "render");
+
+        let replaced =
+            build_patch_or_render_message_json("全新内容段落", false, &mut sent_keys, false);
+        let replaced_val: serde_json::Value = serde_json::from_str(&replaced).unwrap();
+        assert_eq!(replaced_val["type"], "render");
+        assert_eq!(sent_keys.len(), 1);
     }
 }

@@ -318,13 +318,36 @@ const INK_FADE_DURATION_SECS: f32 = 0.24;
 /// instant or completion reveals so full paragraphs still settle swiftly.
 const MAX_STAGGER_SECS: f32 = 0.16;
 
-/// Adaptive 60 FPS character pacer that smooths bursty LLM SSE token streams into
+/// Maximum concurrent liquid-ink fade buckets kept alive simultaneously (240ms / 4 = 60ms/bucket).
+const MAX_ACTIVE_FADE_COHORTS: usize = 4;
+
+/// Time window (ms) within which adjacent same-color streaming arrivals coalesce into the
+/// current fade bucket rather than spawning a separate Win32 `CHARFORMAT` cohort.
+const FADE_BUCKET_WINDOW_MS: u64 = 60;
+
+/// Minimum interval (ms) between consecutive `CHARFORMAT` fade color paints (~30 Hz),
+/// capping peak streaming fade IPC at <= 4 buckets * 2 msgs * 30 Hz = 240 SendMessageW/s.
+const FADE_TICK_INTERVAL_MS: u64 = 33;
+
+/// Zero-copy borrowed view of the revealed streaming prefix and newly uncovered tail slice
+/// emitted by [`StreamRevealer::advance_delta`].
+#[derive(Debug, Clone, Copy)]
+pub struct RevealDelta<'a> {
+    pub prev_chars: usize,
+    pub displayed_chars: usize,
+    pub full_text: &'a str,
+    pub tail_text: &'a str,
+    pub spans: &'a [StyleSpan],
+}
+
+/// Adaptive character pacer that smooths bursty LLM SSE token streams into
 /// a steady, fluid reading ribbon without lagging behind fast cloud engines.
 #[derive(Debug, Default, Clone)]
 pub struct StreamRevealer {
     target: RichText,
     target_chars: usize,
     displayed_chars: usize,
+    displayed_bytes: usize,
     budget: f32,
     active: bool,
 }
@@ -338,6 +361,7 @@ impl StreamRevealer {
         self.target = RichText::default();
         self.target_chars = 0;
         self.displayed_chars = 0;
+        self.displayed_bytes = 0;
         self.budget = 0.0;
         self.active = false;
     }
@@ -357,6 +381,11 @@ impl StreamRevealer {
             };
         if common < self.displayed_chars {
             self.displayed_chars = common;
+            self.displayed_bytes = normalized
+                .char_indices()
+                .nth(common)
+                .map(|(i, _)| i)
+                .unwrap_or(normalized.len());
         }
         self.target_chars = next_target_chars;
         self.target = RichText {
@@ -378,9 +407,9 @@ impl StreamRevealer {
         self.active && self.displayed_chars < self.target_chars
     }
 
-    /// Advance the reveal frontier by `dt_secs` and return the next sliced `RichText`
-    /// snapshot if at least one new character is ready to glide into view.
-    pub fn advance(&mut self, dt_secs: f32) -> Option<RichText> {
+    /// Advance the reveal frontier by `dt_secs` and return a zero-copy [`RevealDelta`]
+    /// borrowing the revealed prefix, newly uncovered tail, and active spans.
+    pub fn advance_delta(&mut self, dt_secs: f32) -> Option<RevealDelta<'_>> {
         if !self.active || self.displayed_chars >= self.target_chars {
             return None;
         }
@@ -395,8 +424,59 @@ impl StreamRevealer {
             return None;
         }
         self.budget -= step as f32;
-        self.displayed_chars = (self.displayed_chars + step).min(self.target_chars);
-        Some(slice_rich_text(&self.target, self.displayed_chars))
+        let prev_chars = self.displayed_chars;
+        let prev_bytes = self.displayed_bytes.min(self.target.text.len());
+        let mut advanced = 0usize;
+        let mut byte_delta = 0usize;
+        for ch in self.target.text[prev_bytes..].chars() {
+            byte_delta += ch.len_utf8();
+            advanced += 1;
+            if advanced >= step {
+                break;
+            }
+        }
+        self.displayed_chars = (prev_chars + advanced).min(self.target_chars);
+        self.displayed_bytes = (prev_bytes + byte_delta).min(self.target.text.len());
+        let span_end = self
+            .target
+            .spans
+            .partition_point(|sp| sp.start < self.displayed_chars);
+        Some(RevealDelta {
+            prev_chars,
+            displayed_chars: self.displayed_chars,
+            full_text: &self.target.text[..self.displayed_bytes],
+            tail_text: &self.target.text[prev_bytes..self.displayed_bytes],
+            spans: &self.target.spans[..span_end],
+        })
+    }
+
+    /// Advance the reveal frontier by `dt_secs` and return the next sliced `RichText`
+    /// snapshot if at least one new character is ready to glide into view.
+    pub fn advance(&mut self, dt_secs: f32) -> Option<RichText> {
+        let delta = self.advance_delta(dt_secs)?;
+        let displayed_chars = delta.displayed_chars;
+        let text = delta.full_text.to_string();
+        let spans = if delta.spans.is_empty() {
+            Vec::new()
+        } else {
+            delta
+                .spans
+                .iter()
+                .filter_map(|sp| {
+                    let end = sp.end.min(displayed_chars);
+                    if end > sp.start {
+                        Some(StyleSpan {
+                            start: sp.start,
+                            end,
+                            styles: sp.styles,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        Some(RichText { text, spans })
     }
 
     /// Mark streaming finished and advance cursor to full final content.
@@ -404,6 +484,7 @@ impl StreamRevealer {
         let normalized = normalize_newlines(&final_content.text);
         self.target_chars = normalized.chars().count();
         self.displayed_chars = self.target_chars;
+        self.displayed_bytes = normalized.len();
         self.target = RichText {
             text: normalized,
             spans: final_content.spans.clone(),
@@ -477,12 +558,97 @@ pub fn slice_rich_text(rt: &RichText, max_chars: usize) -> RichText {
     RichText { text, spans }
 }
 
+/// Result of diffing a new `RichText` against the previously committed RichEdit state
+/// to determine whether an O(delta) `EM_EXSETSEL` + `EM_REPLACESEL` tail replacement can
+/// preserve the styled prefix without issuing a full `EM_SETTEXTEX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RichTailDiff {
+    pub common_chars: usize,
+    pub common_bytes: usize,
+    pub valid_prefix_chars: usize,
+    pub valid_prefix_bytes: usize,
+    pub valid_prefix_u16: i32,
+    pub unchanged_span_count: usize,
+    pub can_incremental: bool,
+}
+
+/// Compute the maximal styled common prefix between the previous RichEdit contents and
+/// an incoming `\n`-normalized text + span list.
+pub fn compute_rich_tail_diff(
+    old_plain: &str,
+    old_spans: &[StyleSpan],
+    old_utf16_map: &[i32],
+    new_plain: &str,
+    new_spans: &[StyleSpan],
+    new_max_chars: Option<usize>,
+    had_unfinished_fade: bool,
+) -> RichTailDiff {
+    if had_unfinished_fade || old_plain.is_empty() || new_plain.is_empty() {
+        return RichTailDiff {
+            common_chars: 0,
+            common_bytes: 0,
+            valid_prefix_chars: 0,
+            valid_prefix_bytes: 0,
+            valid_prefix_u16: 0,
+            unchanged_span_count: 0,
+            can_incremental: false,
+        };
+    }
+
+    let (common_chars, common_bytes) =
+        if !old_utf16_map.is_empty() && new_plain.starts_with(old_plain) {
+            (old_utf16_map.len().saturating_sub(1), old_plain.len())
+        } else {
+            common_prefix_chars_and_bytes(old_plain, new_plain)
+        };
+
+    let valid_prefix_chars =
+        valid_span_prefix_chars_clamped(common_chars, old_spans, new_spans, new_max_chars);
+    if valid_prefix_chars == 0 || old_utf16_map.len() <= valid_prefix_chars {
+        return RichTailDiff {
+            common_chars,
+            common_bytes,
+            valid_prefix_chars: 0,
+            valid_prefix_bytes: 0,
+            valid_prefix_u16: 0,
+            unchanged_span_count: 0,
+            can_incremental: false,
+        };
+    }
+
+    let valid_prefix_bytes = if valid_prefix_chars == common_chars {
+        common_bytes
+    } else {
+        new_plain
+            .char_indices()
+            .nth(valid_prefix_chars)
+            .map(|(i, _)| i)
+            .unwrap_or(new_plain.len())
+    };
+    let valid_prefix_u16 = old_utf16_map[valid_prefix_chars];
+    let unchanged_span_count = new_spans.partition_point(|sp| {
+        let end = new_max_chars.map_or(sp.end, |m| sp.end.min(m));
+        end <= valid_prefix_chars
+    });
+
+    RichTailDiff {
+        common_chars,
+        common_bytes,
+        valid_prefix_chars,
+        valid_prefix_bytes,
+        valid_prefix_u16,
+        unchanged_span_count,
+        can_incremental: true,
+    }
+}
+
 /// Largest character prefix `<= common_chars` where formatting spans are unchanged
-/// between `old_spans` and `new_spans`.
-fn valid_span_prefix_chars(
+/// between `old_spans` and `new_spans` (optionally clamped at `new_max_chars`).
+fn valid_span_prefix_chars_clamped(
     common_chars: usize,
     old_spans: &[StyleSpan],
     new_spans: &[StyleSpan],
+    new_max_chars: Option<usize>,
 ) -> usize {
     if old_spans.is_empty() && new_spans.is_empty() {
         return common_chars;
@@ -492,18 +658,21 @@ fn valid_span_prefix_chars(
     let mut ni = 0usize;
     while oi < old_spans.len() || ni < new_spans.len() {
         let o = old_spans.get(oi).filter(|s| s.start < limit);
-        let n = new_spans.get(ni).filter(|s| s.start < limit);
+        let n = new_spans.get(ni).filter(|s| {
+            let end = new_max_chars.map_or(s.end, |m| s.end.min(m));
+            s.start < limit && end > s.start
+        });
         match (o, n) {
             (None, None) => break,
-            (Some(a), Some(b))
-                if a.start == b.start && a.end == b.end && a.styles == b.styles =>
-            {
-                oi += 1;
-                ni += 1;
-            }
             (Some(a), Some(b)) => {
-                limit = limit.min(a.start.min(b.start));
-                break;
+                let b_end = new_max_chars.map_or(b.end, |m| b.end.min(m));
+                if a.start == b.start && a.end == b_end && a.styles == b.styles {
+                    oi += 1;
+                    ni += 1;
+                } else {
+                    limit = limit.min(a.start.min(b.start));
+                    break;
+                }
             }
             (Some(a), None) => {
                 limit = limit.min(a.start);
@@ -516,6 +685,17 @@ fn valid_span_prefix_chars(
         }
     }
     limit
+}
+
+/// Largest character prefix `<= common_chars` where formatting spans are unchanged
+/// between `old_spans` and `new_spans`.
+#[cfg(test)]
+fn valid_span_prefix_chars(
+    common_chars: usize,
+    old_spans: &[StyleSpan],
+    new_spans: &[StyleSpan],
+) -> usize {
+    valid_span_prefix_chars_clamped(common_chars, old_spans, new_spans, None)
 }
 
 /// Cubic ease-out progress curve `[0.0, 1.0]` for smooth liquid-ink character reveal.
@@ -545,6 +725,7 @@ pub struct RichEditBox {
     last_spans: Vec<StyleSpan>,
     has_spans: bool,
     fade_cohorts: Vec<FadeCohort>,
+    last_fade_tick_at: Option<Instant>,
     has_unfinished_fade: bool,
     bg_rgb: u32,
     fg_rgb: u32,
@@ -564,6 +745,12 @@ pub struct RichEditBox {
     test_clock_advance: Duration,
     #[cfg(test)]
     scroll_query_count: Cell<usize>,
+    #[cfg(test)]
+    em_settextex_calls: Cell<usize>,
+    #[cfg(test)]
+    em_replacesel_calls: Cell<usize>,
+    #[cfg(test)]
+    em_setcharformat_calls: Cell<usize>,
 }
 
 fn default_semantic_colors(bg_rgb: u32) -> (u32, u32, u32) {
@@ -740,6 +927,7 @@ impl RichEditBox {
             last_spans: Vec::new(),
             has_spans: false,
             fade_cohorts: Vec::new(),
+            last_fade_tick_at: None,
             has_unfinished_fade: false,
             bg_rgb,
             fg_rgb,
@@ -763,6 +951,12 @@ impl RichEditBox {
             test_clock_advance: Duration::ZERO,
             #[cfg(test)]
             scroll_query_count: Cell::new(0),
+            #[cfg(test)]
+            em_settextex_calls: Cell::new(0),
+            #[cfg(test)]
+            em_replacesel_calls: Cell::new(0),
+            #[cfg(test)]
+            em_setcharformat_calls: Cell::new(0),
         };
         bx.apply_style();
         Ok(bx)
@@ -1411,6 +1605,9 @@ impl RichEditBox {
             WPARAM(SCF_SELECTION as usize),
             LPARAM(&cf as *const CHARFORMAT2W as isize),
         );
+        #[cfg(test)]
+        self.em_setcharformat_calls
+            .set(self.em_setcharformat_calls.get().saturating_add(1));
     }
 
     unsafe fn apply_color_range(&self, start_u16: i32, end_u16: i32, rgb: u32) {
@@ -1437,17 +1634,38 @@ impl RichEditBox {
             WPARAM(SCF_SELECTION as usize),
             LPARAM(&cf as *const CHARFORMAT2W as isize),
         );
+        #[cfg(test)]
+        self.em_setcharformat_calls
+            .set(self.em_setcharformat_calls.get().saturating_add(1));
     }
 
     unsafe fn apply_spans_range(&self, spans: &[StyleSpan], utf16_map: &[i32], from_char: usize) {
+        self.apply_spans_range_clamped(spans, utf16_map, from_char, None);
+    }
+
+    unsafe fn apply_spans_range_clamped(
+        &self,
+        spans: &[StyleSpan],
+        utf16_map: &[i32],
+        from_char: usize,
+        max_char: Option<usize>,
+    ) {
         let total_u16 = *utf16_map.last().unwrap_or(&0);
-        for sp in spans {
-            if sp.end <= from_char {
+        let start_idx = spans.partition_point(|sp| {
+            let end = max_char.map_or(sp.end, |m| sp.end.min(m));
+            end <= from_char
+        });
+        for sp in &spans[start_idx..] {
+            let end_char = max_char.map_or(sp.end, |m| sp.end.min(m));
+            if end_char <= from_char {
                 continue;
             }
             let sc_idx = sp.start.max(from_char);
+            if sc_idx >= end_char {
+                continue;
+            }
             let s = *utf16_map.get(sc_idx).unwrap_or(&total_u16);
-            let e = *utf16_map.get(sp.end).unwrap_or(&total_u16);
+            let e = *utf16_map.get(end_char).unwrap_or(&total_u16);
             if s >= e {
                 continue;
             }
@@ -1519,6 +1737,69 @@ impl RichEditBox {
                 WPARAM(SCF_SELECTION as usize),
                 LPARAM(&cf as *const CHARFORMAT2W as isize),
             );
+            #[cfg(test)]
+            self.em_setcharformat_calls
+                .set(self.em_setcharformat_calls.get().saturating_add(1));
+        }
+    }
+
+    /// Push a new fade cohort while coalescing contiguous same-color runs within the 60ms
+    /// bucket window and strictly capping active buckets at [`MAX_ACTIVE_FADE_COHORTS`] (4).
+    unsafe fn enqueue_fade_cohort_bucketed(
+        &mut self,
+        now: Instant,
+        u_start: i32,
+        u_end: i32,
+        target_rgb: u32,
+        started_at: Instant,
+    ) {
+        if u_end <= u_start {
+            return;
+        }
+        let bucket_window = Duration::from_millis(FADE_BUCKET_WINDOW_MS);
+        if let Some(last) = self.fade_cohorts.last_mut() {
+            if last.target_rgb == target_rgb
+                && last.utf16_end == u_start
+                && now.saturating_duration_since(last.started_at) < bucket_window
+                && started_at <= last.started_at + bucket_window
+            {
+                let join_rgb = last.last_rgb;
+                last.utf16_end = u_end;
+                self.apply_color_range(u_start, u_end, join_rgb);
+                return;
+            }
+        }
+
+        let init_rgb = blend_rgb(self.bg_rgb, target_rgb, 0.10);
+        self.apply_color_range(u_start, u_end, init_rgb);
+        self.fade_cohorts.push(FadeCohort {
+            utf16_start: u_start,
+            utf16_end: u_end,
+            target_rgb,
+            started_at,
+            duration_secs: INK_FADE_DURATION_SECS,
+            last_rgb: init_rgb,
+        });
+
+        while self.fade_cohorts.len() > MAX_ACTIVE_FADE_COHORTS {
+            // Prefer merging the two oldest contiguous same-color buckets; otherwise snap
+            // the oldest bucket cleanly to full target ink.
+            if self.fade_cohorts.len() >= 2
+                && self.fade_cohorts[0].target_rgb == self.fade_cohorts[1].target_rgb
+                && self.fade_cohorts[0].utf16_end == self.fade_cohorts[1].utf16_start
+            {
+                let merged_end = self.fade_cohorts[1].utf16_end;
+                let merged_rgb = self.fade_cohorts[0].last_rgb;
+                let merged_start = self.fade_cohorts[1].utf16_start;
+                self.fade_cohorts[0].utf16_end = merged_end;
+                self.fade_cohorts.remove(1);
+                self.apply_color_range(merged_start, merged_end, merged_rgb);
+            } else {
+                let oldest = self.fade_cohorts.remove(0);
+                if oldest.last_rgb != oldest.target_rgb {
+                    self.apply_color_range(oldest.utf16_start, oldest.utf16_end, oldest.target_rgb);
+                }
+            }
         }
     }
 
@@ -1551,6 +1832,25 @@ impl RichEditBox {
         self.set_rich_text_animated_inner(content, stagger_ms, follow_bottom, true)
     }
 
+    /// Zero-copy streaming reveal helper: accepts a borrowed [`RevealDelta`] from
+    /// [`StreamRevealer::advance_delta`] without cloning the full accumulated prefix string
+    /// or span vector on every frame.
+    pub fn apply_reveal_delta(
+        &mut self,
+        delta: RevealDelta<'_>,
+        follow_bottom: bool,
+        also_tick_fade: bool,
+    ) -> bool {
+        self.set_rich_text_animated_borrowed(
+            delta.full_text,
+            delta.spans,
+            Some(delta.displayed_chars),
+            0.0,
+            follow_bottom,
+            also_tick_fade,
+        )
+    }
+
     fn set_rich_text_animated_inner(
         &mut self,
         content: &RichText,
@@ -1558,10 +1858,37 @@ impl RichEditBox {
         follow_bottom: bool,
         also_tick_fade: bool,
     ) -> bool {
-        let normalized = normalize_newlines(&content.text);
+        let normalized = if content.text.contains('\r') {
+            std::borrow::Cow::Owned(normalize_newlines(&content.text))
+        } else {
+            std::borrow::Cow::Borrowed(content.text.as_str())
+        };
+        self.set_rich_text_animated_borrowed(
+            &normalized,
+            &content.spans,
+            None,
+            stagger_ms,
+            follow_bottom,
+            also_tick_fade,
+        )
+    }
+
+    fn set_rich_text_animated_borrowed(
+        &mut self,
+        normalized: &str,
+        incoming_spans: &[StyleSpan],
+        max_char_clamp: Option<usize>,
+        stagger_ms: f32,
+        follow_bottom: bool,
+        also_tick_fade: bool,
+    ) -> bool {
         let stale_cleared_fade = self.has_unfinished_fade && self.fade_cohorts.is_empty();
-        if normalized == self.last_plain && content.spans == self.last_spans && !stale_cleared_fade
-        {
+        let spans_equal = self.last_spans.len() == incoming_spans.len()
+            && self.last_spans.iter().zip(incoming_spans.iter()).all(|(a, b)| {
+                let b_end = max_char_clamp.map_or(b.end, |m| b.end.min(m));
+                a.start == b.start && a.end == b_end && a.styles == b.styles
+            });
+        if normalized == self.last_plain && spans_equal && !stale_cleared_fade {
             return if also_tick_fade {
                 self.tick_fade()
             } else {
@@ -1569,7 +1896,7 @@ impl RichEditBox {
             };
         }
         if normalized.is_empty() {
-            self.set_rich_text(content);
+            self.set_plain("");
             return false;
         }
 
@@ -1580,17 +1907,22 @@ impl RichEditBox {
                     self.last_plain.len(),
                 )
             } else {
-                common_prefix_chars_and_bytes(&self.last_plain, &normalized)
+                common_prefix_chars_and_bytes(&self.last_plain, normalized)
             };
         let valid_prefix = if stale_cleared_fade {
             0
         } else {
-            valid_span_prefix_chars(common_chars, &self.last_spans, &content.spans)
+            valid_span_prefix_chars_clamped(
+                common_chars,
+                &self.last_spans,
+                incoming_spans,
+                max_char_clamp,
+            )
         };
 
         // Incrementally extend cached UTF-16 offset map (O(delta) on monotonic streaming appends).
         if self.last_utf16_map.len() < common_chars + 1 {
-            self.last_utf16_map = build_utf16_map(&normalized);
+            self.last_utf16_map = build_utf16_map(normalized);
         } else {
             self.last_utf16_map.truncate(common_chars + 1);
             let mut u16_pos = *self.last_utf16_map.last().unwrap_or(&0);
@@ -1616,7 +1948,7 @@ impl RichEditBox {
 
         let now = self.now();
         let relevant_spans = self.collect_relevant_semantic_spans(
-            &content.spans,
+            incoming_spans,
             common_chars.min(total_chars),
             total_chars,
         );
@@ -1655,16 +1987,24 @@ impl RichEditBox {
                     flags: ST_DEFAULT,
                     codepage: 1200,
                 };
-                let wide = HSTRING::from(&normalized);
+                let wide = HSTRING::from(normalized);
                 SendMessageW(
                     self.hwnd,
                     EM_SETTEXTEX,
                     WPARAM(&st as *const SETTEXTEX as usize),
                     LPARAM(wide.as_ptr() as isize),
                 );
+                #[cfg(test)]
+                self.em_settextex_calls
+                    .set(self.em_settextex_calls.get().saturating_add(1));
                 self.apply_style_unlocked();
-                if !content.spans.is_empty() {
-                    self.apply_spans_range(&content.spans, &self.last_utf16_map, 0);
+                if !incoming_spans.is_empty() {
+                    self.apply_spans_range_clamped(
+                        incoming_spans,
+                        &self.last_utf16_map,
+                        0,
+                        max_char_clamp,
+                    );
                 }
             } else {
                 let byte_start = if valid_prefix == common_chars {
@@ -1694,20 +2034,30 @@ impl RichEditBox {
                     WPARAM(0),
                     LPARAM(wide.as_ptr() as isize),
                 );
+                #[cfg(test)]
+                self.em_replacesel_calls
+                    .set(self.em_replacesel_calls.get().saturating_add(1));
                 if total_u16 > prefix_u16 {
                     self.apply_base_char_format_range(prefix_u16, total_u16, self.fg_rgb);
-                    if !content.spans.is_empty() {
-                        self.apply_spans_range(&content.spans, &self.last_utf16_map, valid_prefix);
+                    if !incoming_spans.is_empty() {
+                        self.apply_spans_range_clamped(
+                            incoming_spans,
+                            &self.last_utf16_map,
+                            valid_prefix,
+                            max_char_clamp,
+                        );
                     }
                 }
             }
 
-            // Enqueue smooth liquid-ink fade cohorts for genuinely new trailing characters
+            // Enqueue smooth liquid-ink fade cohorts (bucketed to <= 4 active cohorts)
             let fade_from = common_chars.min(total_chars);
             if total_chars > fade_from {
                 let new_len = total_chars - fade_from;
                 let max_chunk = if stagger_ms > 0.0 {
-                    ((new_len as f32) / 14.0).ceil().max(2.0) as usize
+                    ((new_len as f32) / (MAX_ACTIVE_FADE_COHORTS as f32))
+                        .ceil()
+                        .max(2.0) as usize
                 } else {
                     new_len.max(1)
                 };
@@ -1731,23 +2081,20 @@ impl RichEditBox {
                         } else {
                             0.0
                         };
-                        let init_rgb = blend_rgb(self.bg_rgb, target_rgb, 0.10);
-                        self.apply_color_range(u_start, u_end, init_rgb);
-                        self.fade_cohorts.push(FadeCohort {
-                            utf16_start: u_start,
-                            utf16_end: u_end,
+                        self.enqueue_fade_cohort_bucketed(
+                            now,
+                            u_start,
+                            u_end,
                             target_rgb,
-                            started_at: now + Duration::from_secs_f32(delay_s),
-                            duration_secs: INK_FADE_DURATION_SECS,
-                            last_rgb: init_rgb,
-                        });
+                            now + Duration::from_secs_f32(delay_s),
+                        );
                         wave_idx += 1;
                     }
                     cursor = end_c;
                 }
             }
 
-            // Batched fade step inside the same WM_SETREDRAW / EM_SETREADONLY lock
+            // Batched 30Hz fade step inside the same WM_SETREDRAW / EM_SETREADONLY lock
             if also_tick_fade && !self.fade_cohorts.is_empty() && GetCapture() != self.hwnd {
                 self.advance_fade_cohorts_unlocked(now);
             }
@@ -1798,9 +2145,34 @@ impl RichEditBox {
         }
         self.invalidate_scroll_cache();
 
-        self.last_plain = normalized;
-        self.last_spans = content.spans.clone();
-        self.has_spans = !content.spans.is_empty();
+        // Update cached plain text in place (O(delta) append on monotonic streaming)
+        if common_bytes == self.last_plain.len() {
+            self.last_plain.push_str(&normalized[common_bytes..]);
+        } else {
+            self.last_plain.truncate(common_bytes);
+            self.last_plain.push_str(&normalized[common_bytes..]);
+        }
+
+        // Update cached spans incrementally (keep unchanged prefix, append clipped tail)
+        let keep_spans = self
+            .last_spans
+            .partition_point(|sp| sp.end <= valid_prefix);
+        self.last_spans.truncate(keep_spans);
+        let inc_start = incoming_spans.partition_point(|sp| {
+            let end = max_char_clamp.map_or(sp.end, |m| sp.end.min(m));
+            end <= valid_prefix
+        });
+        for sp in &incoming_spans[inc_start..] {
+            let end = max_char_clamp.map_or(sp.end, |m| sp.end.min(m));
+            if end > sp.start {
+                self.last_spans.push(StyleSpan {
+                    start: sp.start,
+                    end,
+                    styles: sp.styles,
+                });
+            }
+        }
+        self.has_spans = !self.last_spans.is_empty();
         if !self.fade_cohorts.is_empty() {
             self.has_unfinished_fade = true;
         } else if valid_prefix == 0 || also_tick_fade {
@@ -1809,8 +2181,26 @@ impl RichEditBox {
         !self.fade_cohorts.is_empty()
     }
 
+    #[inline]
+    fn should_step_fade_now(&self, now: Instant) -> bool {
+        let Some(prev) = self.last_fade_tick_at else {
+            return true;
+        };
+        if now.saturating_duration_since(prev) >= Duration::from_millis(FADE_TICK_INTERVAL_MS) {
+            return true;
+        }
+        // Always flush immediately once any active bucket finishes its 240ms curve.
+        self.fade_cohorts
+            .iter()
+            .any(|coh| now >= coh.started_at + Duration::from_secs_f32(coh.duration_secs))
+    }
+
     unsafe fn advance_fade_cohorts_unlocked(&mut self, now: Instant) {
-        let mut updates: Vec<(i32, i32, u32)> = Vec::new();
+        if !self.should_step_fade_now(now) {
+            return;
+        }
+        self.last_fade_tick_at = Some(now);
+        let mut updates: Vec<(i32, i32, u32)> = Vec::with_capacity(self.fade_cohorts.len());
         for coh in &mut self.fade_cohorts {
             let elapsed = if now >= coh.started_at {
                 now.saturating_duration_since(coh.started_at).as_secs_f32()
@@ -1836,9 +2226,12 @@ impl RichEditBox {
             now < coh.started_at + Duration::from_secs_f32(coh.duration_secs)
                 || coh.last_rgb != coh.target_rgb
         });
+        if self.fade_cohorts.is_empty() {
+            self.last_fade_tick_at = None;
+        }
     }
 
-    /// Advance active liquid-ink fade-in cohorts by one 60 FPS frame.
+    /// Advance active liquid-ink fade-in cohorts at a ~30 Hz (33 ms) cadence across <= 4 buckets.
     /// Returns `true` while any cohort is still animating; `false` when 100% settled (0% idle CPU).
     pub fn tick_fade(&mut self) -> bool {
         if self.fade_cohorts.is_empty() {
@@ -1851,7 +2244,12 @@ impl RichEditBox {
             }
         }
         let now = self.now();
-        let mut updates: Vec<(i32, i32, u32)> = Vec::new();
+        if !self.should_step_fade_now(now) {
+            return true;
+        }
+        self.last_fade_tick_at = Some(now);
+
+        let mut updates: Vec<(i32, i32, u32)> = Vec::with_capacity(self.fade_cohorts.len());
         for coh in &mut self.fade_cohorts {
             let elapsed = if now >= coh.started_at {
                 now.saturating_duration_since(coh.started_at).as_secs_f32()
@@ -1920,67 +2318,151 @@ impl RichEditBox {
         });
         if self.fade_cohorts.is_empty() {
             self.has_unfinished_fade = false;
+            self.last_fade_tick_at = None;
         }
         !self.fade_cohorts.is_empty()
     }
 
-    /// Set full `RichText` immediately (with O(1) incremental append optimization).
+    /// Set full `RichText` immediately, using common-prefix tail incremental replacement
+    /// (`EM_EXSETSEL` + `EM_REPLACESEL` + tail-only `EM_SETCHARFORMAT`) whenever the new
+    /// text and leading spans share an unchanged prefix with the current contents.
     pub fn set_rich_text(&mut self, content: &RichText) {
         let normalized = normalize_newlines(&content.text);
         let had_unfinished_fade = self.has_unfinished_fade || !self.fade_cohorts.is_empty();
         self.fade_cohorts.clear();
+        self.last_fade_tick_at = None;
 
-        // O(1) fast path: plain text growing monotonically with clean, non-faded styling.
-        // Never take this path if an earlier streaming fade was interrupted, because Win32
-        // `EM_REPLACESEL` inherits the trailing character's dim fade `crTextColor` for the
-        // entire appended suffix.
-        if !had_unfinished_fade
-            && content.spans.is_empty()
-            && !self.has_spans
-            && !self.last_plain.is_empty()
-            && normalized.starts_with(&self.last_plain)
+        if !had_unfinished_fade && normalized == self.last_plain && content.spans == self.last_spans
         {
-            let suffix = &normalized[self.last_plain.len()..];
-            if !suffix.is_empty() {
-                let prev_u16 = *self.last_utf16_map.last().unwrap_or(&0);
-                let mut u16_pos = prev_u16;
-                for ch in suffix.chars() {
-                    u16_pos += ch.len_utf16() as i32;
-                    self.last_utf16_map.push(u16_pos);
+            return;
+        }
+
+        // O(delta) fast path for BOTH plain and rich-styled streaming updates whenever a
+        // non-empty prefix shares identical text and formatting spans (and no dimmed fade
+        // colors remain in the prefix).
+        let diff = compute_rich_tail_diff(
+            &self.last_plain,
+            &self.last_spans,
+            &self.last_utf16_map,
+            &normalized,
+            &content.spans,
+            None,
+            had_unfinished_fade,
+        );
+        if diff.can_incremental {
+            // Incrementally extend cached UTF-16 offset map from `common_chars`
+            self.last_utf16_map.truncate(diff.common_chars + 1);
+            let mut u16_pos = *self.last_utf16_map.last().unwrap_or(&0);
+            for ch in normalized[diff.common_bytes..].chars() {
+                u16_pos += ch.len_utf16() as i32;
+                self.last_utf16_map.push(u16_pos);
+            }
+            let total_u16 = u16_pos;
+            let suffix = &normalized[diff.valid_prefix_bytes..];
+            let tail_spans = &content.spans[diff.unchanged_span_count..];
+            let batch_redraw = !tail_spans.is_empty() || diff.valid_prefix_chars < diff.common_chars;
+
+            unsafe {
+                let mut prev_sel = CHARRANGE::default();
+                let mut prev_scroll = POINT::default();
+                if batch_redraw {
+                    SendMessageW(
+                        self.hwnd,
+                        EM_EXGETSEL,
+                        WPARAM(0),
+                        LPARAM(&mut prev_sel as *mut CHARRANGE as isize),
+                    );
+                    SendMessageW(
+                        self.hwnd,
+                        EM_GETSCROLLPOS,
+                        WPARAM(0),
+                        LPARAM(&mut prev_scroll as *mut POINT as isize),
+                    );
+                    SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(0), LPARAM(0));
                 }
-                let next_u16 = u16_pos;
-                unsafe {
-                    if self.read_only {
-                        SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+                if self.read_only {
+                    SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(0), LPARAM(0));
+                }
+
+                let replace_range = CHARRANGE {
+                    cpMin: diff.valid_prefix_u16,
+                    cpMax: -1,
+                };
+                SendMessageW(
+                    self.hwnd,
+                    EM_EXSETSEL,
+                    WPARAM(0),
+                    LPARAM(&replace_range as *const CHARRANGE as isize),
+                );
+                let wide = HSTRING::from(suffix);
+                SendMessageW(
+                    self.hwnd,
+                    EM_REPLACESEL,
+                    WPARAM(0),
+                    LPARAM(wide.as_ptr() as isize),
+                );
+                #[cfg(test)]
+                self.em_replacesel_calls
+                    .set(self.em_replacesel_calls.get().saturating_add(1));
+
+                if total_u16 > diff.valid_prefix_u16 {
+                    self.apply_base_char_format_range(
+                        diff.valid_prefix_u16,
+                        total_u16,
+                        self.fg_rgb,
+                    );
+                    if !tail_spans.is_empty() {
+                        self.apply_spans_range(
+                            tail_spans,
+                            &self.last_utf16_map,
+                            diff.valid_prefix_chars,
+                        );
                     }
-                    let end = CHARRANGE { cpMin: -1, cpMax: -1 };
+                }
+
+                if batch_redraw {
+                    let restore_sel = if prev_sel.cpMin != prev_sel.cpMax {
+                        CHARRANGE {
+                            cpMin: prev_sel.cpMin.clamp(0, total_u16),
+                            cpMax: prev_sel.cpMax.clamp(0, total_u16),
+                        }
+                    } else {
+                        CHARRANGE { cpMin: 0, cpMax: 0 }
+                    };
                     SendMessageW(
                         self.hwnd,
                         EM_EXSETSEL,
                         WPARAM(0),
-                        LPARAM(&end as *const CHARRANGE as isize),
+                        LPARAM(&restore_sel as *const CHARRANGE as isize),
                     );
-                    let wide = HSTRING::from(suffix);
                     SendMessageW(
                         self.hwnd,
-                        EM_REPLACESEL,
+                        EM_SETSCROLLPOS,
                         WPARAM(0),
-                        LPARAM(wide.as_ptr() as isize),
+                        LPARAM(&prev_scroll as *const POINT as isize),
                     );
-                    self.apply_base_char_format_range(prev_u16, next_u16, self.fg_rgb);
-                    if self.read_only {
-                        SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
-                    }
                 }
-                self.invalidate_scroll_cache();
-                self.last_plain = normalized;
+
+                SendMessageW(self.hwnd, EM_SETMODIFY, WPARAM(0), LPARAM(0));
+                if self.read_only {
+                    SendMessageW(self.hwnd, EM_SETREADONLY, WPARAM(1), LPARAM(0));
+                }
+                if batch_redraw {
+                    SendMessageW(self.hwnd, WM_SETREDRAW, WPARAM(1), LPARAM(0));
+                    let _ = InvalidateRect(self.hwnd, None, false);
+                }
             }
+            self.invalidate_scroll_cache();
+            self.last_plain = normalized;
+            self.last_spans = content.spans.clone();
+            self.has_spans = !content.spans.is_empty();
+            self.has_unfinished_fade = false;
             return;
         }
 
         self.last_utf16_map = build_utf16_map(&normalized);
 
-        // Full update (initial render, revised snapshot, or rich styled text)
+        // Full update (initial render, empty reset, non-monotonic prefix change, or post-fade cleanup)
         unsafe {
             let batch_redraw = !content.spans.is_empty();
             if batch_redraw {
@@ -2000,12 +2482,20 @@ impl RichEditBox {
                 WPARAM(&st as *const SETTEXTEX as usize),
                 LPARAM(wide.as_ptr() as isize),
             );
+            #[cfg(test)]
+            self.em_settextex_calls
+                .set(self.em_settextex_calls.get().saturating_add(1));
             self.apply_style_unlocked();
 
             if !content.spans.is_empty() {
                 self.apply_spans_range(&content.spans, &self.last_utf16_map, 0);
                 let home = CHARRANGE { cpMin: 0, cpMax: 0 };
-                SendMessageW(self.hwnd, EM_EXSETSEL, WPARAM(0), LPARAM(&home as *const CHARRANGE as isize));
+                SendMessageW(
+                    self.hwnd,
+                    EM_EXSETSEL,
+                    WPARAM(0),
+                    LPARAM(&home as *const CHARRANGE as isize),
+                );
             }
             SendMessageW(self.hwnd, EM_SETMODIFY, WPARAM(0), LPARAM(0));
             if self.read_only {
@@ -2699,6 +3189,264 @@ mod tests {
             assert!(bx.scroll_state().is_none());
         }
         assert_eq!(bx.scroll_query_count.get(), 5);
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn compute_rich_tail_diff_preserves_matching_span_prefix_and_isolates_tail() {
+        let old_plain = "Hello bold world";
+        let old_spans = vec![
+            StyleSpan::new(0, 5, InlineStyle::HEADING),
+            StyleSpan::new(6, 10, InlineStyle::BOLD),
+        ];
+        let old_u16 = build_utf16_map(old_plain);
+
+        // Monotonic append with new trailing span -> preserves full prefix and skips first 2 spans
+        let new_plain = "Hello bold world and code";
+        let new_spans = vec![
+            StyleSpan::new(0, 5, InlineStyle::HEADING),
+            StyleSpan::new(6, 10, InlineStyle::BOLD),
+            StyleSpan::new(21, 25, InlineStyle::CODE),
+        ];
+        let diff = compute_rich_tail_diff(
+            old_plain,
+            &old_spans,
+            &old_u16,
+            new_plain,
+            &new_spans,
+            None,
+            false,
+        );
+        assert!(diff.can_incremental);
+        assert_eq!(diff.valid_prefix_chars, old_plain.chars().count());
+        assert_eq!(diff.unchanged_span_count, 2);
+        assert_eq!(&new_plain[diff.valid_prefix_bytes..], " and code");
+
+        // Trailing span modified (span #1 extended from 6..10 to 6..12) -> backs up only to char 6
+        let mut revised_spans = old_spans.clone();
+        revised_spans[1] = StyleSpan::new(6, 12, InlineStyle::BOLD);
+        let diff_rev = compute_rich_tail_diff(
+            old_plain,
+            &old_spans,
+            &old_u16,
+            new_plain,
+            &revised_spans,
+            None,
+            false,
+        );
+        assert!(diff_rev.can_incremental);
+        assert_eq!(diff_rev.valid_prefix_chars, 6);
+        assert_eq!(diff_rev.unchanged_span_count, 1);
+
+        // Unfinished fade forces full reset so dim color is never inherited
+        let diff_fade = compute_rich_tail_diff(
+            old_plain,
+            &old_spans,
+            &old_u16,
+            new_plain,
+            &new_spans,
+            None,
+            true,
+        );
+        assert!(!diff_fade.can_incremental);
+    }
+
+    #[test]
+    fn set_rich_text_60_span_streaming_uses_single_settextex_and_incremental_tail_append() {
+        use windows::Win32::UI::Controls::RichEdit::EM_GETCHARFORMAT;
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, WS_POPUP};
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                420,
+                280,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create host parent")
+        };
+        let mut bx = RichEditBox::create_with_scrollbar(
+            parent,
+            994,
+            true,
+            0x1E222B,
+            0xF1F5F9,
+            "Microsoft YaHei UI",
+            11,
+            4,
+            false,
+        )
+        .expect("create richedit");
+
+        bx.em_settextex_calls.set(0);
+        bx.em_replacesel_calls.set(0);
+        bx.em_setcharformat_calls.set(0);
+
+        // Stream 50 frames building up 60 styled spans (bold + code alternating)
+        let mut text = String::new();
+        let mut spans: Vec<StyleSpan> = Vec::new();
+        let mut char_cursor = 0usize;
+        for frame in 0..50 {
+            let chunk_spans = if frame < 10 { 2 } else { 1 };
+            for j in 0..chunk_spans {
+                let prefix = "项";
+                text.push_str(prefix);
+                char_cursor += prefix.chars().count();
+                let styled = if (frame + j) % 2 == 0 { "重点" } else { "code" };
+                let s = char_cursor;
+                text.push_str(styled);
+                char_cursor += styled.chars().count();
+                let style = if (frame + j) % 2 == 0 {
+                    InlineStyle::BOLD
+                } else {
+                    InlineStyle::CODE
+                };
+                spans.push(StyleSpan::new(s, char_cursor, style));
+                text.push(' ');
+                char_cursor += 1;
+            }
+            let rt = RichText {
+                text: text.clone(),
+                spans: spans.clone(),
+            };
+            bx.set_rich_text(&rt);
+        }
+
+        assert_eq!(spans.len(), 60);
+        assert_eq!(
+            bx.em_settextex_calls.get(),
+            1,
+            "60-span 50-frame stream must issue EM_SETTEXTEX only once"
+        );
+        assert_eq!(
+            bx.em_replacesel_calls.get(),
+            49,
+            "frames 2..=50 must use incremental EM_REPLACESEL"
+        );
+        assert!(
+            bx.em_setcharformat_calls.get() <= 130,
+            "expected tail-only EM_SETCHARFORMAT (<=130), got {}",
+            bx.em_setcharformat_calls.get()
+        );
+        assert_eq!(bx.get_text(), text);
+
+        // Verify both the first span (frame 0) and last span (frame 49) retained exact styling
+        let query_fmt = |cp: i32| unsafe {
+            let cr = CHARRANGE {
+                cpMin: cp,
+                cpMax: cp + 1,
+            };
+            SendMessageW(
+                bx.hwnd,
+                EM_EXSETSEL,
+                WPARAM(0),
+                LPARAM(&cr as *const CHARRANGE as isize),
+            );
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = std::mem::size_of::<CHARFORMAT2W>() as u32;
+            SendMessageW(
+                bx.hwnd,
+                EM_GETCHARFORMAT,
+                WPARAM(SCF_SELECTION as usize),
+                LPARAM(&mut cf as *mut CHARFORMAT2W as isize),
+            );
+            cf
+        };
+        let first_cf = query_fmt(1); // "重点" starts at char 1
+        assert_ne!(
+            first_cf.Base.dwEffects.0 & CFE_BOLD.0,
+            0,
+            "first span BOLD must remain intact across 49 incremental tail appends"
+        );
+        let last_sp = spans.last().unwrap();
+        let last_u16 = bx.last_utf16_map[last_sp.start];
+        let last_cf = query_fmt(last_u16);
+        assert_eq!(
+            last_cf.Base.crTextColor.0,
+            rgb_to_colorref(bx.code_rgb),
+            "final CODE span color must be applied cleanly"
+        );
+
+        unsafe {
+            let _ = DestroyWindow(parent);
+        }
+    }
+
+    #[test]
+    fn fade_cohorts_cap_at_4_buckets_and_30hz_cadence_caps_sendmessage_budget() {
+        use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, WS_POPUP};
+
+        let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                400,
+                220,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .expect("create host parent")
+        };
+        let mut bx = RichEditBox::create_with_scrollbar(
+            parent,
+            993,
+            true,
+            0x1E222B,
+            0xF1F5F9,
+            "Microsoft YaHei UI",
+            11,
+            4,
+            false,
+        )
+        .expect("create richedit");
+
+        let mut revealer = StreamRevealer::new();
+        let full = "这是一段用于测试零拷贝增量流式展开以及四桶三十赫兹液态渐显节流的较长译文内容，确保每秒消息数量严格受控且平滑度丝毫不降。".repeat(3);
+        revealer.push_partial(&RichText::plain(&full));
+
+        // Simulate 1 second of 60Hz ticks (60 * 16ms = 960ms)
+        bx.em_setcharformat_calls.set(0);
+        let mut max_cohorts = 0usize;
+        for _ in 0..60 {
+            bx.advance_test_clock(Duration::from_millis(16));
+            if let Some(delta) = revealer.advance_delta(0.016) {
+                let _ = bx.apply_reveal_delta(delta, false, true);
+            } else {
+                let _ = bx.tick_fade();
+            }
+            max_cohorts = max_cohorts.max(bx.fade_cohorts.len());
+        }
+
+        assert!(
+            max_cohorts <= MAX_ACTIVE_FADE_COHORTS,
+            "active fade cohorts must stay <= {MAX_ACTIVE_FADE_COHORTS}, got {max_cohorts}"
+        );
+        // Each fade color update sends 1 EM_EXSETSEL + 1 EM_SETCHARFORMAT (= 2 SendMessageW).
+        // Verify total fade+base format calls stay well within 30Hz 4-bucket budget.
+        let fade_msgs_est = bx.em_setcharformat_calls.get();
+        assert!(
+            fade_msgs_est <= 240,
+            "1s of 60Hz ticks must stay <= 240 EM_SETCHARFORMAT calls, got {fade_msgs_est}"
+        );
 
         unsafe {
             let _ = DestroyWindow(parent);

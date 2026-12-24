@@ -5,8 +5,7 @@
 
 use crate::core::config::DisplaySettings;
 use crate::core::markdown::{
-    has_complex_formula_or_table, has_markdown_syntax, has_rich_preview_content,
-    render_translation_markdown,
+    has_markdown_syntax, render_translation_markdown, DocFeatures, IncrementalMarkdownState,
 };
 use crate::core::rich_text::RichText;
 use crate::platform::theme::{
@@ -41,7 +40,7 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Controls::RichEdit::{
     EM_GETTEXTLENGTHEX, GETTEXTLENGTHEX, GTL_DEFAULT, GTL_NUMCHARS,
 };
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{EM_GETLINECOUNT, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_MENU, VK_RETURN,
     VK_SHIFT,
@@ -299,6 +298,14 @@ impl Drop for SpotlightChildSubclass {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpotlightStreamMeasureKey {
+    line_count: i32,
+    res_w: i32,
+    span_count: usize,
+    input_bar_h: i32,
+}
+
 struct SpotlightInner {
     hwnd: HWND,
     surface: D2dSurface,
@@ -321,12 +328,16 @@ struct SpotlightInner {
     recent_targets: Vec<String>,
     result: RichText,
     raw_result: String,
+    md_state: IncrementalMarkdownState,
+    doc_features: DocFeatures,
     has_rich_preview: bool,
     status_pill: String,
     status_is_error: bool,
     anim_start: Instant,
     anim_running: bool,
     has_input: bool,
+    cached_input_measure: Option<(i32, Option<i32>)>,
+    stream_measure_key: Option<SpotlightStreamMeasureKey>,
     suppress_en_change: bool,
     manual_origin: Option<POINT>,
     drag_state: Option<(SpotlightHit, POINT, RECT)>,
@@ -467,12 +478,16 @@ impl SpotlightBar {
             recent_targets: Vec::new(),
             result: RichText::default(),
             raw_result: String::new(),
+            md_state: IncrementalMarkdownState::new(),
+            doc_features: DocFeatures::NONE,
             has_rich_preview: false,
             status_pill: String::new(),
             status_is_error: false,
             anim_start: Instant::now(),
             anim_running: false,
             has_input: false,
+            cached_input_measure: None,
+            stream_measure_key: None,
             suppress_en_change: false,
             manual_origin: None,
             drag_state: None,
@@ -561,7 +576,11 @@ impl SpotlightBar {
             s.pressed = None;
             s.result = RichText::default();
             s.raw_result.clear();
+            s.md_state.reset();
+            s.doc_features = DocFeatures::NONE;
             s.has_rich_preview = false;
+            s.cached_input_measure = None;
+            s.stream_measure_key = None;
             s.status_pill.clear();
             s.status_is_error = false;
             s.anim_running = false;
@@ -633,7 +652,10 @@ impl SpotlightBar {
             s.copied_feedback = false;
             s.result = RichText::default();
             s.raw_result.clear();
+            s.md_state.reset();
+            s.doc_features = DocFeatures::NONE;
             s.has_rich_preview = false;
+            s.stream_measure_key = None;
             s.status_pill = status_label.clone();
             s.status_is_error = false;
             s.anim_start = Instant::now();
@@ -663,11 +685,13 @@ impl SpotlightBar {
 
     pub fn set_streaming_text_with_raw(&mut self, partial: &RichText, raw_markdown: &str) {
         let should_resize = with_inner_mut(self.hwnd, |s| {
+            let was_expanded = s.expanded;
             s.expanded = true;
             s.loading = true;
             s.is_error = false;
             s.result = partial.clone();
-            s.raw_result = raw_markdown.to_string();
+            s.raw_result.clear();
+            s.raw_result.push_str(raw_markdown);
             s.refresh_rich_preview_flag();
             if s.status_pill.is_empty() {
                 s.status_pill = "翻译中…".into();
@@ -689,15 +713,34 @@ impl SpotlightBar {
                 s.anim_start = Instant::now();
                 s.anim_running = true;
             }
+            // Fast path: when already expanded at the current width/line/span count (and not
+            // displaying WebView2 preview), skip `EM_REQUESTRESIZE` and `SetWindowPos`.
+            if was_expanded && !s.preview_should_display() {
+                let cur_w = (s.last_layout.window_rect.right - s.last_layout.window_rect.left).max(1);
+                let res_w = (cur_w - s.px(44)).max(120);
+                let line_count = s.result_box_line_count();
+                let key = SpotlightStreamMeasureKey {
+                    line_count,
+                    res_w,
+                    span_count: s.result.spans.len(),
+                    input_bar_h: s.last_layout.input_bar_h,
+                };
+                if line_count > 0 && s.stream_measure_key == Some(key) {
+                    return false;
+                }
+                s.stream_measure_key = Some(key);
+            } else {
+                s.stream_measure_key = None;
+            }
             true
         })
         .unwrap_or(false);
 
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+        }
         if should_resize {
-            unsafe {
-                let _ = SetTimer(self.hwnd, TIMER_ANIM, 16, None);
-            }
-            apply_layout_and_bounds(self.hwnd, false);
+            apply_streaming_layout_and_bounds(self.hwnd);
         }
     }
 
@@ -720,6 +763,7 @@ impl SpotlightBar {
             s.is_error = false;
             s.anim_running = false;
             s.is_single_word = is_single_word;
+            s.stream_measure_key = None;
             s.result = rich.clone();
             s.raw_result = raw_markdown.to_string();
             s.refresh_rich_preview_flag();
@@ -788,7 +832,10 @@ impl SpotlightBar {
             s.is_single_word = false;
             s.result = RichText::default();
             s.raw_result.clear();
+            s.md_state.reset();
+            s.doc_features = DocFeatures::NONE;
             s.has_rich_preview = false;
+            s.stream_measure_key = None;
             s.status_pill = "翻译失败".into();
             s.status_is_error = true;
             s.result_box.set_text_color(s.palette.error);
@@ -889,6 +936,8 @@ impl SpotlightBar {
     pub fn update_display_settings(&mut self, display: DisplaySettings) {
         let is_vis = with_inner_mut(self.hwnd, |s| {
             s.display = display;
+            s.cached_input_measure = None;
+            s.stream_measure_key = None;
             s.sync_editor_themes();
             s.sync_preview_theme();
             s.visible
@@ -977,13 +1026,25 @@ impl SpotlightInner {
         }
     }
 
+    fn result_box_line_count(&self) -> i32 {
+        unsafe { SendMessageW(self.result_box.hwnd, EM_GETLINECOUNT, WPARAM(0), LPARAM(0)).0 as i32 }
+    }
+
     fn refresh_rich_preview_flag(&mut self) {
         let raw = if !self.raw_result.is_empty() {
             self.raw_result.as_str()
         } else {
             self.result.text.as_str()
         };
-        self.has_rich_preview = !self.result.text.is_empty() && has_rich_preview_content(raw);
+        if self.result.text.is_empty() || raw.trim().is_empty() {
+            self.md_state.reset();
+            self.doc_features = DocFeatures::NONE;
+            self.has_rich_preview = false;
+            return;
+        }
+        let feats = self.md_state.update_features(raw);
+        self.doc_features = feats;
+        self.has_rich_preview = feats.has_rich_preview();
     }
 
     fn preview_can_activate(&self) -> bool {
@@ -1033,7 +1094,7 @@ impl SpotlightInner {
         }
         let raw = self.raw_preview_text();
         if raw.trim().is_empty()
-            || !has_complex_formula_or_table(&raw)
+            || !self.doc_features.has_complex_formula_or_table()
             || !self.preview_can_activate()
         {
             return;
@@ -1120,13 +1181,20 @@ impl SpotlightInner {
         });
     }
 
-    fn compute_current_layout(&self) -> SpotlightLayoutMetrics {
+    fn compute_current_layout(&mut self) -> SpotlightLayoutMetrics {
         let base_w = {
             let prelim = compute_spotlight_layout(self.monitor.work, self.dpi, None, None, false);
             (prelim.window_rect.right - prelim.window_rect.left).max(1)
         };
         let input_w = self.compute_input_box_width(base_w);
-        let input_content_px = self.input_box.measure_content_height(input_w);
+        let input_content_px = match self.cached_input_measure {
+            Some((w, cached)) if w == input_w => cached,
+            _ => {
+                let measured = self.input_box.measure_content_height(input_w);
+                self.cached_input_measure = Some((input_w, measured));
+                measured
+            }
+        };
         let res_w = (base_w - self.px(44)).max(120);
         let result_content_px = if self.expanded {
             if self.preview_should_display() {
@@ -1235,6 +1303,10 @@ impl SpotlightInner {
     }
 
     fn paint(&mut self, hdc: HDC) {
+        self.paint_clipped(hdc, None);
+    }
+
+    fn paint_clipped(&mut self, hdc: HDC, dirty_rc: Option<RECT>) {
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(self.hwnd, &mut rc);
@@ -1282,7 +1354,7 @@ impl SpotlightInner {
         new_hits.clear();
         let mut next_scroll_track: Option<D2D_RECT_F> = None;
 
-        self.surface.paint_hdc(hdc, |c: &mut Canvas<'_>| {
+        self.surface.paint_hdc_clipped(hdc, dirty_rc, |c: &mut Canvas<'_>| {
             c.clear(pal.card);
             let hairline_rgb = if pal.dark { 0xFFFFFF } else { 0x000000 };
             let hairline_alpha = if pal.dark { 0.08 } else { 0.07 };
@@ -1729,6 +1801,55 @@ fn layout_children_for(hwnd: HWND, w: i32, h: i32, silent_redraw: bool) {
     });
 }
 
+fn invalidate_spotlight_rect(hwnd: HWND, rc: RECT) {
+    unsafe {
+        if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() && rc.right > rc.left && rc.bottom > rc.top
+        {
+            let _ = InvalidateRect(hwnd, Some(&rc), false);
+        }
+    }
+}
+
+/// Lightweight streaming layout updater: skips redundant `decorate_window` / DWM border
+/// updates and synchronous `RDW_UPDATENOW` flushes, only moving/resizing the window when
+/// computed bounds actually grow.
+fn apply_streaming_layout_and_bounds(hwnd: HWND) {
+    let snapshot = with_inner_mut(hwnd, |s| {
+        let prev = s.last_layout;
+        let layout = s.compute_current_layout();
+        let changed = layout.window_rect != prev.window_rect
+            || layout.input_bar_h != prev.input_bar_h
+            || layout.result_area_h != prev.result_area_h
+            || layout.footer_h != prev.footer_h;
+        s.last_layout = layout;
+        (layout, changed)
+    });
+    let Some((layout, changed)) = snapshot else {
+        return;
+    };
+    if !changed {
+        return;
+    }
+    let w = (layout.window_rect.right - layout.window_rect.left).max(1);
+    let h = (layout.window_rect.bottom - layout.window_rect.top).max(1);
+    {
+        let _placing = PlacingGuard::enter(hwnd);
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                layout.window_rect.left,
+                layout.window_rect.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+    layout_children_for(hwnd, w, h, true);
+    invalidate_spotlight(hwnd);
+}
+
 fn apply_layout_and_bounds(hwnd: HWND, show_and_activate: bool) {
     let snapshot = with_inner_mut(hwnd, |s| {
         let layout = s.compute_current_layout();
@@ -2164,12 +2285,14 @@ unsafe extern "system" fn spotlight_wnd_proc(
             let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
             if ctrl_id == ID_INPUT_BOX && code == EN_CHANGE_CODE {
                 let info = with_inner_mut(hwnd, |s| {
+                    s.cached_input_measure = None;
+                    s.stream_measure_key = None;
                     s.refresh_has_input();
                     (s.suppress_en_change, s.visible, s.last_layout.input_bar_h)
                 });
                 if let Some((suppressed, visible, prev_in_h)) = info {
                     if !suppressed && visible {
-                        let new_in_h = with_inner(hwnd, |s| s.compute_current_layout().input_bar_h)
+                        let new_in_h = with_inner_mut(hwnd, |s| s.compute_current_layout().input_bar_h)
                             .unwrap_or(prev_in_h);
                         if new_in_h != prev_in_h {
                             apply_layout_and_bounds(hwnd, false);
@@ -2219,10 +2342,25 @@ unsafe extern "system" fn spotlight_wnd_proc(
         }
         WM_TIMER => match wparam.0 {
             TIMER_ANIM => {
-                let keep = with_inner(hwnd, |s| s.visible && s.anim_running && s.loading)
-                    .unwrap_or(false);
-                if keep {
-                    invalidate_spotlight(hwnd);
+                let anim_bar = with_inner(hwnd, |s| {
+                    if s.visible && s.anim_running && s.loading {
+                        let w = (s.last_layout.window_rect.right - s.last_layout.window_rect.left)
+                            .max(1);
+                        let y = s.last_layout.input_bar_h;
+                        let pad = s.px(4).max(3);
+                        Some(RECT {
+                            left: 0,
+                            top: (y - pad).max(0),
+                            right: w,
+                            bottom: y + pad,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+                if let Some(dirty_bar) = anim_bar {
+                    invalidate_spotlight_rect(hwnd, dirty_bar);
                 } else {
                     let _ = KillTimer(hwnd, TIMER_ANIM);
                 }
@@ -2241,6 +2379,8 @@ unsafe extern "system" fn spotlight_wnd_proc(
             if is_placing_window(hwnd) {
                 with_inner_mut(hwnd, |s| {
                     s.dpi = new_dpi;
+                    s.cached_input_measure = None;
+                    s.stream_measure_key = None;
                     s.surface.discard();
                     s.sync_editor_themes();
                 });
@@ -2253,6 +2393,8 @@ unsafe extern "system" fn spotlight_wnd_proc(
             with_inner_mut(hwnd, |s| {
                 s.monitor = mon;
                 s.dpi = new_dpi;
+                s.cached_input_measure = None;
+                s.stream_measure_key = None;
                 s.surface.discard();
                 s.sync_editor_themes();
             });
@@ -2287,7 +2429,7 @@ unsafe extern "system" fn spotlight_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let painted = with_inner_mut(hwnd, |s| {
-                s.paint(hdc);
+                s.paint_clipped(hdc, Some(ps.rcPaint));
                 true
             })
             .unwrap_or(false);
@@ -2372,33 +2514,62 @@ unsafe extern "system" fn spotlight_wnd_proc(
                 return LRESULT(0);
             }
 
-            let hover_changed = with_inner_mut(hwnd, |s| {
+            let hover_dirty = with_inner_mut(hwnd, |s| {
                 let next = s.hit_test(x, y);
-                if next != s.hover {
-                    s.hover = next;
-                    true
-                } else {
-                    false
+                if next == s.hover {
+                    return None;
                 }
+                let prev = s.hover;
+                s.hover = next;
+                let rect_for = |target: Option<SpotlightHit>| -> Option<RECT> {
+                    let id = target?;
+                    s.hits.iter().find(|h| h.id == id).map(|h| RECT {
+                        left: (h.rect.left.floor() as i32) - 4,
+                        top: (h.rect.top.floor() as i32) - 4,
+                        right: (h.rect.right.ceil() as i32) + 4,
+                        bottom: (h.rect.bottom.ceil() as i32) + 4,
+                    })
+                };
+                let dirty = match (rect_for(prev), rect_for(next)) {
+                    (Some(a), Some(b)) => Some(RECT {
+                        left: a.left.min(b.left),
+                        top: a.top.min(b.top),
+                        right: a.right.max(b.right),
+                        bottom: a.bottom.max(b.bottom),
+                    }),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                Some(dirty)
             })
-            .unwrap_or(false);
-            if hover_changed {
-                invalidate_spotlight(hwnd);
+            .flatten();
+            if let Some(dirty_opt) = hover_dirty {
+                if let Some(rc) = dirty_opt {
+                    invalidate_spotlight_rect(hwnd, rc);
+                } else {
+                    invalidate_spotlight(hwnd);
+                }
             }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            let changed = with_inner_mut(hwnd, |s| {
-                if s.hover.is_some() {
-                    s.hover = None;
-                    true
-                } else {
-                    false
-                }
+            let leave_dirty = with_inner_mut(hwnd, |s| {
+                let prev = s.hover.take()?;
+                let rc = s.hits.iter().find(|h| h.id == prev).map(|h| RECT {
+                    left: (h.rect.left.floor() as i32) - 4,
+                    top: (h.rect.top.floor() as i32) - 4,
+                    right: (h.rect.right.ceil() as i32) + 4,
+                    bottom: (h.rect.bottom.ceil() as i32) + 4,
+                });
+                Some(rc)
             })
-            .unwrap_or(false);
-            if changed {
-                invalidate_spotlight(hwnd);
+            .flatten();
+            if let Some(dirty_opt) = leave_dirty {
+                if let Some(rc) = dirty_opt {
+                    invalidate_spotlight_rect(hwnd, rc);
+                } else {
+                    invalidate_spotlight(hwnd);
+                }
             }
             return LRESULT(0);
         }

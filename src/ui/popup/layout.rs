@@ -248,14 +248,12 @@ impl PopupInner {
         let work = self.monitor.work;
         let gap = self.px(10);
         let preview_active = self.preview.is_active();
-        let has_display_math_or_table = preview_active && {
-            let raw = self.raw_preview_str();
-            raw.contains("$$")
-                || raw.contains("\\[")
-                || raw.contains("\\begin{")
-                || raw.contains("<table")
-                || raw.contains("|---")
-        };
+        let has_display_math_or_table = preview_active
+            && (self.doc_features.has_table()
+                || (self.doc_features.has_complex_formula() && {
+                    let raw = self.raw_preview_str();
+                    raw.contains("$$") || raw.contains("\\[") || raw.contains("\\begin{")
+                }));
         let base_w_log = if has_display_math_or_table {
             580
         } else if preview_active {

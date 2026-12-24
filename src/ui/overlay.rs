@@ -20,13 +20,13 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
     CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
     DeleteObject, DrawTextW, EndPaint, FillRect, GdiAlphaBlend, GetDC, GetPixel, GetStockObject,
-    InvalidateRect, LineTo, MoveToEx, Rectangle, ReleaseDC, RoundRect, SelectClipRgn, SelectObject,
-    SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, UpdateWindow, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE,
-    DT_VCENTER, FF_DONTCARE, FW_NORMAL, FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
-    HRGN, NULL_BRUSH, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, STRETCH_BLT_MODE,
-    TRANSPARENT,
+    IntersectClipRect, InvalidateRect, LineTo, MoveToEx, Rectangle, ReleaseDC, RestoreDC,
+    RoundRect, SaveDC, SelectClipRgn, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor,
+    StretchBlt, UpdateWindow, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    CAPTUREBLT, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
+    FW_SEMIBOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, HRGN, NULL_BRUSH, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_SOLID, SRCCOPY, STRETCH_BLT_MODE, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -628,6 +628,7 @@ struct OverlayWindow {
     frozen_bmp: HBITMAP,
     dimmed_bmp: HBITMAP,
     back_bmp: HBITMAP,
+    back_initialized: bool,
     font_ui: HFONT,
     font_pill: HFONT,
     font_loupe: HFONT,
@@ -1058,6 +1059,7 @@ where
             frozen_bmp,
             dimmed_bmp,
             back_bmp,
+            back_initialized: false,
             font_ui,
             font_pill,
             font_loupe,
@@ -1135,53 +1137,206 @@ fn finish_overlay(result: Option<(OverlayCaptureKind, RECT, POINT)>) {
     }
 }
 
-fn rects_intersect_expanded(a: RECT, b: RECT, pad: i32) -> bool {
-    a.left - pad < b.right
-        && a.right + pad > b.left
-        && a.top - pad < b.bottom
-        && a.bottom + pad > b.top
+#[inline]
+fn rect_union(a: Option<RECT>, b: Option<RECT>) -> Option<RECT> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(RECT {
+            left: x.left.min(y.left),
+            top: x.top.min(y.top),
+            right: x.right.max(y.right),
+            bottom: x.bottom.max(y.bottom),
+        }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
 }
 
-fn phase_dirty_footprint(
-    windows: &[OverlayWindow],
+#[inline]
+fn rect_intersect(a: RECT, b: RECT) -> Option<RECT> {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    if right > left && bottom > top {
+        Some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn clamp_local_rect(r: RECT, cw: i32, ch: i32) -> Option<RECT> {
+    let left = r.left.clamp(0, cw);
+    let top = r.top.clamp(0, ch);
+    let right = r.right.clamp(0, cw);
+    let bottom = r.bottom.clamp(0, ch);
+    if right > left && bottom > top {
+        Some(RECT {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    } else {
+        None
+    }
+}
+
+/// Compute the local-coordinate bounding rectangle covering all dynamic overlay visuals
+/// (selection + chrome border + 8 resize handles + live dimension pill + magnifier loupe +
+/// floating action bar) on a single monitor `mon`, clamped to `[0..cw, 0..ch]`.
+fn compute_monitor_dirty_rect(
+    mon: &MonitorMetrics,
     phase: &OverlayPhase,
-) -> (Option<RECT>, Option<HWND>, Option<HWND>) {
-    let bounds = match *phase {
+    loupe_target: Option<&LoupeTarget>,
+    loupe_on_this_win: bool,
+    bar_on_this_win: bool,
+) -> Option<RECT> {
+    let cw = (mon.bounds.right - mon.bounds.left).max(0);
+    let ch = (mon.bounds.bottom - mon.bounds.top).max(0);
+    if cw <= 0 || ch <= 0 {
+        return None;
+    }
+
+    let mut acc: Option<RECT> = None;
+
+    let active_bounds = match *phase {
         OverlayPhase::Idle => None,
         OverlayPhase::Dragging { origin, current } => Some(normalized_rect(origin, current)),
         OverlayPhase::Resizing { bounds, .. }
         | OverlayPhase::Moving { bounds, .. }
         | OverlayPhase::Confirming { bounds, .. } => Some(bounds),
     };
-    let loupe_hwnd =
-        loupe_target_for_phase(phase).and_then(|t| pick_loupe_monitor(windows, t.focus_global));
-    let bar_hwnd = match *phase {
-        OverlayPhase::Confirming { action_bar_hwnd, .. } => Some(action_bar_hwnd),
-        _ => None,
-    };
-    (bounds, loupe_hwnd, bar_hwnd)
+
+    if let Some(global) = active_bounds {
+        let local = to_local_rect(global, mon);
+        let handle_pad = mon.px(12).max(8);
+        let sel_expanded = RECT {
+            left: local.left - handle_pad,
+            top: local.top - handle_pad,
+            right: local.right + handle_pad,
+            bottom: local.bottom + handle_pad,
+        };
+        if let Some(clamped) = clamp_local_rect(sel_expanded, cw, ch) {
+            acc = rect_union(acc, Some(clamped));
+        }
+
+        // Include live dimension pill (`420 × 128`) positioned above or inside top-left of selection
+        let pill_w = mon.px(148).max(96);
+        let pill_h = mon.px(26);
+        let gap = mon.px(8);
+        let margin = mon.px(6);
+        let px = local
+            .left
+            .clamp(margin, (cw - margin - pill_w).max(margin));
+        let py = if local.top - gap - pill_h >= margin {
+            local.top - gap - pill_h
+        } else {
+            (local.top + gap).clamp(margin, (ch - margin - pill_h).max(margin))
+        };
+        let pill_pad = mon.px(6).max(4);
+        let pill_rc = RECT {
+            left: px - pill_pad,
+            top: py - pill_pad,
+            right: px + pill_w + pill_pad,
+            bottom: py + pill_h + pill_pad,
+        };
+        if let Some(clamped) = clamp_local_rect(pill_rc, cw, ch) {
+            acc = rect_union(acc, Some(clamped));
+        }
+    }
+
+    if let OverlayPhase::Confirming { ref action_bar, .. } = *phase {
+        if bar_on_this_win {
+            let local_bar = to_local_rect(action_bar.bar, mon);
+            let pad = mon.px(8).max(6);
+            let bar_rc = RECT {
+                left: local_bar.left - pad,
+                top: local_bar.top - pad,
+                right: local_bar.right + pad,
+                bottom: local_bar.bottom + pad,
+            };
+            if let Some(clamped) = clamp_local_rect(bar_rc, cw, ch) {
+                acc = rect_union(acc, Some(clamped));
+            }
+        }
+    }
+
+    if loupe_on_this_win {
+        if let Some(target) = loupe_target {
+            let focus_local_raw = POINT {
+                x: target.focus_global.x - mon.bounds.left,
+                y: target.focus_global.y - mon.bounds.top,
+            };
+            let sample_local = POINT {
+                x: safe_clamp(focus_local_raw.x, 0, cw - 1),
+                y: safe_clamp(focus_local_raw.y, 0, ch - 1),
+            };
+            let lr = compute_loupe_rect(
+                sample_local,
+                target.prefer_right,
+                target.prefer_down,
+                cw,
+                ch,
+                mon,
+            );
+            let pad = mon.px(8).max(6);
+            let loupe_rc = RECT {
+                left: lr.left - pad,
+                top: lr.top - pad,
+                right: lr.right + pad,
+                bottom: lr.bottom + pad,
+            };
+            if let Some(clamped) = clamp_local_rect(loupe_rc, cw, ch) {
+                acc = rect_union(acc, Some(clamped));
+            }
+        }
+    }
+
+    acc
 }
 
-fn repaint_affected_monitors(
+fn collect_monitor_dirty_rects(windows: &[OverlayWindow], phase: &OverlayPhase) -> Vec<Option<RECT>> {
+    let loupe_target = loupe_target_for_phase(phase);
+    let loupe_hwnd = loupe_target
+        .as_ref()
+        .and_then(|t| pick_loupe_monitor(windows, t.focus_global));
+    let bar_hwnd = match *phase {
+        OverlayPhase::Confirming {
+            action_bar_hwnd, ..
+        } => Some(action_bar_hwnd),
+        _ => None,
+    };
+    windows
+        .iter()
+        .map(|w| {
+            compute_monitor_dirty_rect(
+                &w.mon,
+                phase,
+                loupe_target.as_ref(),
+                loupe_hwnd == Some(w.hwnd),
+                bar_hwnd == Some(w.hwnd),
+            )
+        })
+        .collect()
+}
+
+fn invalidate_dirty_unions(
     windows: &[OverlayWindow],
-    prev: (Option<RECT>, Option<HWND>, Option<HWND>),
-    next: (Option<RECT>, Option<HWND>, Option<HWND>),
+    prev: &[Option<RECT>],
+    next: &[Option<RECT>],
 ) {
-    for win in windows {
-        let pad = win.mon.px(160).max(96);
-        let hit_prev_bounds = prev
-            .0
-            .is_some_and(|r| rects_intersect_expanded(r, win.mon.bounds, pad));
-        let hit_next_bounds = next
-            .0
-            .is_some_and(|r| rects_intersect_expanded(r, win.mon.bounds, pad));
-        let hit_aux = prev.1 == Some(win.hwnd)
-            || next.1 == Some(win.hwnd)
-            || prev.2 == Some(win.hwnd)
-            || next.2 == Some(win.hwnd);
-        if hit_prev_bounds || hit_next_bounds || hit_aux {
+    for (idx, win) in windows.iter().enumerate() {
+        let prev_rc = prev.get(idx).copied().flatten();
+        let next_rc = next.get(idx).copied().flatten();
+        if let Some(dirty) = rect_union(prev_rc, next_rc) {
             unsafe {
-                let _ = InvalidateRect(win.hwnd, None, false);
+                let _ = InvalidateRect(win.hwnd, Some(&dirty), false);
             }
         }
     }
@@ -2075,7 +2230,12 @@ unsafe fn draw_magnifier_loupe(
     }
 }
 
-unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &mut OverlaySession) {
+unsafe fn paint_overlay_window(
+    hwnd: HWND,
+    hdc: HDC,
+    dirty_rc: Option<RECT>,
+    session: &mut OverlaySession,
+) {
     let Some(win_idx) = session.windows.iter().position(|w| w.hwnd == hwnd) else {
         return;
     };
@@ -2093,6 +2253,29 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &mut OverlaySessio
         return;
     }
 
+    let full_rc = RECT {
+        left: 0,
+        top: 0,
+        right: cw,
+        bottom: ch,
+    };
+    let dirty = if !win.back_initialized {
+        win.back_initialized = true;
+        full_rc
+    } else if let Some(rc_paint) = dirty_rc {
+        match clamp_local_rect(rc_paint, cw, ch) {
+            Some(c) => c,
+            None => return,
+        }
+    } else {
+        full_rc
+    };
+    let dx = dirty.left;
+    let dy = dirty.top;
+    let dw = dirty.right - dirty.left;
+    let dh = dirty.bottom - dirty.top;
+    let is_partial = dirty != full_rc;
+
     let (buf_dc, src_dc) = win.gdi.ensure_dcs(hdc);
     let use_back = !buf_dc.0.is_null() && !win.back_bmp.0.is_null();
     let (target_dc, old_back) = if use_back {
@@ -2101,14 +2284,22 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &mut OverlaySessio
         (hdc, None)
     };
 
-    // 1. Paint pre-dimmed frozen desktop background (or fallback solid slate)
+    let saved_dc = if is_partial {
+        let s = SaveDC(target_dc);
+        let _ = IntersectClipRect(target_dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        Some(s)
+    } else {
+        None
+    };
+
+    // 1. Restore pre-dimmed frozen desktop background ONLY inside the dirty rectangle
     if !src_dc.0.is_null() && !win.dimmed_bmp.0.is_null() {
         let old_src = SelectObject(src_dc, HGDIOBJ(win.dimmed_bmp.0));
-        let _ = BitBlt(target_dc, 0, 0, cw, ch, src_dc, 0, 0, SRCCOPY);
+        let _ = BitBlt(target_dc, dx, dy, dw, dh, src_dc, dx, dy, SRCCOPY);
         let _ = SelectObject(src_dc, old_src);
     } else {
         let bg = win.gdi.brush(rgb(16, 22, 34));
-        FillRect(target_dc, &client, bg);
+        FillRect(target_dc, &dirty, bg);
     }
 
     // 2. Paint selection cutout (100% original crisp brightness!) + Fluent chrome
@@ -2133,20 +2324,22 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &mut OverlaySessio
             bottom: local.bottom.min(ch),
         };
         if vis.left < vis.right && vis.top < vis.bottom {
-            if !src_dc.0.is_null() && !win.frozen_bmp.0.is_null() {
-                let old_src = SelectObject(src_dc, HGDIOBJ(win.frozen_bmp.0));
-                let _ = BitBlt(
-                    target_dc,
-                    vis.left,
-                    vis.top,
-                    vis.right - vis.left,
-                    vis.bottom - vis.top,
-                    src_dc,
-                    vis.left,
-                    vis.top,
-                    SRCCOPY,
-                );
-                let _ = SelectObject(src_dc, old_src);
+            if let Some(clipped_vis) = rect_intersect(vis, dirty) {
+                if !src_dc.0.is_null() && !win.frozen_bmp.0.is_null() {
+                    let old_src = SelectObject(src_dc, HGDIOBJ(win.frozen_bmp.0));
+                    let _ = BitBlt(
+                        target_dc,
+                        clipped_vis.left,
+                        clipped_vis.top,
+                        clipped_vis.right - clipped_vis.left,
+                        clipped_vis.bottom - clipped_vis.top,
+                        src_dc,
+                        clipped_vis.left,
+                        clipped_vis.top,
+                        SRCCOPY,
+                    );
+                    let _ = SelectObject(src_dc, old_src);
+                }
             }
             draw_selection_chrome(
                 target_dc,
@@ -2239,9 +2432,13 @@ unsafe fn paint_overlay_window(hwnd: HWND, hdc: HDC, session: &mut OverlaySessio
         }
     }
 
-    // 4. Atomic flicker-free flip to screen
+    if let Some(saved) = saved_dc {
+        let _ = RestoreDC(target_dc, saved);
+    }
+
+    // 4. Atomic flicker-free local dirty-rect flip to screen
     if let Some(ob) = old_back {
-        let _ = BitBlt(hdc, 0, 0, cw, ch, buf_dc, 0, 0, SRCCOPY);
+        let _ = BitBlt(hdc, dx, dy, dw, dh, buf_dc, dx, dy, SRCCOPY);
         let _ = SelectObject(buf_dc, ob);
     }
 }
@@ -2563,7 +2760,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             OVERLAY.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(ref mut s) = *b {
-                        let prev_dirty = phase_dirty_footprint(&s.windows, &s.phase);
+                        let prev_dirty = collect_monitor_dirty_rects(&s.windows, &s.phase);
                         let changed = {
                             let OverlaySession {
                                 ref windows,
@@ -2649,8 +2846,8 @@ unsafe extern "system" fn overlay_wnd_proc(
                             }
                         };
                         if changed {
-                            let next_dirty = phase_dirty_footprint(&s.windows, &s.phase);
-                            repaint_affected_monitors(&s.windows, prev_dirty, next_dirty);
+                            let next_dirty = collect_monitor_dirty_rects(&s.windows, &s.phase);
+                            invalidate_dirty_unions(&s.windows, &prev_dirty, &next_dirty);
                         }
                     }
                 }
@@ -2740,7 +2937,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 OVERLAY.with(|c| {
                     if let Ok(mut borrow) = c.try_borrow_mut() {
                         if let Some(ref mut session) = *borrow {
-                            paint_overlay_window(hwnd, hdc, session);
+                            paint_overlay_window(hwnd, hdc, None, session);
                         }
                     }
                 });
@@ -2753,7 +2950,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             OVERLAY.with(|c| {
                 if let Ok(mut borrow) = c.try_borrow_mut() {
                     if let Some(ref mut session) = *borrow {
-                        paint_overlay_window(hwnd, hdc, session);
+                        paint_overlay_window(hwnd, hdc, Some(ps.rcPaint), session);
                     }
                 }
             });
@@ -2781,6 +2978,47 @@ mod tests {
             work: bounds,
             dpi,
         }
+    }
+
+    #[test]
+    fn dirty_rect_union_covers_drag_selection_and_loupe_with_tiny_4k_footprint() {
+        let mon_4k = test_monitor(0, 0, 3840, 2160, 144);
+        let phase_a = OverlayPhase::Dragging {
+            origin: POINT { x: 400, y: 300 },
+            current: POINT { x: 700, y: 500 },
+        };
+        let phase_b = OverlayPhase::Dragging {
+            origin: POINT { x: 400, y: 300 },
+            current: POINT { x: 704, y: 503 },
+        };
+        let dirty_a = compute_monitor_dirty_rect(
+            &mon_4k,
+            &phase_a,
+            loupe_target_for_phase(&phase_a).as_ref(),
+            true,
+            false,
+        )
+        .expect("dirty_a");
+        let dirty_b = compute_monitor_dirty_rect(
+            &mon_4k,
+            &phase_b,
+            loupe_target_for_phase(&phase_b).as_ref(),
+            true,
+            false,
+        )
+        .expect("dirty_b");
+        let union = rect_union(Some(dirty_a), Some(dirty_b)).expect("union");
+
+        // Must cover both old and new selection bounds completely
+        assert!(union.left <= 400 && union.top <= 300);
+        assert!(union.right >= 704 && union.bottom >= 503);
+        // Must cover far less than 15% of a 4K display (vs 100% full-screen BitBlt)
+        let dirty_px = ((union.right - union.left) as u64) * ((union.bottom - union.top) as u64);
+        let full_4k_px = 3840u64 * 2160u64;
+        assert!(
+            dirty_px * 10 < full_4k_px,
+            "expected dirty union ({dirty_px} px) to be <10% of 4K ({full_4k_px} px)"
+        );
     }
 
     #[test]
