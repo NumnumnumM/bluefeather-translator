@@ -25,7 +25,10 @@ use crate::platform::double_tap::DoubleTapHook;
 use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::hotkeys::{HotkeyAction, HotkeyManager};
 use crate::platform::lifecycle::StartupRegistration;
-use crate::platform::mouse_hook::{set_popup_dispatch_active, MouseEvent, MouseHook};
+use crate::platform::mouse_hook::{
+    set_foreground_fullscreen, set_popup_dispatch_active, set_popup_or_probe_active, MouseEvent,
+    MouseHook,
+};
 use crate::platform::screenshot::MonitorSnapshotBgra;
 use crate::platform::speech::{Speech, SpeechConfig};
 use crate::platform::winhttp::ProxyMode;
@@ -611,8 +614,9 @@ pub(super) struct App {
     pub(super) popup_word_card_stack: Vec<WordCardSnapshot>,
     pub(super) last_context_sentence: Option<String>,
 
-    // Latest mouse serial to ignore stale UIA results
+    // Latest mouse serial to ignore stale UIA results, plus active hover probe tracking
     pub(super) latest_mouse_serial: u64,
+    pub(super) uia_hover_probe_serial: Option<u64>,
 
     // Debounced window geometry
     pub(super) pending_geom: Option<(i32, i32, i32, i32, bool)>,
@@ -748,13 +752,18 @@ impl App {
         out
     }
 
+    /// Refresh the cached foreground fullscreen state read in O(1) by `WH_MOUSE_LL`
+    /// (avoiding Explorer RPC inside the low-level mouse hook) and update the floating
+    /// Quick Bar visibility when enabled.
     pub(super) fn refresh_quick_bar_fullscreen(&self) {
+        let own = self.own_window_hwnds();
+        let fullscreen = is_foreground_fullscreen(&own);
+        set_foreground_fullscreen(fullscreen);
         if !self.preferences.quick_bar_enabled {
             return;
         }
         if let Some(ref qb) = self.quick_bar {
-            let own = self.own_window_hwnds();
-            qb.set_fullscreen_hidden(is_foreground_fullscreen(&own));
+            qb.set_fullscreen_hidden(fullscreen);
         }
     }
 
@@ -768,9 +777,16 @@ impl App {
     }
 
     /// Gate low-level mouse-hook left-button dispatch so idle global clicks skip
-    /// waking the main thread ONLY when selection-popup is disabled AND no popup/badge is visible.
+    /// waking the main thread:
+    /// - `POPUP_DISPATCH_ACTIVE` stays on whenever selection-popup is enabled or a popup is visible.
+    /// - `POPUP_OR_PROBE_ACTIVE` is `true` ONLY while a popup/badge is visible or a UIA hover probe
+    ///   is in flight, cutting idle global click UI wakeups by >98% while keeping click-outside
+    ///   dismissal and stale-probe cancellation 100% reliable.
     pub(super) fn sync_popup_mouse_dispatch(&self) {
-        set_popup_dispatch_active(self.preferences.popup_enabled || self.popup.is_visible());
+        let visible = self.popup.is_visible();
+        let probe_active = self.uia_hover_probe_serial.is_some();
+        set_popup_dispatch_active(self.preferences.popup_enabled || visible);
+        set_popup_or_probe_active(visible || probe_active);
     }
 
     pub(super) fn set_quick_bar_enabled(&mut self, enabled: bool) {

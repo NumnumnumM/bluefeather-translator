@@ -73,8 +73,10 @@ unsafe extern "system" fn fg_event_proc(
     _time: u32,
 ) {
     FG_BRIDGE.with(|cell| {
-        if let Some(ref b) = *cell.borrow() {
-            b.send(AppEvent::ForegroundChanged(hwnd.0 as isize));
+        if let Ok(borrow) = cell.try_borrow() {
+            if let Some(ref b) = *borrow {
+                b.send(AppEvent::ForegroundChanged(hwnd.0 as isize));
+            }
         }
     });
 }
@@ -155,6 +157,8 @@ impl App {
         self.spotlight.hide();
         self.popup.close_all_pinned();
         self.popup.dismiss();
+        self.uia_hover_probe_serial = None;
+        self.sync_popup_mouse_dispatch();
         self.snip_pins.close_all();
         if let Some(qb) = self.quick_bar.take() {
             qb.destroy();
@@ -542,6 +546,7 @@ pub fn run(instance: SingleInstance, background: bool) -> Result<(), String> {
         popup_word_card_stack: Vec::new(),
         last_context_sentence: None,
         latest_mouse_serial: 0,
+        uia_hover_probe_serial: None,
         pending_geom: None,
         compare_review_open: false,
         exiting: false,

@@ -92,7 +92,7 @@ impl HistoryModel {
         self.vocab_count = self.store.vocab_srs_stats(now_unix_secs()).total;
         let q = get_win_text(self.ed_query);
         let kind = if self.kind_word_only { Some("word") } else { None };
-        match self.store.search(&q, self.fav_only, kind, 200) {
+        match self.store.search_summaries(&q, self.fav_only, kind, 200) {
             Ok(list) => {
                 self.records = list;
                 self.scroll_px = 0.0;
@@ -571,7 +571,8 @@ impl FluentDialogModel for HistoryModel {
             1 => {
                 if let Some(idx) = self.selected {
                     if let Some(r) = self.records.get(idx).cloned() {
-                        *self.out.borrow_mut() = Some(r);
+                        let full = self.store.get(r.id).ok().flatten().unwrap_or(r);
+                        *self.out.borrow_mut() = Some(full);
                         return true;
                     }
                 }
@@ -585,7 +586,8 @@ impl FluentDialogModel for HistoryModel {
         if id >= 300 {
             let idx = (id - 300) as usize;
             if let Some(r) = self.records.get(idx).cloned() {
-                *self.out.borrow_mut() = Some(r);
+                let full = self.store.get(r.id).ok().flatten().unwrap_or(r);
+                *self.out.borrow_mut() = Some(full);
                 return true;
             }
         }

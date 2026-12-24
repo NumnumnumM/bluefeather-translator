@@ -390,6 +390,7 @@ impl App {
                 self.set_speaking_role(SpeakingRole::None);
                 self.popup.dismiss();
             }
+            PopupAction::BadgeAutoDismissed => {}
             PopupAction::Cancel => {
                 self.cancel_popup_job();
                 self.popup.set_cancelled();
@@ -948,6 +949,7 @@ impl App {
         match ev {
             MouseEvent::Press { serial, x, y } => {
                 self.latest_mouse_serial = serial;
+                self.uia_hover_probe_serial = None;
                 self.uia.note_serial(serial);
                 // Gate `WindowFromPoint` behind visibility & fast rect checks so idle clicks
                 // never issue a synchronous cross-window hit-test Win32 syscall.
@@ -978,6 +980,7 @@ impl App {
                 drag_rect,
             } => {
                 self.latest_mouse_serial = serial;
+                self.uia_hover_probe_serial = None;
                 if !self.preferences.popup_enabled {
                     return;
                 }
@@ -997,6 +1000,8 @@ impl App {
                 let drag_ocr_allowed = self.preferences.drag_ocr_badge_enabled
                     && !is_fullscreen
                     && !is_drag_ocr_excluded_target(HWND(hwnd as _), POINT { x, y }, &app_name);
+                self.uia_hover_probe_serial = Some(serial);
+                self.sync_popup_mouse_dispatch();
                 self.uia.probe_hover(
                     serial,
                     hwnd,

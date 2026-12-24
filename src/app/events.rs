@@ -99,6 +99,9 @@ impl App {
                 ocr_rect,
                 from_clipboard,
             } => {
+                if self.uia_hover_probe_serial == Some(serial) {
+                    self.uia_hover_probe_serial = None;
+                }
                 if serial != self.latest_mouse_serial || !self.preferences.popup_enabled {
                     return;
                 }

@@ -105,6 +105,7 @@ pub enum PopupAction {
     Copy,
     CopySource,
     Close,
+    BadgeAutoDismissed,
     Cancel,
     EditSource,
     WordCard,

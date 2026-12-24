@@ -1484,6 +1484,7 @@ impl App {
         let on = self.preferences.popup_enabled;
         if !on {
             self.cancel_popup_job();
+            self.uia_hover_probe_serial = None;
             self.popup.dismiss();
         }
         self.sync_popup_mouse_dispatch();

@@ -432,6 +432,7 @@ pub(super) unsafe extern "system" fn popup_wnd_proc(
                     });
                     if should_dismiss {
                         dismiss_popup_rc(&rc);
+                        dispatch_popup_action(&rc, PopupAction::BadgeAutoDismissed);
                     }
                 }
                 return LRESULT(0);
