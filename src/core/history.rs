@@ -6,22 +6,26 @@ use crate::core::crypto::Sha256Hasher;
 use crate::core::glossary::Glossary;
 use crate::core::languages::{language_label, looks_like_wrong_target_language};
 use crate::core::rich_text::{ExportRichText, RichText, StyleSpan};
+use crate::core::sqlite_ffi::{
+    sqlite3, sqlite3_stmt, sqlite_api, SQLITE_DONE, SQLITE_NULL, SQLITE_OK, SQLITE_OPEN_CREATE,
+    SQLITE_OPEN_NOMUTEX, SQLITE_OPEN_READWRITE, SQLITE_ROW, SQLITE_TRANSIENT,
+};
 use crate::core::srs::{
     apply_sm2, is_mastered, ReviewGrade, SrsState, MASTERED_INTERVAL_DAYS, SECS_PER_DAY,
 };
 use crate::core::tm::{normalize_for_tm, split_sentences, TmMatch};
 use crate::core::word_card::{format_word_card_anki, parse_word_card};
 use serde::Serialize;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::core::w;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub const MAX_HISTORY: usize = 1000;
 pub const MAX_CACHE: usize = 500;
@@ -32,124 +36,52 @@ const MAX_TM_SEGMENT_CHARS: usize = 2000;
 const MAX_LOADED_TM_PARTITIONS: usize = 4;
 const CSR_DELTA_COMPACT_THRESHOLD: usize = 128;
 const CSR_TOMBSTONE_COMPACT_THRESHOLD: usize = 256;
+const MAX_PREPARED_CACHE_STMTS: usize = 48;
 const SCHEMA_VERSION: i64 = 2;
 
-const SQLITE_OK: c_int = 0;
-const SQLITE_ROW: c_int = 100;
-const SQLITE_DONE: c_int = 101;
-const SQLITE_NULL: c_int = 5;
-const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
-const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
-const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
-
-#[allow(non_camel_case_types)]
-type sqlite3 = c_void;
-#[allow(non_camel_case_types)]
-type sqlite3_stmt = c_void;
-type DestructorFn = extern "C" fn(*mut c_void);
-
-struct SqliteApi {
-    _module: HMODULE,
-    open_v2: unsafe extern "C" fn(*const c_char, *mut *mut sqlite3, c_int, *const c_char) -> c_int,
-    close_v2: unsafe extern "C" fn(*mut sqlite3) -> c_int,
-    exec: unsafe extern "C" fn(
-        *mut sqlite3,
-        *const c_char,
-        Option<extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
-        *mut c_void,
-        *mut *mut c_char,
-    ) -> c_int,
-    free: unsafe extern "C" fn(*mut c_void),
-    busy_timeout: unsafe extern "C" fn(*mut sqlite3, c_int) -> c_int,
-    prepare_v2: unsafe extern "C" fn(
-        *mut sqlite3,
-        *const c_char,
-        c_int,
-        *mut *mut sqlite3_stmt,
-        *mut *const c_char,
-    ) -> c_int,
-    step: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
-    reset: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
-    clear_bindings: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
-    finalize: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
-    bind_text: unsafe extern "C" fn(
-        *mut sqlite3_stmt,
-        c_int,
-        *const c_char,
-        c_int,
-        isize,
-    ) -> c_int,
-    bind_int64: unsafe extern "C" fn(*mut sqlite3_stmt, c_int, i64) -> c_int,
-    bind_double: unsafe extern "C" fn(*mut sqlite3_stmt, c_int, f64) -> c_int,
-    bind_null: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
-    column_int64: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> i64,
-    column_double: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> f64,
-    column_type: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
-    column_text: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> *const u8,
-    column_bytes: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
-    last_insert_rowid: unsafe extern "C" fn(*mut sqlite3) -> i64,
-    changes: unsafe extern "C" fn(*mut sqlite3) -> c_int,
-    _destructor_keep: Option<DestructorFn>,
+#[derive(Default)]
+struct PreparedCache {
+    idle: HashMap<Cow<'static, str>, *mut sqlite3_stmt>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
 }
 
-unsafe impl Send for SqliteApi {}
-unsafe impl Sync for SqliteApi {}
-
-static SQLITE: OnceLock<Result<SqliteApi, String>> = OnceLock::new();
-
-fn api() -> Result<&'static SqliteApi, String> {
-    SQLITE
-        .get_or_init(|| unsafe {
-            let module = LoadLibraryW(w!("winsqlite3.dll"))
-                .map_err(|_| "无法加载 Windows 内置 winsqlite3.dll。".to_string())?;
-            macro_rules! load {
-                ($name:literal) => {{
-                    let ptr = GetProcAddress(module, windows::core::PCSTR(concat!($name, "\0").as_ptr()))
-                        .ok_or_else(|| format!("winsqlite3.dll 缺少符号 {}", $name))?;
-                    #[allow(clippy::missing_transmute_annotations)]
-                    std::mem::transmute(ptr)
-                }};
+impl PreparedCache {
+    fn finalize_all(&mut self) {
+        if self.idle.is_empty() {
+            return;
+        }
+        if let Ok(a) = sqlite_api() {
+            for (_, raw) in self.idle.drain() {
+                if !raw.is_null() {
+                    unsafe {
+                        let _ = (a.finalize)(raw);
+                    }
+                }
             }
-            Ok(SqliteApi {
-                _module: module,
-                open_v2: load!("sqlite3_open_v2"),
-                close_v2: load!("sqlite3_close_v2"),
-                exec: load!("sqlite3_exec"),
-                free: load!("sqlite3_free"),
-                busy_timeout: load!("sqlite3_busy_timeout"),
-                prepare_v2: load!("sqlite3_prepare_v2"),
-                step: load!("sqlite3_step"),
-                reset: load!("sqlite3_reset"),
-                clear_bindings: load!("sqlite3_clear_bindings"),
-                finalize: load!("sqlite3_finalize"),
-                bind_text: load!("sqlite3_bind_text"),
-                bind_int64: load!("sqlite3_bind_int64"),
-                bind_double: load!("sqlite3_bind_double"),
-                bind_null: load!("sqlite3_bind_null"),
-                column_int64: load!("sqlite3_column_int64"),
-                column_double: load!("sqlite3_column_double"),
-                column_type: load!("sqlite3_column_type"),
-                column_text: load!("sqlite3_column_text"),
-                column_bytes: load!("sqlite3_column_bytes"),
-                last_insert_rowid: load!("sqlite3_last_insert_rowid"),
-                changes: load!("sqlite3_changes"),
-                _destructor_keep: None,
-            })
-        })
-        .as_ref()
-        .map_err(|e| e.clone())
+        } else {
+            self.idle.clear();
+        }
+    }
 }
 
 struct DbConn {
     raw: *mut sqlite3,
+    prepared: RefCell<PreparedCache>,
 }
 
+// SAFETY: `DbConn` is `!Sync` and exclusively guarded by `Mutex<DbConn>`, satisfying SQLite's
+// `SQLITE_OPEN_NOMUTEX` contract (serialized single-thread access at any instant).
 unsafe impl Send for DbConn {}
 
 impl Drop for DbConn {
     fn drop(&mut self) {
+        // Must finalize all cached `sqlite3_stmt` handles BEFORE closing `self.raw`!
+        self.prepared.get_mut().finalize_all();
         if !self.raw.is_null() {
-            if let Ok(a) = api() {
+            if let Ok(a) = sqlite_api() {
                 unsafe {
                     (a.close_v2)(self.raw);
                 }
@@ -166,7 +98,7 @@ struct Stmt {
 impl Drop for Stmt {
     fn drop(&mut self) {
         if !self.raw.is_null() {
-            if let Ok(a) = api() {
+            if let Ok(a) = sqlite_api() {
                 unsafe {
                     (a.finalize)(self.raw);
                 }
@@ -175,9 +107,52 @@ impl Drop for Stmt {
     }
 }
 
+struct CachedStmt<'a> {
+    conn: &'a DbConn,
+    key: Option<Cow<'static, str>>,
+    stmt: ManuallyDrop<Stmt>,
+}
+
+impl std::ops::Deref for CachedStmt<'_> {
+    type Target = Stmt;
+    #[inline]
+    fn deref(&self) -> &Stmt {
+        &self.stmt
+    }
+}
+
+impl Drop for CachedStmt<'_> {
+    fn drop(&mut self) {
+        let raw = self.stmt.raw;
+        if raw.is_null() {
+            return;
+        }
+        if let (Some(key), Ok(a)) = (self.key.take(), sqlite_api()) {
+            unsafe {
+                let rc1 = (a.reset)(raw);
+                let rc2 = (a.clear_bindings)(raw);
+                if rc1 == SQLITE_OK && rc2 == SQLITE_OK {
+                    let mut cache = self.conn.prepared.borrow_mut();
+                    if cache.idle.len() < MAX_PREPARED_CACHE_STMTS
+                        && !cache.idle.contains_key(key.as_ref())
+                    {
+                        cache.idle.insert(key, raw);
+                        return;
+                    }
+                }
+                let _ = (a.finalize)(raw);
+            }
+        } else if let Ok(a) = sqlite_api() {
+            unsafe {
+                let _ = (a.finalize)(raw);
+            }
+        }
+    }
+}
+
 impl DbConn {
     fn open(path: &Path) -> Result<Self, String> {
-        let a = api()?;
+        let a = sqlite_api()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|_| "无法创建翻译记录目录。".to_string())?;
         }
@@ -188,7 +163,7 @@ impl DbConn {
             (a.open_v2)(
                 path_c.as_ptr(),
                 &mut raw,
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX,
                 std::ptr::null(),
             )
         };
@@ -203,11 +178,14 @@ impl DbConn {
         unsafe {
             (a.busy_timeout)(raw, 2000);
         }
-        Ok(Self { raw })
+        Ok(Self {
+            raw,
+            prepared: RefCell::new(PreparedCache::default()),
+        })
     }
 
     fn exec(&self, sql: &str) -> Result<(), String> {
-        let a = api()?;
+        let a = sqlite_api()?;
         let sql_c = CString::new(sql).map_err(|_| "SQL 无效".to_string())?;
         let mut err_ptr: *mut c_char = std::ptr::null_mut();
         let rc = unsafe {
@@ -234,8 +212,8 @@ impl DbConn {
         Ok(())
     }
 
-    fn prepare(&self, sql: &str) -> Result<Stmt, String> {
-        let a = api()?;
+    fn prepare_raw(&self, sql: &str) -> Result<*mut sqlite3_stmt, String> {
+        let a = sqlite_api()?;
         let mut stmt: *mut sqlite3_stmt = std::ptr::null_mut();
         let rc = unsafe {
             (a.prepare_v2)(
@@ -247,17 +225,78 @@ impl DbConn {
             )
         };
         if rc != SQLITE_OK || stmt.is_null() {
+            if !stmt.is_null() {
+                unsafe {
+                    let _ = (a.finalize)(stmt);
+                }
+            }
             return Err("无法读写翻译记录，请检查应用数据目录。".into());
         }
-        Ok(Stmt { raw: stmt })
+        Ok(stmt)
+    }
+
+    fn prepare(&self, sql: &str) -> Result<Stmt, String> {
+        self.prepare_raw(sql).map(|raw| Stmt { raw })
+    }
+
+    fn prepare_cached(&self, sql: &'static str) -> Result<CachedStmt<'_>, String> {
+        let cached_ptr = self.prepared.borrow_mut().idle.remove(sql);
+        let raw = match cached_ptr {
+            Some(ptr) => {
+                #[cfg(test)]
+                {
+                    self.prepared.borrow_mut().hits += 1;
+                }
+                ptr
+            }
+            None => {
+                #[cfg(test)]
+                {
+                    self.prepared.borrow_mut().misses += 1;
+                }
+                self.prepare_raw(sql)?
+            }
+        };
+        Ok(CachedStmt {
+            conn: self,
+            key: Some(Cow::Borrowed(sql)),
+            stmt: ManuallyDrop::new(Stmt { raw }),
+        })
+    }
+
+    fn prepare_cached_dynamic(&self, sql: String) -> Result<CachedStmt<'_>, String> {
+        let cached_ptr = self.prepared.borrow_mut().idle.remove(sql.as_str());
+        let raw = match cached_ptr {
+            Some(ptr) => {
+                #[cfg(test)]
+                {
+                    self.prepared.borrow_mut().hits += 1;
+                }
+                ptr
+            }
+            None => {
+                #[cfg(test)]
+                {
+                    self.prepared.borrow_mut().misses += 1;
+                }
+                self.prepare_raw(&sql)?
+            }
+        };
+        Ok(CachedStmt {
+            conn: self,
+            key: Some(Cow::Owned(sql)),
+            stmt: ManuallyDrop::new(Stmt { raw }),
+        })
     }
 
     fn last_insert_rowid(&self) -> i64 {
-        api().map(|a| unsafe { (a.last_insert_rowid)(self.raw) }).unwrap_or(0)
+        sqlite_api()
+            .map(|a| unsafe { (a.last_insert_rowid)(self.raw) })
+            .unwrap_or(0)
     }
 
     fn changes(&self) -> i64 {
-        api()
+        sqlite_api()
             .map(|a| i64::from(unsafe { (a.changes)(self.raw) }))
             .unwrap_or(0)
     }
@@ -278,19 +317,35 @@ impl DbConn {
             }
         }
     }
+
+    #[cfg(test)]
+    fn prepared_cache_stats(&self) -> (usize, usize, usize) {
+        let c = self.prepared.borrow();
+        (c.hits, c.misses, c.idle.len())
+    }
+
+    #[cfg(test)]
+    fn close_strict_for_test(mut self) -> c_int {
+        self.prepared.get_mut().finalize_all();
+        let raw = std::mem::replace(&mut self.raw, std::ptr::null_mut());
+        if raw.is_null() {
+            return SQLITE_OK;
+        }
+        let a = sqlite_api().expect("winsqlite3.dll available");
+        unsafe { (a.close)(raw) }
+    }
 }
 
 impl Stmt {
     fn bind_text(&self, idx: c_int, val: &str) -> Result<(), String> {
-        let a = api()?;
-        // SQLITE_TRANSIENT = -1
+        let a = sqlite_api()?;
         let rc = unsafe {
             (a.bind_text)(
                 self.raw,
                 idx,
                 val.as_ptr() as *const c_char,
                 val.len() as c_int,
-                -1isize,
+                SQLITE_TRANSIENT,
             )
         };
         if rc != SQLITE_OK {
@@ -300,7 +355,7 @@ impl Stmt {
     }
 
     fn bind_i64(&self, idx: c_int, val: i64) -> Result<(), String> {
-        let a = api()?;
+        let a = sqlite_api()?;
         let rc = unsafe { (a.bind_int64)(self.raw, idx, val) };
         if rc != SQLITE_OK {
             return Err("SQLite bind_int64 failed".into());
@@ -309,7 +364,7 @@ impl Stmt {
     }
 
     fn bind_f64(&self, idx: c_int, val: f64) -> Result<(), String> {
-        let a = api()?;
+        let a = sqlite_api()?;
         let rc = unsafe { (a.bind_double)(self.raw, idx, val) };
         if rc != SQLITE_OK {
             return Err("SQLite bind_double failed".into());
@@ -318,7 +373,7 @@ impl Stmt {
     }
 
     fn bind_opt_i64(&self, idx: c_int, val: Option<i64>) -> Result<(), String> {
-        let a = api()?;
+        let a = sqlite_api()?;
         let rc = match val {
             Some(v) => unsafe { (a.bind_int64)(self.raw, idx, v) },
             None => unsafe { (a.bind_null)(self.raw, idx) },
@@ -330,7 +385,7 @@ impl Stmt {
     }
 
     fn step(&self) -> Result<bool, String> {
-        let a = api()?;
+        let a = sqlite_api()?;
         let rc = unsafe { (a.step)(self.raw) };
         match rc {
             SQLITE_ROW => Ok(true),
@@ -340,7 +395,7 @@ impl Stmt {
     }
 
     fn reset(&self) -> Result<(), String> {
-        let a = api()?;
+        let a = sqlite_api()?;
         let rc = unsafe { (a.reset)(self.raw) };
         let rc2 = unsafe { (a.clear_bindings)(self.raw) };
         if rc != SQLITE_OK || rc2 != SQLITE_OK {
@@ -350,17 +405,19 @@ impl Stmt {
     }
 
     fn col_i64(&self, idx: c_int) -> i64 {
-        api().map(|a| unsafe { (a.column_int64)(self.raw, idx) }).unwrap_or(0)
+        sqlite_api()
+            .map(|a| unsafe { (a.column_int64)(self.raw, idx) })
+            .unwrap_or(0)
     }
 
     fn col_f64(&self, idx: c_int) -> f64 {
-        api()
+        sqlite_api()
             .map(|a| unsafe { (a.column_double)(self.raw, idx) })
             .unwrap_or(0.0)
     }
 
     fn col_opt_i64(&self, idx: c_int) -> Option<i64> {
-        let a = api().ok()?;
+        let a = sqlite_api().ok()?;
         unsafe {
             if (a.column_type)(self.raw, idx) == SQLITE_NULL {
                 None
@@ -371,7 +428,7 @@ impl Stmt {
     }
 
     fn col_str(&self, idx: c_int) -> String {
-        let Ok(a) = api() else {
+        let Ok(a) = sqlite_api() else {
             return String::new();
         };
         unsafe {
@@ -839,7 +896,7 @@ fn upsert_vocab_card_in_conn(
     };
     let card_payload = input.card_payload;
 
-    let stmt = conn.prepare(
+    let stmt = conn.prepare_cached(
         "INSERT INTO vocab_cards (
             term, normalized_term, source_lang, target_lang,
             phonetic, definition, card_payload, source_translation_id,
@@ -867,8 +924,9 @@ fn upsert_vocab_card_in_conn(
     stmt.bind_i64(9, now_unix)?;
     stmt.bind_i64(10, now_unix)?;
     stmt.step()?;
+    drop(stmt);
 
-    let sel = conn.prepare(
+    let sel = conn.prepare_cached(
         "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
                 definition, card_payload, source_translation_id,
                 ease_factor, interval_days, repetitions, lapses,
@@ -1759,7 +1817,13 @@ impl HistoryStore {
             .map(PathBuf::from)
             .unwrap_or_else(|| app_data_dir().join("translations.sqlite3"));
         let conn = DbConn::open(&path)?;
-        conn.exec("PRAGMA synchronous = NORMAL;")?;
+        // Read-only per-connection RAM optimizations (0 database writes on warm open).
+        conn.exec(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;",
+        )?;
+        let _ = conn.exec("PRAGMA mmap_size = 67108864;");
         let journal_mode = {
             let stmt = conn.prepare("PRAGMA journal_mode;")?;
             if stmt.step()? {
@@ -1947,7 +2011,7 @@ impl HistoryStore {
             return cur;
         }
         let count = conn
-            .prepare("SELECT COUNT(*) FROM translation_memory")
+            .prepare_cached("SELECT COUNT(*) FROM translation_memory")
             .ok()
             .and_then(|stmt| {
                 if stmt.step().unwrap_or(false) {
@@ -1967,7 +2031,7 @@ impl HistoryStore {
             return cur;
         }
         let count = conn
-            .prepare("SELECT COUNT(*) FROM cache")
+            .prepare_cached("SELECT COUNT(*) FROM cache")
             .ok()
             .and_then(|stmt| {
                 if stmt.step().unwrap_or(false) {
@@ -1995,7 +2059,7 @@ impl HistoryStore {
         kind: &str,
         seg_json: &str,
     ) -> Result<Option<i64>, String> {
-        let ins = conn.prepare(
+        let ins = conn.prepare_cached(
             "INSERT INTO history (created_at, source, source_spans, result, result_spans, target, model_label, kind, segments)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )?;
@@ -2009,11 +2073,12 @@ impl HistoryStore {
         ins.bind_text(8, kind)?;
         ins.bind_text(9, seg_json)?;
         ins.step()?;
+        drop(ins);
         let id = conn.last_insert_rowid();
 
         // Never evict favourite rows or vocabulary cards (`word` / `word_card`), and
         // trim non-favourite, non-vocab history rows in a single indexed pass (`idx_history_trim`).
-        let trim = conn.prepare(
+        let trim = conn.prepare_cached(
             "DELETE FROM history WHERE id IN (
                 SELECT id FROM history
                 WHERE favourite = 0 AND kind NOT IN ('word', 'word_card')
@@ -2023,10 +2088,12 @@ impl HistoryStore {
         )?;
         trim.bind_i64(1, self.inner.max_history as i64)?;
         trim.step()?;
+        drop(trim);
 
-        let check = conn.prepare("SELECT 1 FROM history WHERE id = ?")?;
+        let check = conn.prepare_cached("SELECT 1 FROM history WHERE id = ?")?;
         check.bind_i64(1, id)?;
         let retained = check.step()?;
+        drop(check);
 
         // Automatically sync new word / word_card records into the dedicated SM-2 `vocab_cards` table.
         if retained && matches!(kind, "word" | "word_card") {
@@ -2061,7 +2128,7 @@ impl HistoryStore {
         cur_cache_count: i64,
     ) -> Result<(Vec<String>, i64), String> {
         if !pending_touches.is_empty() {
-            let upd_touch = conn.prepare("UPDATE cache SET accessed = ? WHERE key = ?")?;
+            let upd_touch = conn.prepare_cached("UPDATE cache SET accessed = ? WHERE key = ?")?;
             for (tk, ts) in pending_touches {
                 upd_touch.bind_i64(1, *ts)?;
                 upd_touch.bind_text(2, tk)?;
@@ -2071,7 +2138,7 @@ impl HistoryStore {
         }
 
         let ts = self.next_cache_timestamp();
-        let ins = conn.prepare(
+        let ins = conn.prepare_cached(
             "INSERT OR IGNORE INTO cache (key, result, result_spans, accessed, segments)
              VALUES (?, ?, ?, ?, ?)",
         )?;
@@ -2081,10 +2148,11 @@ impl HistoryStore {
         ins.bind_i64(4, ts)?;
         ins.bind_text(5, seg_json)?;
         ins.step()?;
+        drop(ins);
         let inserted = if conn.changes() > 0 {
             1i64
         } else {
-            let upd = conn.prepare(
+            let upd = conn.prepare_cached(
                 "UPDATE cache
                  SET result = ?, result_spans = ?, accessed = ?, segments = ?
                  WHERE key = ?",
@@ -2103,7 +2171,7 @@ impl HistoryStore {
         if next_count > max_cache {
             let excess = next_count - max_cache;
             let mut evicted = Vec::with_capacity(excess.max(0) as usize);
-            let sel = conn.prepare("SELECT key FROM cache ORDER BY accessed ASC LIMIT ?")?;
+            let sel = conn.prepare_cached("SELECT key FROM cache ORDER BY accessed ASC LIMIT ?")?;
             sel.bind_i64(1, excess)?;
             while sel.step()? {
                 evicted.push(sel.col_str(0));
@@ -2112,7 +2180,7 @@ impl HistoryStore {
 
             let mut deleted = 0i64;
             if !evicted.is_empty() {
-                let del = conn.prepare("DELETE FROM cache WHERE key = ?")?;
+                let del = conn.prepare_cached("DELETE FROM cache WHERE key = ?")?;
                 for ev_key in &evicted {
                     del.bind_text(1, ev_key)?;
                     del.step()?;
@@ -2135,12 +2203,12 @@ impl HistoryStore {
         cur_tm_count: i64,
         track_sync_diff: bool,
     ) -> Result<(usize, i64, TmSyncDiff), String> {
-        let ins = conn.prepare(
+        let ins = conn.prepare_cached(
             "INSERT OR IGNORE INTO translation_memory (
                 normalized_source, source_text, target_lang, target_text, tone, hit_count, updated_at
              ) VALUES (?, ?, ?, ?, ?, 1, ?)",
         )?;
-        let mut upd_opt: Option<Stmt> = None;
+        let mut upd_opt: Option<CachedStmt<'_>> = None;
         let mut inserted_new = 0i64;
         let mut upserted = if track_sync_diff {
             Vec::with_capacity(valid_pairs.len())
@@ -2174,7 +2242,7 @@ impl HistoryStore {
                 }
             } else {
                 if upd_opt.is_none() {
-                    upd_opt = Some(conn.prepare(
+                    upd_opt = Some(conn.prepare_cached(
                         "UPDATE translation_memory
                          SET source_text = ?,
                              target_text = ?,
@@ -2212,7 +2280,7 @@ impl HistoryStore {
         let final_count = if next_count > max_tm {
             let excess = next_count - max_tm;
             if track_sync_diff {
-                let sel = conn.prepare(
+                let sel = conn.prepare_cached(
                     "SELECT id, target_lang, tone FROM translation_memory
                      ORDER BY updated_at ASC, id ASC
                      LIMIT ?",
@@ -2224,7 +2292,7 @@ impl HistoryStore {
                 drop(sel);
                 let mut deleted = 0i64;
                 if !pruned.is_empty() {
-                    let del = conn.prepare("DELETE FROM translation_memory WHERE id = ?")?;
+                    let del = conn.prepare_cached("DELETE FROM translation_memory WHERE id = ?")?;
                     for (pid, _, _) in &pruned {
                         del.bind_i64(1, *pid)?;
                         del.step()?;
@@ -2234,7 +2302,7 @@ impl HistoryStore {
                 }
                 (next_count - deleted).max(0)
             } else {
-                let trim = conn.prepare(
+                let trim = conn.prepare_cached(
                     "DELETE FROM translation_memory WHERE id IN (
                         SELECT id FROM translation_memory
                         ORDER BY updated_at ASC, id ASC
@@ -2525,7 +2593,7 @@ impl HistoryStore {
         };
 
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare(&sql)?;
+        let stmt = conn.prepare_cached_dynamic(sql)?;
         let mut idx = 1;
         if !kind_str.is_empty() {
             stmt.bind_text(idx, kind_str)?;
@@ -2574,7 +2642,7 @@ impl HistoryStore {
 
     pub fn get(&self, id: i64) -> Result<Option<HistoryRecord>, String> {
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare(
+        let stmt = conn.prepare_cached(
             "SELECT id, created_at, source, source_spans, result, result_spans, target, model_label, kind, favourite, segments
              FROM history WHERE id = ?",
         )?;
@@ -2590,7 +2658,7 @@ impl HistoryStore {
     /// (reads 1 integer instead of deserializing `source`/`result`/`segments`).
     pub fn is_favourite(&self, id: i64) -> Result<bool, String> {
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare("SELECT favourite FROM history WHERE id = ?")?;
+        let stmt = conn.prepare_cached("SELECT favourite FROM history WHERE id = ?")?;
         stmt.bind_i64(1, id)?;
         if stmt.step()? {
             Ok(stmt.col_i64(0) != 0)
@@ -2601,14 +2669,14 @@ impl HistoryStore {
 
     pub fn set_favourite(&self, id: i64, enabled: bool) -> Result<(), String> {
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare("UPDATE history SET favourite = ? WHERE id = ?")?;
+        let stmt = conn.prepare_cached("UPDATE history SET favourite = ? WHERE id = ?")?;
         stmt.bind_i64(1, if enabled { 1 } else { 0 })?;
         stmt.bind_i64(2, id)?;
         stmt.step()?;
         drop(stmt);
 
         if enabled {
-            let sel = conn.prepare(
+            let sel = conn.prepare_cached(
                 "SELECT source, result, target FROM history
                  WHERE id = ?
                    AND LENGTH(TRIM(source)) > 0
@@ -2627,7 +2695,7 @@ impl HistoryStore {
                 if !norm.is_empty() {
                     let (phonetic, definition) = extract_vocab_fields(term, &res);
                     let tgt_lang = if tgt.trim().is_empty() { "zh" } else { tgt.trim() };
-                    let ins = conn.prepare(
+                    let ins = conn.prepare_cached(
                         "INSERT OR IGNORE INTO vocab_cards (
                             term, normalized_term, source_lang, target_lang,
                             phonetic, definition, card_payload, source_translation_id,
@@ -2653,7 +2721,7 @@ impl HistoryStore {
 
     pub fn delete(&self, id: i64) -> Result<(), String> {
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare("DELETE FROM history WHERE id = ?")?;
+        let stmt = conn.prepare_cached("DELETE FROM history WHERE id = ?")?;
         stmt.bind_i64(1, id)?;
         stmt.step()?;
         Ok(())
@@ -2676,7 +2744,7 @@ impl HistoryStore {
             return Ok(None);
         }
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare(
+        let stmt = conn.prepare_cached(
             "SELECT id, result, favourite
              FROM history
              WHERE kind IN ('word', 'word_card')
@@ -2706,7 +2774,8 @@ impl HistoryStore {
         }
         let spans = result.spans_to_json();
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare("UPDATE history SET result = ?, result_spans = ? WHERE id = ?")?;
+        let stmt =
+            conn.prepare_cached("UPDATE history SET result = ?, result_spans = ? WHERE id = ?")?;
         stmt.bind_text(1, &result.text)?;
         stmt.bind_text(2, &spans)?;
         stmt.bind_i64(3, id)?;
@@ -2714,14 +2783,15 @@ impl HistoryStore {
         drop(stmt);
 
         // Keep any linked `vocab_cards` row updated with deep-analysis payload.
-        let sel = conn.prepare("SELECT term FROM vocab_cards WHERE source_translation_id = ?")?;
+        let sel =
+            conn.prepare_cached("SELECT term FROM vocab_cards WHERE source_translation_id = ?")?;
         sel.bind_i64(1, id)?;
         if sel.step()? {
             let term = sel.col_str(0);
             drop(sel);
             let (phonetic, definition) = extract_vocab_fields(&term, &result.text);
             let now = now_unix_secs();
-            let upd = conn.prepare(
+            let upd = conn.prepare_cached(
                 "UPDATE vocab_cards
                  SET phonetic = CASE WHEN ? != '' THEN ? ELSE phonetic END,
                      definition = ?,
@@ -2755,7 +2825,8 @@ impl HistoryStore {
         }
 
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare("SELECT result, result_spans, segments FROM cache WHERE key = ?")?;
+        let stmt = conn
+            .prepare_cached("SELECT result, result_spans, segments FROM cache WHERE key = ?")?;
         stmt.bind_text(1, key)?;
         if !stmt.step()? {
             return Ok(None);
@@ -2778,7 +2849,7 @@ impl HistoryStore {
                 Ok(Some((rich, segs)))
             }
             Err(_) => {
-                let del = conn.prepare("DELETE FROM cache WHERE key = ?")?;
+                let del = conn.prepare_cached("DELETE FROM cache WHERE key = ?")?;
                 del.bind_text(1, key)?;
                 if del.step().is_ok() {
                     let deleted = conn.changes();
@@ -2877,7 +2948,7 @@ impl HistoryStore {
     /// Fetch a single SM-2 vocabulary card by its primary key.
     pub fn get_vocab_card(&self, card_id: i64) -> Result<Option<SrsVocabCard>, String> {
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare(
+        let stmt = conn.prepare_cached(
             "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
                     definition, card_payload, source_translation_id,
                     ease_factor, interval_days, repetitions, lapses,
@@ -2941,7 +3012,7 @@ impl HistoryStore {
              LIMIT ?"
         );
 
-        let stmt = conn.prepare(&sql)?;
+        let stmt = conn.prepare_cached_dynamic(sql)?;
         let mut idx = 1;
         if filter == VocabFilter::Due {
             stmt.bind_i64(idx, now_unix)?;
@@ -2965,7 +3036,7 @@ impl HistoryStore {
     /// Return aggregate SM-2 deck counters (`total`, `due_now`, `learning`, `mastered`) at `now_unix`.
     pub fn vocab_srs_stats(&self, now_unix: i64) -> VocabSrsStats {
         let conn = self.inner.conn.lock().unwrap();
-        let Ok(stmt) = conn.prepare(
+        let Ok(stmt) = conn.prepare_cached(
             "SELECT COUNT(*),
                     COALESCE(SUM(CASE WHEN due_at <= ? THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN mastered = 0 THEN 1 ELSE 0 END), 0),
@@ -3000,7 +3071,7 @@ impl HistoryStore {
     ) -> Result<SrsVocabCard, String> {
         let conn = self.inner.conn.lock().unwrap();
         conn.in_transaction(|| {
-            let sel = conn.prepare(
+            let sel = conn.prepare_cached(
                 "SELECT id, term, normalized_term, source_lang, target_lang, phonetic,
                         definition, card_payload, source_translation_id,
                         ease_factor, interval_days, repetitions, lapses,
@@ -3019,7 +3090,7 @@ impl HistoryStore {
             let next_srs = apply_sm2(&card.srs, grade, now_unix);
             let next_mastered = is_mastered(&next_srs);
 
-            let upd = conn.prepare(
+            let upd = conn.prepare_cached(
                 "UPDATE vocab_cards
                  SET ease_factor = ?,
                      interval_days = ?,
@@ -3044,7 +3115,7 @@ impl HistoryStore {
             drop(upd);
 
             if let Some(tx_id) = card.source_translation_id {
-                let sync = conn.prepare("UPDATE history SET mastered = ? WHERE id = ?")?;
+                let sync = conn.prepare_cached("UPDATE history SET mastered = ? WHERE id = ?")?;
                 sync.bind_i64(1, if next_mastered { 1 } else { 0 })?;
                 sync.bind_i64(2, tx_id)?;
                 sync.step()?;
@@ -3060,7 +3131,7 @@ impl HistoryStore {
     /// Delete a vocabulary card from `vocab_cards` by id.
     pub fn delete_vocab_card(&self, card_id: i64) -> Result<(), String> {
         let conn = self.inner.conn.lock().unwrap();
-        let stmt = conn.prepare("DELETE FROM vocab_cards WHERE id = ?")?;
+        let stmt = conn.prepare_cached("DELETE FROM vocab_cards WHERE id = ?")?;
         stmt.bind_i64(1, card_id)?;
         stmt.step()?;
         Ok(())
@@ -3159,7 +3230,7 @@ impl HistoryStore {
         let conn = self.inner.conn.lock().unwrap();
         let epoch = self.inner.tm_mutation_epoch.load(Ordering::Acquire);
         let mut rows = Vec::new();
-        if let Ok(stmt) = conn.prepare(
+        if let Ok(stmt) = conn.prepare_cached(
             "SELECT id, normalized_source, source_text, target_text, hit_count, updated_at
              FROM translation_memory
              WHERE target_lang = ? AND tone = ?
@@ -4419,5 +4490,127 @@ mod tests {
 
         drop(store);
         let _ = fs::remove_dir_all(db_path.parent().unwrap());
+    }
+
+    #[test]
+    fn nomutex_memory_pragmas_prepared_cache_reuse_and_strict_drop_finalize() {
+        let db_path = unique_temp_db("prepared-cache-nomutex.sqlite3");
+        let dir = db_path.parent().unwrap().to_path_buf();
+
+        // 1. Verify memory PRAGMAs (`temp_store=MEMORY(2)`, `cache_size=-8000`, `mmap_size`)
+        //    AND PreparedCache statement reuse across repeated hot reads/writes.
+        {
+            let store = HistoryStore::open(Some(&db_path)).unwrap();
+            {
+                let conn = store.inner.conn.lock().unwrap();
+                let ts = conn.prepare("PRAGMA temp_store;").unwrap();
+                assert!(ts.step().unwrap());
+                assert_eq!(ts.col_i64(0), 2, "PRAGMA temp_store must be MEMORY (2)");
+
+                let cs = conn.prepare("PRAGMA cache_size;").unwrap();
+                assert!(cs.step().unwrap());
+                assert_eq!(cs.col_i64(0), -8000, "PRAGMA cache_size must be -8000 KiB");
+
+                let mm = conn.prepare("PRAGMA mmap_size;").unwrap();
+                assert!(mm.step().unwrap());
+                assert!(mm.col_i64(0) >= 0);
+            }
+
+            let mut ids = Vec::new();
+            for i in 0..6 {
+                let outcome = store
+                    .commit_translation_result(&TranslationCommit {
+                        cache_key: Some(&format!("pc-key-{i}")),
+                        record_tm: true,
+                        save_history: true,
+                        source: &RichText::plain(format!("Prepared sentence {i}.")),
+                        result: &RichText::plain(format!("预编译句子 {i}。")),
+                        segments: &[],
+                        target: "zh",
+                        tone: "standard",
+                        model_label: "Cloud",
+                        kind: if i == 0 { "word_card" } else { "translation" },
+                    })
+                    .unwrap();
+                let rid = outcome.record_id.unwrap();
+                ids.push(rid);
+                assert!(!store.is_favourite(rid).unwrap());
+                assert_eq!(
+                    store.get(rid).unwrap().unwrap().result.text,
+                    format!("预编译句子 {i}。")
+                );
+            }
+            store.set_favourite(ids[1], true).unwrap();
+            assert!(store.is_favourite(ids[1]).unwrap());
+            let _ = store.search_summaries("", false, None, 20).unwrap();
+            let _ = store.search_summaries("", false, None, 20).unwrap();
+            let _ = store.search_summaries("预编译", false, None, 20).unwrap();
+            let _ = store.search_summaries("预编译", false, None, 20).unwrap();
+            let _ = store.vocab_srs_stats(now_unix_secs());
+            let _ = store.vocab_srs_stats(now_unix_secs());
+            let _ = store
+                .list_srs_vocab_cards(VocabFilter::All, "", now_unix_secs(), 20)
+                .unwrap();
+            let _ = store
+                .list_srs_vocab_cards(VocabFilter::All, "", now_unix_secs(), 20)
+                .unwrap();
+
+            let (hits, misses, idle_len) = store.inner.conn.lock().unwrap().prepared_cache_stats();
+            assert!(
+                hits >= 20,
+                "expected substantial PreparedCache hits across repeated hot calls, got hits={hits}, misses={misses}"
+            );
+            assert!(
+                (6..=MAX_PREPARED_CACHE_STMTS).contains(&idle_len),
+                "expected active idle statement cache, got idle_len={idle_len}"
+            );
+        }
+
+        // 2. Warm reopen (`user_version == 2`) with memory PRAGMAs must execute ZERO DB writes!
+        let verifier = DbConn::open(&db_path).unwrap();
+        let dv_before = {
+            let s = verifier.prepare("PRAGMA data_version;").unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0)
+        };
+        let warm = HistoryStore::open(Some(&db_path)).unwrap();
+        let dv_after = {
+            let s = verifier.prepare("PRAGMA data_version;").unwrap();
+            assert!(s.step().unwrap());
+            s.col_i64(0)
+        };
+        assert_eq!(dv_before, dv_after, "warm open with memory PRAGMAs must execute 0 DB writes");
+        // Cold cache hit via cached statement also performs 0 DB writes and clears bindings cleanly
+        assert_eq!(
+            warm.cache_get_full("pc-key-2").unwrap().unwrap().0.text,
+            "预编译句子 2。"
+        );
+        assert!(warm.cache_get_full("nonexistent-pc-key").unwrap().is_none());
+        drop(warm);
+        drop(verifier);
+
+        // 3. Mechanical proof that `PreparedCache::finalize_all` finalizes 100% of cached
+        //    `sqlite3_stmt` handles BEFORE closing `sqlite3*`: `sqlite3_close` (strict non-v2)
+        //    returns `SQLITE_BUSY` if even ONE statement remains unfinalized!
+        {
+            let strict_conn = DbConn::open(&db_path).unwrap();
+            for i in 0..4 {
+                let st = strict_conn
+                    .prepare_cached("SELECT id, result FROM history WHERE id = ?")
+                    .unwrap();
+                st.bind_i64(1, (i + 1) as i64).unwrap();
+                let _ = st.step().unwrap();
+            }
+            let (hits, misses, idle_len) = strict_conn.prepared_cache_stats();
+            assert_eq!((hits, misses, idle_len), (3, 1, 1));
+            assert_eq!(
+                strict_conn.close_strict_for_test(),
+                SQLITE_OK,
+                "sqlite3_close must return SQLITE_OK after PreparedCache::finalize_all"
+            );
+        }
+
+        // Windows directory removal succeeds cleanly (zero leaked file/mmap handles)
+        fs::remove_dir_all(&dir).expect("cleanly closed SQLite DB directory must be removable on Windows");
     }
 }

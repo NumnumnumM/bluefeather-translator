@@ -5,12 +5,19 @@ use crate::core::crypto::Sha256Hasher;
 use crate::platform::lifecycle::rename_with_retry;
 use crate::platform::winhttp::{HttpClient, HttpError, ParsedUrl, ProxyMode};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(60);
+const DOWNLOAD_IO_BUF_BYTES: usize = 256 * 1024;
+const FILE_HASH_BUF_BYTES: usize = 256 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static SHA256_FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CatalogModel {
@@ -624,7 +631,12 @@ fn download_model_resumable_inner(
         return Err("模型下载断点重试失败，请稍后重试。".into());
     };
 
-    let mut file = if start_offset > 0 {
+    let effective_sha = expected_sha256.or(header_lfs_sha256.as_deref());
+    // When downloading from byte 0, compute CNG SHA-256 in-flight as chunks stream to `.part`
+    // so multi-GB models finish verification in 0.00s with zero post-download disk re-read.
+    let mut stream_hasher = (start_offset == 0 && effective_sha.is_some()).then(Sha256Hasher::new);
+
+    let raw_file = if start_offset > 0 {
         let mut f = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -642,23 +654,28 @@ fn download_model_resumable_inner(
             .open(&part_path)
             .map_err(|e| format!("无法创建下载临时文件：{e}"))?
     };
+    let mut writer = BufWriter::with_capacity(DOWNLOAD_IO_BUF_BYTES, raw_file);
 
     let mut downloaded = start_offset;
     let mut last_emit_time = Instant::now();
     let mut last_emit_bytes = downloaded;
     on_progress(downloaded, total_bytes);
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; DOWNLOAD_IO_BUF_BYTES];
     stream.with_cancel_watcher(Some(cancel), |stream| -> Result<(), String> {
         loop {
             if cancel.load(Ordering::Relaxed) {
-                let _ = file.flush();
+                let _ = writer.flush();
                 return Err("已取消下载（已保留断点，下次可续传）。".into());
             }
             match stream.read(&mut buf) {
                 Ok(0) => return Ok(()),
                 Ok(n) => {
-                    file.write_all(&buf[..n])
+                    writer
+                        .write_all(&buf[..n])
                         .map_err(|e| format!("写入模型文件失败（磁盘空间不足？）：{e}"))?;
+                    if let Some(ref mut hasher) = stream_hasher {
+                        hasher.update(&buf[..n]);
+                    }
                     downloaded = downloaded.saturating_add(n as u64);
                     if last_emit_time.elapsed() >= PROGRESS_THROTTLE {
                         on_progress(downloaded, total_bytes.max(downloaded));
@@ -667,11 +684,11 @@ fn download_model_resumable_inner(
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                    let _ = file.flush();
+                    let _ = writer.flush();
                     return Err("已取消下载（已保留断点，下次可续传）。".into());
                 }
                 Err(e) => {
-                    let _ = file.flush();
+                    let _ = writer.flush();
                     return Err(format!("下载中断（已保留断点）：{e}"));
                 }
             }
@@ -680,6 +697,12 @@ fn download_model_resumable_inner(
     if downloaded != last_emit_bytes {
         on_progress(downloaded, total_bytes.max(downloaded));
     }
+    writer
+        .flush()
+        .map_err(|e| format!("写入模型文件失败（磁盘空间不足？）：{e}"))?;
+    let file = writer
+        .into_inner()
+        .map_err(|e| format!("写入模型文件失败（磁盘空间不足？）：{}", e.error()))?;
     file.sync_all()
         .map_err(|e| format!("同步模型文件到磁盘失败：{e}"))?;
     drop(file);
@@ -709,9 +732,11 @@ fn download_model_resumable_inner(
 
     // 2. Verify pinned SHA-256, dynamic LFS header SHA-256 (X-Linked-Etag / 64-hex ETag),
     // and deep GGUF v2/v3 header BEFORE replacing any existing valid model.
-    let effective_sha = expected_sha256.or(header_lfs_sha256.as_deref());
     if let Some(expected) = effective_sha {
-        let actual = sha256_file(&part_path)?;
+        let actual = match stream_hasher.take() {
+            Some(hasher) => hasher.finalize_hex(),
+            None => sha256_file(&part_path)?,
+        };
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(&part_path);
             *known_total = None;
@@ -747,9 +772,12 @@ fn download_model_resumable_inner(
 }
 
 pub fn sha256_file(path: &Path) -> Result<String, String> {
+    #[cfg(test)]
+    SHA256_FILE_CALLS.with(|c| c.set(c.get() + 1));
+
     let mut file = fs::File::open(path).map_err(|e| format!("校验打开失败：{e}"))?;
     let mut hasher = Sha256Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; FILE_HASH_BUF_BYTES];
     loop {
         let n = file.read(&mut buf).map_err(|e| format!("校验读取失败：{e}"))?;
         if n == 0 {
@@ -1475,6 +1503,116 @@ mod tests {
         assert!(err.contains("SHA-256"), "got: {err}");
         assert_eq!(fs::read(&existing).unwrap(), payload);
         assert!(!dir.join("hy.gguf.part").exists());
+
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_download_computes_streaming_cng_sha256_with_zero_disk_reread_and_resume_uses_cng_file_hash() {
+        use crate::core::crypto::sha256_hex;
+
+        let mut payload = make_valid_gguf(3, 64, 16, &[]);
+        payload.extend((0..(512 * 1024 + 333)).map(|i| ((i * 31 + 11) & 0xFF) as u8));
+        let expected_sha = sha256_hex(&payload);
+        let payload_srv = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(conn.try_clone().unwrap());
+                let mut req_line = String::new();
+                let _ = reader.read_line(&mut req_line);
+                let mut range_start: Option<usize> = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.trim().split_once(':') {
+                        if k.eq_ignore_ascii_case("range") {
+                            range_start = v
+                                .trim()
+                                .strip_prefix("bytes=")
+                                .and_then(|r| r.split('-').next())
+                                .and_then(|s| s.parse().ok());
+                        }
+                    }
+                }
+                if let Some(start) = range_start.filter(|&s| s > 0 && s < payload_srv.len()) {
+                    let slice = &payload_srv[start..];
+                    let hdr = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        start,
+                        payload_srv.len() - 1,
+                        payload_srv.len(),
+                        slice.len()
+                    );
+                    let _ = conn.write_all(hdr.as_bytes());
+                    let _ = conn.write_all(slice);
+                } else {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    let _ = conn.write_all(hdr.as_bytes());
+                    let _ = conn.write_all(&payload_srv);
+                }
+                let _ = conn.flush();
+            }
+        });
+
+        let dir = tmp_dir("streaming-cng-sha");
+        let cancel = AtomicBool::new(false);
+
+        // 1. Fresh download (start_offset == 0): streaming SHA-256 verifies digest with ZERO sha256_file disk re-reads!
+        let calls_before_fresh = SHA256_FILE_CALLS.with(|c| c.get());
+        let fresh_out = download_model_resumable_with_proxy(
+            &format!("http://127.0.0.1:{port}/fresh.gguf"),
+            "fresh.gguf",
+            &dir,
+            Some(&expected_sha),
+            ProxyMode::Direct,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("fresh streaming SHA-256 download must succeed");
+        let calls_after_fresh = SHA256_FILE_CALLS.with(|c| c.get());
+        assert_eq!(
+            calls_after_fresh, calls_before_fresh,
+            "fresh download (start_offset == 0) must verify SHA-256 in-flight without re-reading disk"
+        );
+        assert_eq!(fs::read(&fresh_out).unwrap(), payload);
+
+        // 2. Resumed download (start_offset > 0): verifies full .part via CNG 256 KB sha256_file
+        fs::write(dir.join("resumed.gguf.part"), &payload[..128 * 1024]).unwrap();
+        let calls_before_resume = SHA256_FILE_CALLS.with(|c| c.get());
+        let resumed_out = download_model_resumable_with_proxy(
+            &format!("http://127.0.0.1:{port}/resumed.gguf"),
+            "resumed.gguf",
+            &dir,
+            Some(&expected_sha),
+            ProxyMode::Direct,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .expect("resumed download must verify via CNG sha256_file");
+        let calls_after_resume = SHA256_FILE_CALLS.with(|c| c.get());
+        assert_eq!(
+            calls_after_resume,
+            calls_before_resume + 1,
+            "resumed download (start_offset > 0) must execute full CNG sha256_file check once"
+        );
+        assert_eq!(fs::read(&resumed_out).unwrap(), payload);
+        assert!(is_valid_installed_file(&resumed_out, Some(&expected_sha)));
+        assert!(!is_valid_installed_file(
+            &resumed_out,
+            Some("0000000000000000000000000000000000000000000000000000000000000000")
+        ));
 
         let _ = srv.join();
         let _ = fs::remove_dir_all(&dir);

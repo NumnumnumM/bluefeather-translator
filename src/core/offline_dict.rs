@@ -15,17 +15,18 @@
 
 use crate::core::config::app_data_dir;
 use crate::core::preview_html::decompress_embedded_blob;
+use crate::core::sqlite_ffi::{
+    sqlite3, sqlite3_api_opt, sqlite3_stmt, SqliteApi, SQLITE_OK, SQLITE_OPEN_NOMUTEX,
+    SQLITE_OPEN_READONLY, SQLITE_ROW, SQLITE_TRANSIENT,
+};
 use crate::core::word_card::{normalize_pos, parse_word_card, WordCardData, WordSense};
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_int, CString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
-use windows::core::w;
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 const CORE_DICT_BLOB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/offline_core_en_zh.dict.bin"));
@@ -34,10 +35,6 @@ const MAX_USER_TSV_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_CACHED_TSV_FILES: usize = 16;
 const MAX_CACHED_SQLITE_FILES: usize = 8;
 const MAX_BINARY_NOCASE_FALLBACK_ROWS: usize = 50_000;
-const SQLITE_OK: c_int = 0;
-const SQLITE_ROW: c_int = 100;
-const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
-const SQLITE_OPEN_FULLMUTEX: c_int = 0x0001_0000;
 
 /// Single dictionary lookup result from either user extension dictionaries or the embedded core lexicon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,74 +634,10 @@ pub fn lemmatize_candidates(raw: &str) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Read-only `winsqlite3.dll` Loader for User Extension Dictionaries (ECDICT)
+// Read-only `winsqlite3.dll` Reader for User Extension Dictionaries (ECDICT)
 // ---------------------------------------------------------------------------
 
-#[allow(non_camel_case_types)]
-type sqlite3 = c_void;
-#[allow(non_camel_case_types)]
-type sqlite3_stmt = c_void;
-
-struct DictSqliteApi {
-    _module: HMODULE,
-    open_v2: unsafe extern "C" fn(*const c_char, *mut *mut sqlite3, c_int, *const c_char) -> c_int,
-    close_v2: unsafe extern "C" fn(*mut sqlite3) -> c_int,
-    prepare_v2: unsafe extern "C" fn(
-        *mut sqlite3,
-        *const c_char,
-        c_int,
-        *mut *mut sqlite3_stmt,
-        *mut *const c_char,
-    ) -> c_int,
-    step: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
-    reset: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
-    clear_bindings: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
-    finalize: unsafe extern "C" fn(*mut sqlite3_stmt) -> c_int,
-    bind_text:
-        unsafe extern "C" fn(*mut sqlite3_stmt, c_int, *const c_char, c_int, isize) -> c_int,
-    column_int64: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> i64,
-    column_text: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> *const u8,
-    column_bytes: unsafe extern "C" fn(*mut sqlite3_stmt, c_int) -> c_int,
-}
-
-unsafe impl Send for DictSqliteApi {}
-unsafe impl Sync for DictSqliteApi {}
-
-static DICT_SQLITE: OnceLock<Option<DictSqliteApi>> = OnceLock::new();
-
-fn dict_sqlite_api() -> Option<&'static DictSqliteApi> {
-    DICT_SQLITE
-        .get_or_init(|| unsafe {
-            let module = LoadLibraryW(w!("winsqlite3.dll")).ok()?;
-            macro_rules! load {
-                ($name:literal) => {{
-                    let ptr = GetProcAddress(
-                        module,
-                        windows::core::PCSTR(concat!($name, "\0").as_ptr()),
-                    )?;
-                    #[allow(clippy::missing_transmute_annotations)]
-                    std::mem::transmute(ptr)
-                }};
-            }
-            Some(DictSqliteApi {
-                _module: module,
-                open_v2: load!("sqlite3_open_v2"),
-                close_v2: load!("sqlite3_close_v2"),
-                prepare_v2: load!("sqlite3_prepare_v2"),
-                step: load!("sqlite3_step"),
-                reset: load!("sqlite3_reset"),
-                clear_bindings: load!("sqlite3_clear_bindings"),
-                finalize: load!("sqlite3_finalize"),
-                bind_text: load!("sqlite3_bind_text"),
-                column_int64: load!("sqlite3_column_int64"),
-                column_text: load!("sqlite3_column_text"),
-                column_bytes: load!("sqlite3_column_bytes"),
-            })
-        })
-        .as_ref()
-}
-
-fn read_stmt_col(api: &DictSqliteApi, stmt: *mut sqlite3_stmt, idx: c_int) -> String {
+fn read_stmt_col(api: &SqliteApi, stmt: *mut sqlite3_stmt, idx: c_int) -> String {
     unsafe {
         let ptr = (api.column_text)(stmt, idx);
         if ptr.is_null() {
@@ -743,13 +676,13 @@ struct CachedSqliteDict {
     plans: Vec<CachedTablePlan>,
 }
 
-// SAFETY: `sqlite3_open_v2` is opened with `SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX`,
+// SAFETY: `sqlite3_open_v2` is opened with `SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX`,
 // and every access to `CachedSqliteDict` and its prepared statements is serialized by `Mutex<CachedSqliteDict>`.
 unsafe impl Send for CachedSqliteDict {}
 
 impl Drop for CachedSqliteDict {
     fn drop(&mut self) {
-        if let Some(api) = dict_sqlite_api() {
+        if let Some(api) = sqlite3_api_opt() {
             unsafe {
                 for plan in &mut self.plans {
                     if !plan.primary_stmt.is_null() {
@@ -770,7 +703,7 @@ impl Drop for CachedSqliteDict {
     }
 }
 
-fn prepare_raw_stmt(api: &DictSqliteApi, db: *mut sqlite3, sql: &str) -> Option<*mut sqlite3_stmt> {
+fn prepare_raw_stmt(api: &SqliteApi, db: *mut sqlite3, sql: &str) -> Option<*mut sqlite3_stmt> {
     let mut stmt: *mut sqlite3_stmt = std::ptr::null_mut();
     let rc = unsafe {
         (api.prepare_v2)(
@@ -832,7 +765,7 @@ fn binary_case_variants(cleaned_raw: &str, idx: usize, lower_cand: &str) -> [Str
 }
 
 fn inspect_sqlite_table_plan(
-    api: &DictSqliteApi,
+    api: &SqliteApi,
     db: *mut sqlite3,
     table: &str,
     tag_col: &str,
@@ -988,7 +921,7 @@ fn sqlite_dict_cache() -> &'static Mutex<HashMap<PathBuf, Arc<Mutex<CachedSqlite
 }
 
 fn open_sqlite_dict_cached(path: &Path) -> Option<Arc<Mutex<CachedSqliteDict>>> {
-    let api = dict_sqlite_api()?;
+    let api = sqlite3_api_opt()?;
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(_) => {
@@ -1025,7 +958,7 @@ fn open_sqlite_dict_cached(path: &Path) -> Option<Arc<Mutex<CachedSqliteDict>>> 
         (api.open_v2)(
             path_c.as_ptr(),
             &mut db,
-            SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX,
+            SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
             std::ptr::null(),
         )
     };
@@ -1080,7 +1013,7 @@ fn open_sqlite_dict_cached(path: &Path) -> Option<Arc<Mutex<CachedSqliteDict>>> 
 }
 
 fn step_and_extract_entry(
-    api: &DictSqliteApi,
+    api: &SqliteApi,
     stmt: *mut sqlite3_stmt,
     candidates: &[String],
     cand_idx: usize,
@@ -1114,9 +1047,15 @@ fn step_and_extract_entry(
     res
 }
 
-fn bind_stmt_str(api: &DictSqliteApi, stmt: *mut sqlite3_stmt, param_idx: c_int, s: &str) -> bool {
+fn bind_stmt_str(api: &SqliteApi, stmt: *mut sqlite3_stmt, param_idx: c_int, s: &str) -> bool {
     unsafe {
-        (api.bind_text)(stmt, param_idx, s.as_ptr().cast(), s.len() as c_int, -1) == SQLITE_OK
+        (api.bind_text)(
+            stmt,
+            param_idx,
+            s.as_ptr().cast(),
+            s.len() as c_int,
+            SQLITE_TRANSIENT,
+        ) == SQLITE_OK
     }
 }
 
@@ -1125,7 +1064,7 @@ fn lookup_sqlite_file(
     cleaned_raw: &str,
     candidates: &[String],
 ) -> Option<OfflineDictEntry> {
-    let api = dict_sqlite_api()?;
+    let api = sqlite3_api_opt()?;
     let dict_arc = open_sqlite_dict_cached(db_path)?;
     let dict = dict_arc.lock().ok()?;
 
@@ -1796,36 +1735,17 @@ mod tests {
         assert!(tsv_hit.from_user_dict);
         assert!(tsv_hit.senses[0].contains("类星体"));
 
-        // 2. User ECDICT-compatible SQLite database via winsqlite3.dll
+        // 2. User ECDICT-compatible SQLite database via shared sqlite_ffi
         let db_path = dir.join("stardict.db");
         {
             let store = crate::core::history::HistoryStore::open(Some(&db_path)).unwrap();
             drop(store);
-            // Populate ECDICT `stardict` table directly using winsqlite3.dll
-            let api = dict_sqlite_api().expect("winsqlite3.dll available");
-            let cpath = CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
-            let mut db: *mut sqlite3 = std::ptr::null_mut();
-            let rc = unsafe { (api.open_v2)(cpath.as_ptr(), &mut db, 0x0000_0002 | 0x0000_0004, std::ptr::null()) };
-            assert_eq!(rc, SQLITE_OK);
-            let exec_fn: unsafe extern "C" fn(
-                *mut sqlite3,
-                *const c_char,
-                Option<extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
-                *mut c_void,
-                *mut *mut c_char,
-            ) -> c_int = unsafe {
-                let p = GetProcAddress(api._module, windows::core::PCSTR(c"sqlite3_exec".as_ptr().cast())).unwrap();
-                std::mem::transmute(p)
-            };
-            let sql = CString::new(
+            exec_test_sqlite(
+                &db_path,
                 "CREATE TABLE stardict (word TEXT PRIMARY KEY, phonetic TEXT, translation TEXT, tag TEXT);\
                  INSERT INTO stardict (word, phonetic, translation, tag) VALUES \
                  ('serendipity', 'ˌserənˈdɪpəti', 'n. 意外发现珍奇事物的运气；机缘巧合', 'ielts gre');",
-            )
-            .unwrap();
-            let erc = unsafe { exec_fn(db, sql.as_ptr(), None, std::ptr::null_mut(), std::ptr::null_mut()) };
-            assert_eq!(erc, SQLITE_OK);
-            unsafe { (api.close_v2)(db) };
+            );
         }
 
         let db_hit = lookup_in_dir("Serendipity", Some(&dir)).expect("ECDICT SQLite lookup");
@@ -2032,7 +1952,7 @@ mod tests {
     }
 
     fn exec_test_sqlite(db_path: &Path, sql: &str) {
-        let api = dict_sqlite_api().expect("winsqlite3.dll available");
+        let api = sqlite3_api_opt().expect("winsqlite3.dll available");
         let cpath = CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
         let mut db: *mut sqlite3 = std::ptr::null_mut();
         let rc = unsafe {
@@ -2044,23 +1964,9 @@ mod tests {
             )
         };
         assert_eq!(rc, SQLITE_OK);
-        let exec_fn: unsafe extern "C" fn(
-            *mut sqlite3,
-            *const c_char,
-            Option<extern "C" fn(*mut c_void, c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
-            *mut c_void,
-            *mut *mut c_char,
-        ) -> c_int = unsafe {
-            let p = GetProcAddress(
-                api._module,
-                windows::core::PCSTR(c"sqlite3_exec".as_ptr().cast()),
-            )
-            .unwrap();
-            std::mem::transmute(p)
-        };
         let csql = CString::new(sql).unwrap();
         let erc = unsafe {
-            exec_fn(
+            (api.exec)(
                 db,
                 csql.as_ptr(),
                 None,
@@ -2075,7 +1981,7 @@ mod tests {
     }
 
     fn explain_dict_plan(db_path: &Path, sql: &str) -> String {
-        let api = dict_sqlite_api().unwrap();
+        let api = sqlite3_api_opt().unwrap();
         let cpath = CString::new(db_path.to_string_lossy().as_bytes()).unwrap();
         let mut db: *mut sqlite3 = std::ptr::null_mut();
         assert_eq!(

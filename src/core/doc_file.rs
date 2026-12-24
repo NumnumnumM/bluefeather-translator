@@ -647,72 +647,8 @@ fn extract_xml_attr(tag_slice: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-/// Find non-overlapping leaf `<tag_name ...>...</tag_name>` spans in `xml`.
-/// Returns `(elem_start, open_tag_end_excl, close_tag_start, elem_end_excl)`.
-fn find_leaf_xml_elements(xml: &str, tag_name: &str, case_insensitive: bool) -> Vec<(usize, usize, usize, usize)> {
-    let bytes = xml.as_bytes();
-    let tag_b = tag_name.as_bytes();
-    let mut stack: Vec<(usize, usize, bool)> = Vec::new(); // (start, open_end, has_child_same_tag)
-    let mut leaves: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut i = 0usize;
-
-    let name_matches = |slice: &[u8]| -> bool {
-        if case_insensitive {
-            slice.eq_ignore_ascii_case(tag_b)
-        } else {
-            slice == tag_b
-        }
-    };
-
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        // Skip XML comments and CDATA cleanly
-        if xml[i..].starts_with("<!--") {
-            i = xml[i + 4..].find("-->").map_or(bytes.len(), |r| i + 4 + r + 3);
-            continue;
-        }
-        if xml[i..].starts_with("<![CDATA[") {
-            i = xml[i + 9..].find("]]>").map_or(bytes.len(), |r| i + 9 + r + 3);
-            continue;
-        }
-        let Some(gt) = find_tag_end(xml, i + 1) else {
-            break;
-        };
-        let is_close = bytes.get(i + 1) == Some(&b'/');
-        let name_start = if is_close { i + 2 } else { i + 1 };
-        let name_end = name_start + tag_b.len();
-        if name_end <= gt
-            && name_matches(&bytes[name_start..name_end])
-            && is_xml_tag_boundary(bytes.get(name_end).copied())
-        {
-            if is_close {
-                if let Some((start, open_end, has_nested)) = stack.pop() {
-                    if !has_nested {
-                        leaves.push((start, open_end, i, gt + 1));
-                    }
-                }
-            } else {
-                let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
-                if !self_closing {
-                    if let Some(parent) = stack.last_mut() {
-                        parent.2 = true;
-                    }
-                    stack.push((i, gt + 1, false));
-                }
-            }
-        }
-        i = gt + 1;
-    }
-
-    leaves.sort_by_key(|t| t.0);
-    leaves
-}
-
 // ---------------------------------------------------------------------------
-// DOCX (`.docx` OOXML) Paragraph Extractor & Structure-Preserving Rewriter
+// DOCX (`.docx` OOXML) Single-Pass Linear State-Machine Extractor & Rewriter
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -733,234 +669,57 @@ struct DocxParagraphSpan {
     plain_text: Option<String>,
 }
 
-/// Find top-level balanced `<tag_name ...>...</tag_name>` spans in `xml` (non-overlapping).
-/// Returns `(elem_start, open_tag_end_excl, close_tag_start, elem_end_excl)`.
-fn find_top_level_xml_elements(xml: &str, tag_name: &str) -> Vec<(usize, usize, usize, usize)> {
-    let bytes = xml.as_bytes();
-    let tag_b = tag_name.as_bytes();
-    let mut out: Vec<(usize, usize, usize, usize)> = Vec::new();
-    let mut depth = 0usize;
-    let mut outer_start = 0usize;
-    let mut outer_open_end = 0usize;
-    let mut i = 0usize;
+const DOCX_PRESERVED_SPECS: &[(&str, bool, bool)] = &[
+    // (tag_name, wrap_in_run, may_contain_nested_paragraphs)
+    ("mc:AlternateContent", true, true),
+    ("w:drawing", true, true),
+    ("w:pict", true, true),
+    ("w:txbxContent", false, true),
+    ("m:oMathPara", false, false),
+    ("m:oMath", false, false),
+];
 
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if xml[i..].starts_with("<!--") {
-            i = xml[i + 4..].find("-->").map_or(bytes.len(), |r| i + 4 + r + 3);
-            continue;
-        }
-        if xml[i..].starts_with("<![CDATA[") {
-            i = xml[i + 9..].find("]]>").map_or(bytes.len(), |r| i + 9 + r + 3);
-            continue;
-        }
-        let Some(gt) = find_tag_end(xml, i + 1) else {
-            break;
-        };
-        let is_close = bytes.get(i + 1) == Some(&b'/');
-        let name_start = if is_close { i + 2 } else { i + 1 };
-        let name_end = name_start + tag_b.len();
-        if name_end <= gt
-            && &bytes[name_start..name_end] == tag_b
-            && is_xml_tag_boundary(bytes.get(name_end).copied())
-        {
-            if is_close {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 0 {
-                        out.push((outer_start, outer_open_end, i, gt + 1));
-                    }
-                }
-            } else {
-                let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
-                if !self_closing {
-                    if depth == 0 {
-                        outer_start = i;
-                        outer_open_end = gt + 1;
-                    }
-                    depth += 1;
-                }
-            }
-        }
-        i = gt + 1;
-    }
-    out
+struct DocxParaFrame {
+    base_offset: usize,
+    abs_elem_start: usize,
+    p_depth: usize,
+    ppr_open: Option<(usize, usize)>,
+    ppr_range: Option<(usize, usize)>,
+    rpr_open: Option<(usize, usize)>,
+    rpr_range: Option<(usize, usize)>,
+    plain_buf: String,
+    preserved_blocks: Vec<DocxPreservedBlock>,
 }
 
-/// Find the byte end (exclusive) of a balanced element whose opening tag ends at `open_gt`
-/// (with tag name `tag_name`).
-fn find_balanced_element_end(xml: &str, open_gt: usize, tag_name: &str) -> Option<usize> {
-    let bytes = xml.as_bytes();
-    let tag_b = tag_name.as_bytes();
-    let mut depth = 1usize;
-    let mut i = open_gt + 1;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
+impl DocxParaFrame {
+    fn new(base_offset: usize, abs_elem_start: usize) -> Self {
+        Self {
+            base_offset,
+            abs_elem_start,
+            p_depth: 1,
+            ppr_open: None,
+            ppr_range: None,
+            rpr_open: None,
+            rpr_range: None,
+            plain_buf: String::new(),
+            preserved_blocks: Vec::new(),
         }
-        if xml[i..].starts_with("<!--") {
-            i = xml[i + 4..].find("-->").map_or(bytes.len(), |r| i + 4 + r + 3);
-            continue;
-        }
-        if xml[i..].starts_with("<![CDATA[") {
-            i = xml[i + 9..].find("]]>").map_or(bytes.len(), |r| i + 9 + r + 3);
-            continue;
-        }
-        let gt = find_tag_end(xml, i + 1)?;
-        let is_close = bytes.get(i + 1) == Some(&b'/');
-        let name_start = if is_close { i + 2 } else { i + 1 };
-        let name_end = name_start + tag_b.len();
-        if name_end <= gt
-            && &bytes[name_start..name_end] == tag_b
-            && is_xml_tag_boundary(bytes.get(name_end).copied())
-        {
-            if is_close {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(gt + 1);
-                }
-            } else {
-                let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
-                if !self_closing {
-                    depth += 1;
-                }
-            }
-        }
-        i = gt + 1;
     }
-    None
 }
 
-fn find_first_xml_block(xml: &str, tag_name: &str) -> Option<String> {
-    let spans = find_leaf_xml_elements(xml, tag_name, false);
-    spans.first().map(|&(s, _, _, e)| xml[s..e].to_string())
+struct DocxPreservedFrame {
+    tag_name: &'static str,
+    depth: usize,
+    abs_start: usize,
+    parent_base: usize,
+    wrap_in_run: bool,
+    recurse_p: bool,
+    child_paragraphs: Vec<DocxParagraphSpan>,
 }
 
-fn extract_docx_paragraph_text(inner_xml: &str) -> String {
-    let bytes = inner_xml.as_bytes();
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        let Some(gt) = find_tag_end(inner_xml, i + 1) else {
-            break;
-        };
-        let tag = &inner_xml[i..=gt];
-        if tag.starts_with("<w:t") && is_xml_tag_boundary(tag.as_bytes().get(4).copied()) {
-            let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
-            if !self_closing {
-                if let Some(close_rel) = inner_xml[gt + 1..].find("</w:t>") {
-                    let raw_t = &inner_xml[gt + 1..gt + 1 + close_rel];
-                    out.push_str(&unescape_xml_text(raw_t));
-                    i = gt + 1 + close_rel + "</w:t>".len();
-                    continue;
-                }
-            }
-        } else if tag.starts_with("<w:tab") && is_xml_tag_boundary(tag.as_bytes().get(6).copied()) {
-            out.push('\t');
-        } else if tag.starts_with("<w:br") && is_xml_tag_boundary(tag.as_bytes().get(5).copied()) {
-            out.push('\n');
-        }
-        i = gt + 1;
-    }
-    out
-}
-
-/// Extract top-level non-text OOXML blocks inside `xml[range_start..range_end]` in document order:
-/// - `<mc:AlternateContent>`, `<w:drawing>`, `<w:pict>` (run-wrapped; may contain nested
-///   `<w:txbxContent><w:p>...</w:p></w:txbxContent>` paragraphs, recursively extracted!)
-/// - `<w:txbxContent>` (direct container if not already wrapped in drawing/pict)
-/// - `<m:oMathPara>` and standalone `<m:oMath>` (Word native OMML math equations, kept as direct
-///   `<w:p>` children without double-extracting `<m:oMath>` inside `<m:oMathPara>`).
-fn extract_preserved_docx_blocks(
-    xml: &str,
-    range_start: usize,
-    range_end: usize,
-) -> Vec<DocxPreservedBlock> {
-    const SPECS: &[(&str, bool, bool)] = &[
-        // (tag_name, wrap_in_run, may_contain_nested_paragraphs)
-        ("mc:AlternateContent", true, true),
-        ("w:drawing", true, true),
-        ("w:pict", true, true),
-        ("w:txbxContent", false, true),
-        ("m:oMathPara", false, false),
-        ("m:oMath", false, false),
-    ];
-
-    let bytes = xml.as_bytes();
-    let mut blocks = Vec::new();
-    let mut i = range_start;
-    while i < range_end {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        if xml[i..range_end].starts_with("<!--") {
-            i = xml[i + 4..range_end]
-                .find("-->")
-                .map_or(range_end, |r| i + 4 + r + 3);
-            continue;
-        }
-        if xml[i..range_end].starts_with("<![CDATA[") {
-            i = xml[i + 9..range_end]
-                .find("]]>")
-                .map_or(range_end, |r| i + 9 + r + 3);
-            continue;
-        }
-        let Some(gt) = find_tag_end(xml, i + 1) else {
-            break;
-        };
-        if gt >= range_end {
-            break;
-        }
-        let is_close = bytes.get(i + 1) == Some(&b'/');
-        if !is_close {
-            let mut matched: Option<(&str, bool, bool)> = None;
-            for &(tag_name, wrap_in_run, recurse_p) in SPECS {
-                let name_start = i + 1;
-                let name_end = name_start + tag_name.len();
-                if name_end <= gt
-                    && &bytes[name_start..name_end] == tag_name.as_bytes()
-                    && is_xml_tag_boundary(bytes.get(name_end).copied())
-                {
-                    matched = Some((tag_name, wrap_in_run, recurse_p));
-                    break;
-                }
-            }
-            if let Some((tag_name, wrap_in_run, recurse_p)) = matched {
-                let self_closing = gt > i + 1 && bytes[gt - 1] == b'/';
-                let elem_end = if self_closing {
-                    Some(gt + 1)
-                } else {
-                    find_balanced_element_end(&xml[..range_end], gt, tag_name)
-                };
-                if let Some(end) = elem_end {
-                    let child_paragraphs = if recurse_p && !self_closing {
-                        extract_docx_paragraphs(&xml[i..end])
-                    } else {
-                        Vec::new()
-                    };
-                    blocks.push(DocxPreservedBlock {
-                        start: i,
-                        end,
-                        wrap_in_run,
-                        child_paragraphs,
-                    });
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        i = gt + 1;
-    }
-    blocks
+enum DocxScanFrame {
+    Para(DocxParaFrame),
+    Preserved(DocxPreservedFrame),
 }
 
 fn build_docx_run_xml(rpr_xml: &str, text: &str) -> String {
@@ -979,44 +738,188 @@ fn build_docx_run_xml(rpr_xml: &str, text: &str) -> String {
     out
 }
 
+/// Single-pass stack-driven OOXML paragraph extractor (collapsing 5 prior passes into 1 linear scan):
+/// extracts `<w:p>` spans, first `<w:pPr>`, first `<w:rPr>`, `<w:t>`/`<w:tab/>`/`<w:br/>` text,
+/// native OMML math (`<m:oMathPara>`, standalone `<m:oMath>`), drawings/shapes, and recursively
+/// nested `<w:txbxContent>` `<w:p>` paragraphs in a single forward pass with zero `direct_inner`
+/// intermediate XML copies.
 fn extract_docx_paragraphs(xml: &str) -> Vec<DocxParagraphSpan> {
-    let mut out = Vec::new();
-    for (elem_start, open_end, close_start, elem_end) in find_top_level_xml_elements(xml, "w:p") {
-        let preserved_blocks = extract_preserved_docx_blocks(xml, open_end, close_start);
-        // Build outer paragraph inner XML with preserved subtrees (drawings/textboxes/equations)
-        // excluded so outer prose and run properties never mix with embedded textbox or OMML text.
-        let mut direct_inner = String::with_capacity(close_start - open_end);
-        let mut cur = open_end;
-        for pb in &preserved_blocks {
-            if pb.start > cur {
-                direct_inner.push_str(&xml[cur..pb.start]);
-            }
-            cur = pb.end;
-        }
-        if cur < close_start {
-            direct_inner.push_str(&xml[cur..close_start]);
-        }
+    let bytes = xml.as_bytes();
+    let mut root_out = Vec::new();
+    let mut frames: Vec<DocxScanFrame> = Vec::new();
+    let mut i = 0usize;
 
-        let plain_raw = extract_docx_paragraph_text(&direct_inner);
-        let plain_text = (!plain_raw.trim().is_empty()).then_some(plain_raw);
-        let has_nested_translatable = preserved_blocks
-            .iter()
-            .any(|pb| !pb.child_paragraphs.is_empty());
-        if plain_text.is_none() && !has_nested_translatable {
-            continue;
+    while let Some(rel_lt) = xml[i..].find('<') {
+        i += rel_lt;
+        if bytes.get(i + 1) == Some(&b'!') {
+            if xml[i..].starts_with("<!--") {
+                i = xml[i + 4..]
+                    .find("-->")
+                    .map_or(bytes.len(), |r| i + 4 + r + 3);
+                continue;
+            }
+            if xml[i..].starts_with("<![CDATA[") {
+                i = xml[i + 9..]
+                    .find("]]>")
+                    .map_or(bytes.len(), |r| i + 9 + r + 3);
+                continue;
+            }
         }
-        let ppr_xml = find_first_xml_block(&direct_inner, "w:pPr").unwrap_or_default();
-        let first_rpr_xml = find_first_xml_block(&direct_inner, "w:rPr").unwrap_or_default();
-        out.push(DocxParagraphSpan {
-            elem_start,
-            elem_end,
-            ppr_xml,
-            first_rpr_xml,
-            preserved_blocks,
-            plain_text,
-        });
+        let Some(gt) = find_tag_end(xml, i + 1) else {
+            break;
+        };
+        let is_close = bytes.get(i + 1) == Some(&b'/');
+        let name_start = if is_close { i + 2 } else { i + 1 };
+        let mut name_end = name_start;
+        while name_end < gt && !is_xml_tag_boundary(Some(bytes[name_end])) {
+            name_end += 1;
+        }
+        let raw_name = &bytes[name_start..name_end];
+        let self_closing = !is_close && gt > i + 1 && bytes[gt - 1] == b'/';
+
+        match frames.last_mut() {
+            None => {
+                if !is_close && !self_closing && raw_name == b"w:p" {
+                    frames.push(DocxScanFrame::Para(DocxParaFrame::new(0, i)));
+                }
+            }
+            Some(DocxScanFrame::Preserved(pf)) => {
+                if raw_name == pf.tag_name.as_bytes() {
+                    if is_close {
+                        pf.depth -= 1;
+                        if pf.depth == 0 {
+                            if let Some(DocxScanFrame::Preserved(done_pf)) = frames.pop() {
+                                let block = DocxPreservedBlock {
+                                    start: done_pf.abs_start - done_pf.parent_base,
+                                    end: (gt + 1) - done_pf.parent_base,
+                                    wrap_in_run: done_pf.wrap_in_run,
+                                    child_paragraphs: done_pf.child_paragraphs,
+                                };
+                                if let Some(DocxScanFrame::Para(parent_p)) = frames.last_mut() {
+                                    parent_p.preserved_blocks.push(block);
+                                }
+                            }
+                        }
+                    } else if !self_closing {
+                        pf.depth += 1;
+                    }
+                } else if pf.recurse_p && !is_close && !self_closing && raw_name == b"w:p" {
+                    let base = pf.abs_start;
+                    frames.push(DocxScanFrame::Para(DocxParaFrame::new(base, i)));
+                }
+            }
+            Some(DocxScanFrame::Para(para)) => {
+                if raw_name == b"w:p" {
+                    if is_close {
+                        para.p_depth -= 1;
+                        if para.p_depth == 0 {
+                            if let Some(DocxScanFrame::Para(done_p)) = frames.pop() {
+                                let plain_text = (!done_p.plain_buf.trim().is_empty())
+                                    .then_some(done_p.plain_buf);
+                                let has_nested_translatable = done_p
+                                    .preserved_blocks
+                                    .iter()
+                                    .any(|pb| !pb.child_paragraphs.is_empty());
+                                if plain_text.is_some() || has_nested_translatable {
+                                    let ppr_xml = done_p
+                                        .ppr_range
+                                        .map(|(s, e)| xml[s..e].to_string())
+                                        .unwrap_or_default();
+                                    let first_rpr_xml = done_p
+                                        .rpr_range
+                                        .map(|(s, e)| xml[s..e].to_string())
+                                        .unwrap_or_default();
+                                    let span = DocxParagraphSpan {
+                                        elem_start: done_p.abs_elem_start - done_p.base_offset,
+                                        elem_end: (gt + 1) - done_p.base_offset,
+                                        ppr_xml,
+                                        first_rpr_xml,
+                                        preserved_blocks: done_p.preserved_blocks,
+                                        plain_text,
+                                    };
+                                    match frames.last_mut() {
+                                        Some(DocxScanFrame::Preserved(parent_pf)) => {
+                                            parent_pf.child_paragraphs.push(span);
+                                        }
+                                        _ => root_out.push(span),
+                                    }
+                                }
+                            }
+                        }
+                    } else if !self_closing {
+                        para.p_depth += 1;
+                    }
+                } else if !is_close {
+                    if let Some(&(spec_tag, wrap_in_run, recurse_p)) = DOCX_PRESERVED_SPECS
+                        .iter()
+                        .find(|&&(t, _, _)| raw_name == t.as_bytes())
+                    {
+                        if self_closing {
+                            para.preserved_blocks.push(DocxPreservedBlock {
+                                start: i - para.base_offset,
+                                end: (gt + 1) - para.base_offset,
+                                wrap_in_run,
+                                child_paragraphs: Vec::new(),
+                            });
+                        } else {
+                            let parent_base = para.base_offset;
+                            frames.push(DocxScanFrame::Preserved(DocxPreservedFrame {
+                                tag_name: spec_tag,
+                                depth: 1,
+                                abs_start: i,
+                                parent_base,
+                                wrap_in_run,
+                                recurse_p,
+                                child_paragraphs: Vec::new(),
+                            }));
+                        }
+                    } else if raw_name == b"w:pPr" && !self_closing {
+                        if let Some((_, ref mut d)) = para.ppr_open {
+                            *d += 1;
+                        } else if para.ppr_range.is_none() {
+                            para.ppr_open = Some((i, 1));
+                        }
+                    } else if raw_name == b"w:rPr" && !self_closing {
+                        if let Some((_, ref mut d)) = para.rpr_open {
+                            *d += 1;
+                        } else if para.rpr_range.is_none() {
+                            para.rpr_open = Some((i, 1));
+                        }
+                    } else if raw_name == b"w:t" && !self_closing {
+                        if let Some(close_rel) = xml[gt + 1..].find("</w:t>") {
+                            let raw_t = &xml[gt + 1..gt + 1 + close_rel];
+                            para.plain_buf.push_str(&unescape_xml_text(raw_t));
+                            i = gt + 1 + close_rel + "</w:t>".len();
+                            continue;
+                        }
+                    } else if raw_name == b"w:tab" && para.ppr_open.is_none() {
+                        para.plain_buf.push('\t');
+                    } else if raw_name == b"w:br" {
+                        para.plain_buf.push('\n');
+                    }
+                } else if raw_name == b"w:pPr" {
+                    if let Some((s, ref mut d)) = para.ppr_open {
+                        *d -= 1;
+                        if *d == 0 {
+                            para.ppr_range = Some((s, gt + 1));
+                            para.ppr_open = None;
+                        }
+                    }
+                } else if raw_name == b"w:rPr" {
+                    if let Some((s, ref mut d)) = para.rpr_open {
+                        *d -= 1;
+                        if *d == 0 {
+                            para.rpr_range = Some((s, gt + 1));
+                            para.rpr_open = None;
+                        }
+                    }
+                }
+            }
+        }
+        i = gt + 1;
     }
-    out
+
+    root_out
 }
 
 fn collect_docx_texts(spans: &[DocxParagraphSpan], out: &mut Vec<String>) {
@@ -1126,7 +1029,7 @@ fn rewrite_docx_xml(
 }
 
 // ---------------------------------------------------------------------------
-// EPUB (`.epub` OCF + OPF + XHTML) Extractor & Structure-Preserving Rewriter
+// EPUB (`.epub` OCF + OPF + XHTML) Single-Pass Extractor & Rewriter
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -1139,151 +1042,154 @@ struct EpubBlockSpan {
     plain_text: String,
 }
 
-const EPUB_TRANSLATABLE_TAGS: &[&str] = &[
-    "p",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "li",
-    "blockquote",
-    "td",
-    "th",
-    "figcaption",
-];
-
-fn contains_nested_block_tag(inner: &str) -> bool {
-    let lower = inner.to_ascii_lowercase();
-    for tag in [
-        "<p",
-        "<div",
-        "<table",
-        "<ul",
-        "<ol",
-        "<blockquote",
-        "<h1",
-        "<h2",
-        "<h3",
-        "<h4",
-        "<h5",
-        "<h6",
-        "<li",
-        "<tr",
-        "<td",
-        "<th",
-    ] {
-        let mut i = 0usize;
-        while let Some(rel) = lower[i..].find(tag) {
-            let pos = i + rel;
-            let after = lower.as_bytes().get(pos + tag.len()).copied();
-            if is_xml_tag_boundary(after) {
-                return true;
-            }
-            i = pos + tag.len();
-        }
-    }
-    false
-}
-
-fn strip_html_inline_tags(inner: &str) -> String {
-    let bytes = inner.as_bytes();
-    let mut raw_text = String::with_capacity(inner.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if inner[i..].starts_with("<!--") {
-                i = inner[i + 4..]
-                    .find("-->")
-                    .map_or(bytes.len(), |r| i + 4 + r + 3);
-                continue;
-            }
-            if let Some(gt) = find_tag_end(inner, i + 1) {
-                let tag = &inner[i..=gt];
-                let lower = tag.to_ascii_lowercase();
-                if lower.starts_with("<br") && is_xml_tag_boundary(lower.as_bytes().get(3).copied())
-                {
-                    raw_text.push('\n');
-                }
-                i = gt + 1;
-                continue;
+#[inline]
+fn match_epub_translatable_tag(raw_name: &[u8]) -> Option<&'static str> {
+    match raw_name.len() {
+        1 if raw_name.eq_ignore_ascii_case(b"p") => Some("p"),
+        2 => {
+            if raw_name.eq_ignore_ascii_case(b"h1") {
+                Some("h1")
+            } else if raw_name.eq_ignore_ascii_case(b"h2") {
+                Some("h2")
+            } else if raw_name.eq_ignore_ascii_case(b"h3") {
+                Some("h3")
+            } else if raw_name.eq_ignore_ascii_case(b"h4") {
+                Some("h4")
+            } else if raw_name.eq_ignore_ascii_case(b"h5") {
+                Some("h5")
+            } else if raw_name.eq_ignore_ascii_case(b"h6") {
+                Some("h6")
+            } else if raw_name.eq_ignore_ascii_case(b"li") {
+                Some("li")
+            } else if raw_name.eq_ignore_ascii_case(b"td") {
+                Some("td")
+            } else if raw_name.eq_ignore_ascii_case(b"th") {
+                Some("th")
+            } else {
+                None
             }
         }
-        let ch = inner[i..].chars().next().unwrap();
-        raw_text.push(ch);
-        i += ch.len_utf8();
+        10 => {
+            if raw_name.eq_ignore_ascii_case(b"blockquote") {
+                Some("blockquote")
+            } else if raw_name.eq_ignore_ascii_case(b"figcaption") {
+                Some("figcaption")
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    let decoded = unescape_xml_text(&raw_text);
-    // Collapse horizontal XML source indentation whitespace while preserving intentional newlines
-    decoded
-        .split('\n')
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string()
 }
 
-fn find_epub_opf_path(archive: &ZipArchive) -> Result<String, String> {
+#[inline]
+fn is_epub_nested_block_disqualifier(raw_name: &[u8]) -> bool {
+    match raw_name.len() {
+        1 => raw_name.eq_ignore_ascii_case(b"p"),
+        2 => {
+            raw_name.eq_ignore_ascii_case(b"h1")
+                || raw_name.eq_ignore_ascii_case(b"h2")
+                || raw_name.eq_ignore_ascii_case(b"h3")
+                || raw_name.eq_ignore_ascii_case(b"h4")
+                || raw_name.eq_ignore_ascii_case(b"h5")
+                || raw_name.eq_ignore_ascii_case(b"h6")
+                || raw_name.eq_ignore_ascii_case(b"li")
+                || raw_name.eq_ignore_ascii_case(b"td")
+                || raw_name.eq_ignore_ascii_case(b"th")
+                || raw_name.eq_ignore_ascii_case(b"ul")
+                || raw_name.eq_ignore_ascii_case(b"ol")
+                || raw_name.eq_ignore_ascii_case(b"tr")
+        }
+        3 => raw_name.eq_ignore_ascii_case(b"div"),
+        5 => raw_name.eq_ignore_ascii_case(b"table"),
+        10 => raw_name.eq_ignore_ascii_case(b"blockquote"),
+        _ => false,
+    }
+}
+
+fn normalize_epub_block_text(raw_text: &str) -> String {
+    let decoded = unescape_xml_text(raw_text);
+    let mut out = String::with_capacity(decoded.len());
+    for (line_idx, line) in decoded.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        for (word_idx, word) in line.split_whitespace().enumerate() {
+            if word_idx > 0 {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn find_epub_opf_path(archive: &ZipArchive<'_>) -> Result<String, String> {
     let container_xml = archive.read_entry_utf8("META-INF/container.xml")?;
-    let bytes = container_xml.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(gt) = find_tag_end(&container_xml, i + 1) {
-                let tag = &container_xml[i..=gt];
-                if tag.to_ascii_lowercase().starts_with("<rootfile") {
-                    if let Some(full_path) = extract_xml_attr(tag, "full-path") {
-                        validate_zip_entry_name(&full_path)?;
-                        return Ok(full_path);
-                    }
+    while let Some(rel_lt) = container_xml[i..].find('<') {
+        i += rel_lt;
+        if let Some(gt) = find_tag_end(&container_xml, i + 1) {
+            let tag = &container_xml[i..=gt];
+            if tag.len() >= 9 && tag.as_bytes()[..9].eq_ignore_ascii_case(b"<rootfile") {
+                if let Some(full_path) = extract_xml_attr(tag, "full-path") {
+                    validate_zip_entry_name(&full_path)?;
+                    return Ok(full_path);
                 }
-                i = gt + 1;
-                continue;
             }
+            i = gt + 1;
+        } else {
+            break;
         }
-        i += 1;
     }
     Err("EPUB 缺少有效的 META-INF/container.xml rootfile 路径。".into())
 }
 
-fn collect_epub_chapter_paths(archive: &ZipArchive, opf_path: &str) -> Result<Vec<String>, String> {
+fn collect_epub_chapter_paths(
+    archive: &ZipArchive<'_>,
+    opf_path: &str,
+) -> Result<Vec<String>, String> {
     let opf_xml = archive.read_entry_utf8(opf_path)?;
     let mut manifest: HashMap<String, (String, String)> = HashMap::new(); // id -> (resolved_path, media_type)
     let mut manifest_order: Vec<String> = Vec::new();
     let mut spine_ids: Vec<String> = Vec::new();
 
-    let bytes = opf_xml.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(gt) = find_tag_end(&opf_xml, i + 1) {
-                let tag = &opf_xml[i..=gt];
-                let lower = tag.to_ascii_lowercase();
-                if lower.starts_with("<item") && is_xml_tag_boundary(lower.as_bytes().get(5).copied())
+    while let Some(rel_lt) = opf_xml[i..].find('<') {
+        i += rel_lt;
+        if let Some(gt) = find_tag_end(&opf_xml, i + 1) {
+            let tag = &opf_xml[i..=gt];
+            let tb = tag.as_bytes();
+            if tb.len() >= 5
+                && tb[..5].eq_ignore_ascii_case(b"<item")
+                && is_xml_tag_boundary(tb.get(5).copied())
+            {
+                if let (Some(id), Some(href)) =
+                    (extract_xml_attr(tag, "id"), extract_xml_attr(tag, "href"))
                 {
-                    if let (Some(id), Some(href)) =
-                        (extract_xml_attr(tag, "id"), extract_xml_attr(tag, "href"))
-                    {
-                        let media_type = extract_xml_attr(tag, "media-type").unwrap_or_default();
-                        if let Ok(resolved) = resolve_zip_rel_path(opf_path, &href) {
-                            manifest_order.push(id.clone());
-                            manifest.insert(id, (resolved, media_type));
-                        }
-                    }
-                } else if lower.starts_with("<itemref")
-                    && is_xml_tag_boundary(lower.as_bytes().get(8).copied())
-                {
-                    if let Some(idref) = extract_xml_attr(tag, "idref") {
-                        spine_ids.push(idref);
+                    let media_type = extract_xml_attr(tag, "media-type").unwrap_or_default();
+                    if let Ok(resolved) = resolve_zip_rel_path(opf_path, &href) {
+                        manifest_order.push(id.clone());
+                        manifest.insert(id, (resolved, media_type));
                     }
                 }
-                i = gt + 1;
-                continue;
+            } else if tb.len() >= 8
+                && tb[..8].eq_ignore_ascii_case(b"<itemref")
+                && is_xml_tag_boundary(tb.get(8).copied())
+            {
+                if let Some(idref) = extract_xml_attr(tag, "idref") {
+                    spine_ids.push(idref);
+                }
             }
+            i = gt + 1;
+        } else {
+            break;
         }
-        i += 1;
     }
 
     let is_xhtml_item = |(path, media): &(String, String)| -> bool {
@@ -1325,43 +1231,167 @@ fn collect_epub_chapter_paths(archive: &ZipArchive, opf_path: &str) -> Result<Ve
     Ok(chapters)
 }
 
+struct EpubOpenFrame {
+    tag_name: &'static str,
+    elem_start: usize,
+    open_end: usize,
+    disqualified: bool,
+    in_body: bool,
+    raw_text: String,
+}
+
+/// Single-pass stack-driven XHTML block extractor (collapsing 13 prior full-document passes into
+/// 1 linear scan with zero per-tag `.to_ascii_lowercase()` allocations).
 fn extract_epub_blocks(xhtml: &str) -> Vec<EpubBlockSpan> {
-    // Restrict extraction to `<body>...</body>` when present so `<title>`/`<style>`/`<script>` stay untouched
-    let (body_start, body_end) = {
-        let bodies = find_leaf_xml_elements(xhtml, "body", true);
-        if let Some(&(_, open_end, close_start, _)) = bodies.first() {
-            (open_end, close_start)
-        } else {
-            (0, xhtml.len())
+    let bytes = xhtml.as_bytes();
+    let mut stack: Vec<EpubOpenFrame> = Vec::with_capacity(8);
+    let mut candidates: Vec<(bool, EpubBlockSpan)> = Vec::new();
+    let mut saw_body = false;
+    let mut body_depth = 0usize;
+    let mut after_first_body = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let Some(rel_lt) = xhtml[i..].find('<') else {
+            if !stack.is_empty() {
+                let tail = &xhtml[i..];
+                for f in &mut stack {
+                    if !f.disqualified {
+                        f.raw_text.push_str(tail);
+                    }
+                }
+            }
+            break;
+        };
+        if rel_lt > 0 && !stack.is_empty() {
+            let chunk = &xhtml[i..i + rel_lt];
+            for f in &mut stack {
+                if !f.disqualified {
+                    f.raw_text.push_str(chunk);
+                }
+            }
         }
-    };
-    let slice = &xhtml[body_start..body_end];
-    let mut candidates: Vec<EpubBlockSpan> = Vec::new();
-    for &tag_name in EPUB_TRANSLATABLE_TAGS {
-        for (s, oe, cs, e) in find_leaf_xml_elements(slice, tag_name, true) {
-            let inner = &slice[oe..cs];
-            if contains_nested_block_tag(inner) {
+        i += rel_lt;
+
+        if bytes.get(i + 1) == Some(&b'!') {
+            if xhtml[i..].starts_with("<!--") {
+                i = xhtml[i + 4..]
+                    .find("-->")
+                    .map_or(bytes.len(), |r| i + 4 + r + 3);
                 continue;
             }
-            let plain_text = strip_html_inline_tags(inner);
-            if plain_text.is_empty() {
+            if xhtml[i..].starts_with("<![CDATA[") {
+                i = xhtml[i + 9..]
+                    .find("]]>")
+                    .map_or(bytes.len(), |r| i + 9 + r + 3);
                 continue;
             }
-            candidates.push(EpubBlockSpan {
-                tag_name: tag_name.to_string(),
-                elem_start: body_start + s,
-                open_end: body_start + oe,
-                close_start: body_start + cs,
-                elem_end: body_start + e,
-                plain_text,
-            });
         }
+
+        let Some(gt) = find_tag_end(xhtml, i + 1) else {
+            if !stack.is_empty() {
+                let tail = &xhtml[i..];
+                for f in &mut stack {
+                    if !f.disqualified {
+                        f.raw_text.push_str(tail);
+                    }
+                }
+            }
+            break;
+        };
+
+        let is_close = bytes.get(i + 1) == Some(&b'/');
+        let name_start = if is_close { i + 2 } else { i + 1 };
+        let mut name_end = name_start;
+        while name_end < gt && !is_xml_tag_boundary(Some(bytes[name_end])) {
+            name_end += 1;
+        }
+        let raw_name = &bytes[name_start..name_end];
+        let self_closing = !is_close && gt > i + 1 && bytes[gt - 1] == b'/';
+
+        if raw_name.eq_ignore_ascii_case(b"body") {
+            if !is_close && !self_closing {
+                if !saw_body {
+                    saw_body = true;
+                    body_depth = 1;
+                } else if !after_first_body {
+                    body_depth += 1;
+                }
+            } else if is_close && body_depth > 0 {
+                body_depth -= 1;
+                if body_depth == 0 {
+                    after_first_body = true;
+                }
+            }
+        } else if !is_close && raw_name.eq_ignore_ascii_case(b"br") {
+            for f in &mut stack {
+                if !f.disqualified {
+                    f.raw_text.push('\n');
+                }
+            }
+        } else if !is_close {
+            if is_epub_nested_block_disqualifier(raw_name) {
+                for f in &mut stack {
+                    f.disqualified = true;
+                    f.raw_text.clear();
+                }
+            }
+            if let Some(canon_tag) = match_epub_translatable_tag(raw_name) {
+                if canon_tag == "figcaption" {
+                    for f in &mut stack {
+                        if f.tag_name == "figcaption" {
+                            f.disqualified = true;
+                            f.raw_text.clear();
+                        }
+                    }
+                }
+                if !self_closing && !after_first_body {
+                    stack.push(EpubOpenFrame {
+                        tag_name: canon_tag,
+                        elem_start: i,
+                        open_end: gt + 1,
+                        disqualified: false,
+                        in_body: body_depth > 0,
+                        raw_text: String::new(),
+                    });
+                }
+            }
+        } else if let Some(canon_tag) = match_epub_translatable_tag(raw_name) {
+            if let Some(pos) = stack.iter().rposition(|f| f.tag_name == canon_tag) {
+                // Drop any malformed unclosed inner tags above `pos`
+                stack.truncate(pos + 1);
+                let frame = stack.pop().unwrap();
+                if !frame.disqualified && (!saw_body || frame.in_body) {
+                    let plain_text = normalize_epub_block_text(&frame.raw_text);
+                    if !plain_text.is_empty() {
+                        candidates.push((
+                            frame.in_body,
+                            EpubBlockSpan {
+                                tag_name: frame.tag_name.to_string(),
+                                elem_start: frame.elem_start,
+                                open_end: frame.open_end,
+                                close_start: i,
+                                elem_end: gt + 1,
+                                plain_text,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        i = gt + 1;
     }
-    candidates.sort_by_key(|b| b.elem_start);
+
+    if saw_body {
+        candidates.retain(|(in_body, _)| *in_body);
+    }
+    candidates.sort_by_key(|(_, b)| b.elem_start);
+
     // Filter out any accidental overlapping spans (keep outer-earliest non-overlapping)
     let mut filtered: Vec<EpubBlockSpan> = Vec::with_capacity(candidates.len());
     let mut last_end = 0usize;
-    for blk in candidates {
+    for (_, blk) in candidates {
         if blk.elem_start >= last_end {
             last_end = blk.elem_end;
             filtered.push(blk);
@@ -2496,7 +2526,7 @@ fn translate_document_with_runner(
         DocFileFormat::Docx => {
             let bytes = read_doc_bytes(input, MAX_CONTAINER_DOC_BYTES, "16 MB")
                 .map_err(TranslationError::Other)?;
-            let mut archive = ZipArchive::from_bytes(&bytes).map_err(TranslationError::Other)?;
+            let mut archive = ZipArchive::from_slice(&bytes).map_err(TranslationError::Other)?;
             if !archive.contains("word/document.xml") {
                 return Err(TranslationError::Other(
                     "无效的 DOCX 文件（缺少 word/document.xml）。".into(),
@@ -2556,7 +2586,7 @@ fn translate_document_with_runner(
         DocFileFormat::Epub => {
             let bytes = read_doc_bytes(input, MAX_CONTAINER_DOC_BYTES, "16 MB")
                 .map_err(TranslationError::Other)?;
-            let mut archive = ZipArchive::from_bytes(&bytes).map_err(TranslationError::Other)?;
+            let mut archive = ZipArchive::from_slice(&bytes).map_err(TranslationError::Other)?;
             let opf_path = find_epub_opf_path(&archive).map_err(TranslationError::Other)?;
             let chapters =
                 collect_epub_chapter_paths(&archive, &opf_path).map_err(TranslationError::Other)?;
@@ -3800,5 +3830,105 @@ Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Line one\\NLine two
         assert!(bi_text.contains("- Bullet feature item 25\n  云译:Bullet feature item 25"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_pass_docx_and_epub_scanners_handle_nested_blocks_tabstops_omml_and_case_variants() {
+        // 1. Single-pass DOCX: tab-stop inside <w:pPr> must NOT leak '\t', while <w:r><w:tab/>
+        //    and <w:br/> inside prose AND nested <w:txbxContent> with inner <m:oMath> roundtrip!
+        let docx_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <w:body>
+    <!-- comment with fake <w:p><w:t>ignored</w:t></w:p> -->
+    <w:p/>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs><w:pStyle w:val="Quote"/></w:pPr>
+      <w:r><w:rPr><w:i/></w:rPr><w:t>ColA</w:t><w:tab/><w:t>ColB</w:t><w:br/><w:t>Line2</w:t></w:r>
+      <w:r><w:pict><v:shape><v:textbox><w:txbxContent>
+        <w:p><w:r><w:t>Inner eq </w:t></w:r><m:oMath><m:r><m:t>a^2+b^2=c^2</m:t></m:r></m:oMath><w:r><w:t> end</w:t></w:r></w:p>
+      </w:txbxContent></v:textbox></v:shape></w:pict></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#;
+
+        let spans = extract_docx_paragraphs(docx_xml);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].plain_text.as_deref(), Some("ColA\tColB\nLine2"));
+        assert!(spans[0].ppr_xml.contains("<w:pStyle w:val=\"Quote\"/>"));
+        assert_eq!(spans[0].first_rpr_xml, "<w:rPr><w:i/></w:rPr>");
+        assert_eq!(spans[0].preserved_blocks.len(), 1);
+        assert_eq!(spans[0].preserved_blocks[0].child_paragraphs.len(), 1);
+        assert_eq!(
+            spans[0].preserved_blocks[0].child_paragraphs[0]
+                .plain_text
+                .as_deref(),
+            Some("Inner eq  end")
+        );
+
+        let mut texts = Vec::new();
+        collect_docx_texts(&spans, &mut texts);
+        assert_eq!(texts, vec!["ColA\tColB\nLine2", "Inner eq  end"]);
+        let rewritten_docx = rewrite_docx_xml(
+            docx_xml,
+            &spans,
+            &["列A\t列B\n第二行".to_string(), "内嵌公式结束".to_string()],
+            DocOutputMode::TranslatedOnly,
+        );
+        assert!(rewritten_docx.contains("列A\t列B</w:t><w:br/>"));
+        assert!(rewritten_docx.contains("第二行"));
+        assert!(rewritten_docx.contains("<m:oMath><m:r><m:t>a^2+b^2=c^2</m:t></m:r></m:oMath>"));
+        assert!(rewritten_docx.contains("内嵌公式结束"));
+
+        // 2. Single-pass EPUB: mixed-case tags, <head> exclusion, nested block disqualification
+        //    (`<li><p>`, `<td><div>`, `<blockquote><p>`), `<br/>` line breaks, and inline tags
+        let xhtml = r#"<?xml version="1.0" encoding="utf-8"?>
+<HTML xmlns="http://www.w3.org/1999/xhtml">
+  <HEAD><TITLE>Untouched Title</TITLE></HEAD>
+  <BODY>
+    <!-- <p>Commented out paragraph</p> -->
+    <H2 class="ch">Section &amp; Intro</H2>
+    <ul>
+      <li>Direct list item</li>
+      <li><P>Wrapped <span>list</span> paragraph<BR class="lb"/>second line</P></li>
+    </ul>
+    <table><tr><td><div><p>Deep cell text</p></div></td><TH>Header Cell</TH></tr></table>
+    <figure><figcaption>Figure 1: Diagram</figcaption></figure>
+  </BODY>
+</HTML>"#;
+
+        let blocks = extract_epub_blocks(xhtml);
+        let summary: Vec<(&str, &str)> = blocks
+            .iter()
+            .map(|b| (b.tag_name.as_str(), b.plain_text.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("h2", "Section & Intro"),
+                ("li", "Direct list item"),
+                ("p", "Wrapped list paragraph\nsecond line"),
+                ("p", "Deep cell text"),
+                ("th", "Header Cell"),
+                ("figcaption", "Figure 1: Diagram"),
+            ]
+        );
+
+        let translations: Vec<String> = blocks
+            .iter()
+            .map(|b| format!("译:{}", b.plain_text))
+            .collect();
+        let rewritten_bi = rewrite_epub_xhtml(xhtml, &blocks, &translations, DocOutputMode::Bilingual);
+        assert!(rewritten_bi.contains("<TITLE>Untouched Title</TITLE>"));
+        assert!(rewritten_bi.contains("<h2 class=\"bf-bilingual\">译:Section &amp; Intro</h2>"));
+        assert!(rewritten_bi.contains("<li>Direct list item<br/><span class=\"bf-bilingual\">译:Direct list item</span></li>"));
+        assert!(rewritten_bi.contains("<p class=\"bf-bilingual\">译:Wrapped list paragraph<br/>second line</p>"));
+        assert!(rewritten_bi.contains("<TH>Header Cell<br/><span class=\"bf-bilingual\">译:Header Cell</span></TH>"));
+        assert!(rewritten_bi.contains("<figcaption class=\"bf-bilingual\">译:Figure 1: Diagram</figcaption>"));
+
+        // Bodyless XHTML fragment fallback
+        let fragment = "<p>Standalone <b>snippet</b></p>";
+        let frag_blocks = extract_epub_blocks(fragment);
+        assert_eq!(frag_blocks.len(), 1);
+        assert_eq!(frag_blocks[0].plain_text, "Standalone snippet");
     }
 }

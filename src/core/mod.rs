@@ -18,6 +18,7 @@ pub mod offline_dict;
 pub mod preview_html;
 pub mod prompt;
 pub mod rich_text;
+pub(crate) mod sqlite_ffi;
 pub mod srs;
 pub mod tm;
 pub mod updater;
