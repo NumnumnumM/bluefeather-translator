@@ -322,7 +322,10 @@ pub(super) unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_SETTINGCHANGE => {
-            dispatch_main_action(MainAction::ThemeChanged);
+            if is_theme_setting_change(lparam) {
+                let _ = crate::platform::theme::refresh_system_dark_mode();
+                dispatch_main_action(MainAction::ThemeChanged);
+            }
             return LRESULT(0);
         }
         WM_GETMINMAXINFO => {
@@ -1318,5 +1321,64 @@ pub(super) fn dispatch_main_action(act: MainAction) {
                 }
             }
         });
+    }
+}
+
+/// Returns `true` when a `WM_SETTINGCHANGE` broadcast carries `lparam == 0` (fallback)
+/// or points to the null-terminated UTF-16 string `"ImmersiveColorSet"` (ASCII case-insensitive),
+/// filtering out unrelated system broadcasts (`"Environment"`, `"Policy"`, `"intl"`, etc.).
+unsafe fn is_theme_setting_change(lparam: LPARAM) -> bool {
+    if lparam.0 == 0 {
+        return true;
+    }
+    const TARGET: &[u8] = b"ImmersiveColorSet";
+    let ptr = lparam.0 as *const u16;
+    for (i, &expected) in TARGET.iter().enumerate() {
+        let ch = *ptr.add(i);
+        if ch == 0 || ch > 0x7F || !(ch as u8).eq_ignore_ascii_case(&expected) {
+            return false;
+        }
+    }
+    *ptr.add(TARGET.len()) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide_lparam(s: &str) -> (Vec<u16>, LPARAM) {
+        let mut buf: Vec<u16> = s.encode_utf16().collect();
+        buf.push(0);
+        let lp = LPARAM(buf.as_ptr() as isize);
+        (buf, lp)
+    }
+
+    #[test]
+    fn wm_settingchange_filter_accepts_immersive_color_set_and_null_only() {
+        unsafe {
+            assert!(is_theme_setting_change(LPARAM(0)));
+
+            let (_b1, lp1) = wide_lparam("ImmersiveColorSet");
+            assert!(is_theme_setting_change(lp1));
+
+            let (_b2, lp2) = wide_lparam("immersivecolorset");
+            assert!(is_theme_setting_change(lp2));
+
+            for unrelated in [
+                "",
+                "Environment",
+                "Policy",
+                "intl",
+                "ImmersiveColor",
+                "ImmersiveColorSetExtra",
+                "WindowsThemeElement",
+            ] {
+                let (_buf, lp) = wide_lparam(unrelated);
+                assert!(
+                    !is_theme_setting_change(lp),
+                    "unrelated WM_SETTINGCHANGE `{unrelated}` must be filtered out"
+                );
+            }
+        }
     }
 }

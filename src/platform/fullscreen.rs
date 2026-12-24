@@ -55,11 +55,24 @@ fn is_excluded_shell_class_utf16(wide: &[u16]) -> bool {
 }
 
 /// Detect whether the current foreground application is running fullscreen
-/// (exclusive Direct3D game, presentation mode, or borderless fullscreen window).
+/// (exclusive Direct3D game, presentation mode, or borderless fullscreen window),
+/// and refresh the O(1) atomic fullscreen cache read by `WH_MOUSE_LL`.
 ///
 /// Any HWND listed in `ignore_hwnds` (e.g. our own overlay or floating windows)
 /// is never treated as a fullscreen blocker.
 pub fn is_foreground_fullscreen(ignore_hwnds: &[HWND]) -> bool {
+    let active = detect_foreground_fullscreen(ignore_hwnds);
+    crate::platform::mouse_hook::set_foreground_fullscreen(active);
+    active
+}
+
+/// Return the most recently cached foreground fullscreen state (O(1) atomic load,
+/// safe inside low-level hooks without Explorer RPC).
+pub fn is_foreground_fullscreen_cached() -> bool {
+    crate::platform::mouse_hook::is_foreground_fullscreen_cached()
+}
+
+fn detect_foreground_fullscreen(ignore_hwnds: &[HWND]) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
         if !fg.0.is_null() && ignore_hwnds.contains(&fg) {

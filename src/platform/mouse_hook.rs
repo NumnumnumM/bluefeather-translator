@@ -1,7 +1,6 @@
 //! Zero-GIL native Win32 low-level mouse hook (`WH_MOUSE_LL`) for instant
 //! drag and double/multi-click selection gesture detection.
 
-use crate::platform::fullscreen::is_foreground_fullscreen;
 use crate::platform::theme::{monitor_at, scale_px};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -47,6 +46,21 @@ static PRESS_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// queries and main-thread wakeups while `MOUSE_ACTIVITY_SEQ` and side buttons stay active.
 static POPUP_DISPATCH_ACTIVE: AtomicBool = AtomicBool::new(true);
 
+/// Cached fullscreen state of the foreground application, maintained outside `WH_MOUSE_LL`
+/// (e.g. on `EVENT_SYSTEM_FOREGROUND` / `fullscreen::is_foreground_fullscreen`).
+/// Reading this atomic inside `low_level_mouse_proc` avoids synchronous cross-process
+/// Explorer RPC (`SHQueryUserNotificationState`), which risks `LowLevelHooksTimeout` unhooking.
+static FOREGROUND_IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Indicates whether a selection popup/badge is visible or a UIA hover probe is active
+/// and needs `MouseEvent::Press` wakeups on `WM_LBUTTONDOWN`. When `false`, idle clicks
+/// still increment `MOUSE_ACTIVITY_SEQ` and track drag/double-click state locally in the
+/// hook, but avoid waking the UI thread.
+static POPUP_OR_PROBE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Refresh cadence for caching Win32 `GetDoubleClickTime()` inside the hook thread.
+const DOUBLE_CLICK_CACHE_TTL: Duration = Duration::from_secs(30);
+
 /// Enable or disable dispatching left-button selection-popup events to the main thread.
 pub fn set_popup_dispatch_active(active: bool) {
     POPUP_DISPATCH_ACTIVE.store(active, Ordering::Release);
@@ -55,6 +69,27 @@ pub fn set_popup_dispatch_active(active: bool) {
 /// Return whether left-button selection-popup event dispatch is currently enabled.
 pub fn is_popup_dispatch_active() -> bool {
     POPUP_DISPATCH_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Update the cached foreground fullscreen state read in O(1) by `WH_MOUSE_LL`.
+pub fn set_foreground_fullscreen(active: bool) {
+    FOREGROUND_IS_FULLSCREEN.store(active, Ordering::Release);
+}
+
+/// Return the cached foreground fullscreen state without issuing any Win32/Explorer RPC.
+pub fn is_foreground_fullscreen_cached() -> bool {
+    FOREGROUND_IS_FULLSCREEN.load(Ordering::Acquire)
+}
+
+/// Mark whether a visible popup/badge or active UIA probe requires `MouseEvent::Press`
+/// wakeups on left-button presses.
+pub fn set_popup_or_probe_active(active: bool) {
+    POPUP_OR_PROBE_ACTIVE.store(active, Ordering::Release);
+}
+
+/// Return whether `MouseEvent::Press` wakeups on `WM_LBUTTONDOWN` are currently enabled.
+pub fn is_popup_or_probe_active() -> bool {
+    POPUP_OR_PROBE_ACTIVE.load(Ordering::Acquire)
 }
 
 /// Extract the Win32 mouse side button index (`1` for `XBUTTON1`, `2` for `XBUTTON2`)
@@ -288,6 +323,7 @@ struct HookContext {
     press: Option<PressState>,
     prev_click: Option<PressState>,
     cached_thresholds: Option<(u32, DpiThresholds)>,
+    cached_double_click: Option<(Instant, Duration)>,
     callback: Arc<dyn Fn(MouseEvent)>,
     side_btn_mask: Arc<AtomicU8>,
     side_btn_cb: Arc<Mutex<Option<SideButtonCallback>>>,
@@ -305,6 +341,17 @@ impl HookContext {
         let thresholds = thresholds_for_dpi(eff_dpi);
         self.cached_thresholds = Some((eff_dpi, thresholds));
         thresholds
+    }
+
+    fn double_click_duration(&mut self, now: Instant) -> Duration {
+        if let Some((cached_at, dur)) = self.cached_double_click {
+            if now.saturating_duration_since(cached_at) < DOUBLE_CLICK_CACHE_TTL {
+                return dur;
+            }
+        }
+        let dur = Duration::from_millis(unsafe { GetDoubleClickTime() }.max(200) as u64);
+        self.cached_double_click = Some((now, dur));
+        dur
     }
 }
 
@@ -362,7 +409,7 @@ unsafe extern "system" fn low_level_mouse_proc(
                             .and_then(|g| g.as_ref().map(Arc::clone))
                     });
                     if let Some(cb) = candidate_cb {
-                        if !is_foreground_fullscreen(&[]) {
+                        if !FOREGROUND_IS_FULLSCREEN.load(Ordering::Acquire) {
                             HOOK_CTX.with(|cell| {
                                 if let Ok(mut borrow) = cell.try_borrow_mut() {
                                     if let Some(ctx) = borrow.as_mut() {
@@ -442,14 +489,16 @@ unsafe extern "system" fn low_level_mouse_proc(
                     WM_LBUTTONDOWN => {
                         ctx.serial += 1;
                         let serial = ctx.serial;
-                        pending_event = Some((
-                            Arc::clone(&ctx.callback),
-                            MouseEvent::Press {
-                                serial,
-                                x: pt.x,
-                                y: pt.y,
-                            },
-                        ));
+                        if POPUP_OR_PROBE_ACTIVE.load(Ordering::Acquire) {
+                            pending_event = Some((
+                                Arc::clone(&ctx.callback),
+                                MouseEvent::Press {
+                                    serial,
+                                    x: pt.x,
+                                    y: pt.y,
+                                },
+                            ));
+                        }
                         ctx.press = None;
                         PRESS_ACTIVE.store(false, Ordering::Relaxed);
                         let hwnd = WindowFromPoint(POINT { x: pt.x, y: pt.y });
@@ -464,8 +513,8 @@ unsafe extern "system" fn low_level_mouse_proc(
                         }
                         let mon_dpi = monitor_at(pt.x, pt.y).dpi;
                         let thresholds = ctx.thresholds_for_dpi(mon_dpi);
-                        let double_dur = Duration::from_millis(GetDoubleClickTime().max(200) as u64);
                         let now = Instant::now();
+                        let double_dur = ctx.double_click_duration(now);
                         let multi_click = ctx.prev_click.is_some_and(|prev| {
                             prev.hwnd == root
                                 && now.duration_since(prev.time) <= double_dur
@@ -569,12 +618,15 @@ impl MouseHook {
                 let tid = GetCurrentThreadId();
 
                 PRESS_ACTIVE.store(false, Ordering::Relaxed);
+                let init_double_click =
+                    Duration::from_millis(GetDoubleClickTime().max(200) as u64);
                 let ctx = HookContext {
                     pid: std::process::id(),
                     serial: 0,
                     press: None,
                     prev_click: None,
                     cached_thresholds: None,
+                    cached_double_click: Some((Instant::now(), init_double_click)),
                     callback: Arc::new(callback),
                     side_btn_mask: side_btn_mask_bg,
                     side_btn_cb: side_btn_cb_bg,
@@ -706,6 +758,7 @@ mod tests {
             press: None,
             prev_click: None,
             cached_thresholds: None,
+            cached_double_click: None,
             callback: Arc::new(|_| {}),
             side_btn_mask: Arc::new(AtomicU8::new(0)),
             side_btn_cb: Arc::new(Mutex::new(None)),
@@ -723,6 +776,38 @@ mod tests {
     }
 
     #[test]
+    fn double_click_time_cache_reuses_within_ttl_and_refreshes_after_expiry() {
+        let mut ctx = HookContext {
+            pid: std::process::id(),
+            serial: 0,
+            press: None,
+            prev_click: None,
+            cached_thresholds: None,
+            cached_double_click: None,
+            callback: Arc::new(|_| {}),
+            side_btn_mask: Arc::new(AtomicU8::new(0)),
+            side_btn_cb: Arc::new(Mutex::new(None)),
+            swallowed_xbuttons: 0,
+        };
+        let t0 = Instant::now();
+        let d1 = ctx.double_click_duration(t0);
+        assert!(d1 >= Duration::from_millis(200));
+        let (ts1, _) = ctx.cached_double_click.expect("cache populated");
+
+        // Within TTL: returns cached value without updating timestamp.
+        let t_within = t0 + Duration::from_secs(5);
+        let d2 = ctx.double_click_duration(t_within);
+        assert_eq!(d2, d1);
+        assert_eq!(ctx.cached_double_click.unwrap().0, ts1);
+
+        // Past TTL: refreshes cache timestamp.
+        let t_expired = t0 + DOUBLE_CLICK_CACHE_TTL + Duration::from_secs(1);
+        let d3 = ctx.double_click_duration(t_expired);
+        assert!(d3 >= Duration::from_millis(200));
+        assert_eq!(ctx.cached_double_click.unwrap().0, t_expired);
+    }
+
+    #[test]
     fn popup_dispatch_flag_suppresses_idle_click_wakeups_while_keeping_activity_seq() {
         let _guard_lock = PROC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert!(is_popup_dispatch_active(), "default must stay true for backward compat");
@@ -737,6 +822,7 @@ mod tests {
                     press: None,
                     prev_click: None,
                     cached_thresholds: None,
+                    cached_double_click: None,
                     callback: Arc::new(move |ev| {
                         events_bg.lock().unwrap().push(ev);
                     }),
@@ -746,8 +832,9 @@ mod tests {
                 });
             });
 
-            // Disabled: clicks still bump MOUSE_ACTIVITY_SEQ but emit zero MouseEvents.
+            // 1. Disabled dispatch: clicks still bump MOUSE_ACTIVITY_SEQ but emit zero MouseEvents.
             set_popup_dispatch_active(false);
+            set_popup_or_probe_active(true);
             assert!(!is_popup_dispatch_active());
             let seq_before = mouse_activity_seq();
             let ms = MSLLHOOKSTRUCT {
@@ -770,9 +857,44 @@ mod tests {
             assert!(events.lock().unwrap().is_empty());
             assert!(!PRESS_ACTIVE.load(Ordering::Relaxed));
 
-            // Re-enabled: WM_LBUTTONDOWN emits MouseEvent::Press again.
+            // 2. Enabled dispatch with POPUP_OR_PROBE_ACTIVE=false: idle single clicks bump
+            //    MOUSE_ACTIVITY_SEQ and emit ZERO MouseEvent::Press wakeups!
+            //    (Use distinct click positions > double-click radius so we test single clicks,
+            //    not rapid multi-click selection gestures.)
             set_popup_dispatch_active(true);
-            assert!(is_popup_dispatch_active());
+            set_popup_or_probe_active(false);
+            assert!(!is_popup_or_probe_active());
+            let seq_idle_before = mouse_activity_seq();
+            for i in 0..10i32 {
+                let click_ms = MSLLHOOKSTRUCT {
+                    pt: POINT {
+                        x: 100 + (i % 2) * 80,
+                        y: 100 + (i / 2) * 80,
+                    },
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = low_level_mouse_proc(
+                        0,
+                        WPARAM(WM_LBUTTONDOWN as usize),
+                        LPARAM(&click_ms as *const MSLLHOOKSTRUCT as isize),
+                    );
+                    let _ = low_level_mouse_proc(
+                        0,
+                        WPARAM(WM_LBUTTONUP as usize),
+                        LPARAM(&click_ms as *const MSLLHOOKSTRUCT as isize),
+                    );
+                }
+            }
+            assert!(mouse_activity_seq() >= seq_idle_before + 10);
+            assert!(
+                events.lock().unwrap().is_empty(),
+                "idle single clicks with POPUP_OR_PROBE_ACTIVE=false must not wake UI thread"
+            );
+
+            // 3. Enabled dispatch with POPUP_OR_PROBE_ACTIVE=true: WM_LBUTTONDOWN emits MouseEvent::Press.
+            set_popup_or_probe_active(true);
+            assert!(is_popup_or_probe_active());
             unsafe {
                 let _ = low_level_mouse_proc(
                     0,
@@ -796,6 +918,7 @@ mod tests {
         .join()
         .unwrap();
         set_popup_dispatch_active(true);
+        set_popup_or_probe_active(false);
     }
 
     #[test]
@@ -844,6 +967,7 @@ mod tests {
                     press: None,
                     prev_click: None,
                     cached_thresholds: None,
+                    cached_double_click: None,
                     callback: Arc::new(|_| {}),
                     side_btn_mask: Arc::clone(&mask),
                     side_btn_cb: Arc::clone(&cb),
@@ -897,36 +1021,62 @@ mod tests {
             }
             assert!(captured.lock().unwrap().is_empty());
 
-            // 3. XButton1 is enabled: when not fullscreen, both down and up return LRESULT(1).
-            if !is_foreground_fullscreen(&[]) {
-                let ms_xb1 = MSLLHOOKSTRUCT {
-                    pt: POINT { x: 512, y: 256 },
-                    mouseData: 1u32 << 16,
-                    ..Default::default()
-                };
-                unsafe {
-                    let res_down = low_level_mouse_proc(
-                        0,
-                        WPARAM(WM_XBUTTONDOWN as usize),
-                        LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
-                    );
-                    assert_eq!(res_down, LRESULT(1));
-                    let res_up = low_level_mouse_proc(
-                        0,
-                        WPARAM(WM_XBUTTONUP as usize),
-                        LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
-                    );
-                    assert_eq!(res_up, LRESULT(1));
-                    // Subsequent stray XButton1 UP passes through once cleared.
-                    let res_up2 = low_level_mouse_proc(
-                        0,
-                        WPARAM(WM_XBUTTONUP as usize),
-                        LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
-                    );
-                    assert_eq!(res_up2, LRESULT(0));
-                }
-                assert_eq!(*captured.lock().unwrap(), vec![(1, 512, 256)]);
+            // 3. XButton1 is enabled: consults cached FOREGROUND_IS_FULLSCREEN atomic (0 RPC!).
+            //    When cached fullscreen == false, both down and up return LRESULT(1) and fire cb.
+            set_foreground_fullscreen(false);
+            assert!(!is_foreground_fullscreen_cached());
+            let ms_xb1 = MSLLHOOKSTRUCT {
+                pt: POINT { x: 512, y: 256 },
+                mouseData: 1u32 << 16,
+                ..Default::default()
+            };
+            unsafe {
+                let res_down = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_XBUTTONDOWN as usize),
+                    LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
+                );
+                assert_eq!(res_down, LRESULT(1));
+                let res_up = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_XBUTTONUP as usize),
+                    LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
+                );
+                assert_eq!(res_up, LRESULT(1));
+                // Subsequent stray XButton1 UP passes through once cleared.
+                let res_up2 = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_XBUTTONUP as usize),
+                    LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
+                );
+                assert_eq!(res_up2, LRESULT(0));
             }
+            assert_eq!(*captured.lock().unwrap(), vec![(1, 512, 256)]);
+
+            // 4. When cached fullscreen == true, enabled XButton1 passes through (LRESULT(0))
+            //    and must NOT invoke the callback.
+            set_foreground_fullscreen(true);
+            assert!(is_foreground_fullscreen_cached());
+            unsafe {
+                let res_down = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_XBUTTONDOWN as usize),
+                    LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
+                );
+                let res_up = low_level_mouse_proc(
+                    0,
+                    WPARAM(WM_XBUTTONUP as usize),
+                    LPARAM(&ms_xb1 as *const MSLLHOOKSTRUCT as isize),
+                );
+                assert_eq!(res_down, LRESULT(0));
+                assert_eq!(res_up, LRESULT(0));
+            }
+            assert_eq!(
+                *captured.lock().unwrap(),
+                vec![(1, 512, 256)],
+                "side button must pass through when cached foreground fullscreen is true"
+            );
+            set_foreground_fullscreen(false);
 
             HOOK_CTX.with(|cell| {
                 *cell.borrow_mut() = None;

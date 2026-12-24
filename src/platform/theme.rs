@@ -103,6 +103,14 @@ pub fn all_monitors() -> Vec<MonitorMetrics> {
 /// Process-wide effective theme override: `0 = System`, `1 = Light`, `2 = Dark`.
 static APP_THEME_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 
+const SYSTEM_DARK_UNINIT: u8 = 0;
+const SYSTEM_DARK_LIGHT: u8 = 1;
+const SYSTEM_DARK_DARK: u8 = 2;
+
+/// Cached HKCU `AppsUseLightTheme` dark-mode state:
+/// `0 = uninitialized`, `1 = Light`, `2 = Dark`.
+static SYSTEM_DARK_MODE: AtomicU8 = AtomicU8::new(SYSTEM_DARK_UNINIT);
+
 /// Return the effective dark-mode state, honoring manual Light/Dark overrides
 /// set via [`sync_app_theme_mode`] and falling back to [`is_system_dark_mode`].
 pub fn is_effective_dark_mode() -> bool {
@@ -113,8 +121,8 @@ pub fn is_effective_dark_mode() -> bool {
     }
 }
 
-/// Read HKCU `AppsUseLightTheme` (called on startup and on `WM_SETTINGCHANGE` only).
-pub fn is_system_dark_mode() -> bool {
+/// Query HKCU `AppsUseLightTheme` directly from the Windows registry.
+fn query_system_dark_mode_registry() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -142,6 +150,31 @@ pub fn is_system_dark_mode() -> bool {
         .is_ok();
         let _ = RegCloseKey(hkey);
         ok && kind == REG_DWORD && data == 0
+    }
+}
+
+/// Re-read HKCU `AppsUseLightTheme` from the registry and update the atomic cache.
+/// Called on `WM_SETTINGCHANGE` (`"ImmersiveColorSet"`) or explicit refresh.
+pub fn refresh_system_dark_mode() -> bool {
+    let dark = query_system_dark_mode_registry();
+    SYSTEM_DARK_MODE.store(
+        if dark {
+            SYSTEM_DARK_DARK
+        } else {
+            SYSTEM_DARK_LIGHT
+        },
+        Ordering::Release,
+    );
+    dark
+}
+
+/// Return the cached Windows dark-mode state in O(1), lazily reading HKCU
+/// `AppsUseLightTheme` once on first call until refreshed via [`refresh_system_dark_mode`].
+pub fn is_system_dark_mode() -> bool {
+    match SYSTEM_DARK_MODE.load(Ordering::Acquire) {
+        SYSTEM_DARK_LIGHT => false,
+        SYSTEM_DARK_DARK => true,
+        _ => refresh_system_dark_mode(),
     }
 }
 
@@ -444,9 +477,13 @@ pub fn open_shell_target(target: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static THEME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn sync_app_theme_mode_controls_effective_dark_mode() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         sync_app_theme_mode("dark");
         assert!(is_effective_dark_mode());
 
@@ -459,6 +496,38 @@ mod tests {
         // Unknown values fall back to following the system theme.
         sync_app_theme_mode("invalid-mode");
         assert_eq!(is_effective_dark_mode(), is_system_dark_mode());
+    }
+
+    #[test]
+    fn system_dark_mode_uses_atomic_cache_and_refreshes_on_demand() {
+        let _guard = THEME_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        sync_app_theme_mode("system");
+
+        // Reset to uninitialized and confirm first call lazily populates cache from registry.
+        SYSTEM_DARK_MODE.store(SYSTEM_DARK_UNINIT, Ordering::Release);
+        let real = is_system_dark_mode();
+        assert_eq!(
+            SYSTEM_DARK_MODE.load(Ordering::Acquire),
+            if real {
+                SYSTEM_DARK_DARK
+            } else {
+                SYSTEM_DARK_LIGHT
+            }
+        );
+
+        // Overwriting atomic cache is immediately reflected in O(1) without touching registry.
+        SYSTEM_DARK_MODE.store(SYSTEM_DARK_DARK, Ordering::Release);
+        assert!(is_system_dark_mode());
+        assert!(is_effective_dark_mode());
+
+        SYSTEM_DARK_MODE.store(SYSTEM_DARK_LIGHT, Ordering::Release);
+        assert!(!is_system_dark_mode());
+        assert!(!is_effective_dark_mode());
+
+        // Explicit refresh restores the live registry value into the atomic cache.
+        let refreshed = refresh_system_dark_mode();
+        assert_eq!(refreshed, real);
+        assert_eq!(is_system_dark_mode(), real);
     }
 
     #[test]

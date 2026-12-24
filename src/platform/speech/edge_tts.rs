@@ -60,11 +60,74 @@ const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const WIN_EPOCH_SECS: f64 = 11_644_473_600.0;
 const EDGE_POOL_IDLE_TTL: Duration = Duration::from_secs(22);
 const EDGE_PREWARM_FRESH_TTL: Duration = Duration::from_secs(15);
+const EDGE_OFFLINE_BREAKER_SECS: u64 = 60;
+const EDGE_RESOLVE_TIMEOUT_MS: i32 = 2_500;
+const EDGE_CONNECT_TIMEOUT_MS: i32 = 2_500;
+const EDGE_HANDSHAKE_SEND_TIMEOUT_MS: i32 = 3_000;
+const EDGE_HANDSHAKE_RECV_TIMEOUT_MS: i32 = 3_000;
+const EDGE_STREAM_SEND_TIMEOUT_MS: i32 = 8_000;
+const EDGE_STREAM_RECV_TIMEOUT_MS: i32 = 12_000;
 
 static CLOCK_SKEW_SECS: AtomicI64 = AtomicI64::new(0);
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 static EDGE_PREWARMING: AtomicBool = AtomicBool::new(false);
 static PREFERRED_PROFILE_IDX: AtomicUsize = AtomicUsize::new(0);
+static EDGE_BREAKER_EPOCH: OnceLock<Instant> = OnceLock::new();
+/// Monotonic millisecond deadline (offset by +1; `0` = breaker closed / online)
+/// during which Edge TTS handshakes are short-circuited after complete transport failure.
+static EDGE_OFFLINE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+fn monotonic_breaker_ms_now() -> u64 {
+    let elapsed_ms = EDGE_BREAKER_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis();
+    (elapsed_ms.min(u64::MAX as u128 - 1) as u64).saturating_add(1)
+}
+
+/// Return `true` while the 60-second Edge TTS offline circuit breaker is open,
+/// allowing callers to skip network handshakes and fall back to local speech in `<5ms`.
+pub fn is_edge_offline_circuit_open() -> bool {
+    let until = EDGE_OFFLINE_UNTIL.load(Ordering::Acquire);
+    until != 0 && until > monotonic_breaker_ms_now()
+}
+
+/// Return the remaining open duration of the Edge TTS offline circuit breaker, if open.
+pub fn edge_offline_remaining() -> Option<Duration> {
+    let until = EDGE_OFFLINE_UNTIL.load(Ordering::Acquire);
+    let now = monotonic_breaker_ms_now();
+    if until > now {
+        Some(Duration::from_millis(until - now))
+    } else {
+        None
+    }
+}
+
+/// Reset the Edge TTS offline circuit breaker so the next request probes Edge immediately
+/// (e.g. after switching proxy/engine settings, network recovery, or in unit tests).
+pub fn reset_edge_offline_breaker() {
+    EDGE_OFFLINE_UNTIL.store(0, Ordering::Release);
+}
+
+fn trip_edge_offline_breaker_for(duration: Duration) {
+    let dur_ms = duration.as_millis().min(u64::MAX as u128 / 2) as u64;
+    let until = monotonic_breaker_ms_now().saturating_add(dur_ms.max(1));
+    EDGE_OFFLINE_UNTIL.store(until, Ordering::Release);
+    let mut guard = EDGE_WS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+#[cfg(test)]
+pub(super) static BREAKER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(super) fn trip_edge_offline_breaker_for_test() {
+    trip_edge_offline_breaker();
+}
+
+fn trip_edge_offline_breaker() {
+    trip_edge_offline_breaker_for(Duration::from_secs(EDGE_OFFLINE_BREAKER_SECS));
+}
 
 /// Build the ordered `(profile_index, ProxyMode)` handshake retry plan:
 /// 1. Try the last known working `Sec-MS-GEC-Version` profile first on `requested_proxy`.
@@ -782,11 +845,28 @@ fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum EdgeAttemptError {
     Cancelled,
     ClockSkewRetry,
+    /// HTTP 401/403 handshake rejection (e.g. Edge UA / Sec-MS-GEC-Version rotation):
+    /// eligible to rotate across `EDGE_CLIENT_PROFILES`.
+    AuthRejected(u32),
+    /// DNS/TCP/TLS/timeout/socket transport error: rotating UA/GEC profiles on the same
+    /// `ProxyMode` is futile; only fall back once from `Auto` -> `Direct`.
+    TransportFailed(String),
+    /// Non-retryable local/protocol error (e.g. WinHTTP session init or unsupported WebSocket).
     Fatal(String),
+}
+
+fn classify_handshake_http_status(status: u32) -> EdgeAttemptError {
+    match status {
+        401 | 403 => EdgeAttemptError::AuthRejected(status),
+        0 | 407 | 500..=599 => {
+            EdgeAttemptError::TransportFailed(format!("Edge 语音服务暂不可用 (HTTP {status})"))
+        }
+        _ => EdgeAttemptError::Fatal(format!("Edge 语音服务拒绝连接 (HTTP {status})")),
+    }
 }
 
 fn connect_and_configure_edge_ws(
@@ -804,7 +884,7 @@ fn connect_and_configure_edge_ws(
     let conn_raw = unsafe { WinHttpConnect(session, &host_w, 443, 0) };
     if conn_raw.is_null() {
         let code = unsafe { GetLastError().0 };
-        return Err(EdgeAttemptError::Fatal(format!(
+        return Err(EdgeAttemptError::TransportFailed(format!(
             "连接 Edge 语音服务失败 (WinHTTP {code})"
         )));
     }
@@ -839,7 +919,13 @@ fn connect_and_configure_edge_ws(
     let req_handle = ClosableHandle::new(req_raw);
 
     unsafe {
-        let _ = WinHttpSetTimeouts(req_handle.get(), 6_000, 6_000, 10_000, 12_000);
+        let _ = WinHttpSetTimeouts(
+            req_handle.get(),
+            EDGE_RESOLVE_TIMEOUT_MS,
+            EDGE_CONNECT_TIMEOUT_MS,
+            EDGE_HANDSHAKE_SEND_TIMEOUT_MS,
+            EDGE_HANDSHAKE_RECV_TIMEOUT_MS,
+        );
         if WinHttpSetOption(
             Some(req_handle.get()),
             WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
@@ -883,7 +969,7 @@ fn connect_and_configure_edge_ws(
                 return Err(EdgeAttemptError::Cancelled);
             }
             let code = unsafe { GetLastError().0 };
-            return Err(EdgeAttemptError::Fatal(format!(
+            return Err(EdgeAttemptError::TransportFailed(format!(
                 "Edge 语音握手发送失败 (WinHTTP {code})"
             )));
         }
@@ -892,7 +978,7 @@ fn connect_and_configure_edge_ws(
                 return Err(EdgeAttemptError::Cancelled);
             }
             let code = unsafe { GetLastError().0 };
-            return Err(EdgeAttemptError::Fatal(format!(
+            return Err(EdgeAttemptError::TransportFailed(format!(
                 "Edge 语音服务无响应 (WinHTTP {code})"
             )));
         }
@@ -918,9 +1004,7 @@ fn connect_and_configure_edge_ws(
                 }
             }
         }
-        return Err(EdgeAttemptError::Fatal(format!(
-            "Edge 语音服务拒绝连接 (HTTP {status})"
-        )));
+        return Err(classify_handshake_http_status(status));
     }
 
     let ws_raw = unsafe { WinHttpWebSocketCompleteUpgrade(req_handle.get(), 0) };
@@ -928,11 +1012,21 @@ fn connect_and_configure_edge_ws(
     req_handle.close_once();
     if ws_raw.is_null() {
         let code = unsafe { GetLastError().0 };
-        return Err(EdgeAttemptError::Fatal(format!(
+        return Err(EdgeAttemptError::TransportFailed(format!(
             "Edge WebSocket 升级失败 (WinHTTP {code})"
         )));
     }
     let ws_handle = ClosableHandle::new(ws_raw);
+    unsafe {
+        // Restore generous receive timeout for multi-second streaming audio turns after 101 upgrade.
+        let _ = WinHttpSetTimeouts(
+            ws_handle.get(),
+            EDGE_RESOLVE_TIMEOUT_MS,
+            EDGE_CONNECT_TIMEOUT_MS,
+            EDGE_STREAM_SEND_TIMEOUT_MS,
+            EDGE_STREAM_RECV_TIMEOUT_MS,
+        );
+    }
 
     let ts = edge_timestamp_string();
     let config_msg = format!(
@@ -950,7 +1044,7 @@ fn connect_and_configure_edge_ws(
         if cancel.load(Ordering::Relaxed) {
             return Err(EdgeAttemptError::Cancelled);
         }
-        return Err(EdgeAttemptError::Fatal(format!(
+        return Err(EdgeAttemptError::TransportFailed(format!(
             "发送 Edge 语音配置失败 (错误码 {send_err})"
         )));
     }
@@ -963,53 +1057,113 @@ fn connect_and_configure_edge_ws(
     })
 }
 
-/// Establish a configured Edge WebSocket using resilient fallback across compatible
-/// `Sec-MS-GEC-Version` profiles, clock-skew recalibration, and `Auto -> Direct` proxy mode.
-fn connect_edge_ws_with_resilience(
+/// Execute Edge WebSocket handshake attempts with error-classified pruning:
+/// - `AuthRejected` (HTTP 401/403) rotates through all `EDGE_CLIENT_PROFILES`.
+/// - `TransportFailed` (DNS/TCP/TLS/timeout) skips remaining UA/GEC profiles on the same
+///   `ProxyMode` and at most falls back once from `Auto` -> `Direct`.
+/// - Complete transport failure across all tried proxy modes triggers `on_transport_exhausted`
+///   (opening the 60s offline circuit breaker).
+fn run_edge_connect_attempts<T, F>(
     requested_proxy: ProxyMode,
-    cancel: &Arc<AtomicBool>,
-) -> Result<PooledEdgeConn, EdgeAttemptError> {
-    let preferred = PREFERRED_PROFILE_IDX.load(Ordering::Relaxed);
-    let plan = build_edge_attempt_plan(requested_proxy, preferred);
-    let mut last_err: Option<String> = None;
+    preferred_profile_idx: usize,
+    cancel: &AtomicBool,
+    mut attempt_fn: F,
+) -> Result<(T, usize), EdgeAttemptError>
+where
+    F: FnMut(usize, ProxyMode) -> Result<T, EdgeAttemptError>,
+{
+    let plan = build_edge_attempt_plan(requested_proxy, preferred_profile_idx);
+    let mut auto_transport_failed = false;
+    let mut direct_transport_failed = false;
+    let mut saw_transport_failure = false;
+    let mut saw_non_transport_failure = false;
+    let mut last_err: Option<EdgeAttemptError> = None;
 
     for (profile_idx, effective_proxy) in plan {
         if cancel.load(Ordering::Relaxed) {
             return Err(EdgeAttemptError::Cancelled);
         }
-        let profile = EDGE_CLIENT_PROFILES[profile_idx];
-        let attempt = match connect_and_configure_edge_ws(
-            requested_proxy,
-            effective_proxy,
-            profile,
-            cancel,
-        ) {
-            Err(EdgeAttemptError::ClockSkewRetry) => connect_and_configure_edge_ws(
-                requested_proxy,
-                effective_proxy,
-                profile,
-                cancel,
-            ),
+        match effective_proxy {
+            ProxyMode::Auto if auto_transport_failed => continue,
+            ProxyMode::Direct if direct_transport_failed => continue,
+            _ => {}
+        }
+
+        let attempt = match attempt_fn(profile_idx, effective_proxy) {
+            Err(EdgeAttemptError::ClockSkewRetry) => {
+                if cancel.load(Ordering::Relaxed) {
+                    Err(EdgeAttemptError::Cancelled)
+                } else {
+                    attempt_fn(profile_idx, effective_proxy)
+                }
+            }
             other => other,
         };
+
         match attempt {
-            Ok(conn) => {
-                PREFERRED_PROFILE_IDX.store(profile_idx, Ordering::Relaxed);
-                return Ok(conn);
-            }
+            Ok(conn) => return Ok((conn, profile_idx)),
             Err(EdgeAttemptError::Cancelled) => return Err(EdgeAttemptError::Cancelled),
             Err(EdgeAttemptError::ClockSkewRetry) => {
-                last_err = Some("Edge 语音时钟校准后仍被拒绝 (HTTP 403)".into());
+                saw_non_transport_failure = true;
+                last_err = Some(EdgeAttemptError::AuthRejected(403));
             }
-            Err(EdgeAttemptError::Fatal(msg)) => {
-                last_err = Some(msg);
+            Err(err @ EdgeAttemptError::AuthRejected(_)) => {
+                saw_non_transport_failure = true;
+                last_err = Some(err);
+            }
+            Err(err @ EdgeAttemptError::TransportFailed(_)) => {
+                saw_transport_failure = true;
+                match effective_proxy {
+                    ProxyMode::Auto => auto_transport_failed = true,
+                    ProxyMode::Direct => direct_transport_failed = true,
+                }
+                last_err = Some(err);
+            }
+            Err(err @ EdgeAttemptError::Fatal(_)) => {
+                return Err(err);
             }
         }
     }
 
-    Err(EdgeAttemptError::Fatal(
-        last_err.unwrap_or_else(|| "连接 Edge 语音服务失败".into()),
-    ))
+    if saw_transport_failure && !saw_non_transport_failure {
+        let msg = match last_err {
+            Some(EdgeAttemptError::TransportFailed(m)) => m,
+            _ => "连接 Edge 语音服务失败".into(),
+        };
+        return Err(EdgeAttemptError::TransportFailed(msg));
+    }
+
+    Err(last_err.unwrap_or_else(|| EdgeAttemptError::Fatal("连接 Edge 语音服务失败".into())))
+}
+
+/// Establish a configured Edge WebSocket using resilient fallback across compatible
+/// `Sec-MS-GEC-Version` profiles (on HTTP 401/403), clock-skew recalibration,
+/// single-shot `Auto -> Direct` fallback (on transport failures), and the 60s offline breaker.
+fn connect_edge_ws_with_resilience(
+    requested_proxy: ProxyMode,
+    cancel: &Arc<AtomicBool>,
+) -> Result<PooledEdgeConn, EdgeAttemptError> {
+    let preferred = PREFERRED_PROFILE_IDX.load(Ordering::Relaxed);
+    match run_edge_connect_attempts(
+        requested_proxy,
+        preferred,
+        cancel.as_ref(),
+        |profile_idx, effective_proxy| {
+            let profile = EDGE_CLIENT_PROFILES[profile_idx];
+            connect_and_configure_edge_ws(requested_proxy, effective_proxy, profile, cancel)
+        },
+    ) {
+        Ok((conn, profile_idx)) => {
+            PREFERRED_PROFILE_IDX.store(profile_idx, Ordering::Relaxed);
+            reset_edge_offline_breaker();
+            Ok(conn)
+        }
+        Err(err @ EdgeAttemptError::TransportFailed(_)) => {
+            trip_edge_offline_breaker();
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Run one SSML synthesis turn over an already-upgraded & configured WebSocket.
@@ -1145,6 +1299,9 @@ fn synthesize_turn_on_ws(
 /// Proactively establish & configure a warm Edge WebSocket connection in the background
 /// (debounced and non-blocking) so the next click on「朗读」skips TCP/TLS/101 handshake.
 pub fn prewarm_edge_connection(proxy_mode: ProxyMode) {
+    if is_edge_offline_circuit_open() {
+        return;
+    }
     {
         let guard = EDGE_WS_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref conn) = *guard {
@@ -1198,6 +1355,14 @@ pub fn synthesize_edge_mp3(
     proxy_mode: ProxyMode,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<u8>, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    // 60s offline circuit breaker: skip Edge handshake completely and fall back in <5ms.
+    if is_edge_offline_circuit_open() {
+        return Err("Edge 在线语音暂处于离线熔断期，快速回退本地语音".into());
+    }
+
     // Fast path: reuse an already-upgraded WebSocket from the pool (`0ms` handshake!)
     if let Some(warm_conn) = take_pooled_edge_conn(proxy_mode) {
         match synthesize_turn_on_ws(&warm_conn, text, voice_name, rate_code, cancel) {
@@ -1227,7 +1392,12 @@ pub fn synthesize_edge_mp3(
         Err(EdgeAttemptError::ClockSkewRetry) => {
             return Err("Edge 语音时钟校准后仍被拒绝 (HTTP 403)".into());
         }
-        Err(EdgeAttemptError::Fatal(e)) => return Err(e),
+        Err(EdgeAttemptError::AuthRejected(status)) => {
+            return Err(format!("Edge 语音服务拒绝连接 (HTTP {status})"));
+        }
+        Err(EdgeAttemptError::TransportFailed(message)) | Err(EdgeAttemptError::Fatal(message)) => {
+            return Err(message);
+        }
     };
 
     match synthesize_turn_on_ws(&fresh_conn, text, voice_name, rate_code, cancel) {
@@ -1247,9 +1417,13 @@ pub fn synthesize_edge_mp3(
             drop(fresh_conn);
             Err("Edge 语音服务拒绝连接 (HTTP 403)".into())
         }
-        Err(EdgeAttemptError::Fatal(e)) => {
+        Err(EdgeAttemptError::AuthRejected(status)) => {
             drop(fresh_conn);
-            Err(e)
+            Err(format!("Edge 语音服务拒绝连接 (HTTP {status})"))
+        }
+        Err(EdgeAttemptError::TransportFailed(message)) | Err(EdgeAttemptError::Fatal(message)) => {
+            drop(fresh_conn);
+            Err(message)
         }
     }
 }
@@ -1299,5 +1473,167 @@ mod tests {
         assert!(EDGE_CLIENT_PROFILES
             .iter()
             .all(|p| p.gec_version.starts_with("2-") && p.user_agent.contains("Edg/")));
+    }
+
+    #[test]
+    fn handshake_http_status_classification_separates_auth_and_transport() {
+        assert_eq!(
+            classify_handshake_http_status(401),
+            EdgeAttemptError::AuthRejected(401)
+        );
+        assert_eq!(
+            classify_handshake_http_status(403),
+            EdgeAttemptError::AuthRejected(403)
+        );
+        assert!(matches!(
+            classify_handshake_http_status(0),
+            EdgeAttemptError::TransportFailed(_)
+        ));
+        assert!(matches!(
+            classify_handshake_http_status(407),
+            EdgeAttemptError::TransportFailed(_)
+        ));
+        assert!(matches!(
+            classify_handshake_http_status(503),
+            EdgeAttemptError::TransportFailed(_)
+        ));
+        assert!(matches!(
+            classify_handshake_http_status(429),
+            EdgeAttemptError::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn transport_failure_skips_profile_rotation_and_falls_back_auto_to_direct_once() {
+        let cancel = AtomicBool::new(false);
+
+        // Auto mode offline: tries preferred profile on Auto ONCE, then Direct ONCE (2 total, not 6!).
+        let mut tried_auto = Vec::new();
+        let res = run_edge_connect_attempts::<(), _>(
+            ProxyMode::Auto,
+            1,
+            &cancel,
+            |idx, proxy| {
+                tried_auto.push((idx, proxy));
+                Err(EdgeAttemptError::TransportFailed("DNS timeout".into()))
+            },
+        );
+        assert!(matches!(res, Err(EdgeAttemptError::TransportFailed(_))));
+        assert_eq!(
+            tried_auto,
+            vec![(1, ProxyMode::Auto), (1, ProxyMode::Direct)],
+            "TransportFailed must skip remaining UA/GEC profiles on each proxy mode"
+        );
+
+        // Direct mode offline: tries preferred profile on Direct ONCE (1 total, not 3!).
+        let mut tried_direct = Vec::new();
+        let res_direct = run_edge_connect_attempts::<(), _>(
+            ProxyMode::Direct,
+            2,
+            &cancel,
+            |idx, proxy| {
+                tried_direct.push((idx, proxy));
+                Err(EdgeAttemptError::TransportFailed("connect refused".into()))
+            },
+        );
+        assert!(matches!(res_direct, Err(EdgeAttemptError::TransportFailed(_))));
+        assert_eq!(tried_direct, vec![(2, ProxyMode::Direct)]);
+    }
+
+    #[test]
+    fn auth_rejected_rotates_all_profiles_and_combines_with_proxy_fallback() {
+        let cancel = AtomicBool::new(false);
+
+        // HTTP 403 on profile 0 and 1 rotates to profile 2 and succeeds on Auto.
+        let mut tried = Vec::new();
+        let ok = run_edge_connect_attempts(ProxyMode::Auto, 0, &cancel, |idx, proxy| {
+            tried.push((idx, proxy));
+            if idx == 2 {
+                Ok("connected")
+            } else {
+                Err(EdgeAttemptError::AuthRejected(403))
+            }
+        });
+        assert_eq!(ok, Ok(("connected", 2)));
+        assert_eq!(
+            tried,
+            vec![
+                (0, ProxyMode::Auto),
+                (1, ProxyMode::Auto),
+                (2, ProxyMode::Auto)
+            ]
+        );
+
+        // Broken Auto proxy (TransportFailed) skips remaining Auto profiles, then Direct
+        // encounters HTTP 401 on preferred profile and rotates to the next profile to succeed.
+        let mut mixed = Vec::new();
+        let ok_mixed = run_edge_connect_attempts(ProxyMode::Auto, 1, &cancel, |idx, proxy| {
+            mixed.push((idx, proxy));
+            match (idx, proxy) {
+                (_, ProxyMode::Auto) => Err(EdgeAttemptError::TransportFailed("proxy dead".into())),
+                (1, ProxyMode::Direct) => Err(EdgeAttemptError::AuthRejected(401)),
+                (2, ProxyMode::Direct) => Ok("direct-ok"),
+                _ => unreachable!("should succeed on (2, Direct)"),
+            }
+        });
+        assert_eq!(ok_mixed, Ok(("direct-ok", 2)));
+        assert_eq!(
+            mixed,
+            vec![
+                (1, ProxyMode::Auto),
+                (1, ProxyMode::Direct),
+                (2, ProxyMode::Direct)
+            ]
+        );
+    }
+
+    #[test]
+    fn offline_circuit_breaker_short_circuits_in_under_5ms_and_resets_cleanly() {
+        let _guard = BREAKER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset_edge_offline_breaker();
+        assert!(!is_edge_offline_circuit_open());
+        assert!(edge_offline_remaining().is_none());
+
+        // Default 60s breaker opens and causes synthesize_edge_mp3 to short-circuit instantly.
+        trip_edge_offline_breaker();
+        assert!(is_edge_offline_circuit_open());
+        let rem = edge_offline_remaining().expect("remaining duration must be present");
+        assert!(
+            rem > Duration::from_secs(50) && rem <= Duration::from_secs(EDGE_OFFLINE_BREAKER_SECS),
+            "unexpected breaker remaining: {rem:?}"
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let t0 = Instant::now();
+        let err = synthesize_edge_mp3(
+            "hello",
+            "en-US-AvaMultilingualNeural",
+            "1.0x",
+            ProxyMode::Auto,
+            &cancel,
+        )
+        .expect_err("open offline breaker must fail fast without network");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(5),
+            "offline breaker short-circuit should take <5ms, got {elapsed:?}"
+        );
+        assert!(err.contains("离线熔断"), "unexpected error message: {err}");
+
+        // Prewarm must also be a zero-thread no-op while open.
+        prewarm_edge_connection(ProxyMode::Auto);
+        assert!(!EDGE_PREWARMING.load(Ordering::Acquire));
+
+        // Short-duration breaker expires automatically.
+        trip_edge_offline_breaker_for(Duration::from_millis(20));
+        assert!(is_edge_offline_circuit_open());
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(!is_edge_offline_circuit_open());
+
+        // Manual reset immediately clears a tripped 60s breaker.
+        trip_edge_offline_breaker();
+        assert!(is_edge_offline_circuit_open());
+        reset_edge_offline_breaker();
+        assert!(!is_edge_offline_circuit_open());
     }
 }

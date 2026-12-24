@@ -18,6 +18,7 @@ pub mod edge_tts;
 pub mod local_sapi;
 pub mod preprocess;
 
+pub use edge_tts::{is_edge_offline_circuit_open, reset_edge_offline_breaker};
 pub use preprocess::detect_speech_lang;
 
 use audio_player::{decode_audio_to_pcm, play_pcm_cancellable, DecodedPcm};
@@ -317,6 +318,32 @@ fn synthesize_and_play_pipelined(
     on_notice: &NoticeCallback,
 ) -> Result<(), String> {
     let is_cloud = config.engine.eq_ignore_ascii_case("cloud");
+
+    // Fast path when Edge TTS is in its 60s offline circuit-breaker window and the leading
+    // segment is not already cached in PCM_CACHE: skip spawning a prefetch thread and fall
+    // back to local OneCore/SAPI5 immediately (<1ms).
+    if !is_cloud && edge_tts::is_edge_offline_circuit_open() {
+        let first_cached = segments.first().is_some_and(|seg| {
+            let voice = select_edge_voice_for_lang(seg.lang, &config.zh_voice, &config.en_voice);
+            let key = PcmCacheKey {
+                engine: "edge".into(),
+                voice: voice.to_string(),
+                rate_code: config.rate_code.clone(),
+                text: seg.text.clone(),
+            };
+            pcm_cache_get(&key).is_some()
+        });
+        if !first_cached {
+            on_notice(EDGE_FALLBACK_LOCAL_NOTICE.to_string());
+            return local_sapi.speak_segments(
+                segments,
+                rate_code_to_sapi(&config.rate_code),
+                &cancel.flag,
+                cancel.event,
+            );
+        }
+    }
+
     let seg_owned: Vec<SpeechSegment> = segments.to_vec();
     let cfg_owned = config.clone();
     let cancel_prod = Arc::clone(cancel);
@@ -625,9 +652,16 @@ impl Speech {
     }
 
     /// Update full engine/voice/cloud/proxy speech configuration (takes effect on next `speak`).
+    /// Switching the speech engine or proxy mode also resets any open Edge offline breaker so
+    /// network/proxy recovery takes effect immediately.
     pub fn set_config(&self, config: SpeechConfig) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let should_reset_breaker = !guard.config.engine.eq_ignore_ascii_case(&config.engine)
+            || guard.config.proxy_mode != config.proxy_mode;
         guard.config = config;
+        if should_reset_breaker {
+            edge_tts::reset_edge_offline_breaker();
+        }
     }
 
     /// Snapshot current `SpeechConfig`.
@@ -787,5 +821,39 @@ mod tests {
             select_edge_voice_for_lang("fr", "zh-CN-YunxiNeural", "en-US-AriaNeural"),
             "fr-FR-YvetteNeural"
         );
+    }
+
+    #[test]
+    fn speech_set_config_resets_edge_offline_breaker_on_proxy_or_engine_change() {
+        let _guard = edge_tts::BREAKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let speech = Speech::new_with_callbacks(|_| {}, || {});
+
+        // Changing only rate/voice preserves an open offline breaker.
+        edge_tts::trip_edge_offline_breaker_for_test();
+        assert!(is_edge_offline_circuit_open());
+        speech.set_config(SpeechConfig {
+            rate_code: "1.25x".into(),
+            ..Default::default()
+        });
+        assert!(is_edge_offline_circuit_open());
+
+        // Changing proxy mode resets the offline breaker so new proxy route is probed immediately.
+        speech.set_config(SpeechConfig {
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        });
+        assert!(!is_edge_offline_circuit_open());
+
+        // Changing speech engine also resets the offline breaker.
+        edge_tts::trip_edge_offline_breaker_for_test();
+        assert!(is_edge_offline_circuit_open());
+        speech.set_config(SpeechConfig {
+            engine: "local".into(),
+            proxy_mode: ProxyMode::Direct,
+            ..Default::default()
+        });
+        assert!(!is_edge_offline_circuit_open());
     }
 }
